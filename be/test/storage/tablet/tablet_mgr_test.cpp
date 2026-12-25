@@ -1162,6 +1162,203 @@ TEST_F(ChangelogPairManagerTest, CommitPublishLostReplyReopensWithoutWritingAgai
     EXPECT_EQ(2, mgr->get_tablet(102)->num_rows());
 }
 
+TEST_F(ChangelogPairManagerTest, PublishHeaderSyncLeavesRegistrationOpenForGroupedWrites) {
+    Activation d;
+    ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore_backend([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    auto request = op;
+    request.__set_action(Action::PUBLISH);
+    auto lookup = [&](auto, auto) { return std::make_shared<const Activation>(d); };
+    auto base = mgr->get_tablet(101);
+    auto child = mgr->get_tablet(102);
+    auto probe = [&] {
+        // Use a different thread. A recursive shared attempt by the publisher
+        // would not exercise the registration path of a concurrent writer.
+        return std::async(std::launch::async, [&] {
+            std::shared_lock child_pin(child->get_migration_lock(), std::try_to_lock);
+            std::shared_lock base_pin(base->get_migration_lock(), std::try_to_lock);
+            std::unique_lock header(base->get_header_lock(), std::try_to_lock);
+            return std::make_pair(child_pin.owns_lock(), base_pin.owns_lock() && header.owns_lock());
+        }).get();
+    };
+    const auto clear = std::make_pair(true, true);
+    ASSERT_EQ(clear, probe());
+    auto* sync = SyncPoint::get_instance();
+    const bool enabled = sync->get_enable();
+    SyncPoint::CallbackGuard guard;
+    int writes = 0;
+    sync->set_call_back(
+            "OlapMeta::put:before_sync_header",
+            [&](auto&&) {
+                ++writes;
+                EXPECT_EQ(clear, probe());
+            },
+            &guard);
+    sync->enable_processing();
+    Defer restore([&] {
+        sync->clear_call_back("OlapMeta::put:before_sync_header");
+        if (!enabled) {
+            sync->disable_processing();
+        }
+    });
+    ASSERT_TRUE(mgr->switch_changelog_pair(request, lookup).ok());
+    EXPECT_EQ(1, writes);
+    EXPECT_EQ(clear, probe());
+    ASSERT_TRUE(mgr->switch_changelog_pair(request, lookup).ok());
+    EXPECT_EQ(1, writes);
+}
+
+TEST_F(ChangelogPairManagerTest, ResumeSyncedDecisionWhenLiveHeaderBusy) {
+    Activation d;
+    ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore_backend([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    auto request = op;
+    request.__set_action(Action::PUBLISH);
+    auto lookup = [&](auto, auto) { return std::make_shared<const Activation>(d); };
+    auto base = mgr->get_tablet(101);
+    auto* sync = SyncPoint::get_instance();
+    const bool enabled = sync->get_enable();
+    SyncPoint::CallbackGuard guard;
+    std::promise<bool> obtained;
+    auto ready = obtained.get_future();
+    std::promise<void> release;
+    auto released = release.get_future();
+    std::future<void> writer;
+    int calls = 0;
+    bool held = false;
+    sync->set_call_back(
+            "OlapMeta::put:before_sync_header",
+            [&](auto&&) {
+                if (++calls == 1) {
+                    writer = std::async(std::launch::async, [&] {
+                        std::unique_lock lock(base->get_header_lock(), std::try_to_lock);
+                        obtained.set_value(lock.owns_lock());
+                        released.wait();
+                    });
+                    held = ready.get();
+                }
+            },
+            &guard);
+    sync->enable_processing();
+    auto result = mgr->switch_changelog_pair(request, lookup);
+    release.set_value();
+    if (writer.valid()) {
+        writer.get();
+    }
+    sync->clear_call_back("OlapMeta::put:before_sync_header");
+    if (!enabled) {
+        sync->disable_processing();
+    }
+    ASSERT_EQ(1, calls);
+    ASSERT_TRUE(held);
+    ASSERT_FALSE(result.ok());
+    EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
+    EXPECT_FALSE(cancel(op).ok());
+    --d.start_tso;
+    EXPECT_FALSE(mgr->switch_changelog_pair(request, lookup).ok());
+    ++d.start_tso;
+    ASSERT_TRUE(fail_pair_put(request, 0, lookup).ok());
+    EXPECT_EQ(102, base->tablet_meta()->changelog_tablet_id());
+}
+
+TEST_F(ChangelogPairManagerTest, ColdLoadFoldsReceiptWithoutRevertingNewerHeader) {
+    Activation d;
+    ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore_backend([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    auto request = op;
+    request.__set_action(Action::PUBLISH);
+    auto lookup = [&](auto, auto) { return std::make_shared<const Activation>(d); };
+    ASSERT_TRUE(mgr->switch_changelog_pair(request, lookup).ok());
+    auto disk = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 101, 3333, disk).ok());
+    ASSERT_TRUE(disk->changelog_pair());
+    ASSERT_EQ(ChangelogPairPB::PREPARED, disk->changelog_pair()->phase());
+    ASSERT_EQ(0, disk->changelog_tablet_id());
+    // Preserve a distinct, later on-disk header. The old PUBLISH snapshot
+    // must never overwrite these changes.
+    disk->set_cumulative_layer_point(4);
+    ASSERT_TRUE(TabletMetaManager::save(dir.get(), 101, 3333, disk).ok());
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(open_store().ok());
+        ASSERT_TRUE(dir->load().ok());
+        auto reloaded = std::make_shared<TabletMeta>();
+        ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 101, 3333, reloaded).ok());
+        ASSERT_TRUE(reloaded->changelog_pair());
+        EXPECT_EQ(102, reloaded->changelog_tablet_id());
+        EXPECT_EQ(6, reloaded->changelog_pair()->activation().committed());
+        EXPECT_EQ(4, reloaded->cumulative_layer_point());
+        EXPECT_TRUE(fail_pair_put(request, 0, lookup).ok());
+    }
+}
+
+TEST_F(ChangelogPairManagerTest, FailedForceReloadCannotOrphanPublishedReceipt) {
+    Activation d;
+    ASSERT_NO_FATAL_FAILURE(activation_fixture(&d, true));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    const auto base_uid = mgr->get_tablet(101)->tablet_uid();
+    const auto child_uid = mgr->get_tablet(102)->tablet_uid();
+    const auto path = mgr->get_tablet(101)->tablet_path();
+    // Freeze an actual PREPARED snapshot. Do not fabricate a publish key or rewrite RocksDB.
+    auto snapshot = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 101, 3333, snapshot).ok());
+    ASSERT_TRUE(snapshot->changelog_pair());
+    ASSERT_EQ(ChangelogPairPB::PREPARED, snapshot->changelog_pair()->phase());
+    ASSERT_EQ(0, snapshot->changelog_tablet_id());
+    ASSERT_EQ(base_uid, snapshot->tablet_uid());
+    ASSERT_TRUE(snapshot->save(TabletMeta::construct_header_file_path(path, 101)).ok());
+
+    auto publish = op;
+    publish.__set_action(Action::PUBLISH);
+    auto lookup = [&](auto, auto) { return std::make_shared<const Activation>(d); };
+    ASSERT_TRUE(mgr->switch_changelog_pair(publish, lookup).ok());
+    const auto published = *mgr->get_tablet(101)->tablet_meta()->changelog_pair();
+    ASSERT_EQ(ChangelogPairPB::PUBLISHED, published.phase());
+    ASSERT_TRUE(published.has_activation());
+    ASSERT_TRUE(base_uid == published.activation().base_uid());
+    ASSERT_TRUE(child_uid == published.activation().companion_uid());
+
+    {
+        // The transition is reentrant on the same thread. Force a real conflict from a
+        // second thread while reloading the old .hdr into the same (tablet, schema) key.
+        ASSERT_TRUE(mgr->register_transition_tablet(101, "pin published owner").ok());
+        Defer unpin([&] { mgr->unregister_transition_tablet(101, "pin published owner"); });
+        auto reload = std::async(std::launch::async, [&] {
+            return mgr->load_tablet_from_dir(dir.get(), 101, 3333, path, /*force=*/true);
+        });
+        ASSERT_FALSE(reload.get().ok());
+    }
+    // After the transition is released the saved snapshot is still stale.
+    EXPECT_FALSE(mgr->load_tablet_from_dir(dir.get(), 101, 3333, path, true).ok());
+    ASSERT_TRUE(mgr->get_tablet(101));
+    EXPECT_EQ(base_uid, mgr->get_tablet(101)->tablet_uid());
+    EXPECT_EQ(102, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    // The ordinary header may still be PREPARED. Even then its UID must survive failure.
+    auto disk = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 101, 3333, disk).ok());
+    EXPECT_EQ(base_uid, disk->tablet_uid()) << "failed replacement rewrote the owner key";
+
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(mgr->get_tablet(101));
+    ASSERT_TRUE(mgr->get_tablet(102));
+    ASSERT_EQ(base_uid, mgr->get_tablet(101)->tablet_uid());
+    ASSERT_EQ(child_uid, mgr->get_tablet(102)->tablet_uid());
+    const auto& owner = mgr->get_tablet(101)->tablet_meta();
+    ASSERT_TRUE(owner->changelog_pair());
+    EXPECT_EQ(published.SerializeAsString(), owner->changelog_pair()->SerializeAsString());
+    EXPECT_EQ(102, owner->changelog_tablet_id());
+    EXPECT_FALSE(cancel(op).ok());
+    EXPECT_TRUE(mgr->switch_changelog_pair(publish, lookup).ok());
+}
+
 TEST_F(ChangelogPairManagerTest, CommitPublishSyncFailureLeavesPreparedAndCanRetry) {
     Activation d;
     ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));

@@ -356,6 +356,7 @@ Status DataDir::load() {
 
     // necessarily check incompatible old format. when there are old metas, it may load to data missing
     RETURN_IF_ERROR(_check_incompatible_old_format_tablet());
+    RETURN_IF_ERROR(TabletManager::recover_changelog_activations(this));
 
     std::vector<RowsetMetaSharedPtr> dir_rowset_metas;
     LOG(INFO) << "begin loading rowset from meta";

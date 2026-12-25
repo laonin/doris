@@ -151,6 +151,11 @@ Status TabletManager::_add_tablet_unlocked(TTabletId tablet_id, const TabletShar
     int64_t old_version, new_version;
     {
         std::shared_lock rdlock(existed_tablet->get_header_lock());
+        const auto& previous = existed_tablet->tablet_meta()->changelog_pair();
+        if (update_meta && previous &&
+            (previous->phase() == ChangelogPairPB::PREPARED || previous->has_activation())) {
+            return Status::Aborted("Refusing to overwrite changelog owner before handoff");
+        }
         const RowsetSharedPtr old_rowset = existed_tablet->get_rowset_with_max_version();
         const RowsetSharedPtr new_rowset = tablet->get_rowset_with_max_version();
         // If new tablet is empty, it is a newly created schema change tablet.
@@ -304,6 +309,153 @@ static Status read_cleanup_header(DataDir* dir, const ChangelogPairPB& pair, Tab
     return Status::OK();
 }
 
+// The synchronous record contains only the verified decision. Never serialize a
+// snapshot of the entire base while another writer can advance it. Only a cold
+// directory load may fold this record into an existing physical header.
+static constexpr std::string_view ACTIVATION_PREFIX = "changelog_activation_v1_";
+
+static std::string activation_key(const ChangelogPairPB& pair, const PUniqueId& uid) {
+    return fmt::format("{}{}_{}_{}_{}_{}", ACTIVATION_PREFIX, pair.base_tablet_id(), uid.hi(),
+                       uid.lo(), pair.job_id(), pair.period_id());
+}
+
+static bool activation_identity(const ChangelogPairPB& p, const TabletMetaPB& a,
+                                const TabletMetaPB& b) {
+    const auto& r = p.activation();
+    const auto& tag = a.changelog_pair();
+    const auto& child = b.changelog_pair();
+    if (!p.has_activation() || p.phase() != ChangelogPairPB::PUBLISHED ||
+        !changelog_pair::matches(p, tag) || !changelog_pair::matches(p, child) ||
+        child.phase() != ChangelogPairPB::PREPARED || child.has_activation() ||
+        b.changelog_tablet_id() != 0 || a.in_restore_mode() || b.in_restore_mode() ||
+        a.tablet_role() != TABLET_ROLE_DATA || b.tablet_role() != TABLET_ROLE_CHANGELOG ||
+        a.tablet_id() != p.base_tablet_id() || b.tablet_id() != p.companion_tablet_id() ||
+        a.replica_id() != p.base_replica_id() || b.replica_id() != p.companion_replica_id() ||
+        !a.has_schema_hash() || !b.has_schema_hash() || b.schema_hash() != p.schema_hash() ||
+        !r.has_base_schema_hash() || r.base_schema_hash() != a.schema_hash() ||
+        !a.has_tablet_uid() || !b.has_tablet_uid() || !r.has_base_uid() || !r.has_companion_uid() ||
+        !TabletUid(a.tablet_uid()).initialized() || !TabletUid(b.tablet_uid()).initialized() ||
+        !(TabletUid(a.tablet_uid()) == r.base_uid()) || !(TabletUid(b.tablet_uid()) == r.companion_uid()) ||
+        TabletUid(a.tablet_uid()) == b.tablet_uid()) {
+        return false;
+    }
+    return r.version() == 2 && r.db_id() > 0 && r.table_id() > 0 && r.partition_id() > 0 &&
+           r.table_id() == a.table_id() && r.table_id() == b.table_id() &&
+           r.partition_id() == a.partition_id() && r.partition_id() == b.partition_id() &&
+           r.backend_id() > 0 && r.has_source_period_id() && r.source_period_id() == 0 &&
+           r.base_index_id() > 0 && r.companion_index_id() > 0 &&
+           r.base_index_id() != r.companion_index_id() && p.period_id() == p.job_id() &&
+           r.start_tso() > 0 && r.start_tso() < std::numeric_limits<int64_t>::max() &&
+           r.frozen() >= p.start_version() && r.committed() >= r.frozen() &&
+           r.committed() < std::numeric_limits<int64_t>::max() &&
+           r.has_last_event_tso() == (r.committed() > r.frozen()) &&
+           (!r.has_last_event_tso() || (r.last_event_tso() >= r.start_tso() &&
+                                         r.last_event_tso() < std::numeric_limits<int64_t>::max())) &&
+           r.mapping().entries_size() && changelog::validate_mapping(r.mapping()).ok();
+}
+
+static Status overlay_activation(const ChangelogPairPB& p, const TabletMetaPB& child,
+                                 TabletMetaPB* owner) {
+    if (!activation_identity(p, *owner, child)) {
+        return Status::Aborted("Mismatched changelog activation record");
+    }
+    const auto& tag = owner->changelog_pair();
+    if (tag.phase() == ChangelogPairPB::PUBLISHED && tag.has_activation() &&
+        owner->changelog_tablet_id() == p.companion_tablet_id() &&
+        tag.activation().SerializeAsString() == p.activation().SerializeAsString()) {
+        return Status::OK();
+    }
+    if (tag.phase() != ChangelogPairPB::PREPARED || tag.has_activation() ||
+        owner->changelog_tablet_id() != 0 || owner->tablet_state() != PB_RUNNING ||
+        child.tablet_state() != PB_RUNNING) {
+        return Status::Aborted("Conflicting changelog activation record");
+    }
+    *owner->mutable_changelog_pair() = p;
+    owner->set_changelog_tablet_id(p.companion_tablet_id());
+    return Status::OK();
+}
+
+static Status read_activation(DataDir* dir, const TabletMetaPB& child, TabletMetaPB* owner) {
+    // A normal subsequent checkpoint includes the receipt in the header.
+    const auto& tag = owner->changelog_pair();
+    if (tag.has_activation()) {
+        if (tag.phase() != ChangelogPairPB::PUBLISHED) {
+            return Status::Aborted("Unexpected activation on unpublished owner");
+        }
+        return overlay_activation(tag, child, owner);
+    }
+    if (owner->changelog_pair().phase() != ChangelogPairPB::PREPARED) {
+        return Status::OK();
+    }
+    auto key = activation_key(owner->changelog_pair(), owner->tablet_uid());
+    std::string bytes;
+    auto s = dir->get_meta()->get(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, key, &bytes);
+    if (s.is<META_KEY_NOT_FOUND>()) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(s);
+    ChangelogPairPB p;
+    if (!p.ParseFromString(bytes) || key != activation_key(p, p.activation().base_uid())) {
+        return Status::Aborted("Invalid changelog activation key");
+    }
+    return overlay_activation(p, child, owner);
+}
+
+Status TabletManager::recover_changelog_activations(DataDir* dir) {
+    constexpr auto cf = ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX;
+    auto* store = dir->get_meta();
+    // Before loading any tablet. One pass over receipt keys only. Never wait for
+    // a remote FE or derive a missing decision from the latest visible version.
+    std::vector<ChangelogPairPB> records;
+    bool valid = true;
+    RETURN_IF_ERROR(store->iterate(cf, std::string(ACTIVATION_PREFIX),
+            [&](std::string_view key, std::string_view value) {
+                ChangelogPairPB p;
+                valid = value.size() <= std::numeric_limits<int>::max() &&
+                        p.ParseFromArray(value.data(), static_cast<int>(value.size())) &&
+                        changelog_pair::valid(p) && p.has_activation() &&
+                        p.phase() == ChangelogPairPB::PUBLISHED &&
+                        p.activation().has_base_schema_hash() &&
+                        key == activation_key(p, p.activation().base_uid()) &&
+                        dir->path_hash() == static_cast<size_t>(p.path_hash());
+                if (valid) {
+                    records.push_back(std::move(p));
+                }
+                return valid;
+            }));
+    if (!valid) {
+        return Status::Aborted("Unrecognized changelog activation record");
+    }
+    for (const auto& p : records) {
+        const auto& r = p.activation();
+        const auto key = fmt::format("{}{}_{}", HEADER_PREFIX, p.base_tablet_id(), r.base_schema_hash());
+        std::string bytes;
+        auto s = store->get(cf, key, &bytes);
+        if (s.is<META_KEY_NOT_FOUND>()) {
+            continue; // Never recreate a dropped tablet from a receipt.
+        }
+        RETURN_IF_ERROR(s);
+        TabletMetaPB owner;
+        if (!owner.ParseFromString(bytes) || !owner.has_tablet_uid()) {
+            return Status::Aborted("Invalid owner for changelog activation");
+        }
+        if (!(TabletUid(owner.tablet_uid()) == r.base_uid()) || owner.tablet_state() == PB_SHUTDOWN) {
+            continue; // Different incarnation or already being swept.
+        }
+        TabletMetaPB child;
+        RETURN_IF_ERROR(read_cleanup_header(dir, p, &child));
+        RETURN_IF_ERROR(overlay_activation(p, child, &owner));
+        if (!owner.SerializeToString(&bytes)) {
+            return Status::Aborted("Cannot encode recovered changelog activation");
+        }
+        // Replay is idempotent even after a crash between these writes.
+        RETURN_IF_ERROR(store->put(cf, key, bytes, true));
+        RETURN_IF_ERROR(store->remove(cf, activation_key(p, r.base_uid())));
+    }
+    return Status::OK();
+}
+
+
 // Only the empty prefix and this job's ordered private suffix are disposable.
 // Never admit an independent VISIBLE key as an installed event. The installer
 // commits event receipts to the tablet header, not to the rowset key space.
@@ -405,7 +557,7 @@ static Status read_cleanup_owner(Tablet* tablet, const TabletMetaPB& disk, Table
         !changelog_pair::valid(owner->changelog_pair())) {
         return Status::Aborted("Missing or conflicting changelog cleanup owner");
     }
-    return Status::OK();
+    return read_activation(tablet->data_dir(), disk, owner);
 }
 
 static bool published_cleanup_owner(const TabletMetaPB& owner, const ChangelogPairPB& pair) {
@@ -1314,7 +1466,7 @@ static Status check_activation_history(const TabletManager::ChangelogActivation&
     return Status::OK();
 }
 
-// The base header is the commit record. Its activation covers the exact local
+// The synchronous receipt is the commit record. Its activation covers the exact local
 // projection, including the immutable cut and both physical tablet incarnations.
 static ChangelogPairPB bind_activation(const TabletManager::ChangelogActivation& decision,
                                        ChangelogPairPB pair, const PUniqueId& base_uid,
@@ -1388,13 +1540,17 @@ Status TabletManager::_apply_changelog_publish(const TChangelogPairRequest& op,
         (req.__isset.storage_medium && req.storage_medium != base->data_dir()->storage_medium())) {
         return Status::Aborted("Missing or relocated changelog activation pair");
     }
-    std::unique_lock base_pin(base->get_migration_lock(), std::try_to_lock);
-    std::unique_lock child_pin(child->get_migration_lock(), std::try_to_lock);
+    // Exclude relocation, not writer registrations. Transition guards serialize
+    // competing switches and cleanup, including the final receipt write.
+    std::shared_lock base_pin(base->get_migration_lock(), std::try_to_lock);
+    std::shared_lock child_pin(child->get_migration_lock(), std::try_to_lock);
     if (!base_pin || !child_pin) {
         return Status::Aborted("Changelog activation registration busy");
     }
     std::vector<RowsetSharedPtr> events;
     bool replayed = false;
+    bool durable_only = false;
+    ChangelogPairPB ready;
     auto observe = [&](bool install) -> Status {
         TabletMetaPB disk;
         TabletMetaPB owner;
@@ -1430,9 +1586,8 @@ Status TabletManager::_apply_changelog_publish(const TChangelogPairRequest& op,
         }
 
         std::shared_lock child_header(child->get_header_lock(), std::try_to_lock);
-        std::shared_lock read(base->get_header_lock(), std::defer_lock);
-        std::unique_lock write(base->get_header_lock(), std::defer_lock);
-        if (!child_header || !(install ? write.try_lock() : read.try_lock())) {
+        std::shared_lock read(base->get_header_lock(), std::try_to_lock);
+        if (!child_header || !read) {
             return Status::Aborted("Changelog activation headers busy");
         }
         RETURN_IF_ERROR(check_changelog_companion(req, pair, base->data_dir(), child.get()));
@@ -1442,8 +1597,8 @@ Status TabletManager::_apply_changelog_publish(const TChangelogPairRequest& op,
         const auto state = changelog_pair::decide(tag, meta->changelog_tablet_id(), pair, true);
         if ((state != changelog_pair::Decision::PUBLISH &&
              state != changelog_pair::Decision::REPLAY) ||
-            !tag || owner.changelog_pair().SerializeAsString() != tag->SerializeAsString() ||
-            owner.changelog_tablet_id() != meta->changelog_tablet_id() ||
+            !tag || (!replay && (owner.changelog_pair().SerializeAsString() != tag->SerializeAsString() ||
+                                 owner.changelog_tablet_id() != meta->changelog_tablet_id())) ||
             owner.tablet_state() != PB_RUNNING || owner.schema_hash() != base->schema_hash() ||
             owner.shard_id() != meta->shard_id() || !(base->tablet_uid() == owner.tablet_uid()) ||
             !base->tablet_uid().initialized() || base->tablet_uid() == disk.tablet_uid() ||
@@ -1456,13 +1611,20 @@ Status TabletManager::_apply_changelog_publish(const TChangelogPairRequest& op,
             return Status::Aborted("Conflicting changelog activation owner");
         }
         if (replay) {
-            // New writes and compaction may have advanced both tablets. Never
-            // recreate the link or infer the original cut from their maxima.
-            if (install || state != changelog_pair::Decision::REPLAY ||
-                !matches_activation(*tag, published)) {
+            if (!matches_activation(owner.changelog_pair(), published) ||
+                owner.changelog_tablet_id() != pair.companion_tablet_id()) {
                 return Status::Aborted("Missing or mismatched changelog activation receipt");
             }
-            replayed = true;
+            if (state == changelog_pair::Decision::REPLAY && matches_activation(*tag, published)) {
+                replayed = true;
+            } else if (state == changelog_pair::Decision::PUBLISH && !tag->has_activation()) {
+                // Lost the final try-lock after sync. Only an identical independent
+                // FE decision may finish the in-memory installation.
+                ready = published;
+                durable_only = true;
+            } else {
+                return Status::Aborted("Conflicting live changelog activation");
+            }
             return Status::OK();
         }
         std::vector<RowsetSharedPtr> current;
@@ -1476,39 +1638,73 @@ Status TabletManager::_apply_changelog_publish(const TChangelogPairRequest& op,
             base->data_dir()->reach_capacity_limit(0)) {
             return Status::Aborted("Changelog activation changed or disk full");
         }
-        return meta->_publish_changelog_pair(base->data_dir(), published);
+        if (!activation_identity(published, owner, disk)) {
+            return Status::Aborted("Invalid activation snapshot");
+        }
+        ready = published;
+        return Status::OK();
     };
     RETURN_IF_ERROR(observe(false));
     if (replayed) {
         return Status::OK();
-    }
-    // Keep the transition and rowset references, not the writer registration
-    // locks, across file I/O. A competing registration wins over publication.
-    if (commit) {
-        child_pin.unlock();
-        base_pin.unlock();
     }
     for (const auto& rows : events) {
         if (!rows->check_rowset_segment()) {
             return Status::Aborted("Unreadable changelog activation event");
         }
     }
-    // File checks ran without headers. Re-read both durable headers and transaction
-    // evidence, then recheck live history under the final exclusive base header.
     if (!commit) {
         return Status::OK();
     }
+    if (!durable_only) {
+        RETURN_IF_ERROR(observe(true));
+        if (replayed) {
+            return Status::OK();
+        }
+    }
+    if (!durable_only) {
+        // Persist the immutable receipt, never a stale copy of all rowsets.
+        // No tablet header, metadata mutex or exclusive registration lock here.
+        const auto key = activation_key(ready, ready.activation().base_uid());
+        RETURN_IF_ERROR(base->data_dir()->get_meta()->put(
+                ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, key, ready.SerializeAsString(), true));
+    }
     if (get_tablet(req.base_tablet_id) != base || get_tablet(req.tablet_id) != child ||
-        !base_pin.try_lock() || !child_pin.try_lock() || !base->is_used() ||
-        base->data_dir() != child->data_dir()) {
+        !base->is_used() || base->data_dir() != child->data_dir()) {
         return Status::Aborted("Changelog activation registration changed");
     }
-    return observe(true);
+    std::shared_lock child_header(child->get_header_lock(), std::try_to_lock);
+    std::unique_lock header(base->get_header_lock(), std::try_to_lock);
+    if (!child_header || !header) {
+        return Status::Aborted("Changelog link pending after durable activation");
+    }
+    RETURN_IF_ERROR(check_changelog_companion(req, pair, base->data_dir(), child.get()));
+    RETURN_IF_ERROR(check_changelog_base(op, base.get()));
+    const auto& meta = base->tablet_meta();
+    const auto& tag = meta->changelog_pair();
+    if (!tag || !changelog_pair::matches(*tag, ready) || tag->has_activation() ||
+        !(child->tablet_uid() == ready.activation().companion_uid()) ||
+        !(base->tablet_uid() == ready.activation().base_uid())) {
+        return Status::Aborted("Changed activation owner after sync");
+    }
+    return meta->_install_changelog_pair(ready);
+}
+
+Status TabletManager::check_changelog_replacement(Tablet* old_tablet) {
+    std::shared_lock lock(old_tablet->get_header_lock(), std::try_to_lock);
+    if (!lock) {
+        return Status::Aborted("Busy tablet before replacement");
+    }
+    const auto& tag = old_tablet->tablet_meta()->changelog_pair();
+    if (tag && (tag->has_activation() || tag->phase() == ChangelogPairPB::PREPARED)) {
+        return Status::Aborted("Changelog pair requires coordinated replacement");
+    }
+    return Status::OK();
 }
 
 Status TabletManager::check_migration_rowsets(Tablet* tablet) {
     if (!tablet->is_changelog_tablet()) {
-        return Status::OK();
+        return check_changelog_replacement(tablet);
     }
     {
         std::shared_lock header(tablet->get_header_lock());
@@ -1518,7 +1714,8 @@ Status TabletManager::check_migration_rowsets(Tablet* tablet) {
     }
     // Migration copies visible versions and assigns a fresh UID. A standalone commit
     // on the source disk cannot be recovered through the replacement tablet.
-    return check_companion_rowsets(tablet, true);
+    RETURN_IF_ERROR(check_companion_rowsets(tablet, true));
+    return check_changelog_replacement(tablet);
 }
 
 // Staged companions are never created through the legacy CREATE path: it binds
@@ -1543,6 +1740,28 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
     RETURN_IF_ERROR(register_transition_tablet(req.tablet_id, "switch changelog pair"));
     Defer release_companion(
             [&] { unregister_transition_tablet(req.tablet_id, "switch changelog pair"); });
+
+    // A synced decision must also fence a late CANCEL while the publisher
+    // waits for its next installation opportunity. No tablet lock across I/O.
+    if (auto current = get_tablet(req.base_tablet_id)) {
+        std::optional<ChangelogPairPB> tag;
+        {
+            std::shared_lock lock(current->get_header_lock(), std::try_to_lock);
+            if (!lock) {
+                return Status::Aborted("Changelog owner busy");
+            }
+            tag = current->tablet_meta()->changelog_pair();
+        }
+        if (tag && tag->phase() == ChangelogPairPB::PREPARED) {
+            std::string bytes;
+            auto key = activation_key(*tag, current->tablet_uid().to_proto());
+            auto st = current->data_dir()->get_meta()->get(
+                    ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, key, &bytes);
+            if (!st.is<META_KEY_NOT_FOUND>()) {
+                return Status::Aborted("Changelog activation pending or unverified");
+            }
+        }
+    }
 
     auto& source = _get_tablets_shard_lock(req.base_tablet_id);
     auto& dest = _get_tablets_shard_lock(req.tablet_id);
@@ -2610,6 +2829,12 @@ Status TabletManager::load_tablet_from_meta(DataDir* data_dir, TTabletId tablet_
                 tablet_id, schema_hash, data_dir->path(), status);
     }
 
+    if (update_meta && tablet_meta->changelog_pair() &&
+        (tablet_meta->changelog_pair()->has_activation() ||
+         tablet_meta->changelog_pair()->phase() == ChangelogPairPB::PREPARED)) {
+        return Status::Aborted("Cannot assign a new UID to a staged or published changelog pair");
+    }
+
     // check if tablet meta is valid
     if (tablet_meta->tablet_id() != tablet_id || tablet_meta->schema_hash() != schema_hash) {
         return Status::Error<HEADER_PB_PARSE_FAILED>(
@@ -2689,7 +2914,12 @@ Status TabletManager::load_tablet_from_dir(DataDir* store, TTabletId tablet_id,
     LOG(INFO) << "begin to load tablet from dir. "
               << " tablet_id=" << tablet_id << " schema_hash=" << schema_hash
               << " path = " << schema_hash_path << " force = " << force << " restore = " << restore;
-    // not add lock here, because load_tablet_from_meta already add lock
+    // Reserve before changing binlog files or replacing an existing header.
+    RETURN_IF_ERROR(register_transition_tablet(tablet_id, "load tablet directory"));
+    Defer release([&] { unregister_transition_tablet(tablet_id, "load tablet directory"); });
+    if (auto current = get_tablet(tablet_id)) {
+        RETURN_IF_ERROR(check_changelog_replacement(current.get()));
+    }
     std::string header_path = TabletMeta::construct_header_file_path(schema_hash_path, tablet_id);
     // should change shard id before load tablet
     std::string shard_path =

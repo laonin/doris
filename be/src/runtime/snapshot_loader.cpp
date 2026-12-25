@@ -59,6 +59,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
 #include "util/client_cache.h"
+#include "util/defer_op.h"
 #include "util/s3_uri.h"
 #include "util/thrift_rpc_helper.h"
 
@@ -1185,6 +1186,16 @@ Status SnapshotLoader::move(const std::string& snapshot_path, TabletSharedPtr ta
         LOG(INFO) << "snapshot path already moved: " << snapshot_path;
         return Status::OK();
     }
+
+    // Keep a failed reload from replacing the old files before the tablet
+    // manager can reject a changed activation owner.
+    auto* manager = _engine.tablet_manager();
+    RETURN_IF_ERROR(manager->register_transition_tablet(tablet_id, "move snapshot"));
+    Defer release([&] { manager->unregister_transition_tablet(tablet_id, "move snapshot"); });
+    if (manager->get_tablet(tablet_id) != tablet) {
+        return Status::Aborted("Snapshot target changed before replacement");
+    }
+    RETURN_IF_ERROR(TabletManager::check_changelog_replacement(tablet.get()));
 
     // rename the rowset ids and tabletid info in rowset meta
     auto res = _engine.snapshot_mgr()->convert_rowset_ids(snapshot_path, tablet_id,

@@ -756,22 +756,16 @@ Status TabletMeta::save(const string& file_path, const TabletMetaPB& tablet_meta
 
 // Pair acknowledgements must survive a power loss even with sync_tablet_meta disabled.
 // Use the ordinary tablet header key and WAL, without changing unrelated writes.
-static Status save_changelog_header(DataDir* dir, TabletMeta* meta, bool shutdown,
-                                    const ChangelogPairPB* publish = nullptr) {
+static Status save_changelog_header(DataDir* dir, TabletMeta* meta, bool shutdown) {
     const auto uid = meta->tablet_uid();
     if (uid.hi == 0 && uid.lo == 0) {
         return Status::Aborted("Invalid changelog tablet UID");
     }
     std::string encoded;
-    if (shutdown || publish) {
+    if (shutdown) {
         TabletMetaPB snapshot;
         meta->to_meta_pb(&snapshot, false);
-        if (publish) {
-            *snapshot.mutable_changelog_pair() = *publish;
-            snapshot.set_changelog_tablet_id(publish->companion_tablet_id());
-        } else {
-            snapshot.set_tablet_state(PB_SHUTDOWN);
-        }
+        snapshot.set_tablet_state(PB_SHUTDOWN);
         if (!snapshot.SerializeToString(&encoded)) {
             return Status::InternalError("Cannot serialize changelog header");
         }
@@ -796,16 +790,16 @@ Status TabletMeta::save_changelog_companion(DataDir* data_dir, bool shutdown) {
     return Status::OK();
 }
 
-// Only TabletManager may install a verified activation. Do not expose the link
-// before the one synchronous write containing both the receipt and the link.
-Status TabletMeta::_publish_changelog_pair(DataDir* data_dir, const ChangelogPairPB& pair) {
-    std::lock_guard lock(_meta_lock);
-    if (!pair.has_activation() || pair.phase() != ChangelogPairPB::PUBLISHED ||
+// The receipt has been synced without a live header lock. The next ordinary
+// save includes these fields, and cold load folds an outstanding receipt.
+Status TabletMeta::_install_changelog_pair(const ChangelogPairPB& pair) {
+    std::unique_lock lock(_meta_lock, std::try_to_lock);
+    if (!lock || !pair.has_activation() || pair.phase() != ChangelogPairPB::PUBLISHED ||
         !_changelog_pair || _changelog_pair->phase() != ChangelogPairPB::PREPARED ||
-        _changelog_tablet_id != 0 || is_changelog_tablet()) {
-        return Status::Aborted("Unexpected changelog activation state");
+        _changelog_tablet_id != 0 || is_changelog_tablet() ||
+        !(_tablet_uid == pair.activation().base_uid())) {
+        return Status::Aborted("Unexpected or busy changelog activation state");
     }
-    RETURN_IF_ERROR(save_changelog_header(data_dir, this, false, &pair));
     _changelog_pair = pair;
     _changelog_tablet_id = pair.companion_tablet_id();
     return Status::OK();
