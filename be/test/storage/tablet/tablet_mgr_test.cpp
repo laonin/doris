@@ -1513,6 +1513,37 @@ TEST_F(ChangelogPairManagerTest, ReportCannotBypassDurableRowsetVetoAfterRestart
     EXPECT_NE(nullptr, mgr->get_tablet(102));
 }
 
+TEST_F(ChangelogPairManagerTest, GenericDropKeepsUnlinkedCommittedRowsAfterBaseDrop) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(persist_unlinked_rowset().ok());
+    ASSERT_TRUE(mgr->drop_tablet(101, 201, true).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(101));
+    auto staged = mgr->get_tablet(102);
+    ASSERT_NE(nullptr, staged);
+    for (int replica : {202, 0}) {
+        auto status = mgr->drop_tablet(102, replica, true);
+        EXPECT_NE(std::string::npos, status.to_string().find("durable changelog rowset")) << status;
+        EXPECT_EQ(staged, mgr->get_tablet(102));
+    }
+}
+
+TEST_F(ChangelogPairManagerTest, GenericDropDefersOrphanUntilAttachedWriterRollsBack) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto base = mgr->get_tablet(101);
+    auto staged = mgr->get_tablet(102);
+    ASSERT_TRUE(prepare_writer(true).ok());
+    ASSERT_TRUE(mgr->drop_tablet(101, 201, true).ok());
+    auto status = mgr->drop_tablet(102, 202, false);
+    EXPECT_NE(std::string::npos, status.to_string().find("attached to a transaction")) << status;
+    EXPECT_EQ(staged, mgr->get_tablet(102));
+    auto* txns = ExecEnv::GetInstance()->storage_engine().to_local().txn_manager();
+    ASSERT_TRUE(txns->rollback_txn(456, *base, 73).ok());
+    ASSERT_TRUE(mgr->drop_tablet(102, 202, false).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+}
+
 TEST_F(ChangelogPairManagerTest, ReportKeepsOrphanedCompanionVisible) {
     ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
     ASSERT_TRUE(mgr->drop_tablet(101, 201, true).ok());

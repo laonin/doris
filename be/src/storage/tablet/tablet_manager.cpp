@@ -587,6 +587,39 @@ static Status catch_up_changelog_pair(const TChangelogPairRequest& op,
     return append_empty_changelog_range(companion, Version(current + 1, op.catch_up_version));
 }
 
+// Caller pins registration with the exclusive migration lock. Never look up transactions
+// or read RocksDB under a tablet map shard or header. A COMMITTED companion can survive
+// restart without an in-memory transaction when the base link was never published.
+static Status inspect_companion_writes(StorageEngine& engine, Tablet* tablet, bool allow_visible,
+                                       bool* pending) {
+    int64_t partition_id = 0;
+    std::set<int64_t> txns;
+    engine.txn_manager()->get_tablet_related_txns(tablet->tablet_id(), tablet->tablet_uid(),
+                                                  &partition_id, &txns);
+    *pending = !txns.empty();
+    const auto prefix = ROWSET_PREFIX + tablet->tablet_uid().to_string() + "_";
+    bool unresolved = false;
+    RETURN_IF_ERROR(tablet->data_dir()->get_meta()->iterate(
+            ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, prefix,
+            [&](std::string_view, std::string_view value) {
+                // A published companion retains its PREPARED tag. Ordinary DROP can reclaim
+                // its visible history. Switch decisions still veto every standalone key.
+                if (allow_visible && value.size() <= std::numeric_limits<int>::max()) {
+                    RowsetMetaPB row;
+                    if (row.ParseFromArray(value.data(), static_cast<int>(value.size())) &&
+                        row.has_rowset_state() && row.rowset_state() == RowsetStatePB::VISIBLE) {
+                        return true;
+                    }
+                }
+                unresolved = true;
+                return false;
+            }));
+    if (unresolved) {
+        return Status::Aborted("Unresolved durable changelog rowset on tablet {}", tablet->tablet_id());
+    }
+    return Status::OK();
+}
+
 // Staged companions are never created through the legacy CREATE path: it binds
 // immediately. Hold the destination shard across lookup and creation/deletion,
 // and pin the base mapping while checking the replica and path.
@@ -650,28 +683,8 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
             if (!registration) {
                 return Status::Aborted("Changelog companion registration in progress");
             }
-            int64_t partition_id = 0;
-            std::set<int64_t> txns;
-            _engine.txn_manager()->get_tablet_related_txns(
-                    req.tablet_id, observed->tablet_uid(), &partition_id, &txns);
-            pending_companion_write = !txns.empty();
-            // Recovery attaches committed rowsets via the published base link. A staged
-            // companion has no link yet, so a standalone record can survive a restart
-            // without appearing in either the tablet header or the transaction map.
-            // Empty catch-up ranges live in the header only. Seek just this UID and
-            // stop at the first standalone key, even if its payload is unreadable.
-            const auto prefix = ROWSET_PREFIX + observed->tablet_uid().to_string() + "_";
-            bool standalone = false;
-            RETURN_IF_ERROR(observed->data_dir()->get_meta()->iterate(
-                    ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, prefix,
-                    [&](std::string_view, std::string_view) {
-                        standalone = true;
-                        return false;
-                    }));
-            if (standalone) {
-                return Status::Aborted("Unresolved durable changelog rowset on tablet {}",
-                                       req.tablet_id);
-            }
+            RETURN_IF_ERROR(inspect_companion_writes(_engine, observed.get(), false,
+                                                     &pending_companion_write));
         }
     }
     // Publication and catch-up never modify the tablet map. Keep lookups running even
@@ -1159,6 +1172,7 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
 
     // Fetch tablet which need to be dropped
     TabletSharedPtr to_drop_tablet;
+    std::unique_lock<std::shared_timed_mutex> registration;
     {
         std::unique_lock<std::shared_mutex> wlock(_get_tablets_shard_lock(tablet_id),
                                                   std::defer_lock);
@@ -1180,13 +1194,34 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
         }
 
         // FE drops may arrive after a report, including a legacy request with no
-        // replica ID. Keep the destination shard exclusively held through removal.
-        // Internal cancellation already holds the shards and checks pending writes.
+        // replica ID. Internal cancellation already holds the shards and checks pending writes.
         if (!had_held_shard_lock && to_drop_tablet->is_changelog_tablet()) {
             StagedCompanionIdentity id;
             std::shared_lock tag_lock(to_drop_tablet->get_header_lock(), std::try_to_lock);
             if (!tag_lock) {
                 return Status::Aborted("Changelog companion busy during drop");
+            }
+            // After base DROP or migration, the owner can be absent or on another path.
+            // Check the tag before matching paths. Keep the migration pin through shutdown
+            // so a writer that already looked up this object cannot attach after the check.
+            if (to_drop_tablet->tablet_meta()->changelog_pair()) {
+                tag_lock.unlock();
+                wlock.unlock();
+                registration = std::unique_lock(to_drop_tablet->get_migration_lock(), std::try_to_lock);
+                if (!registration || !to_drop_tablet->is_used()) {
+                    return Status::Aborted("Changelog companion busy or unavailable during drop");
+                }
+                bool pending = false;
+                RETURN_IF_ERROR(inspect_companion_writes(_engine, to_drop_tablet.get(), true, &pending));
+                if (pending) {
+                    return Status::Aborted("Changelog companion still attached to a transaction");
+                }
+                // The unlocked lookup cannot authorize removal of a replacement replica.
+                if (!wlock.try_lock() || _get_tablet_unlocked(tablet_id) != to_drop_tablet ||
+                    !tag_lock.try_lock() ||
+                    (replica_id != 0 && to_drop_tablet->replica_id() != replica_id)) {
+                    return Status::Aborted("Changelog companion changed or busy during drop");
+                }
             }
             if (read_staged_companion(to_drop_tablet.get(), &id)) {
                 tag_lock.unlock();
