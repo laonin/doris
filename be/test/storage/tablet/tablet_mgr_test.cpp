@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -63,6 +64,7 @@
 #include "storage/rowset/rowset_meta_manager.h"
 #include "storage/tablet/staged_changelog_write.h"
 #include "storage/task/engine_publish_version_task.h"
+#include "storage/task/engine_storage_migration_task.h"
 #include "storage/rowset/rowset_reader.h"
 #include "storage/rowset/rowset_reader_context.h"
 #include "storage/rowset/rowset_writer.h"
@@ -1527,6 +1529,30 @@ TEST_F(ChangelogPairManagerTest, GenericDropKeepsUnlinkedCommittedRowsAfterBaseD
         EXPECT_NE(std::string::npos, status.to_string().find("durable changelog rowset")) << status;
         EXPECT_EQ(staged, mgr->get_tablet(102));
     }
+}
+
+TEST_F(ChangelogPairManagerTest, MigrationKeepsUnlinkedCommittedRowsAfterBaseDrop) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(persist_unlinked_rowset().ok());
+    ASSERT_TRUE(mgr->drop_tablet(101, 201, true).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(open_second_dir().ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(101));
+    auto staged = mgr->get_tablet(102);
+    ASSERT_NE(nullptr, staged);
+    auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+    int64_t partition_id = 0;
+    std::set<int64_t> txns;
+    engine.txn_manager()->get_tablet_related_txns(102, staged->tablet_uid(), &partition_id, &txns);
+    ASSERT_TRUE(txns.empty());
+
+    EngineStorageMigrationTask task(engine, staged, second_dir.get());
+    auto status = task.execute();
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("durable changelog rowset")) << status;
+    EXPECT_EQ(staged, mgr->get_tablet(102));
+    EXPECT_EQ(dir.get(), staged->data_dir());
 }
 
 TEST_F(ChangelogPairManagerTest, GenericDropDefersOrphanUntilAttachedWriterRollsBack) {

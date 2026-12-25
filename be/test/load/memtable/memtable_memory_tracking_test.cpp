@@ -267,6 +267,55 @@ TEST_P(MemTableMemoryTrackingTest, SingleRowBatches) {
     _memtable->_is_flush_success = true;
 }
 
+TEST_P(MemTableMemoryTrackingTest, StagedIdsFollowRowsWithoutChangingTheBaseBlock) {
+    _memtable->track_staged_lsns(71);
+    _rows.staged_job = 71;
+    for (uint32_t i = 0; i < NUM_ROWS; ++i) {
+        _rows.staged_lsns.push_back(3000 + i);
+    }
+    ASSERT_TRUE(_memtable->insert(&_input, _rows).ok());
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(
+            _memtable->resource_ctx()->memory_context()->mem_tracker()->write_tracker());
+    SCOPED_CONSUME_MEM_TRACKER(_memtable->mem_tracker());
+    std::unique_ptr<Block> output;
+    ASSERT_TRUE(_memtable->to_block(&output).ok());
+    ASSERT_EQ(output->rows(), NUM_ROWS);
+    ASSERT_EQ(output->columns(), 3);
+    check_sorted_output(*output->get_by_position(0).column, *output->get_by_position(1).column);
+    auto ids = _memtable->staged_lsns(71, NUM_ROWS);
+    if (GetParam()) {
+        EXPECT_EQ(nullptr, ids);
+    } else {
+        ASSERT_NE(nullptr, ids);
+        for (uint32_t i = 0; i < NUM_ROWS; ++i) {
+            EXPECT_EQ((*ids)[i], 3000 + NUM_ROWS - 1 - i);
+        }
+        EXPECT_EQ(nullptr, _memtable->staged_lsns(72, NUM_ROWS));
+        EXPECT_EQ(nullptr, _memtable->staged_lsns(71, NUM_ROWS - 1));
+    }
+    _memtable->_is_flush_success = true;
+}
+
+TEST_P(MemTableMemoryTrackingTest, StagingMissNeverRejectsOrDiscardsBaseRows) {
+    _memtable->track_staged_lsns(71);
+    _rows.staged_job = 71;
+    _rows.staged_lsns.resize(NUM_ROWS, 0);
+    ASSERT_TRUE(_memtable->insert(&_input, _rows).ok());
+    for (uint32_t i = 0; i < NUM_ROWS; ++i) {
+        _rows.staged_lsns[i] = 3000 + i;
+    }
+    ASSERT_TRUE(_memtable->insert(&_input, _rows).ok());
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(
+            _memtable->resource_ctx()->memory_context()->mem_tracker()->write_tracker());
+    SCOPED_CONSUME_MEM_TRACKER(_memtable->mem_tracker());
+    std::unique_ptr<Block> output;
+    ASSERT_TRUE(_memtable->to_block(&output).ok());
+    ASSERT_EQ(NUM_ROWS, output->rows());
+    check_sorted_output(*output->get_by_position(0).column, *output->get_by_position(1).column);
+    EXPECT_EQ(nullptr, _memtable->staged_lsns(71, NUM_ROWS));
+    _memtable->_is_flush_success = true;
+}
+
 INSTANTIATE_TEST_SUITE_P(WithAndWithoutLsn, MemTableMemoryTrackingTest, testing::Bool());
 
 TEST(MemTableMemoryTrackingAuxTest, TieMemoryTracking) {

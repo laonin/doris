@@ -945,6 +945,12 @@ Status VNodeChannel::add_block(Block* block, const Payload* payload) {
             _cur_add_block_request->add_tablet_ids(row_part_tablet_ids->tablet_ids[route_idx]);
         }
     }
+    if (payload->staged_job > 0) {
+        _cur_add_block_request->set_staged_changelog_job_id(payload->staged_job);
+        for (auto lsn : payload->staged_lsns) {
+            _cur_add_block_request->add_staged_changelog_lsns(lsn);
+        }
+    }
     for (auto allocated_lsn : payload->allocated_lsns) {
         _cur_add_block_request->add_allocated_lsns(allocated_lsn);
     }
@@ -973,6 +979,8 @@ Status VNodeChannel::add_block(Block* block, const Payload* payload) {
         _cur_add_block_request->clear_tablet_ids();
         _cur_add_block_request->clear_partition_ids();
         _cur_add_block_request->clear_allocated_lsns();
+        _cur_add_block_request->clear_staged_changelog_job_id();
+        _cur_add_block_request->clear_staged_changelog_lsns();
     }
 
     return Status::OK();
@@ -1661,6 +1669,16 @@ Status VTabletWriter::_init(RuntimeState* state, RuntimeProfile* profile) {
         _allocated_lsn_buffer = GlobalAutoIncBuffers::GetInstance()->get_auto_inc_buffer(
                 _schema->db_id(), _schema->table_id(), kChangelogLsnAutoIncId);
     }
+    if (!has_changelog && !config::is_cloud_mode()) {
+        for (const auto* index : _schema->indexes()) {
+            if (auto* plan = _schema->staged_changelog_write(_txn_id, index->index_id)) {
+                std::vector<int64_t> unused;
+                GlobalAutoIncBuffers::GetInstance()->try_staged_lsns(
+                        _schema->db_id(), _schema->table_id(), plan->job_id(), 0, &unused);
+                break;
+            }
+        }
+    }
     _schema->set_timestamp_ms(state->timestamp_ms());
     _schema->set_nano_seconds(state->nano_seconds());
     _schema->set_timezone(state->timezone());
@@ -2180,6 +2198,18 @@ Status VTabletWriter::_generate_one_index_channel_payload(
         RETURN_IF_ERROR(allocate_lsn(_allocated_lsn_buffer, row_cnt, allocated_lsns));
     }
 
+    // Assign once before replication. Zero is a staging miss, not an event ID.
+    // Keep every payload aligned even if prefetch completes between two batches.
+    const auto* staged = has_changelog || config::is_cloud_mode()
+                                 ? nullptr
+                                 : _schema->staged_changelog_write(
+                                           _txn_id, _schema->indexes()[index_idx]->index_id);
+    std::vector<int64_t> staged_lsns;
+    if (staged && row_cnt > 0) {
+        GlobalAutoIncBuffers::GetInstance()->try_staged_lsns(
+                _schema->db_id(), _schema->table_id(), staged->job_id(), row_cnt, &staged_lsns);
+    }
+
     for (size_t i = 0; i < row_ids.size(); i++) {
         if (_tablet_finder->is_adaptive_random_bucket() && config::is_cloud_mode()) {
             auto partition_it = _channels[index_idx]->_channels_by_partition.find(partition_ids[i]);
@@ -2237,6 +2267,9 @@ Status VTabletWriter::_generate_one_index_channel_payload(
             payload_it->second.route_idxs.push_back(cast_set<uint32_t>(i));
             if (has_changelog) {
                 payload_it->second.allocated_lsns.push_back(allocated_lsns[i]);
+            } else if (staged) {
+                payload_it->second.staged_job = staged->job_id();
+                payload_it->second.staged_lsns.push_back(staged_lsns.empty() ? 0 : staged_lsns[i]);
             }
         }
     }

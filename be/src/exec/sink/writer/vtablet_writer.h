@@ -227,6 +227,8 @@ struct Payload {
     RowPartTabletIds* row_part_tablet_ids = nullptr;
     std::vector<uint32_t> route_idxs;
     std::vector<int64_t> allocated_lsns;
+    int64_t staged_job = 0;
+    std::vector<int64_t> staged_lsns = {};
 };
 
 // every NodeChannel keeps a data transmission channel with one BE. for multiple times open, it has a dozen of requests and corresponding closures.

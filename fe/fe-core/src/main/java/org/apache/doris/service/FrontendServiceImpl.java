@@ -122,6 +122,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.LabelNameInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionOp;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.worker.job.AssignedJob;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.GroupCommitPlanner;
 import org.apache.doris.planner.OlapTableSink;
@@ -4036,11 +4037,26 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             Env env = Env.getCurrentEnv();
             Database db = env.getInternalCatalog().getDbOrMetaException(request.getDbId());
             OlapTable olapTable = (OlapTable) db.getTableOrMetaException(request.getTableId(), TableType.OLAP);
-            AutoIncrementGenerator autoIncrementGenerator = null;
-            autoIncrementGenerator = olapTable.getAutoIncrementGenerator();
             long columnId = request.getColumnId();
             long length = request.getLength();
-            Pair<Long, Long> range = autoIncrementGenerator.getAutoIncrementRange(columnId, length, -1);
+            Pair<Long, Long> range;
+            if (request.isSetStagedChangelogJobId()) {
+                ChangelogSwitchInfo job = olapTable.getChangelogSwitchIntent();
+                if (job == null || job.getJobId() != request.getStagedChangelogJobId()
+                        || job.getDbId() != request.getDbId() || job.getTableId() != request.getTableId()
+                        || columnId != Column.CHANGELOG_LSN_AUTO_INC_ID || !request.isSetColumnId()
+                        || length <= 0 || length > Integer.MAX_VALUE || request.isSetLowerBound()) {
+                    throw new UserException("Stale or invalid staged changelog range request");
+                }
+                range = olapTable.reserveStagedChangelogLsns(env, job, (int) length);
+                if (range == null) {
+                    throw new UserException("Staged changelog range unavailable");
+                }
+                result.setStagedChangelogJobId(job.getJobId());
+            } else {
+                AutoIncrementGenerator autoIncrementGenerator = olapTable.getAutoIncrementGenerator();
+                range = autoIncrementGenerator.getAutoIncrementRange(columnId, length, -1);
+            }
             result.setStart(range.first);
             result.setLength(range.second);
         } catch (UserException e) {

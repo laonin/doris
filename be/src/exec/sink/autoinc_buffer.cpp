@@ -27,11 +27,62 @@
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_profile.h"
+#include "storage/changelog.h"
 #include "util/client_cache.h"
 #include "util/debug_points.h"
 #include "util/thrift_rpc_helper.h"
 
 namespace doris {
+
+void GlobalAutoIncBuffers::try_staged_lsns(int64_t db, int64_t table, int64_t job, size_t count,
+                                            std::vector<int64_t>* ids) {
+    ids->clear();
+    std::shared_ptr<StagedChangelogLsns> pool;
+    {
+        std::unique_lock lock(_staged_mutex, std::try_to_lock);
+        if (!lock || !_fetch_autoinc_id_executor) {
+            return;
+        }
+        auto& entry = _staged[{db, table}];
+        if (!entry) {
+            entry = std::make_shared<StagedChangelogLsns>();
+        }
+        pool = entry;
+    }
+    const auto ratio = config::auto_inc_prefetch_size_ratio;
+    if (ratio <= 0 || ratio > std::numeric_limits<int32_t>::max() / 4064) {
+        return;
+    }
+    const auto next = pool->take(job, count, 4064 * ratio, ids);
+    if (!next.ticket) {
+        return;
+    }
+
+    // Never borrow the active allocator's queue token or wait for an RPC on a load thread.
+    auto queued = _fetch_autoinc_id_executor->submit_func([pool, db, table, next] {
+        TAutoIncrementRangeRequest request;
+        request.__set_db_id(db);
+        request.__set_table_id(table);
+        request.__set_column_id(kChangelogLsnAutoIncId);
+        request.__set_length(next.length);
+        request.__set_staged_changelog_job_id(next.job);
+        TAutoIncrementRangeResult result;
+        auto master = ExecEnv::GetInstance()->cluster_info()->master_fe_addr;
+        auto status = ThriftRpcHelper::rpc<FrontendServiceClient>(
+                master.hostname, master.port, [&request, &result](FrontendServiceConnection& client) {
+                    client->getAutoIncrementRange(result, request);
+                });
+        if (!status.ok() || !result.__isset.status || result.status.status_code != TStatusCode::OK ||
+            !result.__isset.start || !result.__isset.length || !result.__isset.staged_changelog_job_id) {
+            pool->finish(next, 0, 0, 0);
+            return;
+        }
+        pool->finish(next, result.staged_changelog_job_id, result.start, result.length);
+    });
+    if (!queued.ok()) {
+        pool->finish(next, 0, 0, 0);
+    }
+}
 
 AutoIncIDBuffer::AutoIncIDBuffer(int64_t db_id, int64_t table_id, int64_t column_id)
         : _db_id(db_id),

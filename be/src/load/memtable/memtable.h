@@ -195,6 +195,21 @@ public:
 
     ConstAllocatedLsnVectorSharedPtr allocated_lsns() const { return _output_allocated_lsns; }
 
+    // Optional staging follows the same sort/merge permutation, without adding a
+    // column to the base block or turning any missing ID into a load error.
+    void track_staged_lsns(int64_t job) {
+        if (!_need_lsn && job > 0 && _is_first_insertion) {
+            _staged_job = job;
+        }
+    }
+    ConstAllocatedLsnVectorSharedPtr staged_lsns(int64_t job, size_t rows) const {
+        if (!_staged_complete || _staged_job <= 0 || _staged_job != job || rows == 0 ||
+            _output_allocated_lsns->size() != rows) {
+            return nullptr;
+        }
+        return _output_allocated_lsns;
+    }
+
     bool empty() const { return _input_mutable_block.rows() == 0; }
 
     const MemTableStat& stat() { return _stat; }
@@ -267,6 +282,9 @@ private:
     MutableBlock _output_mutable_block;
     AllocatedLsnVectorSharedPtr _output_allocated_lsns = std::make_shared<std::vector<int64_t>>();
     bool _need_lsn = false;
+    int64_t _staged_job = 0;
+    bool _staged_complete = true;
+    bool _track_lsns() const { return _need_lsn || _staged_job > 0; }
     size_t _last_sorted_pos = 0;
     size_t _last_agg_pos = 0;
 

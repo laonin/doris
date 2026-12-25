@@ -78,6 +78,9 @@ public:
 
     Status switch_changelog_pair(const TChangelogPairRequest& request);
 
+    // Caller holds the exclusive migration lock, without a tablet shard or header lock.
+    static Status check_migration_rowsets(Tablet* tablet);
+
     // Drop a tablet by description.
     // If `is_drop_table_or_partition` is true, we need to remove all remote rowsets in this tablet.
     Status drop_tablet(TTabletId tablet_id, TReplicaId replica_id, bool is_drop_table_or_partition);

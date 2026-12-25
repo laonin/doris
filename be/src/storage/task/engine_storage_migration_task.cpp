@@ -243,6 +243,7 @@ Status EngineStorageMigrationTask::_migrate() {
 
         // check if this tablet has related running txns. if yes, can not do migration.
         RETURN_IF_ERROR(_check_running_txns());
+        RETURN_IF_ERROR(TabletManager::check_migration_rowsets(_tablet.get()));
 
         std::lock_guard<std::mutex> lock(_tablet->get_push_lock());
         // get versions to be migrate
@@ -275,6 +276,11 @@ Status EngineStorageMigrationTask::_migrate() {
         }
         std::unique_lock<std::shared_timed_mutex> migration_wlock;
         res = _check_running_txns_until_timeout(&migration_wlock);
+        if (!res.ok()) {
+            break;
+        }
+        // The migration lock was released while files were copied.
+        res = TabletManager::check_migration_rowsets(_tablet.get());
         if (!res.ok()) {
             break;
         }

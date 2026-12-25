@@ -590,20 +590,14 @@ static Status catch_up_changelog_pair(const TChangelogPairRequest& op,
 // Caller pins registration with the exclusive migration lock. Never look up transactions
 // or read RocksDB under a tablet map shard or header. A COMMITTED companion can survive
 // restart without an in-memory transaction when the base link was never published.
-static Status inspect_companion_writes(StorageEngine& engine, Tablet* tablet, bool allow_visible,
-                                       bool* pending) {
-    int64_t partition_id = 0;
-    std::set<int64_t> txns;
-    engine.txn_manager()->get_tablet_related_txns(tablet->tablet_id(), tablet->tablet_uid(),
-                                                  &partition_id, &txns);
-    *pending = !txns.empty();
+static Status check_companion_rowsets(Tablet* tablet, bool allow_visible) {
     const auto prefix = ROWSET_PREFIX + tablet->tablet_uid().to_string() + "_";
     bool unresolved = false;
     RETURN_IF_ERROR(tablet->data_dir()->get_meta()->iterate(
             ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, prefix,
             [&](std::string_view, std::string_view value) {
                 // A published companion retains its PREPARED tag. Ordinary DROP can reclaim
-                // its visible history. Switch decisions still veto every standalone key.
+                // its visible history and migration copies it. Switch decisions veto all keys.
                 if (allow_visible && value.size() <= std::numeric_limits<int>::max()) {
                     RowsetMetaPB row;
                     if (row.ParseFromArray(value.data(), static_cast<int>(value.size())) &&
@@ -618,6 +612,31 @@ static Status inspect_companion_writes(StorageEngine& engine, Tablet* tablet, bo
         return Status::Aborted("Unresolved durable changelog rowset on tablet {}", tablet->tablet_id());
     }
     return Status::OK();
+}
+
+static Status inspect_companion_writes(StorageEngine& engine, Tablet* tablet, bool allow_visible,
+                                       bool* pending) {
+    int64_t partition_id = 0;
+    std::set<int64_t> txns;
+    engine.txn_manager()->get_tablet_related_txns(tablet->tablet_id(), tablet->tablet_uid(),
+                                                  &partition_id, &txns);
+    *pending = !txns.empty();
+    return check_companion_rowsets(tablet, allow_visible);
+}
+
+Status TabletManager::check_migration_rowsets(Tablet* tablet) {
+    if (!tablet->is_changelog_tablet()) {
+        return Status::OK();
+    }
+    {
+        std::shared_lock header(tablet->get_header_lock());
+        if (!tablet->tablet_meta()->changelog_pair()) {
+            return Status::OK();
+        }
+    }
+    // Migration copies visible versions and assigns a fresh UID. A standalone commit
+    // on the source disk cannot be recovered through the replacement tablet.
+    return check_companion_rowsets(tablet, true);
 }
 
 // Staged companions are never created through the legacy CREATE path: it binds

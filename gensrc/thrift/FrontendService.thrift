@@ -1430,6 +1430,8 @@ struct TAutoIncrementRangeRequest {
     3: optional i64 column_id;
     4: optional i64 length
     5: optional i64 lower_bound // if set, values in result range must larger than `lower_bound`
+    // Background prefetch only. The response must echo this job before a range can be used.
+    6: optional i64 staged_changelog_job_id
 }
 
 struct TAutoIncrementRangeResult {
@@ -1437,6 +1439,7 @@ struct TAutoIncrementRangeResult {
     2: optional i64 start
     3: optional i64 length
     4: optional Types.TNetworkAddress master_address
+    5: optional i64 staged_changelog_job_id
 }
 
 struct TMaxComputeBlockIdRequest {

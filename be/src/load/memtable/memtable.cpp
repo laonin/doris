@@ -289,9 +289,18 @@ Status MemTable::insert(const Block* input_block, const TabletAddRowsPayload& ro
         _input_mutable_block.get_column_by_position(_row_lsn_col_pos)
                 ->replace_column_data_range(*lsn_column, 0, num_rows, cursor_in_mutableblock);
     }
+    if (_staged_job > 0 && _staged_complete) {
+        _staged_complete = rows.staged_job == _staged_job && rows.staged_lsns.size() == num_rows &&
+                           std::all_of(rows.staged_lsns.begin(), rows.staged_lsns.end(),
+                                       [](int64_t id) { return id > 0; });
+    }
     DBUG_EXECUTE_IF("MemTable.insert.row_batch_allocation", DBUG_RUN_CALLBACK(this));
     auto row_batch = make_row_batch(num_rows, [&](size_t i) {
-        return RowInBlock(cursor_in_mutableblock + i, _need_lsn ? allocated_lsns[i] : 0);
+        int64_t id = _need_lsn ? allocated_lsns[i] : 0;
+        if (_staged_job > 0 && _staged_complete) {
+            id = rows.staged_lsns[i];
+        }
+        return RowInBlock(cursor_in_mutableblock + i, id);
     });
     for (size_t i = 0; i < num_rows; ++i) {
         _row_in_blocks->emplace_back(row_batch, &row_batch[i]);
@@ -302,13 +311,13 @@ Status MemTable::insert(const Block* input_block, const TabletAddRowsPayload& ro
 }
 
 void MemTable::_merge_allocated_lsn(RowInBlock* src_row, RowInBlock* dst_row) {
-    if (_need_lsn) {
+    if (_track_lsns()) {
         dst_row->_allocated_lsn = std::max(dst_row->_allocated_lsn, src_row->_allocated_lsn);
     }
 }
 
 void MemTable::_append_output_allocated_lsn(RowInBlock* row) {
-    if (_need_lsn) {
+    if (_track_lsns()) {
         _output_allocated_lsns->emplace_back(row->_allocated_lsn);
     }
 }
@@ -404,7 +413,7 @@ Status MemTable::_put_into_output(Block& in_block) {
     DorisVector<uint32_t> row_pos_vec;
     DCHECK(in_block.rows() <= std::numeric_limits<int>::max());
     row_pos_vec.reserve(in_block.rows());
-    if (_need_lsn) {
+    if (_track_lsns()) {
         _output_allocated_lsns->reserve(_output_allocated_lsns->size() + in_block.rows());
     }
     for (int i = 0; i < _row_in_blocks->size(); i++) {
@@ -468,16 +477,16 @@ Status MemTable::_sort_by_cluster_keys() {
 
     DorisVector<std::shared_ptr<RowInBlock>> row_in_blocks;
     row_in_blocks.reserve(mutable_block.rows());
-    if (_need_lsn) {
+    if (_track_lsns()) {
         DCHECK_EQ(_output_allocated_lsns->size(), mutable_block.rows());
     }
     auto rows = make_row_batch(mutable_block.rows(), [&](size_t i) {
-        return RowInBlock(i, _need_lsn ? (*_output_allocated_lsns)[i] : 0);
+        return RowInBlock(i, _track_lsns() ? (*_output_allocated_lsns)[i] : 0);
     });
     for (size_t i = 0; i < mutable_block.rows(); ++i) {
         row_in_blocks.emplace_back(rows, &rows[i]);
     }
-    if (_need_lsn) {
+    if (_track_lsns()) {
         _output_allocated_lsns = std::make_shared<std::vector<int64_t>>();
         _output_allocated_lsns->reserve(mutable_block.rows());
     }
@@ -864,7 +873,7 @@ Status MemTable::_to_block(std::unique_ptr<Block>* res) {
     if (_keys_type == KeysType::DUP_KEYS || same_keys_num == 0) {
         if (_keys_type == KeysType::DUP_KEYS && _tablet_schema->num_key_columns() == 0) {
             _output_mutable_block.swap(_input_mutable_block);
-            if (_need_lsn) {
+            if (_track_lsns()) {
                 _output_allocated_lsns->reserve(_row_in_blocks->size());
                 for (const auto& row : *_row_in_blocks) {
                     _append_output_allocated_lsn(row.get());
@@ -885,7 +894,7 @@ Status MemTable::_to_block(std::unique_ptr<Block>* res) {
         }
         RETURN_IF_ERROR(_sort_by_cluster_keys());
     }
-    if (_need_lsn) {
+    if (_track_lsns()) {
         DCHECK_EQ(_output_allocated_lsns->size(), _output_mutable_block.rows());
     }
     _input_mutable_block.clear();

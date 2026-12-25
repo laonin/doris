@@ -27,6 +27,7 @@
 #include <memory>
 #include <thread>
 
+#include "exec/sink/staged_changelog_lsns.h"
 #include "storage/meta_snapshot.h"
 
 namespace doris::changelog_pair {
@@ -448,6 +449,82 @@ TEST_F(StagedWriteSourceTest, DiskReopenAndConcurrentReplacementUseOneSnapshot) 
     EXPECT_TRUE(values.empty());
     db.reset();
     EXPECT_TRUE(rocksdb::DestroyDB(path, options).ok());
+}
+
+TEST_F(StagedWriteSourceTest, FetchInFlightNeverBlocksOrReusesIssuedRows) {
+    StagedChangelogLsns pool;
+    std::vector<int64_t> ids {987};
+    auto first = pool.take(11, 0, 8, &ids);
+    ASSERT_GT(first.ticket, 0);
+    ASSERT_TRUE(ids.empty());
+    std::thread sender([&] {
+        EXPECT_EQ(0, pool.take(11, 2, 8, &ids).ticket);
+        EXPECT_TRUE(ids.empty());
+    });
+    sender.join();
+    pool.finish(first, 11, 50, 8);
+    auto next = pool.take(11, 5, 8, &ids);
+    ASSERT_EQ((std::vector<int64_t> {50, 51, 52, 53, 54}), ids);
+    ASSERT_NE(0, next.ticket);
+    pool.finish(first, 11, 50, 8);
+    EXPECT_EQ(0, pool.take(11, 4, 8, &ids).ticket);
+    EXPECT_TRUE(ids.empty());
+    pool.finish(next, 11, 58, 8);
+    pool.take(11, 4, 8, &ids);
+    EXPECT_EQ((std::vector<int64_t> {55, 56, 57, 58}), ids);
+}
+
+TEST_F(StagedWriteSourceTest, StaleOrIncompleteStagingReplyCannotAllocate) {
+    StagedChangelogLsns pool;
+    std::vector<int64_t> ids;
+    auto old = pool.take(14, 2, 8, &ids);
+    EXPECT_EQ(0, pool.take(15, 2, 8, &ids).ticket);
+    pool.finish(old, 14, 100, 8);
+    auto current = pool.take(15, 2, 8, &ids);
+    ASSERT_TRUE(ids.empty());
+    ASSERT_GT(current.ticket, old.ticket);
+    pool.finish(current, 14, 100, 8);
+    auto again = pool.take(15, 2, 8, &ids);
+    ASSERT_TRUE(ids.empty());
+    pool.finish(again, 15, 120, 7);
+    auto retry = pool.take(15, 2, 8, &ids);
+    ASSERT_TRUE(ids.empty());
+    pool.finish(retry, 15, std::numeric_limits<int64_t>::max() - 1, 8);
+    auto last = pool.take(15, 2, 8, &ids);
+    ASSERT_TRUE(ids.empty());
+    pool.finish(last, 15, 120, 8);
+    EXPECT_EQ(0, pool.take(14, 2, 8, &ids).ticket);
+    ASSERT_TRUE(ids.empty());
+    pool.take(15, 2, 8, &ids);
+    EXPECT_EQ((std::vector<int64_t> {120, 121}), ids);
+}
+
+TEST_F(StagedWriteSourceTest, ConcurrentSendersUseDisjointStagingRanges) {
+    StagedChangelogLsns pool;
+    std::vector<int64_t> ids;
+    auto first = pool.take(11, 0, 64, &ids);
+    pool.finish(first, 11, 90, 64);
+    std::vector<std::vector<int64_t>> issued(8);
+    std::latch ready(8);
+    std::vector<std::thread> senders;
+    for (size_t i = 0; i < issued.size(); ++i) {
+        senders.emplace_back([&, i] {
+            ready.arrive_and_wait();
+            pool.take(11, 4, 64, &issued[i]);
+        });
+    }
+    for (auto& t : senders) {
+        t.join();
+    }
+    for (const auto& chunk : issued) {
+        ASSERT_TRUE(chunk.empty() || chunk.size() == 4);
+        ids.insert(ids.end(), chunk.begin(), chunk.end());
+    }
+    ASSERT_FALSE(ids.empty());
+    std::sort(ids.begin(), ids.end());
+    for (size_t i = 0; i < ids.size(); ++i) {
+        EXPECT_EQ(90 + i, ids[i]);
+    }
 }
 
 } // namespace

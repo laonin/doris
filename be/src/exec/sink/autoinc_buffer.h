@@ -22,6 +22,7 @@
 #include "common/config.h"
 #include "common/factory_creator.h"
 #include "common/status.h"
+#include "exec/sink/staged_changelog_lsns.h"
 #include "util/threadpool.h"
 
 namespace doris {
@@ -138,6 +139,9 @@ public:
         return _fetch_autoinc_id_executor->new_token(ThreadPool::ExecutionMode::CONCURRENT);
     }
 
+    void try_staged_lsns(int64_t db, int64_t table, int64_t job, size_t count,
+                         std::vector<int64_t>* ids);
+
     std::shared_ptr<AutoIncIDBuffer> get_auto_inc_buffer(int64_t db_id, int64_t table_id,
                                                          int64_t column_id) {
         std::lock_guard<std::mutex> lock(_mutex);
@@ -150,6 +154,8 @@ public:
     }
 
 private:
+    std::mutex _staged_mutex;
+    std::map<std::pair<int64_t, int64_t>, std::shared_ptr<StagedChangelogLsns>> _staged;
     std::unique_ptr<ThreadPool> _fetch_autoinc_id_executor;
     std::map<std::tuple<int64_t, int64_t, int64_t>, std::shared_ptr<AutoIncIDBuffer>> _buffers;
     std::mutex _mutex;

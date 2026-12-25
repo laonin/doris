@@ -981,6 +981,11 @@ void BaseTabletsChannel::_build_tablet_to_rows(
     // see: https://github.com/apache/doris/pull/28552
     std::shared_lock<std::shared_mutex> rlock(_broken_tablets_lock);
     bool has_allocated_lsn = request.allocated_lsns_size() > 0;
+    const auto* staged = !has_allocated_lsn && _schema && request.has_staged_changelog_job_id()
+                                 ? _schema->staged_changelog_write(_txn_id, _index_id)
+                                 : nullptr;
+    const bool matched = staged && staged->job_id() == request.staged_changelog_job_id() &&
+                         request.staged_changelog_lsns_size() == request.tablet_ids_size();
     if (request.is_single_tablet_block()) {
         // The cloud mode need the tablet ids to prepare rowsets.
         int64_t tablet_id = request.tablet_ids(0);
@@ -1002,6 +1007,9 @@ void BaseTabletsChannel::_build_tablet_to_rows(
         rows.row_idxs.emplace_back(i);
         if (has_allocated_lsn) {
             rows.allocated_lsns.emplace_back(request.allocated_lsns(i));
+        } else if (matched) {
+            rows.staged_job = staged->job_id();
+            rows.staged_lsns.emplace_back(request.staged_changelog_lsns(i));
         }
     }
 }

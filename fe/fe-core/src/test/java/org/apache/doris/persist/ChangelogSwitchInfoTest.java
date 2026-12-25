@@ -31,8 +31,12 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.service.FrontendServiceImpl;
+import org.apache.doris.thrift.TAutoIncrementRangeRequest;
+import org.apache.doris.thrift.TAutoIncrementRangeResult;
 import org.apache.doris.thrift.TChangelogWriteColumnMapping;
 import org.apache.doris.thrift.TChangelogWriteColumnMappings;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.transaction.ChangelogWriteMapping;
 
@@ -41,6 +45,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
@@ -196,6 +201,42 @@ class ChangelogSwitchInfoTest {
         Assertions.assertEquals(4L, table.reserveStagedChangelogLsns(env, ready, 2).first);
         Mockito.when(db.getTableNullable(2L)).thenReturn(null);
         Assertions.assertNull(table.reserveStagedChangelogLsns(env, ready, 2));
+    }
+
+    @Test
+    void allocationRpcRequiresCurrentPreparedJobAndEchoesItsIdentity() throws Exception {
+        Mockito.when(env.getEditLog()).thenReturn(log);
+        Mockito.when(env.getInternalCatalog().getDbNullable(1L)).thenReturn(db);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table);
+        ChangelogSwitchInfo first = mapped(15);
+        env.replayChangelogSwitchIntent(first);
+        FrontendServiceImpl rpc = new FrontendServiceImpl(null);
+        TAutoIncrementRangeRequest request = new TAutoIncrementRangeRequest()
+                .setDbId(1).setTableId(2).setColumnId(Column.CHANGELOG_LSN_AUTO_INC_ID).setLength(5)
+                .setStagedChangelogJobId(15);
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            Assertions.assertFalse(rpc.getAutoIncrementRange(request).isSetStart());
+            ChangelogSwitchInfo ready = first.prepared();
+            env.replayChangelogSwitchIntent(ready);
+            for (TAutoIncrementRangeRequest bad : List.of(request.deepCopy().setStagedChangelogJobId(16),
+                    request.deepCopy().setColumnId(7), request.deepCopy().setLength(0),
+                    request.deepCopy().setLength(1L << 32), request.deepCopy().setLowerBound(1))) {
+                TAutoIncrementRangeResult rejected = rpc.getAutoIncrementRange(bad);
+                Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, rejected.getStatus().getStatusCode());
+                Assertions.assertFalse(rejected.isSetStart() || rejected.isSetStagedChangelogJobId());
+            }
+            TAutoIncrementRangeResult ok = rpc.getAutoIncrementRange(request);
+            Assertions.assertEquals(TStatusCode.OK, ok.getStatus().getStatusCode());
+            Assertions.assertEquals(15, ok.getStagedChangelogJobId());
+            Assertions.assertEquals(1L, ok.getStart());
+            Assertions.assertEquals(5L, ok.getLength());
+            Assertions.assertEquals(6L, rpc.getAutoIncrementRange(request).getStart());
+            env.replayChangelogSwitchIntent(ready.cancelled());
+            Assertions.assertFalse(rpc.getAutoIncrementRange(request).isSetStart());
+            Assertions.assertFalse(table.hasChangelog());
+            Assertions.assertNull(table.getAutoIncrementGenerator());
+        }
     }
 
     private JournalEntity roundTrip(ChangelogSwitchInfo info) throws Exception {

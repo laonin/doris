@@ -192,6 +192,9 @@ message PTabletWriterAddBlockRequest {
     optional bool is_adaptive_random_bucket = 16 [default = false];
     // Per-row LSNs allocated by olap table sink. The order is the same as rows in block/tablet_ids.
     repeated int64 allocated_lsns = 17;
+    // Optional staging metadata must never be interpreted as active changelog data.
+    optional int64 staged_changelog_job_id = 18;
+    repeated int64 staged_changelog_lsns = 19 [packed = true];
 };
 
 message PSlaveTabletNodes {

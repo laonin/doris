@@ -291,6 +291,13 @@ void MemTableWriter::_reset_mem_table() {
         _mem_table.reset(new MemTable(_req.tablet_id, _tablet_schema, _req.slots, _req.tuple_desc,
                                       _unique_key_mow, _partial_update_info.get(), _resource_ctx,
                                       _need_lsn));
+        if (!_need_lsn && !config::is_cloud_mode() && _req.table_schema_param &&
+            !_req.table_schema_param->is_partial_update() &&
+            (_tablet_schema->keys_type() == KeysType::DUP_KEYS || _unique_key_mow)) {
+            if (auto* plan = _req.table_schema_param->staged_changelog_write(_req.txn_id, _req.index_id)) {
+                _mem_table->track_staged_lsns(plan->job_id());
+            }
+        }
     }
 
     _segment_num++;

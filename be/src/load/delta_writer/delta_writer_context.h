@@ -64,6 +64,8 @@ struct WriteRequest {
 struct TabletAddRowsPayload {
     DorisVector<uint32_t> row_idxs;
     DorisVector<int64_t> allocated_lsns = {};
+    int64_t staged_job = 0;
+    DorisVector<int64_t> staged_lsns = {};
 };
 
 } // namespace doris
