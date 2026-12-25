@@ -499,6 +499,8 @@ public class HeartbeatMgr extends MasterDaemon {
                             && tBackendInfo.isSupportsLanceApproxMode());
                     response.setNativeFileEncryptionVersion(tBackendInfo.isSetNativeFileEncryptionVersion()
                             ? tBackendInfo.getNativeFileEncryptionVersion() : 0);
+                    response.setOnlineChangelogSupported(tBackendInfo.isSetSupportsOnlineChangelog()
+                            && tBackendInfo.isSupportsOnlineChangelog());
                     response.setNativeAvroReaderSupported(tBackendInfo.isSetSupportsNativeAvroReader()
                             && tBackendInfo.isSupportsNativeAvroReader());
                     ok = true;
@@ -569,11 +571,14 @@ public class HeartbeatMgr extends MasterDaemon {
                 TFrontendPingFrontendResult result = client.ping(request);
                 ok = true;
                 if (result.getStatus() == TFrontendPingFrontendStatusCode.OK) {
-                    return new FrontendHbResponse(fe.getNodeName(), result.getQueryPort(),
+                    FrontendHbResponse response = new FrontendHbResponse(fe.getNodeName(), result.getQueryPort(),
                             result.getRpcPort(), result.getArrowFlightSqlPort(), result.getReplayedJournalId(),
                             System.currentTimeMillis(), result.getVersion(), result.getLastStartupTime(),
                             FeDiskInfo.fromThrifts(result.getDiskInfos()), result.getProcessUUID(),
                             result.getLocalResourceGroup());
+                    response.setOnlineChangelogSupported(result.isSetSupportsOnlineChangelog()
+                            && result.isSupportsOnlineChangelog());
+                    return response;
                 } else {
                     return new FrontendHbResponse(fe.getNodeName(), result.getMsg());
                 }

@@ -174,6 +174,8 @@ public class Backend implements Writable {
 
     private long nextForceEditlogHeartbeatTime = System.currentTimeMillis() + (new SecureRandom()).nextInt(60 * 1000);
 
+    private transient volatile long onlineChangelogHeartbeatMs;
+
     public Backend() {
         this.host = "";
         this.version = "";
@@ -584,6 +586,12 @@ public class Backend implements Writable {
         return lastStartTime;
     }
 
+    public boolean supportsOnlineChangelog() {
+        long at = onlineChangelogHeartbeatMs;
+        long now = System.currentTimeMillis();
+        return isAlive() && at > 0 && at <= now && now - at <= 3_000L * Config.heartbeat_interval_second;
+    }
+
     public boolean isAlive() {
         return this.isAlive.get();
     }
@@ -924,6 +932,7 @@ public class Backend implements Writable {
      * return true if any port changed, or alive state is changed.
      */
     public boolean handleHbResponse(BackendHbResponse hbResponse, boolean isReplay) {
+        onlineChangelogHeartbeatMs = hbResponse.onlineChangelogHeartbeat(isReplay);
         long previousCapabilityTime = fileEncryptionHeartbeatTimeMs;
         fileEncryptionHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
                 && hbResponse.isNativeFileEncryptionSupported()

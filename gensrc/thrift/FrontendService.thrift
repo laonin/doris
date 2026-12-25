@@ -900,6 +900,8 @@ struct TFrontendPingFrontendResult {
     9: optional i64 processUUID
     10: optional i32 arrowFlightSqlPort
     11: optional string localResourceGroup
+    // Set only when the complete online changelog switching protocol is available.
+    12: optional bool supportsOnlineChangelog
 }
 
 struct TPropertyVal {

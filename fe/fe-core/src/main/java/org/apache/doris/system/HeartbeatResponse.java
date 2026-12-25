@@ -55,6 +55,18 @@ public class HeartbeatResponse implements Writable {
     @SerializedName(value = "hbTime")
     protected long hbTime;
 
+    // Only a live reply to the current leader can authorize a structural switch.
+    // Do not carry this capability over through heartbeat journal replay or images.
+    private transient boolean onlineChangelogSupported;
+
+    public void setOnlineChangelogSupported(boolean supported) {
+        onlineChangelogSupported = supported;
+    }
+
+    long onlineChangelogHeartbeat(boolean isReplay) {
+        return !isReplay && status == HbStatus.OK && onlineChangelogSupported ? hbTime : 0;
+    }
+
     public HeartbeatResponse(Type type) {
         this.type = type;
     }

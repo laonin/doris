@@ -80,6 +80,8 @@ public class Frontend implements Writable {
 
     private long processUUID = 0;
 
+    private transient volatile long onlineChangelogHeartbeatMs;
+
     public Frontend() {
     }
 
@@ -124,6 +126,12 @@ public class Frontend implements Writable {
 
     public int getArrowFlightSqlPort() {
         return arrowFlightSqlPort;
+    }
+
+    public boolean supportsOnlineChangelog() {
+        long at = onlineChangelogHeartbeatMs;
+        long now = System.currentTimeMillis();
+        return isAlive() && at > 0 && at <= now && now - at <= 3_000L * Config.heartbeat_interval_second;
     }
 
     public boolean isAlive() {
@@ -185,6 +193,7 @@ public class Frontend implements Writable {
      * alive to dead.
      */
     public boolean handleHbResponse(FrontendHbResponse hbResponse, boolean isReplay) {
+        onlineChangelogHeartbeatMs = hbResponse.onlineChangelogHeartbeat(isReplay);
         boolean isChanged = false;
         if (hbResponse.getStatus() == HbStatus.OK) {
             if (!isAlive && !isReplay && Config.edit_log_type.equalsIgnoreCase("bdb")) {
