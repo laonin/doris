@@ -1493,9 +1493,10 @@ public final class ChangelogPreparation {
                 && upper.equals(job.getFrozenCut().getCommitted()) && visibleThrough(cursor, sample)
                 && canVerifyPrefix && unchangedEmptyWindow(cursor, readWindow(env, job, cursor));
         // A previously derived page cannot advance without every unfinished partition's next head.
-        // Keep checking the FE sample, but collect no replica receipts until a fresh page is possible.
+        // Continue probing pending writers below. Historical and prefix receipts must be
+        // collected afresh once the missing head becomes visible.
         boolean awaitingHead = prior != null && cursor == prior.cursor && !prior.pinned.isEmpty()
-                && !cursor.isComplete() && check.getPendingWrites().isEmpty() && awaitingPublication(cursor, sample);
+                && !cursor.isComplete() && awaitingPublication(cursor, sample);
         boolean candidate = !awaitingHead && (!cursor.isComplete() || quiet || verification != null);
         Map<Long, BooleanSupplier> endpoints = new HashMap<>();
         Map<Long, Long> confirmed = new HashMap<>();

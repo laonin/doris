@@ -4223,6 +4223,55 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void pendingWriterProbesDoNotReplayHistoryBehindAnUnpublishedHead() throws Exception {
+        EventPass pass = new EventPass();
+        commitBase(pass.table, 5, 52);
+        var next = pass.published(74, Map.of(5L, 52L), 502);
+        var probe = next.getProbe();
+        var manager = pass.env.getGlobalTransactionMgr();
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenReturn(ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of(74L, ChangelogWritePlan.Status.BE_UNVERIFIED));
+        Mockito.when(pass.check.getProbes()).thenReturn(Map.of(74L, probe));
+        pass.run(1, ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        var cursor = pass.recovery.lastObservation(pass.job).cursor;
+        int pages = pass.starts.size();
+        List<Long> reads = new ArrayList<>();
+        pass.firstRead = reply -> reads.add(reply.getObserved().getPlan().getWriteTxnId());
+        for (int visit = 0; visit < 3; visit++) {
+            reads.clear();
+            pass.run(0, ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+            var stalled = pass.recovery.lastObservation(pass.job);
+            Assertions.assertSame(cursor, stalled.cursor);
+            Assertions.assertNull(stalled.activation);
+            Assertions.assertEquals(List.of(74L, 74L), reads);
+            Assertions.assertEquals(2, stalled.observedSources);
+            Assertions.assertEquals(0, stalled.publishedSources);
+            Assertions.assertEquals(List.of(2, 0, 0), List.of(pass.reads, pass.prefixes, pass.calls.size()));
+            Assertions.assertEquals(pages, pass.starts.size());
+            Assertions.assertTrue(stalled.confirmedVersions.isEmpty());
+        }
+        pass.firstRead = reply -> {};
+        Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of());
+        Mockito.when(pass.check.getProbes()).thenReturn(Map.of());
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        pass.table.getPartition(5).setVisibleVersionAndTime(52, 123470);
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        pass.manifests.put(74L, next);
+        pass.rejectPrefix = true;
+        pass.run(0);
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        Assertions.assertSame(cursor, pass.recovery.lastObservation(pass.job).cursor);
+        pass.rejectPrefix = false;
+        pass.run(2);
+        Assertions.assertEquals(List.of(501L, 501L, 502L, 502L),
+                pass.calls.stream().map(TChangelogDeriveRequest::getEventTso).collect(Collectors.toList()));
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void unpublishedHeadDefersReplicaReadsUntilAWholePageCanAdvance() throws Exception {
         EventPass pass = new EventPass();
         commitBase(pass.table, 5, 52);
