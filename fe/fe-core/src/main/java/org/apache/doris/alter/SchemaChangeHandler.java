@@ -2191,8 +2191,8 @@ public class SchemaChangeHandler extends AlterHandler {
         cycleCount++;
     }
 
-    // Internal handoff only. The caller must have checked ALTER privileges. Do not
-    // route structural ALTER here until the publication and recovery gates are met.
+    // ALTER privileges are checked by the caller. Starting a job only records the
+    // preparation intent. Nodes must explicitly advertise online support first.
     ChangelogSwitchInfo requestChangelogPreparation(Database db, OlapTable table, ChangelogAlterPlan plan)
             throws UserException {
         ChangelogAlterPlan.checkFeatureEnabled();
@@ -4471,7 +4471,10 @@ public class SchemaChangeHandler extends AlterHandler {
             oldChangelogConfig = new ChangelogConfig(olapTable.getChangelogConfig());
             plan = ChangelogAlterPlan.analyze(olapTable.getName(), oldChangelogConfig, properties);
             ChangelogSwitchInfo active = olapTable.getChangelogSwitchIntent();
-            if (olapTable.hasPendingChangelogIntent() || (active != null && !active.isReleased())) {
+            // A retry of ENABLE may refer to the same durable job. begin() compares
+            // both its source generation and target before it reserves any IDs.
+            if (olapTable.hasPendingChangelogIntent() || (active != null && !active.isReleased()
+                    && plan.getKind() != ChangelogAlterPlan.Kind.ENABLE)) {
                 throw new DdlException(active == null ? "Changelog journal acknowledgement pending"
                         : "Changelog job " + active.getJobId() + " is " + active.getState());
             }
@@ -4488,14 +4491,16 @@ public class SchemaChangeHandler extends AlterHandler {
         if (plan.getKind() != ChangelogAlterPlan.Kind.UPDATE_TTL) {
             // Structural changes must never use the TTL-only publisher.
             try {
-                ChangelogAlterPlan.checkCluster();
-                if (plan.getKind() == ChangelogAlterPlan.Kind.DISABLE) {
-                    ChangelogDisableCheck.preflight(Env.getCurrentEnv(), db, olapTable);
+                if (plan.getKind() == ChangelogAlterPlan.Kind.ENABLE) {
+                    requestChangelogPreparation(db, olapTable, plan);
+                    return false;
                 }
+                ChangelogAlterPlan.checkCluster();
+                ChangelogDisableCheck.preflight(Env.getCurrentEnv(), db, olapTable);
             } catch (AnalysisException e) {
                 throw plan.switchError(e.getMessage());
             }
-            throw plan.switchError("This FE does not implement the online changelog switch job");
+            throw plan.switchError("Online changelog disable requires a verified commit boundary");
         }
         ChangelogConfig newChangelogConfig = plan.getTarget();
         LOG.info("begin to update table's changelog config. table: {}, old changelog: {}, new changelog: {}",

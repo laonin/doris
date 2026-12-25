@@ -42,12 +42,14 @@ import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.journal.JournalEntity;
+import org.apache.doris.nereids.trees.plans.commands.info.ModifyTablePropertiesOp;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
@@ -491,6 +493,71 @@ class ChangelogStagedSchemaTest {
         table.setEnableLightSchemaChange(true);
         prepareJob(table, stage(table, false));
         return table;
+    }
+
+    @Test
+    void enableAlterRequiresFullCapabilitiesAndReusesDurablePreparation() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        SchemaChangeHandler handler = new SchemaChangeHandler();
+        Mockito.when(env.getSchemaChangeHandler()).thenReturn(handler);
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        Frontend fe = Mockito.mock(Frontend.class);
+        Backend be = Mockito.mock(Backend.class);
+        Mockito.when(env.getFrontends(null)).thenReturn(List.of(fe));
+        Mockito.when(cluster.getAllBackendsByAllCluster()).thenReturn(ImmutableMap.of(9L, be));
+        Mockito.when(fe.supportsOnlineChangelog()).thenReturn(true);
+        var enable = new ModifyTablePropertiesOp(Map.of("changelog.enable", "true",
+                "changelog.ttl_seconds", "604800"));
+        boolean enabled = Config.enable_feature_changelog;
+        boolean paused = Config.forbid_running_alter_job;
+        try (var current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            current.when(Env::getCurrentSystemInfo).thenReturn(cluster);
+            Config.enable_feature_changelog = true;
+            Config.forbid_running_alter_job = false;
+            var unsupported = Assertions.assertThrows(DdlException.class,
+                    () -> handler.updateChangelogConfig(db, table, List.of(enable)));
+            Assertions.assertTrue(unsupported.getMessage().contains("capability on BE"), unsupported.getMessage());
+            Mockito.when(be.supportsOnlineChangelog()).thenReturn(true);
+            Config.forbid_running_alter_job = true;
+            Assertions.assertThrows(DdlException.class,
+                    () -> handler.updateChangelogConfig(db, table, List.of(enable)));
+            Assertions.assertTrue(journal.isEmpty());
+            Mockito.verify(env, Mockito.never()).getIdGeneratorBuffer(Mockito.anyLong());
+            Config.forbid_running_alter_job = false;
+            Assertions.assertFalse(handler.updateChangelogConfig(db, table, List.of(enable)));
+            var job = table.getChangelogSwitchIntent();
+            Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARING, job.getState());
+            Assertions.assertEquals(604800L, job.getTarget().getTtlSeconds());
+            Assertions.assertFalse(table.hasChangelog());
+            // Losing the first reply must not allocate a second tablet family.
+            handler.updateChangelogConfig(db, table, List.of(enable));
+            Assertions.assertSame(job, table.getChangelogSwitchIntent());
+            Assertions.assertThrows(DdlException.class, () -> handler.updateChangelogConfig(db, table,
+                    List.of(new ModifyTablePropertiesOp(Map.of("changelog.enable", "true",
+                            "changelog.ttl_seconds", "3600")))));
+            Assertions.assertThrows(DdlException.class, () -> handler.updateChangelogConfig(db, table,
+                    List.of(new ModifyTablePropertiesOp(Map.of("changelog.enable", "false")))));
+            Assertions.assertEquals(1, journal.size());
+            var rows = handler.getAlterJobInfosByDb(db);
+            Assertions.assertEquals(1, rows.size());
+            Assertions.assertEquals(job.getJobId(), rows.get(0).get(0));
+            Assertions.assertEquals("RUNNING", rows.get(0).get(9));
+            Assertions.assertTrue(rows.get(0).get(10).toString().contains("PREPARING"));
+            ChangelogPreparation.resume(env, table, (id, request) -> new TStatus(TStatusCode.OK));
+            Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARED, table.getChangelogSwitchIntent().getState());
+            handler.updateChangelogConfig(db, table, List.of(enable));
+            Assertions.assertEquals(2, journal.size());
+            Assertions.assertEquals(job.getJobId(), table.getChangelogSwitchIntent().getJobId());
+            Mockito.verify(env).getIdGeneratorBuffer(8L);
+            Assertions.assertFalse(table.hasChangelog());
+        } finally {
+            Config.forbid_running_alter_job = paused;
+            Config.enable_feature_changelog = enabled;
+        }
     }
 
     @Test
