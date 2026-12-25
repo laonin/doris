@@ -92,6 +92,9 @@ final class ChangelogPreparation {
     static final class Recovery {
         private final Map<Long, ChangelogSwitchInfo> tracked = new ConcurrentHashMap<>();
         private final Map<Long, CatchUpPass> observations = new ConcurrentHashMap<>();
+        // Only the single recovery worker accesses this map. A rejection can outlive a
+        // failed attempt to journal CANCELLED. It never authorizes a cancellation RPC.
+        private final Map<Long, ChangelogSwitchInfo> rejected = new HashMap<>();
         // A committed activation replaces the preparation intent. Keep only a local
         // retry ledger, rebuilt on leadership changes from the installed catalog.
         private static final class Publication {
@@ -171,6 +174,7 @@ final class ChangelogPreparation {
                     try {
                         if (discoveredEpoch != epoch) {
                             observations.clear();
+                            rejected.clear();
                             publications.clear();
                             discover(env, epoch);
                         } else if (!deferred.isEmpty()) {
@@ -338,6 +342,9 @@ final class ChangelogPreparation {
                         || current.getTableId() != table.getId())) {
                     return;
                 }
+                if (current != rejected.get(hint.getTableId())) {
+                    rejected.remove(hint.getTableId());
+                }
                 if (current == null || current.isReleased() || current.getJobId() != hint.getJobId()) {
                     observations.remove(hint.getTableId());
                     tracked.remove(hint.getTableId(), hint);
@@ -350,7 +357,7 @@ final class ChangelogPreparation {
             }
             try {
                 CatchUpPass previous = observations.get(hint.getTableId());
-                CatchUpPass pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous);
+                CatchUpPass pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous, this);
                 // A complete pass may already trail the writers. Take one fresh
                 // observation now, without combining receipts or waiting for quiet.
                 // Bound this work so one hot table cannot monopolize recovery.
@@ -358,7 +365,7 @@ final class ChangelogPreparation {
                         && pass.derivedTransactions == 0 && pass.cursor.isComplete()
                         && pass.cursor.getAfter().equals(pass.cut.committed)
                         && ChangelogStagedSchema.isCurrent(env, table, pass.job)) {
-                    pass = resumeAt(env, table, sender, System.currentTimeMillis(), pass);
+                    pass = resumeAt(env, table, sender, System.currentTimeMillis(), pass, this);
                 }
                 if (pass != null && ChangelogStagedSchema.isCurrent(env, table, pass.job)) {
                     observations.put(hint.getTableId(), pass);
@@ -374,6 +381,7 @@ final class ChangelogPreparation {
                     try {
                         ChangelogSwitchInfo current = table.getChangelogSwitchIntent();
                         if (current != null && current.isReleased() && current.getJobId() == hint.getJobId()) {
+                            rejected.remove(hint.getTableId());
                             tracked.remove(hint.getTableId(), hint);
                         }
                     } finally {
@@ -1620,11 +1628,11 @@ final class ChangelogPreparation {
 
     static CatchUpPass resumeAt(Env env, OlapTable table, ChangelogStagedSchema.PairSender sender, long nowMs)
             throws UserException, TException {
-        return resumeAt(env, table, sender, nowMs, null);
+        return resumeAt(env, table, sender, nowMs, null, null);
     }
 
     private static CatchUpPass resumeAt(Env env, OlapTable table, ChangelogStagedSchema.PairSender sender,
-            long nowMs, CatchUpPass prior) throws UserException, TException {
+            long nowMs, CatchUpPass prior, Recovery recovery) throws UserException, TException {
         long epoch = env.getEpoch();
         ChangelogSwitchInfo job;
         if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
@@ -1664,6 +1672,14 @@ final class ChangelogPreparation {
         // cleanup after the deadline, even when no catch-up attempt ever succeeded.
         if (job.expiredAt(nowMs)) {
             cancel(env, table, job, sender, CancelReason.TIMEOUT);
+            return null;
+        }
+        // Retry the journal transition for this exact intent before any further PREPARE.
+        // A replayed intent or a new leader must decide from the durable state alone.
+        if (recovery != null && recovery.rejected.get(job.getTableId()) == job) {
+            if (recovery.discoveredEpoch == epoch && env.getEpoch() == epoch) {
+                cancel(env, table, job, sender, CancelReason.PREPARATION_FAILED);
+            }
             return null;
         }
         ChangelogStagedSchema.PrepareResult prepared;
@@ -1710,6 +1726,12 @@ final class ChangelogPreparation {
         } catch (AnalysisException e) {
             cancel(env, table, job, sender, CancelReason.PREPARATION_FAILED);
             throw e;
+        }
+        // Remember a definite negative result before the nonblocking ownership check.
+        // DEFERRED and transport exceptions still retry the original preparation.
+        if (prepared == ChangelogStagedSchema.PrepareResult.REJECTED && recovery != null
+                && recovery.discoveredEpoch == epoch && env.getEpoch() == epoch) {
+            recovery.rejected.put(job.getTableId(), job);
         }
         if (prepared == ChangelogStagedSchema.PrepareResult.DEFERRED
                 || !ChangelogStagedSchema.isCurrent(env, table, job)) {

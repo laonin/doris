@@ -18,6 +18,8 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.ThreadPoolManager;
@@ -26,6 +28,7 @@ import org.apache.doris.common.profile.ExecutionProfile;
 import org.apache.doris.common.profile.ProfileManager;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TQueryProfile;
@@ -52,10 +55,16 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLongArray;
 
 public final class QeProcessorImpl implements QeProcessor {
 
     private static final Logger LOG = LogManager.getLogger(QeProcessorImpl.class);
+    // FE-local reader activity survives unregister. Slot zero covers unclassifiable plans.
+    // Bound memory independently of table churn. A hash collision only forces a disable retry.
+    private static final int READER_SLOTS = 256;
+    private static final AtomicLongArray CHANGELOG_READERS = new AtomicLongArray(READER_SLOTS + 1);
+
     private Map<TUniqueId, QueryInfo> coordinatorMap;
 
     private Map<TUniqueId, Integer> queryToInstancesNum;
@@ -131,6 +140,43 @@ public final class QeProcessorImpl implements QeProcessor {
         return res;
     }
 
+    private static int readerSlot(long tableId) {
+        return 1 + Math.floorMod(Long.hashCode(tableId), READER_SLOTS);
+    }
+
+    public static long getChangelogReaderVersion(long tableId) {
+        return CHANGELOG_READERS.get(readerSlot(tableId)) + CHANGELOG_READERS.get(0);
+    }
+
+    private static void observeChangelogReaders(QueryInfo info) {
+        try {
+            var context = info.getCoord().getCoordinatorContext();
+            if (context == null || context.scanNodes == null) {
+                CHANGELOG_READERS.incrementAndGet(0);
+                return;
+            }
+            for (var node : context.scanNodes) {
+                if (node == null) {
+                    CHANGELOG_READERS.incrementAndGet(0);
+                    return;
+                }
+                if (node instanceof OlapScanNode scan) {
+                    OlapTable source = scan.getOlapTable();
+                    if (source == null) {
+                        CHANGELOG_READERS.incrementAndGet(0);
+                        return;
+                    }
+                    if (source instanceof OlapChangelogTableWrapper) {
+                        CHANGELOG_READERS.incrementAndGet(readerSlot(source.getId()));
+                    }
+                }
+            }
+        } catch (RuntimeException unavailable) {
+            // A failed observation must invalidate disable, never fail the query.
+            CHANGELOG_READERS.incrementAndGet(0);
+        }
+    }
+
     @Override
     public void registerQuery(TUniqueId queryId, QueryInfo info) throws UserException {
         if (LOG.isDebugEnabled()) {
@@ -140,6 +186,7 @@ public final class QeProcessorImpl implements QeProcessor {
         if (result != null) {
             throw new UserException("queryId " + queryId + " already exists");
         }
+        observeChangelogReaders(info);
         // Should add the execution profile to profile manager, BE will report the profile to FE and FE
         // will update it in ProfileManager
         if (info.coord.getQueryOptions().enable_profile) {

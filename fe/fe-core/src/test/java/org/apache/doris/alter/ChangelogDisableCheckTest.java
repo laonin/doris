@@ -38,6 +38,7 @@ import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.TableStreamBaseTableInfo;
 import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.datasource.InternalCatalog;
@@ -394,6 +395,72 @@ class ChangelogDisableCheckTest {
                 QeProcessorImpl.INSTANCE.unregisterQuery(query);
             }
         }
+    }
+
+    private static void finishReader(TUniqueId query, QeProcessorImpl.QueryInfo info) throws Exception {
+        CompletableFuture.runAsync(() -> {
+            try {
+                QeProcessorImpl.INSTANCE.registerQuery(query, info);
+            } catch (UserException e) {
+                throw new AssertionError(e);
+            }
+            try {
+                Assertions.assertSame(info.getCoord(), QeProcessorImpl.INSTANCE.getCoordinator(query));
+            } finally {
+                QeProcessorImpl.INSTANCE.unregisterQuery(query);
+            }
+        }).get(5, TimeUnit.SECONDS);
+        Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(query));
+    }
+
+    @Test
+    void completedReaderDuringPreflightInvalidatesSnapshot() throws Exception {
+        var restored = reader(table.getId());
+        Mockito.when(clock.getTSO()).thenAnswer(call -> {
+            finishReader(new TUniqueId(5806L, 6L), restored);
+            return NOW;
+        });
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(stale.getMessage().contains("Changelog reader activity"), stale.getMessage());
+    }
+
+    @Test
+    void completedReaderDuringEncodingInvalidatesBoundary() throws Exception {
+        commit(4, 2, EXPIRED);
+        var restored = reader(table.getId());
+        rejectDuringEncoding(() -> finishReader(new TUniqueId(5801L, 1L), restored),
+                ExternalConsumers.DETACHED, "Changelog reader activity");
+    }
+
+    @Test
+    void completedReaderInvalidatesOnlyEarlierPreflight() throws Exception {
+        var before = check();
+        finishReader(new TUniqueId(5802L, 2L), reader(table.getId()));
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(stale.getMessage().contains("Changelog reader activity"), stale.getMessage());
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogDisableCheck.preflight(env, db, table));
+    }
+
+    @Test
+    void completedUnrelatedScansDoNotInvalidatePreflight() throws Exception {
+        var before = check();
+        finishReader(new TUniqueId(5803L, 3L), scanQuery(table));
+        finishReader(new TUniqueId(5804L, 4L), reader(table.getId() + 1));
+        before.recheck(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
+    void unavailablePlanInvalidatesPreflightWithoutRejectingQuery() throws Exception {
+        var before = check();
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        Mockito.when(coordinator.getCoordinatorContext()).thenThrow(new IllegalStateException("unavailable"));
+        Mockito.when(coordinator.getQueryOptions()).thenReturn(new TQueryOptions());
+        finishReader(new TUniqueId(5805L, 5L), new QeProcessorImpl.QueryInfo(coordinator));
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(stale.getMessage().contains("Changelog reader activity"), stale.getMessage());
     }
 
     @Test

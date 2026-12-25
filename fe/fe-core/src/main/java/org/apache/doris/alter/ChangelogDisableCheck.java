@@ -60,8 +60,10 @@ public final class ChangelogDisableCheck {
         private final Database sourceDb;
         private final long epoch;
         private final long drops;
+        private final long readerVersion;
 
-        CatalogCheck(Env env, Database db) throws AnalysisException {
+        CatalogCheck(Env env, Database db, long tableId) throws AnalysisException {
+            readerVersion = QeProcessorImpl.getChangelogReaderVersion(tableId);
             sourceDb = db;
             epoch = env.getEpoch();
             catalog = env.getInternalCatalog();
@@ -233,7 +235,7 @@ public final class ChangelogDisableCheck {
 
     static ChangelogDisableCheck check(Env env, Database db, OlapTable table, ExternalConsumers consumers)
             throws UserException {
-        CatalogCheck catalogCheck = new CatalogCheck(env, db);
+        CatalogCheck catalogCheck = new CatalogCheck(env, db, table.getId());
         verifyIdentity(env, db, table);
         ChangelogDisableCheck snapshot = inspect(db.getId(), table, leaderTso(env), catalogCheck);
         verifyTransactions(env, db.getId(), table.getId());
@@ -241,6 +243,7 @@ public final class ChangelogDisableCheck {
         verifyNoLocalReaders(table.getId());
         catalogCheck.verify(env);
         requireDetached(consumers);
+        snapshot.verifyReaderActivity();
         return snapshot;
     }
 
@@ -489,6 +492,15 @@ public final class ChangelogDisableCheck {
             }
         } finally {
             sourceTable.readUnlock();
+        }
+        verifyReaderActivity();
+    }
+
+    // Compare with the original preflight even after encoding. A completed reader is
+    // absent from both query snapshots and cannot establish checkpoint retirement.
+    private void verifyReaderActivity() throws AnalysisException {
+        if (catalogCheck.readerVersion != QeProcessorImpl.getChangelogReaderVersion(tableId)) {
+            throw new AnalysisException("Changelog reader activity changed during disable for table " + tableId);
         }
     }
 

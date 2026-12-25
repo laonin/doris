@@ -3967,6 +3967,85 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void rejectedReplicaSurvivesBusyTableAndLostCancelReply() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        var recovery = new ChangelogPreparation.Recovery();
+        List<Long> prepared = new ArrayList<>();
+        try (PendingWrite write = new PendingWrite()) {
+            recovery.schedule(env, Runnable::run, (be, op) -> {
+                Assertions.assertEquals(TChangelogPairAction.PREPARE, op.getAction());
+                prepared.add(op.getBaseReplicaId());
+                if (prepared.size() == 2) {
+                    // The writer wins the first ownership check after a definite rejection.
+                    write.begin(table);
+                    return new TStatus(TStatusCode.INTERNAL_ERROR);
+                }
+                return new TStatus(TStatusCode.OK);
+            });
+        }
+        Assertions.assertEquals(2, prepared.size());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertEquals(1, journal.size());
+
+        List<Long> cancelled = new ArrayList<>();
+        ChangelogStagedSchema.PairSender cleanup = (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, journal.get(1).getState());
+            Assertions.assertEquals(job.getJobId(), op.getJobId());
+            var pair = job.getPlacement().getPairs().get(op.getBaseReplicaId());
+            Assertions.assertEquals(pair.getBackendId(), be);
+            Assertions.assertEquals(pair.getPathHash(), op.getPathHash());
+            Assertions.assertEquals(pair.getCompanionId(), op.getCompanion().getTabletId());
+            cancelled.add(op.getBaseReplicaId());
+            if (cancelled.size() == 1) {
+                throw new TException("lost cancellation reply");
+            }
+            return new TStatus(TStatusCode.OK);
+        };
+        recovery.schedule(env, Runnable::run, cleanup);
+        var pairs = job.getPlacement().getPairs().keySet();
+        Assertions.assertEquals(pairs, Set.copyOf(cancelled));
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.CancelReason.PREPARATION_FAILED,
+                journal.get(1).getCancelReason());
+        Assertions.assertFalse(table.getChangelogSwitchIntent().isReleased());
+        recovery.schedule(env, Runnable::run, cleanup);
+        Assertions.assertEquals(2 * pairs.size(), cancelled.size());
+        Assertions.assertEquals(pairs, Set.copyOf(cancelled.subList(pairs.size(), cancelled.size())));
+        Assertions.assertEquals(3, journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(2).getState());
+        Assertions.assertFalse(table.hasChangelog());
+        recovery.schedule(env, Runnable::run, (be, op) -> Assertions.fail("released job"));
+        Mockito.verify(env.getInternalCatalog(), Mockito.times(1)).getDbIds();
+    }
+
+    @Test
+    void rejectedPreparationIsOnlyAHintForTheCurrentLeader() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        var recovery = new ChangelogPreparation.Recovery();
+        try (PendingWrite write = new PendingWrite()) {
+            recovery.schedule(env, Runnable::run, (be, op) -> {
+                write.begin(table);
+                return new TStatus(TStatusCode.INTERNAL_ERROR);
+            });
+        }
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Mockito.when(env.getEpoch()).thenReturn(2L);
+        recovery.schedule(env, Runnable::run, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.PREPARE, op.getAction());
+            Assertions.assertEquals(job.getJobId(), op.getJobId());
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARED, journal.get(1).getState());
+    }
+
+    @Test
     void rejectionJournalsCancellationBeforeCleanupAndDoesNotReleaseOnMissingReceipt() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
