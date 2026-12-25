@@ -152,7 +152,7 @@ public final class ChangelogStagedSchema {
         if (plan.getKind() != ChangelogAlterPlan.Kind.ENABLE) {
             throw new AnalysisException("Expected an enable plan");
         }
-        return capture(table, plan.getTarget(), indexId, schemaHash, null);
+        return capture(table, plan.getTarget(), indexId, schemaHash, null, true);
     }
 
     // A new leader must use the original start versions even if writes have
@@ -164,20 +164,45 @@ public final class ChangelogStagedSchema {
     }
 
     public static ChangelogStagedSchema restoreDescriptor(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
+        int hash = frozenSchemaHash(job);
+        ChangelogStagedSchema staged = capture(table, job.getTarget(), job.getPlacement().getIndexId(),
+                hash, job.getPartitionVersions(), false).build();
+        staged.verifySource(table, job);
+        return staged;
+    }
+
+    private static int frozenSchemaHash(ChangelogSwitchInfo job) throws AnalysisException {
         Placement saved = job.getPlacement();
         if (saved == null || saved.getPairs().isEmpty() || !job.isPreparing()) {
             throw new AnalysisException("No changelog preparation to resume");
         }
         long first = saved.getPairs().keySet().iterator().next();
-        int hash = readCompanion(job, first).getTabletSchema().getSchemaHash();
-        ChangelogStagedSchema staged = capture(table, job.getTarget(), saved.getIndexId(),
-                hash, job.getPartitionVersions()).build();
-        staged.verifySource(table, job);
-        return staged;
+        return readCompanion(job, first).getTabletSchema().getSchemaHash();
+    }
+
+    // Only a live worker may abandon this sample. Durable replay above must always
+    // reconstruct the complete descriptor, even if the table lock has waiters.
+    static ChangelogStagedSchema resumeDescriptor(OlapTable table, ChangelogSwitchInfo job)
+            throws AnalysisException {
+        int hash = frozenSchemaHash(job);
+        if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            return null;
+        }
+        Snapshot snapshot;
+        try {
+            if (table.getChangelogSwitchIntent() != job) {
+                return null;
+            }
+            snapshot = capture(table, job.getTarget(), job.getPlacement().getIndexId(),
+                    hash, job.getPartitionVersions(), true);
+        } finally {
+            table.readUnlock();
+        }
+        return snapshot == null ? null : snapshot.build();
     }
 
     private static Snapshot capture(OlapTable table, ChangelogConfig config, long indexId,
-            int schemaHash, Map<Long, Long> frozen) throws AnalysisException {
+            int schemaHash, Map<Long, Long> frozen, boolean yieldToWriters) throws AnalysisException {
         if (!config.isEnable() || table.hasChangelog() || indexId <= 0
                 || table.getIndexIdToMeta(true).containsKey(indexId)) {
             throw new AnalysisException("Expected a new changelog index on a disabled table");
@@ -186,7 +211,7 @@ public final class ChangelogStagedSchema {
         Set<Integer> ids = new HashSet<>();
         int maxId = table.getBaseIndexMeta().getMaxColUniqueId();
         for (Column column : table.getBaseSchema(true)) {
-            if (frozen == null && table.hasChangelogLockWaiters()) {
+            if (yieldToWriters && table.hasChangelogLockWaiters()) {
                 return null;
             }
             int id = column.getUniqueId();
@@ -201,7 +226,7 @@ public final class ChangelogStagedSchema {
         CreateTableInfo.addChangelogHiddenColumns(additions, table.getKeysType(),
                 table.getEnableUniqueKeyMergeOnWrite(), config);
         for (ColumnDefinition definition : additions) {
-            if (frozen == null && table.hasChangelogLockWaiters()) {
+            if (yieldToWriters && table.hasChangelogLockWaiters()) {
                 return null;
             }
             Column hidden = definition.translateToCatalogStyle();
@@ -221,7 +246,7 @@ public final class ChangelogStagedSchema {
         }
         Map<Long, Long> versions = new HashMap<>();
         for (Partition partition : table.getPartitions()) {
-            if (frozen == null && table.hasChangelogLockWaiters()) {
+            if (yieldToWriters && table.hasChangelogLockWaiters()) {
                 return null;
             }
             if (partition.getState() != Partition.PartitionState.NORMAL) {
@@ -233,8 +258,7 @@ public final class ChangelogStagedSchema {
                 throw new AnalysisException("Invalid changelog start version for partition " + partition.getId());
             }
         }
-        // A frozen descriptor belongs to a durable intent. Never interrupt image or journal replay.
-        if (frozen == null && table.hasChangelogLockWaiters()) {
+        if (yieldToWriters && table.hasChangelogLockWaiters()) {
             return null;
         }
         return new Snapshot(table.getId(), table.getBaseIndexId(), table.getBaseIndexMeta().getSchemaHash(),
@@ -303,7 +327,7 @@ public final class ChangelogStagedSchema {
         return request;
     }
 
-    private void verifySource(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
+    void verifySource(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
         if (!job.isPreparing() || job.getTableId() != tableId
                 || table.hasChangelog() || table.getIndexIdToMeta(true).containsKey(changelogIndex.getIndexId())
                 || table.getId() != tableId || !target.equals(job.getTarget())

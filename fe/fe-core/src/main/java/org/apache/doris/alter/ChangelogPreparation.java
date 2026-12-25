@@ -2355,7 +2355,10 @@ public final class ChangelogPreparation {
                 // The journal replaces the intent object. Inspect only its durable successor.
                 check = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
             }
-            ChangelogStagedSchema staged;
+            ChangelogStagedSchema staged = ChangelogStagedSchema.resumeDescriptor(table, job);
+            if (staged == null || env.getEpoch() != epoch) {
+                return null;
+            }
             Map<Long, CatchUpTarget> targets = null;
             CatchUpPass previous = prior != null && prior.job == job && prior.cut != null
                     && prior.cut.epoch == epoch ? prior : null;
@@ -2363,11 +2366,12 @@ public final class ChangelogPreparation {
                 return null;
             }
             try {
-                if (table.getChangelogSwitchIntent() != job) {
+                // Index generation ran outside the lock. Revalidate the same intent
+                // and sample fresh versions before any replica request.
+                if (table.getChangelogSwitchIntent() != job || table.hasChangelogLockWaiters()) {
                     return null;
                 }
-                // Verify replicas one partition at a time after releasing this descriptor lock.
-                staged = ChangelogStagedSchema.restoreDescriptor(table, job);
+                staged.verifySource(table, job);
                 if (job.getState() == State.PREPARED) {
                     targets = catchUpTargets(table, job);
                     if (targets == null) {

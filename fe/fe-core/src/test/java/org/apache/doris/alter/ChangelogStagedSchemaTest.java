@@ -1552,6 +1552,78 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void resumeBuildsTheFrozenIndexOutsideTheWriterLock() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        var generated = new AtomicLong();
+        try (var columns = Mockito.mockStatic(Column.class, Mockito.CALLS_REAL_METHODS)) {
+            columns.when(() -> Column.generateChangelogKeyColumn(Mockito.any(Column.class))).thenAnswer(call -> {
+                if (generated.incrementAndGet() == 1) {
+                    boolean acquired = CompletableFuture.supplyAsync(() -> {
+                        if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+                            return false;
+                        }
+                        try {
+                            commitBase(table, 4, 41);
+                            return true;
+                        } finally {
+                            table.writeUnlock();
+                        }
+                    }).get(5, TimeUnit.SECONDS);
+                    Assertions.assertTrue(acquired, "resume generated the index under the table lock");
+                }
+                return call.callRealMethod();
+            });
+            ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        }
+        Assertions.assertTrue(generated.get() > 0);
+        Assertions.assertEquals(41, table.getPartition(4).getCommittedVersion());
+        Assertions.assertEquals(40, job.getPartitionVersions().get(4L));
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertEquals(job.getPlacement(), journal.get(1).getPlacement());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARED, table.getChangelogSwitchIntent().getState());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void liveResumeStopsCopyingWhenAWriterQueuesButReplayStillCompletes() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        Partition first = Mockito.spy(table.getPartition(4));
+        Partition next = Mockito.spy(table.getPartition(5));
+        table.addPartition(first);
+        table.addPartition(next);
+        Mockito.doReturn(List.of(first, next)).when(table).getPartitions();
+        var writer = new CompletableFuture<Void>();
+        var reads = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if (reads.incrementAndGet() == 1) {
+                queueWriter(table, writer, () -> commitBase(table, 4, 41));
+            }
+            return call.callRealMethod();
+        }).when(first).getVisibleVersion();
+        Mockito.doAnswer(call -> {
+            Assertions.assertEquals(41, first.getCommittedVersion(),
+                    "resume continued the frozen scan while a writer waited");
+            return call.callRealMethod();
+        }).when(next).getState();
+        ChangelogPreparation.resume(env, table, (be, op) -> Assertions.fail("deferred scan sent a request"));
+        writer.get(5, TimeUnit.SECONDS);
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertEquals(1, journal.size());
+        Mockito.doReturn(true).when(table).hasChangelogLockWaiters();
+        Assertions.assertNotNull(ChangelogStagedSchema.restoreDescriptor(table, job));
+        Mockito.doCallRealMethod().when(table).hasChangelogLockWaiters();
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        Assertions.assertEquals(job.getPlacement(), journal.get(1).getPlacement());
+        Assertions.assertEquals(41, first.getCommittedVersion());
+    }
+
+    @Test
     void initialVersionCaptureYieldsBeforeReadingAnotherPartition() throws Exception {
         OlapTable table = Mockito.spy(existingTable());
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
