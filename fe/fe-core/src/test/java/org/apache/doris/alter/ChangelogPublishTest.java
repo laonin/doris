@@ -891,4 +891,92 @@ class ChangelogPublishTest {
         }
         Mockito.verifyNoInteractions(pool);
     }
+
+    private Fixture recovered() throws Exception {
+        Fixture f = colocated();
+        Mockito.when(f.env.getRecycleBin()).thenReturn(new org.apache.doris.catalog.CatalogRecycleBin());
+        Mockito.when(f.env.getInternalCatalog().getDbIds()).thenReturn(List.of(7L));
+        Mockito.when(f.db.getTables()).thenReturn(List.of(f.table));
+        Mockito.when(f.table.hasChangelogSwitchHistory()).thenReturn(true);
+        Mockito.when(f.table.getChangelogPeriodId()).thenReturn(11L);
+        Mockito.when(f.table.tryReadLock(0, java.util.concurrent.TimeUnit.MILLISECONDS)).thenReturn(true);
+        return f;
+    }
+
+    private Runnable visit(ChangelogPreparation.Recovery owner, Fixture f) {
+        return () -> owner.schedule(f.env, Runnable::run,
+                (be, op) -> Assertions.fail("An installed job cannot send preparation requests"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void recoveryRediscoversPublishedJobAndRetriesOnlyLostOrRestartedReplicas() throws Exception {
+        Fixture f = recovered();
+        FrontendServiceImpl fe = new FrontendServiceImpl(null);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        Map<Long, Integer> calls = new HashMap<>();
+        Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(rpc -> {
+            TChangelogPairRequest op = rpc.getArgument(0);
+            boolean second = op.getBaseReplicaId() == 203;
+            Endpoint target = new Endpoint(second ? 92 : 91, "127.0.0.1", second ? 9061 : 9060,
+                    (second ? f.second : f.first).getProcessEpoch(), op.getPathHash(), "/store");
+            Assertions.assertEquals(f.env.getEpoch(), op.getLeaderEpoch());
+            Assertions.assertTrue(call(fe, target.host(), callback(target, op)).isSetActivationVersion());
+            if (calls.merge(op.getBaseReplicaId(), 1, Integer::sum) == 1 && second) {
+                throw new TException("lost durable reply");
+            }
+            return new TStatus(TStatusCode.OK);
+        });
+        var owner = new ChangelogPreparation.Recovery(() -> pool);
+        Runnable tick = visit(owner, f);
+        tick.run();
+        Assertions.assertEquals(Map.of(201L, 1, 203L, 1, 205L, 1), calls);
+        tick.run();
+        tick.run();
+        Assertions.assertEquals(Map.of(201L, 1, 203L, 2, 205L, 1), calls);
+        Mockito.when(f.first.getProcessEpoch()).thenReturn(5002L);
+        tick.run();
+        Assertions.assertEquals(Map.of(201L, 2, 203L, 2, 205L, 2), calls);
+        Mockito.when(f.env.isMaster()).thenReturn(false);
+        tick.run();
+        Assertions.assertEquals(Map.of(201L, 2, 203L, 2, 205L, 2), calls);
+        Mockito.when(f.env.isMaster()).thenReturn(true);
+        Mockito.when(f.env.getEpoch()).thenReturn(32L);
+        tick.run();
+        tick.run();
+        Assertions.assertEquals(Map.of(201L, 3, 203L, 3, 205L, 3), calls);
+        Mockito.when(f.table.getChangelogPeriodId()).thenReturn(0L);
+        Mockito.when(f.table.hasChangelogSwitchHistory()).thenReturn(false);
+        Mockito.when(f.first.getProcessEpoch()).thenReturn(5003L);
+        tick.run();
+        tick.run();
+        Assertions.assertEquals(Map.of(201L, 3, 203L, 3, 205L, 3), calls);
+        Mockito.verify(pool).invalidateObject(Mockito.any(), Mockito.eq(client));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void recoveryDefersBusyOrPendingTableAndNeverPublishesFromDetachedState() throws Exception {
+        Fixture f = recovered();
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenThrow(new TException("offline"));
+        Runnable tick = visit(new ChangelogPreparation.Recovery(() -> pool), f);
+        Mockito.when(f.table.tryReadLock(0, java.util.concurrent.TimeUnit.MILLISECONDS)).thenReturn(false);
+        tick.run();
+        Mockito.when(f.table.tryReadLock(0, java.util.concurrent.TimeUnit.MILLISECONDS)).thenReturn(true);
+        Mockito.when(f.table.hasPendingChangelogIntent()).thenReturn(true);
+        tick.run();
+        Mockito.verifyNoInteractions(pool);
+        Mockito.when(f.table.hasPendingChangelogIntent()).thenReturn(false);
+        tick.run();
+        Mockito.verify(pool, Mockito.times(3)).borrowObject(Mockito.any(TNetworkAddress.class));
+        Mockito.when(f.db.getTableNullable(123L)).thenReturn(null);
+        tick.run();
+        Mockito.when(f.db.getTableNullable(123L)).thenReturn(f.table);
+        Mockito.when(f.table.captureChangelogActivation(11)).thenReturn(null);
+        tick.run();
+        Mockito.verifyNoMoreInteractions(pool);
+    }
 }

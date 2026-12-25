@@ -26,6 +26,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.Util;
@@ -70,6 +71,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.stream.LongStream;
 
 /** Resumable, pre-publication portion of a changelog enable. No ownership of the writer path. */
@@ -88,6 +90,30 @@ final class ChangelogPreparation {
     static final class Recovery {
         private final Map<Long, ChangelogSwitchInfo> tracked = new ConcurrentHashMap<>();
         private final Map<Long, CatchUpPass> observations = new ConcurrentHashMap<>();
+        // A committed activation replaces the preparation intent. Keep only a local
+        // retry ledger, rebuilt on leadership changes from the installed catalog.
+        private static final class Publication {
+            final long dbId;
+            final long jobId;
+            ChangelogPublish.Retry retry;
+
+            Publication(long dbId, long jobId) {
+                this.dbId = dbId;
+                this.jobId = jobId;
+            }
+        }
+
+        private final Map<Long, Publication> publications = new ConcurrentHashMap<>();
+        private final Supplier<GenericPool<BackendService.Client>> backendPool;
+
+        Recovery() {
+            this(() -> ClientPool.backendPool);
+        }
+
+        Recovery(Supplier<GenericPool<BackendService.Client>> backendPool) {
+            this.backendPool = backendPool;
+        }
+
         private final AtomicBoolean busy = new AtomicBoolean();
         private volatile long discoveredEpoch = Long.MIN_VALUE;
         // Hints only. Visit always resolves the current table again before any work.
@@ -133,7 +159,8 @@ final class ChangelogPreparation {
                 return;
             }
             long epoch = env.getEpoch();
-            if ((discoveredEpoch == epoch && tracked.isEmpty() && deferred.isEmpty())
+            if ((discoveredEpoch == epoch && tracked.isEmpty() && deferred.isEmpty()
+                    && publications.isEmpty())
                     || !busy.compareAndSet(false, true)) {
                 return;
             }
@@ -142,6 +169,7 @@ final class ChangelogPreparation {
                     try {
                         if (discoveredEpoch != epoch) {
                             observations.clear();
+                            publications.clear();
                             discover(env, epoch);
                         } else if (!deferred.isEmpty()) {
                             List<OlapTable> retry = new ArrayList<>();
@@ -153,6 +181,11 @@ final class ChangelogPreparation {
                         tracked.forEach((id, hint) -> {
                             if (env.getEpoch() == epoch) {
                                 visit(env, hint, sender);
+                            }
+                        });
+                        publications.forEach((id, hint) -> {
+                            if (env.isMaster() && env.isReady() && env.getEpoch() == epoch) {
+                                publishInstalled(env, epoch, id, hint);
                             }
                         });
                     } finally {
@@ -190,6 +223,67 @@ final class ChangelogPreparation {
             }
         }
 
+        // Caller holds the short discovery read lock. No lookup RPC or plan decoding here.
+        private void trackInstalled(OlapTable table) {
+            long period = table.getChangelogPeriodId();
+            if (period <= 0 || table.isDropped || !table.hasChangelogSwitchHistory()) {
+                return;
+            }
+            ActivationDecision decision = table.captureChangelogActivation(period);
+            if (decision == null || decision.getPrepared() == null) {
+                return;
+            }
+            ChangelogSwitchInfo job = decision.getPrepared();
+            if (job.getTableId() == table.getId() && job.getJobId() == period) {
+                publications.compute(table.getId(), (ignored, old) -> old != null
+                        && old.jobId == period && old.dbId == job.getDbId()
+                        ? old : new Publication(job.getDbId(), period));
+            }
+        }
+
+        private void publishInstalled(Env env, long epoch, long tableId, Publication hint) {
+            try {
+                Database db = env.getInternalCatalog().getDbNullable(hint.dbId);
+                if (db == null || db.isDropped() || !(db.getTableNullable(tableId) instanceof OlapTable table)) {
+                    // Do not hold a dropped table through the ledger or publish to the recycle bin.
+                    hint.retry = null;
+                    return;
+                }
+                if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                    return;
+                }
+                try {
+                    if (table.hasPendingChangelogIntent()) {
+                        return;
+                    }
+                    if (table.isDropped || table.getChangelogPeriodId() != hint.jobId
+                            || table.getChangelogSwitchIntent() != null || !table.hasChangelogSwitchHistory()) {
+                        publications.remove(tableId, hint);
+                        track(table.getChangelogSwitchIntent());
+                        trackInstalled(table);
+                        return;
+                    }
+                } finally {
+                    table.readUnlock();
+                }
+                if (hint.retry == null) {
+                    hint.retry = ChangelogPublish.retryFromCatalog(env, hint.dbId, tableId, hint.jobId);
+                }
+                if (!env.isMaster() || !env.isReady() || env.getEpoch() != epoch) {
+                    hint.retry = null;
+                    return;
+                }
+                // Recheck prior acknowledgements on each visit. A new BE process or disk
+                // makes only its own replicas pending again. Never await on a writer thread.
+                if (hint.retry.attemptBackend(backendPool.get()) == ChangelogPublish.Progress.STALE) {
+                    hint.retry = null;
+                }
+            } catch (AnalysisException | RuntimeException e) {
+                hint.retry = null;
+                LOG.warn("Changelog publication deferred for table {}, job {}", tableId, hint.jobId, e);
+            }
+        }
+
         private void discoverTable(OlapTable table, List<OlapTable> retry) {
             if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
                 retry.add(table);
@@ -200,6 +294,7 @@ final class ChangelogPreparation {
                     retry.add(table);
                 } else {
                     track(table.getChangelogSwitchIntent());
+                    trackInstalled(table);
                 }
             } finally {
                 table.readUnlock();
@@ -245,6 +340,7 @@ final class ChangelogPreparation {
                     observations.remove(hint.getTableId());
                     tracked.remove(hint.getTableId(), hint);
                     track(current);
+                    trackInstalled(table);
                     return;
                 }
             } finally {
