@@ -693,6 +693,12 @@ class ChangelogStagedSchemaTest {
         var client = Mockito.mock(BackendService.Client.class);
         Mockito.when(pool.borrowObject(Mockito.any())).thenReturn(client);
         var sender = ChangelogPreparation.client(env, pool).bind(table, frozen);
+        // A valid binding must not let a caller supply its own dispatch identity.
+        var replay = ChangelogStagedSchema.requestFor(job, 409L).setDispatchId(new TUniqueId(1L, 2L));
+        Assertions.assertThrows(TException.class, () -> sender.send(9L, replay));
+        replay.setAction(TChangelogPairAction.CANCEL);
+        Assertions.assertThrows(TException.class, () -> sender.cancel(9L, replay));
+        Mockito.verifyNoInteractions(pool);
         var request = ChangelogStagedSchema.requestFor(job, 409L).setAction(TChangelogPairAction.CATCH_UP);
         long start = request.getCompanion().getVersion();
         Assertions.assertThrows(TException.class, () -> sender.send(9L, request));

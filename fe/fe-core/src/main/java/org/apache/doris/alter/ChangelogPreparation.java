@@ -417,6 +417,10 @@ public final class ChangelogPreparation {
         }
     }
 
+    private static boolean hasDispatchFields(TChangelogPairRequest request) {
+        return request.isSetDispatchId() || request.isSetLeaderEpoch() || request.isSetDispatchDbId();
+    }
+
     static ChangelogStagedSchema.PairSender client(Env env, GenericPool<BackendService.Client> pool) {
         return client(env, pool, null, null);
     }
@@ -432,7 +436,8 @@ public final class ChangelogPreparation {
 
             @Override
             public TStatus send(long backendId, TChangelogPairRequest request) throws TException {
-                if (request.getAction() == TChangelogPairAction.PUBLISH || !request.isSetPathHash()) {
+                if (request.getAction() == TChangelogPairAction.PUBLISH || !request.isSetPathHash()
+                        || hasDispatchFields(request)) {
                     throw new TException("Missing frozen preparation destination");
                 }
                 return withClient(env, pool, backendId, request.getPathHash(), (client, current) ->
@@ -441,7 +446,8 @@ public final class ChangelogPreparation {
 
             @Override
             public BooleanSupplier cancel(long backendId, TChangelogPairRequest request) throws TException {
-                if (request.getAction() != TChangelogPairAction.CANCEL || !request.isSetPathHash()) {
+                if (request.getAction() != TChangelogPairAction.CANCEL || !request.isSetPathHash()
+                        || hasDispatchFields(request)) {
                     throw new TException("Missing frozen changelog cancellation destination");
                 }
                 return withClient(env, pool, backendId, request.getPathHash(), (client, current) -> {
