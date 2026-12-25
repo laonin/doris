@@ -913,7 +913,8 @@ public final class ChangelogPreparation {
         }
         IdGeneratorBuffer ids = null;
         long size = 0;
-        long indexId;
+        long jobId = 0;
+        long indexId = 0;
         int hash = Util.generateSchemaHash();
         ChangelogStagedSchema staged;
         ChangelogSwitchInfo draft;
@@ -929,29 +930,33 @@ public final class ChangelogPreparation {
                 }
                 plan.validateTable(db, table);
                 long required = reservationSize(table);
-                if (required < 0) {
-                    if (++yields > 2) {
-                        throw new DdlException("Changelog id reservation yielded to concurrent table operations");
-                    }
-                    continue;
-                }
-                if (ids != null) {
+                if (required >= 0 && ids != null) {
                     if (size != required) {
                         throw new DdlException("Changelog replica layout changed during id reservation");
                     }
-                    long jobId = ids.getNextId();
-                    indexId = ids.getNextId();
                     staged = ChangelogStagedSchema.prepare(table, plan, indexId, hash);
-                    draft = new ChangelogSwitchInfo(db.getId(), table.getId(), jobId,
-                            table.getChangelogPeriodId(), table.getBaseSchemaVersion(), staged.getPartitionVersions(),
-                            table.getChangelogConfig(), plan.getTarget());
-                    break;
+                    if (staged != null) {
+                        draft = new ChangelogSwitchInfo(db.getId(), table.getId(), jobId,
+                                table.getChangelogPeriodId(), table.getBaseSchemaVersion(),
+                                staged.getPartitionVersions(), table.getChangelogConfig(), plan.getTarget());
+                        break;
+                    }
+                }
+                // Only a successful initial count may allocate IDs. Both kinds of interrupted
+                // scan share one retry budget, including a writer arriving during version capture.
+                if (required < 0 || ids != null) {
+                    if (++yields > 2) {
+                        throw new DdlException("Changelog preparation yielded to concurrent table operations");
+                    }
+                    continue;
                 }
                 size = required;
             } finally {
                 table.readUnlock();
             }
             ids = env.getIdGeneratorBuffer(size);
+            jobId = ids.getNextId();
+            indexId = ids.getNextId();
         }
         // A concurrent layout change must never exhaust the buffer or borrow another job's IDs.
         PrimitiveIterator.OfLong reserved = LongStream.rangeClosed(indexId + 1, ids.getBatchEndId()).iterator();

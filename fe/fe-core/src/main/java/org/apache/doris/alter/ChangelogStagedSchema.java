@@ -130,6 +130,7 @@ public final class ChangelogStagedSchema {
     }
 
     // Caller holds the table read lock and supplies stable ids and hashes for this job.
+    // A null result asks the initiator to drop the lock and retry the whole snapshot.
     static ChangelogStagedSchema prepare(OlapTable table, ChangelogAlterPlan plan, long indexId, int schemaHash)
             throws AnalysisException {
         if (plan.getKind() != ChangelogAlterPlan.Kind.ENABLE) {
@@ -169,6 +170,9 @@ public final class ChangelogStagedSchema {
         Set<Integer> ids = new HashSet<>();
         int maxId = table.getBaseIndexMeta().getMaxColUniqueId();
         for (Column column : table.getBaseSchema(true)) {
+            if (frozen == null && table.hasChangelogLockWaiters()) {
+                return null;
+            }
             int id = column.getUniqueId();
             if (id < 0 || !ids.add(id)) {
                 throw new AnalysisException("Missing or duplicate base column id: " + column.getName());
@@ -180,6 +184,9 @@ public final class ChangelogStagedSchema {
         CreateTableInfo.addChangelogHiddenColumns(additions, table.getKeysType(),
                 table.getEnableUniqueKeyMergeOnWrite(), config);
         for (ColumnDefinition definition : additions) {
+            if (frozen == null && table.hasChangelogLockWaiters()) {
+                return null;
+            }
             Column hidden = definition.translateToCatalogStyle();
             Column existing = columns.stream().filter(c -> c.getName().equalsIgnoreCase(hidden.getName()))
                     .findFirst().orElse(null);
@@ -197,6 +204,9 @@ public final class ChangelogStagedSchema {
         }
         Map<Long, Long> versions = new HashMap<>();
         for (Partition partition : table.getPartitions()) {
+            if (frozen == null && table.hasChangelogLockWaiters()) {
+                return null;
+            }
             if (partition.getState() != Partition.PartitionState.NORMAL) {
                 throw new AnalysisException("Partition is not ready: " + partition.getId());
             }
@@ -205,6 +215,10 @@ public final class ChangelogStagedSchema {
                     || versions.put(partition.getId(), start) != null) {
                 throw new AnalysisException("Invalid changelog start version for partition " + partition.getId());
             }
+        }
+        // A frozen descriptor belongs to a durable intent. Never interrupt image or journal replay.
+        if (frozen == null && table.hasChangelogLockWaiters()) {
+            return null;
         }
         MaterializedIndexMeta meta = table.buildChangelogIndexMeta(indexId,
                 Math.incrementExact(table.getBaseSchemaVersion()), schemaHash, config);

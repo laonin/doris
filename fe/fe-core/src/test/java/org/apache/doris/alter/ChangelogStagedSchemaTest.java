@@ -1443,6 +1443,44 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void initialVersionCaptureYieldsBeforeReadingAnotherPartition() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        Partition first = Mockito.spy(table.getPartition(4));
+        Partition next = Mockito.spy(table.getPartition(5));
+        table.addPartition(first);
+        table.addPartition(next);
+        Mockito.doReturn(List.of(first, next)).when(table).getPartitions();
+        var writer = new CompletableFuture<Void>();
+        var reads = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if (reads.incrementAndGet() == 1) {
+                queueWriter(table, writer, () -> commitBase(table, 4, 41));
+            }
+            return call.callRealMethod();
+        }).when(first).getVisibleVersion();
+        Mockito.doAnswer(call -> {
+            Assertions.assertTrue(writer.isDone(), "version capture held the read lock across partitions");
+            return call.callRealMethod();
+        }).when(next).getState();
+        ChangelogSwitchInfo job = ChangelogPreparation.begin(env, db, table, plan);
+        writer.get(5, TimeUnit.SECONDS);
+        Assertions.assertEquals(41, first.getCommittedVersion());
+        Assertions.assertEquals(Map.of(4L, 40L, 5L, 50L), job.getPartitionVersions());
+        Assertions.assertEquals(1, journal.size());
+        Assertions.assertEquals(job.getPlacement(), journal.get(0).getPlacement());
+        Assertions.assertEquals(4, job.getPlacement().getPairs().size());
+        Mockito.doReturn(true).when(table).hasChangelogLockWaiters();
+        ChangelogStagedSchema replay = ChangelogStagedSchema.restoreDescriptor(table, journal.get(0));
+        Assertions.assertEquals(job.getPartitionVersions(), replay.getPartitionVersions());
+        Mockito.verify(env).getIdGeneratorBuffer(8L);
+    }
+
+    @Test
     void sustainedReservationContentionStopsOnlyTheAlter() throws Exception {
         OlapTable table = Mockito.spy(existingTable());
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
