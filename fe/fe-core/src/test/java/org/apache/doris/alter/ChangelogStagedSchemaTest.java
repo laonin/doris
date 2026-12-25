@@ -1589,7 +1589,9 @@ class ChangelogStagedSchemaTest {
     }
 
     private ChangelogWritePlan.Published source(Map<Long, Long> versions, long tso) {
-        ChangelogWritePlan.Published result = Mockito.mock(ChangelogWritePlan.Published.class);
+        // The page and replay assertions check the actual requests. Do not also retain each
+        // source lookup for every transaction across all page retries.
+        var result = Mockito.mock(ChangelogWritePlan.Published.class, Mockito.withSettings().stubOnly());
         Mockito.when(result.getVersions()).thenReturn(versions);
         Mockito.when(result.getEventTso()).thenReturn(tso);
         return result;
@@ -1952,7 +1954,7 @@ class ChangelogStagedSchemaTest {
                     .setMapping(placement.getMapping().toThrift());
             var targets = new HashMap<>(placement.getPairs());
             targets.values().removeIf(pair -> !versions.containsKey(pair.getPartitionId()));
-            var probe = Mockito.mock(ChangelogWritePlan.Probe.class);
+            var probe = Mockito.mock(ChangelogWritePlan.Probe.class, Mockito.withSettings().stubOnly());
             Mockito.when(probe.toThrift()).thenReturn(plan);
             Mockito.when(probe.getTargets()).thenReturn(targets);
             var result = source(versions, tso);
