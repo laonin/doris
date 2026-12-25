@@ -29,6 +29,7 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.journal.JournalBatch;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
 import org.apache.doris.persist.ChangelogSwitchInfo.CancelReason;
@@ -56,6 +57,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -705,6 +707,7 @@ final class ChangelogPreparation {
         final CommitCut cut;
         // Detached evidence for this observation only. Never submitted to the intent journal.
         final ActivationDecision activation;
+        private final ActivationProof proof;
         // Scheduling hints only. Never infer publishability from a completed window.
         final ChangelogSourceWindow cursor;
         final Map<Long, BooleanSupplier> pinned;
@@ -712,7 +715,8 @@ final class ChangelogPreparation {
         CatchUpPass(ChangelogSwitchInfo job, int requested, int acknowledged, Map<Long, Long> confirmedVersions,
                 CommitStatus commitStatus, boolean prefixAdvanced, int unverifiedTransactions,
                 int observedSources, int publishedSources, int derivedTransactions, CommitCut cut,
-                ChangelogSourceWindow cursor, Map<Long, BooleanSupplier> pinned, ActivationDecision activation) {
+                ChangelogSourceWindow cursor, Map<Long, BooleanSupplier> pinned, ActivationDecision activation,
+                ActivationProof proof) {
             this.job = job;
             this.requested = requested;
             this.acknowledged = acknowledged;
@@ -727,6 +731,92 @@ final class ChangelogPreparation {
             this.cursor = cursor;
             this.pinned = Map.copyOf(pinned);
             this.activation = activation;
+            this.proof = proof;
+        }
+
+        // Preparation may lose a race with a writer. Drop this sample; do not retry the writer.
+        PreparedActivation prepareActivation() throws AnalysisException, IOException {
+            if (proof == null || proof.table.isWriteLockHeldByCurrentThread()
+                    || !proof.claimed.compareAndSet(false, true) || !activation.confirms(job)
+                    || !pinned.keySet().equals(job.getPlacement().getPairs().keySet())
+                    || !matchesObservation() || !proof.staged.checkRollingPlacement(proof.table, job)) {
+                return null;
+            }
+            JournalBatch.Entity entity = activation.serializeForReplay();
+            return matchesObservation() ? new PreparedActivation(this, entity) : null;
+        }
+
+        private boolean matchesObservation() throws AnalysisException {
+            if (!proof.table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                return false;
+            }
+            try {
+                return matchesLocked();
+            } finally {
+                proof.table.readUnlock();
+            }
+        }
+
+        private boolean matchesLocked() throws AnalysisException {
+            OlapTable table = proof.table;
+            Env env = proof.env;
+            if (table.getChangelogSwitchIntent() != job || table.getChangelogPlanEpoch() != proof.planEpoch
+                    || table.getBaseIndexId() != job.getPlacement().getSourceIndexId()
+                    || env.getEpoch() != cut.epoch || !env.isMaster() || !env.isReady()) {
+                return false;
+            }
+            Database db = env.getInternalCatalog().getDbNullable(job.getDbId());
+            if (db == null || db.isDropped() || table.isDropped || db.getTableNullable(job.getTableId()) != table) {
+                return false;
+            }
+            Map<Long, Long> expected = activation.getCommitted();
+            for (var entry : catchUpTargets(table, job).entrySet()) {
+                CatchUpTarget target = entry.getValue();
+                if (target.visible != target.committed || target.committed != expected.get(entry.getKey())) {
+                    return false;
+                }
+            }
+            // Pins inspect local backend identities only. Check the transaction generation last.
+            return pinned.values().stream().allMatch(BooleanSupplier::getAsBoolean)
+                    && !job.expiredAt(System.currentTimeMillis()) && env.isMaster() && env.isReady()
+                    && env.getEpoch() == cut.epoch
+                    && env.getGlobalTransactionMgr().recheckChangelogCommits(table, proof.check)
+                            == CommitStatus.BE_UNVERIFIED;
+        }
+    }
+
+    private static final class ActivationProof {
+        final Env env;
+        final OlapTable table;
+        final ChangelogStagedSchema staged;
+        final CommitCheck check;
+        final long planEpoch;
+        final AtomicBoolean claimed = new AtomicBoolean();
+
+        ActivationProof(Env env, OlapTable table, ChangelogStagedSchema staged, CommitCheck check) {
+            this.env = env;
+            this.table = table;
+            this.staged = staged;
+            this.check = check;
+            this.planEpoch = table.getChangelogPlanEpoch();
+        }
+    }
+
+    // Detached replay rehearsal only. A successful check does not reserve commit order or
+    // prove publication safety. No live enqueue or schema change is permitted here.
+    static final class PreparedActivation {
+        private final CatchUpPass pass;
+        private final JournalBatch.Entity entity;
+        private final AtomicBoolean taken = new AtomicBoolean();
+
+        private PreparedActivation(CatchUpPass pass, JournalBatch.Entity entity) {
+            this.pass = pass;
+            this.entity = entity;
+        }
+
+        JournalBatch.Entity takeForReplay() throws AnalysisException {
+            return pass.proof.table.isWriteLockHeldByCurrentThread() && taken.compareAndSet(false, true)
+                    && pass.matchesLocked() ? entity : null;
         }
     }
 
@@ -868,6 +958,7 @@ final class ChangelogPreparation {
         CommitCut cut = new CommitCut(epoch, job.getFrozenCut().getLowerBound(), targets, confirmed,
                 current, check, manifest);
         int derived = 0;
+        CommitCheck verifiedBy = check;
         ActivationDecision activation = null;
         Map<Long, BooleanSupplier> pins = prior == null ? Map.of() : prior.pinned;
         if (!pins.values().stream().allMatch(BooleanSupplier::getAsBoolean)) {
@@ -908,6 +999,7 @@ final class ChangelogPreparation {
                     }
                 }
                 if (activation != null) {
+                    verifiedBy = finalCheck;
                     cursor = verification.end;
                     pins = endpoints;
                 }
@@ -950,7 +1042,9 @@ final class ChangelogPreparation {
         }
         return new CatchUpPass(job, requested, acknowledged, confirmed, status, advanced,
                 status == CommitStatus.PENDING_WRITES ? check.getProbes().size() : 0,
-                status == CommitStatus.PENDING_WRITES ? sources : 0, published, derived, cut, cursor, pins, activation);
+                status == CommitStatus.PENDING_WRITES ? sources : 0, published, derived, cut, cursor,
+                activation == null ? pins : endpoints, activation, activation == null ? null
+                        : new ActivationProof(env, table, staged, verifiedBy));
     }
 
     // A separate, bounded verification pass. No page, receipt or endpoint from an earlier

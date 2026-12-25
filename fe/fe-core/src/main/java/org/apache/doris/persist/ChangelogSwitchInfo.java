@@ -22,6 +22,7 @@ import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
+import org.apache.doris.journal.JournalBatch;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.transaction.ChangelogWriteMapping;
 import org.apache.doris.tso.TSOTimestamp;
@@ -387,6 +388,14 @@ public final class ChangelogSwitchInfo implements Writable {
                     && prepared.target.equals(current.target) && prepared.placement.equals(current.placement)
                     && prepared.partitionVersions.equals(current.partitionVersions)
                     && prepared.frozenCut.equals(current.frozenCut);
+        }
+
+        // Encoding is detached. Only replay can construct an ActivationRecord.
+        public JournalBatch.Entity serializeForReplay() throws IOException {
+            if (!valid()) {
+                throw new IOException("Invalid changelog activation decision");
+            }
+            return JournalBatch.serialize(OperationType.OP_CHANGELOG_ACTIVATION, this::write);
         }
 
         void write(DataOutput out) throws IOException {

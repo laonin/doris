@@ -1687,9 +1687,109 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void preparationYieldsToWriterAndRejectsChangedCommitGeneration() throws Exception {
+        QuietPass quiet = new QuietPass();
+        var pass = quiet.observe();
+        quiet.table.writeLock();
+        try {
+            Assertions.assertNull(CompletableFuture.supplyAsync(() -> {
+                try {
+                    return pass.prepareActivation();
+                } catch (Exception e) {
+                    throw new AssertionError(e);
+                }
+            }).get(5, TimeUnit.SECONDS));
+        } finally {
+            quiet.table.writeUnlock();
+        }
+        Assertions.assertNull(pass.prepareActivation());
+        EventPass events = new EventPass();
+        var current = events.observe();
+        Mockito.when(events.env.getGlobalTransactionMgr().recheckChangelogCommits(events.table, events.check))
+                .thenReturn(ChangelogWritePlan.CommitStatus.CHANGED);
+        Assertions.assertNull(current.prepareActivation());
+    }
+
+    @Test
+    void detachedActivationRejectsCommitBetweenPreflightAndSerializationReturn() throws Exception {
+        QuietPass quiet = new QuietPass();
+        var pass = quiet.observe();
+        var txns = quiet.env.getGlobalTransactionMgr();
+        Mockito.when(txns.recheckChangelogCommits(quiet.table, quiet.check))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED, ChangelogWritePlan.CommitStatus.CHANGED);
+        Assertions.assertNull(pass.prepareActivation());
+        Assertions.assertNull(pass.prepareActivation());
+        Assertions.assertFalse(quiet.table.hasChangelog());
+    }
+
+    @Test
+    void detachedActivationExpiresOnCommitEvenWithoutVisibleVersionChange() throws Exception {
+        QuietPass quiet = new QuietPass();
+        var prepared = quiet.observe().prepareActivation();
+        Assertions.assertNotNull(prepared);
+        Mockito.when(quiet.env.getGlobalTransactionMgr().recheckChangelogCommits(quiet.table, quiet.check))
+                .thenReturn(ChangelogWritePlan.CommitStatus.CHANGED);
+        quiet.table.writeLock();
+        try {
+            Assertions.assertNull(prepared.takeForReplay());
+            Mockito.when(quiet.env.getGlobalTransactionMgr().recheckChangelogCommits(quiet.table, quiet.check))
+                    .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+            Assertions.assertNull(prepared.takeForReplay());
+        } finally {
+            quiet.table.writeUnlock();
+        }
+        Assertions.assertFalse(quiet.table.hasChangelog());
+    }
+
+    @Test
+    void detachedActivationRejectsNewVersionLostPinOrLeaderChange() throws Exception {
+        for (int i = 0; i < 3; i++) {
+            QuietPass quiet = new QuietPass();
+            var prepared = quiet.observe().prepareActivation();
+            Assertions.assertNotNull(prepared);
+            if (i == 0) {
+                commitBase(quiet.table, 4, 41);
+                quiet.table.getPartition(4).setVisibleVersionAndTime(41, 123457);
+            } else if (i == 1) {
+                quiet.pinned = false;
+            } else {
+                long nextEpoch = quiet.env.getEpoch() + 1;
+                Mockito.when(quiet.env.getEpoch()).thenReturn(nextEpoch);
+            }
+            quiet.table.writeLock();
+            try {
+                Assertions.assertNull(prepared.takeForReplay());
+            } finally {
+                quiet.table.writeUnlock();
+            }
+            Assertions.assertFalse(quiet.table.hasChangelog());
+        }
+    }
+
+    @Test
     void activationJournalDecodesAndReplaysExactlyOnceAfterCheckpoint() throws Exception {
         EventPass events = new EventPass();
-        var decision = events.observe().activation;
+        var pass = events.observe();
+        var decision = pass.activation;
+        var prepared = pass.prepareActivation();
+        Assertions.assertNotNull(prepared);
+        Assertions.assertNull(pass.prepareActivation());
+        Assertions.assertNull(prepared.takeForReplay());
+        byte[] wire;
+        events.table.writeLock();
+        try {
+            var encoded = prepared.takeForReplay();
+            Assertions.assertNotNull(encoded);
+            Assertions.assertNull(prepared.takeForReplay());
+            wire = encoded.getBinaryData();
+        } finally {
+            events.table.writeUnlock();
+        }
+        JournalEntity entry = new JournalEntity();
+        try (DataInputStream input = new DataInputStream(new ByteArrayInputStream(wire))) {
+            entry.readFields(input);
+        }
+        Assertions.assertFalse(events.table.hasChangelog());
         OlapTable restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(events.table), OlapTable.class);
         Env env = leader(restored);
         LocalTabletInvertedIndex global = new LocalTabletInvertedIndex();
@@ -1706,9 +1806,6 @@ class ChangelogStagedSchemaTest {
         Mockito.doCallRealMethod().when(env).replayChangelogActivation(Mockito.any());
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
-        out.writeShort(OperationType.OP_CHANGELOG_ACTIVATION);
-        Text.writeString(out, GsonUtils.GSON.toJson(decision));
-        JournalEntity entry = readActivation(bytes.toByteArray());
         Assertions.assertEquals(OperationType.OP_CHANGELOG_ACTIVATION, entry.getOpCode());
         Assertions.assertTrue(entry.getData() instanceof ChangelogSwitchInfo.ActivationRecord);
         long jobId = decision.getPeriodId();
@@ -2188,6 +2285,14 @@ class ChangelogStagedSchemaTest {
         pass.run(0);
         var decision = pass.recovery.lastObservation(pass.job).activation;
         Assertions.assertNotNull(decision);
+        var prepared = pass.recovery.lastObservation(pass.job).prepareActivation();
+        Assertions.assertNotNull(prepared);
+        pass.table.writeLock();
+        try {
+            Assertions.assertNotNull(prepared.takeForReplay());
+        } finally {
+            pass.table.writeUnlock();
+        }
         Assertions.assertEquals(264, pass.calls.size());
         Assertions.assertEquals(630, pass.calls.get(263).getEventTso());
         Assertions.assertEquals(Map.of(4L, 630L, 5L, 500L), decision.getLastCommits());

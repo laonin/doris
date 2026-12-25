@@ -17,14 +17,25 @@
 
 package org.apache.doris.alter;
 
+import org.apache.doris.alter.ChangelogPublish.Authorization;
+import org.apache.doris.alter.ChangelogPublish.Endpoint;
+import org.apache.doris.alter.ChangelogPublish.Progress;
+import org.apache.doris.alter.ChangelogPublish.Reply;
 import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.DiskInfo;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.io.Text;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationRecord;
 import org.apache.doris.persist.ChangelogSwitchInfo.Placement;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.system.Backend;
+import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TChangelogWriteColumnMapping;
@@ -34,16 +45,21 @@ import org.apache.doris.thrift.TColumnType;
 import org.apache.doris.thrift.TCreateTabletReq;
 import org.apache.doris.thrift.TKeysType;
 import org.apache.doris.thrift.TPrimitiveType;
+import org.apache.doris.thrift.TStatus;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.thrift.TTabletRole;
 import org.apache.doris.thrift.TTabletSchema;
 import org.apache.doris.transaction.ChangelogWriteMapping;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.gson.JsonObject;
+import org.apache.thrift.TException;
 import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TCompactProtocol;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -51,6 +67,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
@@ -214,5 +231,298 @@ class ChangelogPublishTest {
         JsonObject quiet = image(encode(template(457, 9)));
         quiet.getAsJsonObject("lastCommits").addProperty("457", 510);
         Assertions.assertThrows(IOException.class, () -> decode(quiet));
+    }
+
+    // No BackendService, client pool or real RPC is used. The independent
+    // record is decoded separately from the installed catalog object.
+    private final class Fixture implements ChangelogPublish.VerifiedTransport {
+        final JsonObject journal;
+        final ActivationRecord installed;
+        ActivationRecord proof;
+        final Env env = Mockito.mock(Env.class);
+        final Database db = Mockito.mock(Database.class);
+        final OlapTable table = Mockito.mock(OlapTable.class);
+        final SystemInfoService nodes = Mockito.mock(SystemInfoService.class);
+        final Backend first = backend(91, 987);
+        final Backend second = backend(92, 988);
+        final Map<Long, Integer> sends = new HashMap<>();
+        final Map<Long, TChangelogPairRequest> durable = new HashMap<>();
+        int lookups;
+        int calls;
+        Runnable duringLookup = () -> { };
+        Runnable duringPublish = () -> { };
+        long lose;
+        boolean mutate;
+        boolean reject;
+        boolean badEndpoint;
+        boolean badEpoch;
+        boolean staleProof;
+        boolean wrongProcess;
+        boolean unavailable;
+        long noReply;
+
+        Fixture() throws Exception {
+            journal = image(encode(template(457, 9)));
+            installed = decode(journal);
+            proof = decode(journal);
+            InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+            Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+            Mockito.when(catalog.getDbNullable(7L)).thenReturn(db);
+            Mockito.when(db.getTableNullable(123L)).thenReturn(table);
+            Mockito.when(table.getId()).thenReturn(123L);
+            Mockito.when(table.captureChangelogActivation(11)).thenReturn(installed.getDecision());
+            Mockito.when(env.isMaster()).thenReturn(true);
+            Mockito.when(env.isReady()).thenReturn(true);
+            Mockito.when(env.getEpoch()).thenReturn(31L);
+            Mockito.when(env.getClusterInfo()).thenReturn(nodes);
+            Mockito.when(nodes.getBackend(91L)).thenReturn(first);
+            Mockito.when(nodes.getBackend(92L)).thenReturn(second);
+        }
+
+        private Backend backend(long id, long path) {
+            Backend be = Mockito.mock(Backend.class);
+            Mockito.when(be.getId()).thenReturn(id);
+            Mockito.when(be.getHost()).thenReturn("be-" + id);
+            Mockito.when(be.getBePort()).thenReturn(9060);
+            Mockito.when(be.getProcessEpoch()).thenReturn(5001L);
+            Mockito.when(be.isScheduleAvailable()).thenReturn(true);
+            Mockito.when(be.supportsOnlineChangelog()).thenReturn(true);
+            DiskInfo disk = new DiskInfo("/store");
+            disk.setPathHash(path);
+            Mockito.when(be.getDisks()).thenReturn(ImmutableMap.of("/store", disk));
+            return be;
+        }
+
+        ChangelogPublish.Retry begin() throws AnalysisException {
+            return ChangelogPublish.retryFromCatalog(env, 7, 123, 11);
+        }
+
+        @Override
+        public Authorization lookup(Endpoint endpoint, long epoch, long dbId, long tableId, long jobId)
+                throws TException {
+            Assertions.assertEquals(7, dbId);
+            Assertions.assertEquals(123, tableId);
+            Assertions.assertEquals(11, jobId);
+            Assertions.assertEquals(env.getEpoch(), epoch);
+            lookups++;
+            duringLookup.run();
+            if (unavailable) {
+                throw new TException("Independent lookup timed out");
+            }
+            Endpoint source = wrongProcess ? new Endpoint(endpoint.backendId(), endpoint.host(), endpoint.port(),
+                    endpoint.processEpoch() - 1, endpoint.pathHash(), endpoint.root()) : endpoint;
+            return new Authorization(source, staleProof ? epoch - 1 : epoch, proof);
+        }
+
+        @Override
+        public Reply publish(Endpoint endpoint, long epoch, TChangelogPairRequest request) throws TException {
+            Assertions.assertEquals(env.getEpoch(), epoch);
+            Assertions.assertEquals(TChangelogPairAction.PUBLISH, request.getAction());
+            Assertions.assertFalse(request.isSetCatchUpVersion());
+            Assertions.assertEquals(endpoint.pathHash(), request.getPathHash());
+            long id = request.getBaseReplicaId();
+            Assertions.assertEquals(id == 203 ? 92 : 91, endpoint.backendId());
+            Assertions.assertEquals(id == 205 ? 9 : 5, request.getCompanion().getVersion());
+            calls++;
+            sends.merge(id, 1, Integer::sum);
+            duringPublish.run();
+            if (reject) {
+                return new Reply(endpoint, epoch, request, new TStatus(TStatusCode.NOT_IMPLEMENTED_ERROR));
+            }
+            TChangelogPairRequest previous = durable.putIfAbsent(id, request.deepCopy());
+            if (previous != null) {
+                Assertions.assertEquals(previous, request);
+            }
+            if (noReply == id) {
+                return null;
+            }
+            if (lose == id) {
+                throw new TException("Reply lost after durable install");
+            }
+            if (mutate) {
+                request.getCompanion().setVersion(99);
+            }
+            return new Reply(badEndpoint ? null : endpoint, badEpoch ? epoch - 1 : epoch, request,
+                    new TStatus(TStatusCode.OK));
+        }
+    }
+
+    @Test
+    void lostReplyOnlyRetriesUnconfirmedReplicaEvenOnSharedBackend() throws Exception {
+        Fixture f = new Fixture();
+        ChangelogPublish.Retry retry = f.begin();
+        f.lose = 201;
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        Assertions.assertEquals(Set.of(201L, 203L, 205L), f.durable.keySet());
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        f.lose = 0;
+        Assertions.assertEquals(Progress.COMPLETE, retry.attempt(f));
+        Assertions.assertEquals(Map.of(201L, 3, 203L, 1, 205L, 1), f.sends);
+        Assertions.assertEquals(Progress.COMPLETE, retry.attempt(f));
+        Assertions.assertEquals(5, f.calls);
+        Assertions.assertEquals(5, f.lookups);
+    }
+
+    @Test
+    void noMatchingIndependentDecisionNeverDispatches() throws Exception {
+        Fixture f = new Fixture();
+        ChangelogPublish.Retry retry = f.begin();
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(null));
+        f.unavailable = true;
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        f.unavailable = false;
+        f.staleProof = true;
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        f.staleProof = false;
+        f.wrongProcess = true;
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        f.wrongProcess = false;
+        f.proof = null;
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        JsonObject changed = f.journal.deepCopy();
+        changed.getAsJsonObject("lastCommits").addProperty("456", 511);
+        f.proof = decode(changed);
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        Assertions.assertEquals(0, f.calls);
+        f.proof = decode(f.journal);
+        Assertions.assertEquals(Progress.COMPLETE, retry.attempt(f));
+    }
+
+    @Test
+    void wrongOrMutableRepliesDoNotConfirmAnyReplica() throws Exception {
+        Fixture f = new Fixture();
+        ChangelogPublish.Retry retry = f.begin();
+        f.reject = true;
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        f.reject = false;
+        f.mutate = true;
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        f.mutate = false;
+        f.badEpoch = true;
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        f.badEpoch = false;
+        f.badEndpoint = true;
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        f.badEndpoint = false;
+        Assertions.assertEquals(Progress.COMPLETE, retry.attempt(f));
+        Assertions.assertEquals(15, f.calls);
+    }
+
+    @Test
+    void termChangeDuringLookupStopsBeforePublishAndNewLeaderReplaysAll() throws Exception {
+        Fixture f = new Fixture();
+        ChangelogPublish.Retry retry = f.begin();
+        f.duringLookup = () -> Mockito.when(f.env.getEpoch()).thenReturn(32L);
+        Assertions.assertEquals(Progress.STALE, retry.attempt(f));
+        Assertions.assertEquals(0, f.calls);
+        f.duringLookup = () -> { };
+        Assertions.assertEquals(Progress.STALE, retry.attempt(f));
+        Assertions.assertEquals(Progress.COMPLETE, f.begin().attempt(f));
+        Assertions.assertEquals(3, f.calls);
+    }
+
+    @Test
+    void leadershipLossOnLastReplyCannotCompleteOrCarryReceiptsForward() throws Exception {
+        Fixture f = new Fixture();
+        ChangelogPublish.Retry retry = f.begin();
+        f.duringPublish = () -> {
+            if (f.calls == 3) {
+                Mockito.when(f.env.isMaster()).thenReturn(false);
+            }
+        };
+        Assertions.assertEquals(Progress.STALE, retry.attempt(f));
+        Mockito.when(f.env.isMaster()).thenReturn(true);
+        Mockito.when(f.env.getEpoch()).thenReturn(32L);
+        Assertions.assertEquals(Progress.STALE, retry.attempt(f));
+        Assertions.assertEquals(Progress.COMPLETE, f.begin().attempt(f));
+        Assertions.assertEquals(Map.of(201L, 2, 203L, 2, 205L, 2), f.sends);
+    }
+
+    @Test
+    void installedObjectReplacementInvalidatesRetryDespiteEqualContents() throws Exception {
+        Fixture f = new Fixture();
+        ChangelogPublish.Retry retry = f.begin();
+        f.duringPublish = () -> Mockito.when(f.table.captureChangelogActivation(11))
+                .thenReturn(f.proof.getDecision());
+        Assertions.assertEquals(Progress.STALE, retry.attempt(f));
+        Assertions.assertEquals(1, f.calls);
+        Mockito.when(f.table.captureChangelogActivation(11)).thenReturn(null);
+        Assertions.assertThrows(AnalysisException.class, f::begin);
+    }
+
+    @Test
+    void earlierReceiptIsInvalidIfItsBackendRestartsOnLastCall() throws Exception {
+        Fixture f = new Fixture();
+        ChangelogPublish.Retry retry = f.begin();
+        f.duringPublish = () -> {
+            if (f.calls == 3) {
+                Mockito.when(f.first.getProcessEpoch()).thenReturn(5002L);
+            }
+        };
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        Assertions.assertEquals(Progress.COMPLETE, retry.attempt(f));
+        Assertions.assertEquals(Map.of(201L, 2, 203L, 1, 205L, 2), f.sends);
+    }
+
+    @Test
+    void unavailableDiskAndRelocationDuringVerificationBlockOnlyAffectedPairs() throws Exception {
+        Fixture f = new Fixture();
+        ChangelogPublish.Retry retry = f.begin();
+        Mockito.when(f.first.supportsOnlineChangelog()).thenReturn(false);
+        f.duringLookup = () -> Mockito.when(f.second.getBePort()).thenReturn(9061);
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        Assertions.assertEquals(0, f.calls);
+        f.duringLookup = () -> { };
+        Mockito.when(f.first.supportsOnlineChangelog()).thenReturn(true);
+        f.first.getDisks().get("/store").setPathHash(999);
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        Assertions.assertEquals(Map.of(203L, 1), f.sends);
+        f.first.getDisks().get("/store").setPathHash(987);
+        Assertions.assertEquals(Progress.COMPLETE, retry.attempt(f));
+        Mockito.when(f.second.getHost()).thenReturn("new-host");
+        Assertions.assertEquals(Progress.COMPLETE, retry.attempt(f));
+        Assertions.assertEquals(Map.of(201L, 1, 203L, 2, 205L, 1), f.sends);
+    }
+
+    @Test
+    void nullReplyStaysPendingAndNewTermDoesNotReusePriorSuccess() throws Exception {
+        Fixture f = new Fixture();
+        ChangelogPublish.Retry retry = f.begin();
+        f.noReply = 205;
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        Assertions.assertEquals(Map.of(201L, 1, 203L, 1, 205L, 2), f.sends);
+        Mockito.when(f.env.getEpoch()).thenReturn(32L);
+        f.noReply = 0;
+        Assertions.assertEquals(Progress.STALE, retry.attempt(f));
+        Assertions.assertEquals(4, f.calls);
+        Assertions.assertEquals(Progress.COMPLETE, f.begin().attempt(f));
+        Assertions.assertEquals(Map.of(201L, 2, 203L, 2, 205L, 3), f.sends);
+    }
+
+    @Test
+    void diskUnavailableOrBackendProcessUnknownInvalidatesOldSuccess() throws Exception {
+        Fixture f = new Fixture();
+        ChangelogPublish.Retry retry = f.begin();
+        Assertions.assertEquals(Progress.COMPLETE, retry.attempt(f));
+        DiskInfo disk = f.first.getDisks().get("/store");
+        disk.setState(DiskInfo.DiskState.OFFLINE);
+        Mockito.when(f.second.getProcessEpoch()).thenReturn(0L);
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        Assertions.assertEquals(3, f.calls);
+        disk.setState(DiskInfo.DiskState.ONLINE);
+        Mockito.when(f.second.getProcessEpoch()).thenReturn(5002L);
+        Assertions.assertEquals(Progress.COMPLETE, retry.attempt(f));
+        Assertions.assertEquals(6, f.calls);
+    }
+
+    @Test
+    void tableRemovalDuringLookupCannotUseDetachedProjection() throws Exception {
+        Fixture f = new Fixture();
+        ChangelogPublish.Retry retry = f.begin();
+        f.duringLookup = () -> Mockito.when(f.db.getTableNullable(123L)).thenReturn(null);
+        Assertions.assertEquals(Progress.STALE, retry.attempt(f));
+        Assertions.assertEquals(0, f.calls);
+        Assertions.assertThrows(AnalysisException.class, f::begin);
     }
 }

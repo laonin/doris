@@ -17,6 +17,8 @@
 
 package org.apache.doris.alter;
 
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.AnalysisException;
@@ -24,11 +26,16 @@ import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationRecord;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
+import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TChangelogWriteColumnMappings;
 import org.apache.doris.thrift.TCreateTabletReq;
+import org.apache.doris.thrift.TStatus;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.transaction.ChangelogWriteMapping;
+
+import org.apache.thrift.TException;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -105,10 +112,14 @@ final class ChangelogPublish {
         return checked(record.getDecision(), dbId, tableId, jobId);
     }
 
-    // The result is a detached snapshot, not authority to send after an epoch change.
+    // Detached projections (including load()) have no dispatch authority.
     static ChangelogPublish fromCatalog(Env env, long dbId, long tableId, long jobId) throws AnalysisException {
+        return retryFromCatalog(env, dbId, tableId, jobId).projection;
+    }
+
+    static Retry retryFromCatalog(Env env, long dbId, long tableId, long jobId) throws AnalysisException {
         long epoch = env.getEpoch();
-        var db = env.getInternalCatalog().getDbNullable(dbId);
+        Database db = env.getInternalCatalog().getDbNullable(dbId);
         if (!env.isReady() || !env.isMaster() || db == null || db.isDropped()
                 || !(db.getTableNullable(tableId) instanceof OlapTable table) || table.getId() != tableId) {
             throw new AnalysisException("Missing active changelog table");
@@ -117,13 +128,151 @@ final class ChangelogPublish {
         if (installed == null || installed.getPrepared() == null) {
             throw new AnalysisException("Missing installed changelog activation");
         }
-        ChangelogPublish result = checked(installed, dbId, tableId, jobId);
-        if (env.getInternalCatalog().getDbNullable(dbId) != db || db.isDropped()
-                || db.getTableNullable(tableId) != table || table.captureChangelogActivation(jobId) != installed
-                || !env.isReady() || !env.isMaster() || env.getEpoch() != epoch) {
+        Retry retry = new Retry(env, epoch, db, table, installed, checked(installed, dbId, tableId, jobId));
+        if (!retry.current()) {
             throw new AnalysisException("Changelog activation changed during lookup");
         }
-        return result;
+        return retry;
+    }
+
+    record Endpoint(long backendId, String host, int port, long processEpoch, long pathHash, String root) {
+    }
+
+    record Authorization(Endpoint endpoint, long epoch, ActivationRecord record) {
+    }
+
+    record Reply(Endpoint endpoint, long epoch, TChangelogPairRequest pair, TStatus status) {
+    }
+
+    // Isolated transport only. PairSender.send and its default pin do not prove
+    // independent BE authorization. No production RPC adapter is registered.
+    interface VerifiedTransport {
+        Authorization lookup(Endpoint endpoint, long epoch, long dbId, long tableId, long jobId) throws TException;
+
+        Reply publish(Endpoint endpoint, long epoch, TChangelogPairRequest request) throws TException;
+    }
+
+    enum Progress {
+        PENDING, COMPLETE, STALE
+    }
+
+    // One owner, one installed object and one leader term. Receipts are local
+    // hints for this retry only. A new leader must replay all original pairs.
+    static final class Retry {
+        private final Env env;
+        private final long epoch;
+        private final Database db;
+        private final OlapTable table;
+        private final ActivationDecision installed;
+        private final ChangelogPublish projection;
+        private final Map<Long, Endpoint> confirmed = new HashMap<>();
+        private boolean stale;
+
+        private Retry(Env env, long epoch, Database db, OlapTable table, ActivationDecision installed,
+                ChangelogPublish projection) {
+            this.env = env;
+            this.epoch = epoch;
+            this.db = db;
+            this.table = table;
+            this.installed = installed;
+            this.projection = projection;
+        }
+
+        private boolean current() {
+            if (!stale && env.getInternalCatalog().getDbNullable(projection.dbId) == db && !db.isDropped()
+                    && db.getTableNullable(projection.tableId) == table
+                    && table.captureChangelogActivation(projection.jobId) == installed
+                    && env.isReady() && env.isMaster() && env.getEpoch() == epoch) {
+                return true;
+            }
+            stale = true;
+            confirmed.clear();
+            return false;
+        }
+
+        private Endpoint endpoint(Replica replica) {
+            Backend be = env.getClusterInfo().getBackend(replica.backendId);
+            if (be == null || be.getId() != replica.backendId || !be.isScheduleAvailable()
+                    || !be.supportsOnlineChangelog() || be.isDecommissioning()) {
+                return null;
+            }
+            String host = be.getHost();
+            int port = be.getBePort();
+            long process = be.getProcessEpoch();
+            if (host == null || host.isBlank() || port <= 0 || port > 65535 || process <= 0) {
+                return null;
+            }
+            long path = replica.pair.getPathHash();
+            String root = null;
+            for (DiskInfo disk : be.getDisks().values()) {
+                if (disk.getPathHash() == path) {
+                    if (root != null || !disk.hasPathHash() || !disk.isAlive()
+                            || disk.getRootPath() == null || disk.getRootPath().isBlank()) {
+                        return null;
+                    }
+                    root = disk.getRootPath();
+                }
+            }
+            return root == null ? null : new Endpoint(replica.backendId, host, port, process, path, root);
+        }
+
+        // At most one attempt per outstanding replica. Neither lookup nor publish
+        // runs inside captureChangelogActivation's short, nonblocking read lock.
+        Progress attempt(VerifiedTransport transport) {
+            if (!current()) {
+                return Progress.STALE;
+            }
+            if (transport == null) {
+                return Progress.PENDING;
+            }
+            for (var entry : projection.baseReplicas.entrySet()) {
+                long id = entry.getKey();
+                Replica replica = entry.getValue();
+                Endpoint target = endpoint(replica);
+                if (target != null && target.equals(confirmed.get(id))) {
+                    continue;
+                }
+                confirmed.remove(id);
+                if (!current()) {
+                    return Progress.STALE;
+                }
+                if (target == null) {
+                    continue;
+                }
+                try {
+                    Authorization proof = transport.lookup(target, epoch, projection.dbId,
+                            projection.tableId, projection.jobId);
+                    if (proof == null || proof.epoch() != epoch || !target.equals(proof.endpoint())
+                            || proof.record() == null || !installed.sameActivation(proof.record().getDecision())) {
+                        continue;
+                    }
+                    TChangelogPairRequest expected = replica.prepared().setAction(TChangelogPairAction.PUBLISH);
+                    TChangelogPairRequest outgoing = expected.deepCopy();
+                    if (!target.equals(endpoint(replica))) {
+                        continue;
+                    }
+                    if (!current()) {
+                        return Progress.STALE;
+                    }
+                    Reply reply = transport.publish(target, epoch, outgoing);
+                    if (reply != null && reply.epoch() == epoch && target.equals(reply.endpoint())
+                            && expected.equals(reply.pair()) && reply.status() != null
+                            && reply.status().getStatusCode() == TStatusCode.OK
+                            && target.equals(endpoint(replica)) && current()) {
+                        confirmed.put(id, target);
+                    }
+                } catch (TException lost) {
+                    // A timed out request may already be durable. Retry this same pair.
+                }
+            }
+            // A later call may have outlived an earlier acknowledged BE process.
+            confirmed.entrySet().removeIf(entry ->
+                    !entry.getValue().equals(endpoint(projection.baseReplicas.get(entry.getKey()))));
+            if (!current()) {
+                return Progress.STALE;
+            }
+            return confirmed.size() == projection.baseReplicas.size() ? Progress.COMPLETE : Progress.PENDING;
+        }
     }
 
     private static ChangelogPublish checked(ActivationDecision decision, long dbId, long tableId, long jobId)
