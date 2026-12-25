@@ -2987,6 +2987,66 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void writerBetweenPagesKeepsOnlyTheLastPrivatePosition() throws Exception {
+        interruptNextPage(false, false);
+    }
+
+    @Test
+    void writerAtNextVisitDoesNotRewindAnUnfinishedRange() throws Exception {
+        interruptNextPage(true, false);
+    }
+
+    @Test
+    void writerBetweenPagesCannotPreserveProgressAcrossTerms() throws Exception {
+        interruptNextPage(false, true);
+    }
+
+    private void interruptNextPage(boolean separateVisit, boolean newLeader) throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        pass.starts.clear();
+        var manager = pass.env.getGlobalTransactionMgr();
+        AtomicLong samples = new AtomicLong();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (samples.incrementAndGet() == 2) {
+                    writer.begin(pass.table);
+                    if (newLeader) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(4L);
+                    }
+                }
+                return pass.check;
+            }).when(manager).inspectChangelogCommits(pass.job);
+            if (separateVisit) {
+                pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+            }
+            CompletableFuture.runAsync(() -> pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE))
+                    .get(5, TimeUnit.SECONDS);
+            Assertions.assertEquals(2, samples.get());
+            Assertions.assertEquals(258, pass.calls.size());
+            Assertions.assertEquals(1, pass.starts.size());
+        }
+        var saved = pass.recovery.lastObservation(pass.job);
+        if (newLeader) {
+            Assertions.assertNull(saved);
+            pass.run(128);
+            Assertions.assertEquals(258, pass.calls.size());
+        } else {
+            Assertions.assertNotNull(saved);
+            Assertions.assertNull(saved.prepareActivation());
+            Assertions.assertEquals(Map.of(4L, 169L, 5L, 51L), saved.cursor.getAfter());
+        }
+        pass.run(2);
+        Assertions.assertEquals(4, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.starts.clear();
+        pass.run(0);
+        Assertions.assertEquals(524, pass.reads);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void backgroundVisitYieldsAfterFourPagesAndResumesTheSameRange() throws Exception {
         EventPass pass = new EventPass();
         populateTwoPages(pass);

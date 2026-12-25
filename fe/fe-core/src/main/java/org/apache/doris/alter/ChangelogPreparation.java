@@ -334,15 +334,14 @@ public final class ChangelogPreparation {
             return prepared == null ? null : journal.tryChangelogActivation(prepared);
         }
 
-        private static boolean canContinuePaging(Env env, long epoch, OlapTable table,
-                ChangelogSwitchInfo hint, CatchUpPass pass) {
+        private static boolean hasPrivatePage(Env env, long epoch, ChangelogSwitchInfo hint, CatchUpPass pass) {
             return pass != null && pass.cut != null && pass.cut.epoch == epoch && pass.activation == null
                     && pass.derivedTransactions == Verification.PAGE_SIZE && pass.cursor != null
                     && !pass.cursor.isComplete() && pass.requested == pass.acknowledged
                     && !Thread.currentThread().isInterrupted() && env.isReady() && env.isMaster()
                     && env.getEpoch() == epoch && pass.job.getJobId() == hint.getJobId()
-                    && pass.pinned.values().stream().allMatch(BooleanSupplier::getAsBoolean)
-                    && ChangelogStagedSchema.isCurrent(env, table, pass.job);
+                    && !pass.job.expiredAt(System.currentTimeMillis())
+                    && pass.pinned.values().stream().allMatch(BooleanSupplier::getAsBoolean);
         }
 
         private void visit(Env env, long epoch, ChangelogSwitchInfo hint,
@@ -402,12 +401,13 @@ public final class ChangelogPreparation {
                 // Admit only whole new pages. Never chase a moving upper bound, retry a lost
                 // acknowledgement or reuse these receipts for the separate verification pass.
                 for (int pages = 1; pages < MAX_PAGES_PER_VISIT && System.nanoTime() - start < pageBudgetNanos
-                        && canContinuePaging(env, epoch, table, hint, pass); pages++) {
-                    CatchUpPass prior = pass;
-                    pass = resumeAt(env, table, sender, System.currentTimeMillis(), prior, this, true);
+                        && hasPrivatePage(env, epoch, hint, pass)
+                        && ChangelogStagedSchema.isCurrent(env, table, pass.job); pages++) {
+                    previous = pass;
+                    pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous, this, true);
                     if (pass == null || pass.cursor == null
-                            || !prior.cursor.getUpper().equals(pass.cursor.getUpper())
-                            || prior.cursor.getAfter().equals(pass.cursor.getAfter())) {
+                            || !previous.cursor.getUpper().equals(pass.cursor.getUpper())
+                            || previous.cursor.getAfter().equals(pass.cursor.getAfter())) {
                         break;
                     }
                 }
@@ -431,7 +431,16 @@ public final class ChangelogPreparation {
                         observations.remove(hint.getTableId());
                     }
                 } else {
-                    observations.remove(hint.getTableId());
+                    // A writer can take the table between two pages or before the final identity
+                    // check. Keep only an unfinished private page, never an activation candidate.
+                    // resumeAt checks the exact intent and term again before using its cursor.
+                    CatchUpPass page = pass == null ? previous : pass;
+                    if ((table.isWriteLocked() || table.hasChangelogLockWaiters())
+                            && hasPrivatePage(env, epoch, hint, page)) {
+                        observations.put(hint.getTableId(), page);
+                    } else {
+                        observations.remove(hint.getTableId());
+                    }
                 }
             } catch (UserException | TException | IOException | RuntimeException e) {
                 observations.remove(hint.getTableId());
