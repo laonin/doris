@@ -90,6 +90,22 @@ public:
                rows->start_version() == version && rows->end_version() == version;
     }
 
+    // History only. Native tables without a TSO publish an explicit [-1, -1].
+    // Never infer that marker from a missing field or lend it to event derivation.
+    static std::optional<StagedWriteSource> capture_base_only(
+            const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
+            int64_t partition_id, int64_t path_hash, const TabletMetaPB& base,
+            const TabletMetaPB& companion, const RowsetMetaPB& rows, int64_t version) {
+        const auto& tso = rows.commit_tso();
+        if (rows.rowset_state() != VISIBLE || !pair.has_start_version() ||
+            version <= pair.start_version() || version <= 0 || rows.start_version() != version ||
+            rows.end_version() != version || !tso.has_start_tso() || !tso.has_end_tso() ||
+            tso.start_tso() != -1 || tso.end_tso() != -1) {
+            return std::nullopt;
+        }
+        return verify(plan, pair, partition_id, path_hash, base, companion, rows);
+    }
+
     // A base publish can outrun the preparation worker. Only a single original
     // version at the independently recorded commit TSO can extend the same proof.
     static std::optional<StagedWriteSource> capture_visible(

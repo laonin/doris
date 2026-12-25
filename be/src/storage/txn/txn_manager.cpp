@@ -27,6 +27,7 @@
 #include <iterator>
 #include <list>
 #include <new>
+#include <optional>
 #include <ostream>
 #include <queue>
 #include <set>
@@ -542,6 +543,17 @@ Status TxnManager::inspect_staged_write(
     return _inspect_staged_write(plan, pair, partition_id, 0, 0, result, nullptr);
 }
 
+Status TxnManager::inspect_base_only_write(
+        const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
+        int64_t version, std::shared_ptr<const changelog_pair::StagedWriteSource>* result) {
+    result->reset();
+    if (version <= pair.start_version() || version <= 0) {
+        return Status::Aborted("Missing staged changelog history version");
+    }
+    RowsetSharedPtr local;
+    return _inspect_staged_write(plan, pair, partition_id, version, -1, result, &local);
+}
+
 Status TxnManager::inspect_visible_staged_write(
         const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
         int64_t version, int64_t commit_tso,
@@ -655,9 +667,16 @@ Status TxnManager::_inspect_staged_write(
     }
     using Source = changelog_pair::StagedWriteSource;
     const auto path = static_cast<int64_t>(base->data_dir()->path_hash());
-    auto observed = pinned ? Source::capture_visible(plan, pair, partition_id, path, source,
-                                                      destination, rows, version, commit_tso)
-                           : Source::capture(plan, pair, partition_id, path, source, destination, rows);
+    std::optional<Source> observed;
+    if (!pinned) {
+        observed = Source::capture(plan, pair, partition_id, path, source, destination, rows);
+    } else if (commit_tso == -1) {
+        observed = Source::capture_base_only(plan, pair, partition_id, path, source, destination,
+                                             rows, version);
+    } else {
+        observed = Source::capture_visible(plan, pair, partition_id, path, source, destination,
+                                           rows, version, commit_tso);
+    }
     if (!observed) {
         return Status::Aborted("Unverified staged changelog source for transaction {}", txn_id);
     }

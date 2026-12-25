@@ -75,6 +75,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -948,6 +949,78 @@ class ChangelogStagedSchemaTest {
                 sourceReply(request).setStatus(new TStatus(TStatusCode.INTERNAL_ERROR))));
         Assertions.assertFalse(ChangelogInspection.matches(request, sourceReply(request).setRowsetId("")));
         Assertions.assertFalse(ChangelogInspection.matches(request, sourceReply(request).setLoadId(null)));
+    }
+
+    @Test
+    void publishedSourceRequiresExactEchoAndFrozenVisiblePartition() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+        ChangelogSwitchInfo.Placement placement = job.getPlacement();
+        ChangelogSwitchInfo.ReplicaPair pair = placement.getPairs().get(409L);
+        TStagedChangelogWrite wire = new TStagedChangelogWrite().setWriteTxnId(73)
+                .setDbId(job.getDbId()).setTableId(job.getTableId()).setSchemaVersion(job.getSchemaVersion())
+                .setJobId(job.getJobId()).setSourcePeriodId(job.getSourcePeriodId())
+                .setTargetPeriodId(job.getTargetPeriodId()).setSourceIndexId(placement.getSourceIndexId())
+                .setCompanionIndexId(placement.getIndexId()).setMapping(placement.getMapping().toThrift());
+        ChangelogWritePlan.CommitCheck check = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
+        ChangelogWritePlan.Probe probe = Mockito.mock(ChangelogWritePlan.Probe.class);
+        Mockito.when(probe.toThrift()).thenReturn(wire);
+        Mockito.when(probe.getTargets()).thenReturn(Map.of(409L, pair));
+        ChangelogWritePlan.Published published = Mockito.mock(ChangelogWritePlan.Published.class);
+        Mockito.when(published.getProbe()).thenReturn(probe);
+        Mockito.when(published.getVersion(pair.getPartitionId())).thenReturn(41L);
+        Mockito.when(published.isBaseOnly()).thenReturn(true);
+        Mockito.when(check.getPublished()).thenReturn(Map.of(73L, published));
+        Map<Long, ChangelogPreparation.CatchUpTarget> targets = new HashMap<>();
+        AtomicLong count = new AtomicLong();
+        ChangelogStagedSchema.PairSender sender = new ChangelogStagedSchema.PairSender() {
+            @Override
+            public TStatus send(long id, TChangelogPairRequest op) {
+                throw new AssertionError();
+            }
+
+            @Override
+            public TChangelogInspectResult inspect(TChangelogInspectRequest request) throws TException {
+                long n = count.incrementAndGet();
+                Assertions.assertEquals(41, request.getVisibleVersion());
+                if (n <= 2) {
+                    Assertions.assertTrue(request.isBaseOnly());
+                    Assertions.assertFalse(request.isSetCommitTso());
+                    if (n == 2) {
+                        request.unsetBaseOnly();
+                        request.unsetVisibleVersion();
+                    }
+                } else {
+                    Assertions.assertFalse(request.isSetBaseOnly());
+                    Assertions.assertEquals(500, request.getCommitTso());
+                    if (n == 4) {
+                        request.setCommitTso(501);
+                    }
+                }
+                return sourceReply(request);
+            }
+        };
+        targets.put(pair.getPartitionId(), new ChangelogPreparation.CatchUpTarget(40, 40, 41));
+        Assertions.assertEquals(0, ChangelogInspection.inspectPublished(env, table, job, check, targets, sender));
+        Assertions.assertEquals(0, count.get());
+        targets.put(pair.getPartitionId(), new ChangelogPreparation.CatchUpTarget(40, 41, 41));
+        Assertions.assertEquals(1, ChangelogInspection.inspectPublished(env, table, job, check, targets, sender));
+        Assertions.assertEquals(0, ChangelogInspection.inspectPublished(env, table, job, check, targets, sender));
+        Mockito.when(published.isBaseOnly()).thenReturn(false);
+        Mockito.when(published.getCommitTso()).thenReturn(500L);
+        Assertions.assertEquals(1, ChangelogInspection.inspectPublished(env, table, job, check, targets, sender));
+        Assertions.assertEquals(0, ChangelogInspection.inspectPublished(env, table, job, check, targets, sender));
+        Mockito.when(check.getPendingWrites()).thenReturn(Map.of(73L, ChangelogWritePlan.Status.BE_UNVERIFIED));
+        Assertions.assertEquals(0, ChangelogInspection.inspectPublished(env, table, job, check, targets, sender));
+        Assertions.assertEquals(4, count.get());
+        Assertions.assertFalse(table.hasChangelog());
     }
 
     @Test

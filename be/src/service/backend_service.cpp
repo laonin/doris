@@ -753,7 +753,19 @@ static Status inspect_changelog_source(TxnManager& manager, const TChangelogInsp
     pair.set_start_version(req.start_version);
 
     std::shared_ptr<const changelog_pair::StagedWriteSource> source;
-    RETURN_IF_ERROR(manager.inspect_staged_write(plan, pair, req.partition_id, &source));
+    RowsetSharedPtr pinned;
+    if (!f.visible_version && !f.commit_tso && !f.base_only) {
+        RETURN_IF_ERROR(manager.inspect_staged_write(plan, pair, req.partition_id, &source));
+    } else if (f.visible_version && f.base_only && req.base_only && !f.commit_tso) {
+        RETURN_IF_ERROR(manager.inspect_base_only_write(plan, pair, req.partition_id,
+                                                        req.visible_version, &source));
+    } else if (f.visible_version && f.commit_tso && !f.base_only && req.commit_tso > 0) {
+        RETURN_IF_ERROR(manager.inspect_visible_staged_write(plan, pair, req.partition_id,
+                                                            req.visible_version, req.commit_tso,
+                                                            &source, &pinned));
+    } else {
+        return Status::InvalidArgument("Ambiguous staged changelog publication identity");
+    }
     PUniqueId base;
     PUniqueId companion;
     PUniqueId load;

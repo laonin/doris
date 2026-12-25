@@ -266,6 +266,12 @@ public:
                                 TPartitionId partition_id,
                                 std::shared_ptr<const changelog_pair::StagedWriteSource>* result);
 
+    // Pre-activation history has no event timestamp. Do not export a rowset pin.
+    Status inspect_base_only_write(
+            const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
+            TPartitionId partition_id, int64_t version,
+            std::shared_ptr<const changelog_pair::StagedWriteSource>* result);
+
     // Only the background preparation worker pins a visible source. Callers
     // supply the FE commit version and TSO, never a physical rowset identity.
     Status inspect_visible_staged_write(

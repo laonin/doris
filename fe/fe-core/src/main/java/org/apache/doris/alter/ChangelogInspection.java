@@ -30,6 +30,7 @@ import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
 import org.apache.doris.transaction.ChangelogWritePlan.Probe;
+import org.apache.doris.transaction.ChangelogWritePlan.Published;
 import org.apache.doris.transaction.ChangelogWritePlan.Status;
 
 import org.apache.logging.log4j.LogManager;
@@ -70,6 +71,52 @@ final class ChangelogInspection {
                 } catch (TException e) {
                     // An older endpoint, a lost response or a published rowset cannot delay a commit.
                     LOG.debug("Unconfirmed changelog source for transaction {} replica {}", txnId, target.getKey(), e);
+                }
+            }
+        }
+        return observed;
+    }
+
+    // Compare retained transactions against the frozen per-partition prefix. A late
+    // publication or a rowset already lost to compaction is never an event receipt.
+    static int inspectPublished(Env env, OlapTable table, ChangelogSwitchInfo job, CommitCheck check,
+            Map<Long, ChangelogPreparation.CatchUpTarget> targets, ChangelogStagedSchema.PairSender sender)
+            throws AnalysisException {
+        int observed = 0;
+        for (Map.Entry<Long, Published> entry : check.getPublished().entrySet()) {
+            long txnId = entry.getKey();
+            Published published = entry.getValue();
+            if (check.getPendingWrites().containsKey(txnId)) {
+                continue;
+            }
+            Probe probe = published.getProbe();
+            TStagedChangelogWrite plan = probe.toThrift();
+            for (Map.Entry<Long, ReplicaPair> target : probe.getTargets().entrySet()) {
+                long partition = target.getValue().getPartitionId();
+                long version = published.getVersion(partition);
+                ChangelogPreparation.CatchUpTarget range = targets.get(partition);
+                if (range == null || version <= range.start || version > range.visible) {
+                    continue;
+                }
+                if (!ChangelogStagedSchema.isCurrent(env, table, job)) {
+                    return 0;
+                }
+                TChangelogInspectRequest request = request(job, txnId, plan, target.getKey(), target.getValue());
+                if (request == null) {
+                    continue;
+                }
+                request.setVisibleVersion(version);
+                if (published.isBaseOnly()) {
+                    request.setBaseOnly(true);
+                } else {
+                    request.setCommitTso(published.getCommitTso());
+                }
+                try {
+                    if (matches(request, sender.inspect(request.deepCopy()))) {
+                        observed++;
+                    }
+                } catch (TException e) {
+                    LOG.debug("Unconfirmed visible source for transaction {} replica {}", txnId, target.getKey(), e);
                 }
             }
         }

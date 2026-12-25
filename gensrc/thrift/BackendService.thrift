@@ -443,6 +443,11 @@ struct TChangelogInspectRequest {
     9: optional i32 schema_hash
     10: optional i64 start_version
     11: optional i32 base_schema_hash
+    // Version is absent for pending writes. A published source carries either an
+    // exact commit TSO or the explicit pre-activation history marker, never both.
+    12: optional i64 visible_version
+    13: optional i64 commit_tso
+    14: optional bool base_only
 }
 
 // Evidence of one local source snapshot only. No publication or event acknowledgement.

@@ -83,7 +83,8 @@ final class ChangelogPreparation {
             return ", last catch-up " + pass.acknowledged + "/" + pass.requested
                     + " replicas acknowledged, transaction check " + pass.commitStatus
                     + ", transactions with unverified replica reports " + pass.unverifiedTransactions
-                    + ", committed sources observed " + pass.observedSources;
+                    + ", committed sources observed " + pass.observedSources
+                    + ", published sources observed " + pass.publishedSources;
         }
 
         void track(ChangelogSwitchInfo job) {
@@ -403,10 +404,11 @@ final class ChangelogPreparation {
         final boolean prefixAdvanced;
         final int unverifiedTransactions;
         final int observedSources;
+        final int publishedSources;
 
         CatchUpPass(ChangelogSwitchInfo job, int requested, int acknowledged, Map<Long, Long> confirmedVersions,
                 CommitStatus commitStatus, boolean prefixAdvanced, int unverifiedTransactions,
-                int observedSources) {
+                int observedSources, int publishedSources) {
             this.job = job;
             this.requested = requested;
             this.acknowledged = acknowledged;
@@ -415,6 +417,7 @@ final class ChangelogPreparation {
             this.prefixAdvanced = prefixAdvanced;
             this.unverifiedTransactions = unverifiedTransactions;
             this.observedSources = observedSources;
+            this.publishedSources = publishedSources;
         }
     }
 
@@ -425,9 +428,10 @@ final class ChangelogPreparation {
         if (!staged.checkRollingPlacement(table, job)) {
             return null;
         }
-        // Only read sources while the rowsets are still pending. No writer or table lock
-        // is held here. Positive observations never remove a pending transaction.
+        // Never hold a writer or table lock during inspection. A positive observation
+        // cannot remove a pending transaction or establish durable event coverage.
         int sources = ChangelogInspection.inspect(env, table, job, check, sender);
+        int published = ChangelogInspection.inspectPublished(env, table, job, check, targets, sender);
         int requested = 0;
         int acknowledged = 0;
         Map<Long, Long> confirmed = new HashMap<>();
@@ -492,7 +496,7 @@ final class ChangelogPreparation {
         }
         return new CatchUpPass(job, requested, acknowledged, confirmed, status, advanced,
                 status == CommitStatus.PENDING_WRITES ? check.getProbes().size() : 0,
-                status == CommitStatus.PENDING_WRITES ? sources : 0);
+                status == CommitStatus.PENDING_WRITES ? sources : 0, published);
     }
 
     // Each pass starts from the durable catalog, never from a client-side list of receipts.

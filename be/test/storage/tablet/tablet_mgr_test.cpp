@@ -670,6 +670,8 @@ protected:
         return next;
     }
 
+    void check_published_source(bool history);
+
     test::ScopedTempDirectory root {"ChangelogPairManagerTest"};
     std::unique_ptr<BaseStorageEngine> previous;
     std::unique_ptr<DataDir> dir;
@@ -685,6 +687,14 @@ DORIS_TEST_SUITE_CONFIG(ChangelogPairManagerTest) {
 }
 
 TEST_F(ChangelogPairManagerTest, InspectPendingFullWriteThroughService) {
+    check_published_source(false);
+}
+
+TEST_F(ChangelogPairManagerTest, InspectPublishedBaseOnlyThroughService) {
+    check_published_source(true);
+}
+
+void ChangelogPairManagerTest::check_published_source(bool history) {
     auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
     auto service = std::make_shared<BackendService>(engine);
     BackendServiceProcessor processor(service);
@@ -832,15 +842,45 @@ TEST_F(ChangelogPairManagerTest, InspectPendingFullWriteThroughService) {
     TabletPublishStatistics stats;
     std::shared_ptr<TabletTxnInfo> lifetime;
     auto published = txns->publish_txn(dir->get_meta(), 456, 73, 101, base->tablet_uid(),
-                                       Version(6, 6), &stats, lifetime, 500);
+                                       Version(6, 6), &stats, lifetime, history ? -1 : 500);
     ASSERT_TRUE(published.ok()) << published;
     ASSERT_TRUE(base->add_inc_rowset(rows).ok());
     EXPECT_FALSE(round_trip(request).__isset.observed);
-    auto before_checkpoint = inspect(500);
+    auto visible = request;
+    visible.__set_visible_version(6);
+    EXPECT_FALSE(round_trip(visible).__isset.observed);
+    visible.__set_base_only(false);
+    EXPECT_FALSE(round_trip(visible).__isset.observed);
+    visible.__set_base_only(true);
+    EXPECT_EQ(history, round_trip(visible).__isset.observed);
+    visible.__set_commit_tso(500);
+    EXPECT_FALSE(round_trip(visible).__isset.observed);
+    visible = request;
+    visible.__set_commit_tso(500);
+    EXPECT_FALSE(round_trip(visible).__isset.observed);
+    visible.__set_visible_version(6);
+    if (history) {
+        EXPECT_FALSE(round_trip(visible).__isset.observed);
+        visible = request;
+        visible.__set_visible_version(6);
+        visible.__set_base_only(true);
+        EXPECT_FALSE(inspect(500).ok());
+        EXPECT_FALSE(pinned);
+    }
+    auto published_reply = round_trip(visible);
+    ASSERT_TRUE(published_reply.__isset.observed);
+    EXPECT_EQ(visible, published_reply.observed);
+    EXPECT_EQ(result.rowset_id, published_reply.rowset_id);
+    EXPECT_EQ(result.load_id, published_reply.load_id);
+    auto verify_source = [&]() {
+        return history ? txns->inspect_base_only_write(received, pair, 456, 6, &observed)
+                       : inspect(500);
+    };
+    auto before_checkpoint = verify_source();
     ASSERT_TRUE(before_checkpoint.ok()) << before_checkpoint;
     ASSERT_TRUE(observed);
     EXPECT_EQ(*pending, *observed);
-    EXPECT_EQ(rows, pinned);
+    EXPECT_EQ(history ? RowsetSharedPtr {} : rows, pinned);
     EXPECT_FALSE(inspect(501).ok());
     EXPECT_FALSE(observed);
     EXPECT_FALSE(pinned);
@@ -849,14 +889,16 @@ TEST_F(ChangelogPairManagerTest, InspectPendingFullWriteThroughService) {
         base->save_meta();
     }
     ASSERT_TRUE(RowsetMetaManager::remove(dir->get_meta(), base->tablet_uid(), rows->rowset_id()).ok());
-    auto checkpoint = inspect(500);
+    EXPECT_EQ(published_reply, round_trip(visible));
+    auto checkpoint = verify_source();
     ASSERT_TRUE(checkpoint.ok()) << checkpoint;
     ASSERT_TRUE(observed);
     EXPECT_EQ(*pending, *observed);
-    EXPECT_EQ(rows, pinned);
+    EXPECT_EQ(history ? RowsetSharedPtr {} : rows, pinned);
     EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
     ASSERT_TRUE(cancel(op).ok());
-    EXPECT_FALSE(inspect(500).ok());
+    EXPECT_FALSE(verify_source().ok());
+    EXPECT_FALSE(round_trip(visible).__isset.observed);
     EXPECT_FALSE(pinned);
     EXPECT_FALSE(observed);
     EXPECT_FALSE(round_trip(request).__isset.observed);

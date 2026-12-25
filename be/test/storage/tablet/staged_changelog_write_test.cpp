@@ -257,6 +257,37 @@ TEST_F(StagedWriteSourceTest, PublishedOrDetachedPairCannotSupplyCandidate) {
     base.clear_changelog_pair();
     EXPECT_FALSE(capture());
 }
+TEST_F(StagedWriteSourceTest, BaselineRequiresExplicitNativeMarkerAndCannotSupplyEvent) {
+    auto pending = capture();
+    ASSERT_TRUE(pending);
+    auto baseline = [&]() {
+        return StagedWriteSource::capture_base_only(plan, pair, 5, -70, base, companion, rows, 11);
+    };
+    rows.set_start_version(11);
+    rows.set_end_version(11);
+    rows.mutable_commit_tso()->set_start_tso(-1);
+    rows.mutable_commit_tso()->set_end_tso(-1);
+    EXPECT_FALSE(baseline());
+    rows.set_rowset_state(VISIBLE);
+    EXPECT_EQ(pending, baseline());
+    EXPECT_FALSE(StagedWriteSource::capture_visible(plan, pair, 5, -70, base, companion, rows, 11, -1));
+    EXPECT_FALSE(StagedWriteSource::capture_visible(plan, pair, 5, -70, base, companion, rows, 11, 500));
+    rows.mutable_commit_tso()->clear_end_tso();
+    EXPECT_FALSE(baseline());
+    rows.clear_commit_tso();
+    EXPECT_FALSE(baseline());
+    rows.mutable_commit_tso()->set_start_tso(500);
+    rows.mutable_commit_tso()->set_end_tso(500);
+    EXPECT_FALSE(baseline());
+    rows.mutable_commit_tso()->set_start_tso(-1);
+    rows.mutable_commit_tso()->set_end_tso(-1);
+    rows.set_start_version(10);
+    EXPECT_FALSE(baseline());
+    rows.set_start_version(11);
+    plan.set_source_period_id(0);
+    EXPECT_FALSE(baseline());
+}
+
 TEST_F(StagedWriteSourceTest, CheckpointRequiresUniqueActiveVersionAndConsistentStandaloneCopy) {
     rows.set_rowset_state(VISIBLE);
     rows.set_start_version(11);
