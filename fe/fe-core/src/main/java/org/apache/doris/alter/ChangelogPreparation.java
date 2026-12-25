@@ -1394,8 +1394,7 @@ public final class ChangelogPreparation {
         // A still-collecting writer has no published version in this prefix. It can
         // finish while we verify older, visible rows. Keep this work private until
         // a different, stable sample covers its independently verified suffix.
-        boolean canVerifyPrefix = check.getProbes().isEmpty()
-                && check.getPendingWrites().values().stream().allMatch(value -> value == Status.COLLECTING);
+        boolean canVerifyPrefix = Verification.canVerifyPrefix(check);
         Verification verification = null;
         if (cursor != null && cursor.isComplete() && !cursor.getAfter().equals(job.getFrozenCut().getCommitted())
                 && (cursor.getAfter().equals(upper) || prior.derivedTransactions > 0)
@@ -1598,8 +1597,8 @@ public final class ChangelogPreparation {
             Map<Long, Published> retained = null;
             int refreshes = 0;
             while (true) {
-                // Pending writers always require extend() to see a changed generation,
-                // a fresh empty pending set and a strictly longer visible range.
+                // A collecting writer may overlap another extension. Only a strictly
+                // longer range with no remaining writers can reach finishActivation().
                 boolean moved = status != CommitStatus.BE_UNVERIFIED || !finalCheck.getPendingWrites().isEmpty()
                         || !stableSample(env, table, job, epoch, finalCheck);
                 if (!moved || ready.ordered.isEmpty()) {
@@ -1622,7 +1621,7 @@ public final class ChangelogPreparation {
                 ready = extension;
                 finalCheck = fresh;
                 cut = extension.extendedCut;
-                status = CommitStatus.BE_UNVERIFIED;
+                status = Verification.expectedStatus(fresh);
                 advanced = true;
                 published = extension.legs;
                 if (derived > 0) {
@@ -1784,12 +1783,23 @@ public final class ChangelogPreparation {
 
         private CommitCut extendedCut;
 
+        private static boolean canVerifyPrefix(CommitCheck check) {
+            return check.getProbes().isEmpty()
+                    && check.getPendingWrites().values().stream().allMatch(value -> value == Status.COLLECTING);
+        }
+
+        private static CommitStatus expectedStatus(CommitCheck check) {
+            return check.getPendingWrites().isEmpty() ? CommitStatus.BE_UNVERIFIED : CommitStatus.PENDING_WRITES;
+        }
+
         private Verification extend(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
                 CommitCheck original, CommitCheck fresh, Map<Long, Long> previous,
                 Map<Long, CatchUpTarget> targets, Map<Long, Long> confirmed, ChangelogInspection.Evidence evidence,
                 Map<Long, BooleanSupplier> endpoints, ChangelogStagedSchema.PairSender sender) throws AnalysisException {
-            if (fresh == null || fresh == original || !fresh.getPendingWrites().isEmpty()
-                    || !fresh.getProbes().isEmpty() || !stableSample(env, table, job, epoch, fresh)) {
+            // New writers may already be collecting while the previous tail becomes
+            // visible. Derive that tail privately, never treating it as a stable cut.
+            if (fresh == null || fresh == original || !canVerifyPrefix(fresh)
+                    || !currentSample(env, table, job, epoch, fresh)) {
                 return null;
             }
             Map<Long, CatchUpTarget> latest;
@@ -1799,7 +1809,7 @@ public final class ChangelogPreparation {
             try {
                 if (env.getGlobalTransactionMgr().recheckChangelogCommits(table, original) != CommitStatus.CHANGED
                         || env.getGlobalTransactionMgr().recheckChangelogCommits(table, fresh)
-                                != CommitStatus.BE_UNVERIFIED) {
+                                != expectedStatus(fresh)) {
                     return null;
                 }
                 latest = catchUpTargets(table, job);

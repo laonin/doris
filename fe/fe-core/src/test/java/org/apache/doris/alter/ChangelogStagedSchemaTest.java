@@ -3292,6 +3292,10 @@ class ChangelogStagedSchemaTest {
     // Each arrival has a distinct transaction observation. A repeated observation
     // is deliberately covered separately and must not authorize more work.
     private EventPass movingHead(int arrivals) throws Exception {
+        return movingHead(arrivals, 0);
+    }
+
+    private EventPass movingHead(int arrivals, int collectingSamples) throws Exception {
         EventPass pass = completedTwoPages();
         var manager = pass.env.getGlobalTransactionMgr();
         List<ChangelogWritePlan.CommitCheck> samples = new ArrayList<>();
@@ -3302,10 +3306,15 @@ class ChangelogStagedSchemaTest {
         int[] generation = {0};
         for (int i = 0; i <= arrivals; ++i) {
             int sampled = i;
+            boolean collecting = i < collectingSamples;
+            if (collecting) {
+                Mockito.when(samples.get(i).getPendingWrites())
+                        .thenReturn(Map.of(1172L + i, ChangelogWritePlan.Status.COLLECTING));
+            }
+            var current = collecting ? ChangelogWritePlan.CommitStatus.PENDING_WRITES
+                                     : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED;
             Mockito.when(manager.recheckChangelogCommits(pass.table, samples.get(i)))
-                    .thenAnswer(call -> generation[0] == sampled
-                            ? ChangelogWritePlan.CommitStatus.BE_UNVERIFIED
-                            : ChangelogWritePlan.CommitStatus.CHANGED);
+                    .thenAnswer(call -> generation[0] == sampled ? current : ChangelogWritePlan.CommitStatus.CHANGED);
         }
         Mockito.when(manager.inspectChangelogCommits(pass.job)).thenAnswer(call -> samples.get(generation[0]));
         pass.change = reply -> {
@@ -3326,6 +3335,37 @@ class ChangelogStagedSchemaTest {
             }
         };
         return pass;
+    }
+
+    @Test
+    void overlappingCollectingWritersVerifyEachTailBeforeTheFinalStableCut() throws Exception {
+        EventPass pass = movingHead(3, 3);
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 174L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertEquals(268, pass.calls.size());
+        Assertions.assertNotNull(result.prepareActivation());
+        Assertions.assertFalse(pass.table.hasChangelog());
+    }
+
+    @Test
+    void overlappingWritersCannotAuthorizeAPendingOrIncompleteTail() throws Exception {
+        EventPass pending = movingHead(2, 3);
+        pending.run(0, ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        var last = pending.recovery.lastObservation(pending.job);
+        Assertions.assertEquals(173, pending.table.getPartition(4).getCommittedVersion());
+        Assertions.assertEquals(266, pending.calls.size());
+        Assertions.assertNull(last.activation);
+        Assertions.assertNull(last.prepareActivation());
+        Assertions.assertFalse(pending.table.hasChangelog());
+
+        EventPass lost = movingHead(3, 3);
+        lost.loseReplyAt = 266;
+        lost.run(0, ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        Assertions.assertEquals(266, lost.calls.size());
+        Assertions.assertNull(lost.recovery.lastObservation(lost.job).activation);
+        Assertions.assertFalse(lost.table.hasChangelog());
     }
 
     @Test
