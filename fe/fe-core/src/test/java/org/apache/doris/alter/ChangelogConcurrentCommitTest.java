@@ -768,6 +768,11 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void publishingAnOlderWriteDoesNotAdmitAnUnfinishedCollectingStream() throws Exception {
+        handoff("journalPublishedDelayedCollectingOpen");
+    }
+
+    @Test
     void delayedPublicationAndJoiningStreamRequireEveryTailReceipt() throws Exception {
         handoff("journalPublishedDelayedJoiningLost");
     }
@@ -935,7 +940,8 @@ class ChangelogConcurrentCommitTest {
         boolean loseReceipt = "journalPublishedLost".equals(mode);
         boolean delayed = mode.startsWith("journalPublishedDelayed");
         boolean partial = "journalPublishedDelayedPartial".equals(mode);
-        boolean collecting = "journalPublishedDelayedCollecting".equals(mode);
+        boolean collecting = mode.startsWith("journalPublishedDelayedCollecting");
+        boolean collectingOpen = "journalPublishedDelayedCollectingOpen".equals(mode);
         boolean overlap = collecting || mode.startsWith("journalPublishedDelayedJoining");
         boolean lostFinal = delayed && mode.endsWith("Lost");
         boolean publishBoth = overlap || lostFinal || "journalPublishedDelayedFinish".equals(mode);
@@ -943,7 +949,8 @@ class ChangelogConcurrentCommitTest {
         finishBase(global, db, table, first);
         long pending = delayed ? commitBase(global, db, table, "base_waiting_to_publish") : -1;
         boolean precommitted = mode.startsWith("journalPublishedPrecommit");
-        boolean open = "journalPublishedOpen".equals(mode) || "journalPublishedPrecommitOpen".equals(mode);
+        boolean open = collectingOpen || "journalPublishedOpen".equals(mode)
+                || "journalPublishedPrecommitOpen".equals(mode);
         boolean joining = overlap || open || precommitted || "journalPublishedJoining".equals(mode);
         long stream = joining ? beginStream(global, db, table, "stream_before_registration") : -1;
         if (joining) {
@@ -1031,7 +1038,7 @@ class ChangelogConcurrentCommitTest {
                 long writer = joining ? stream : commitBase(global, db, table, "base_during_derivation_" + i);
                 if (precommitted && !open) {
                     global.commitTransaction2PC(db, List.of(table), stream, 1000);
-                } else if (collecting) {
+                } else if (collecting && !open) {
                     commit(global, db, table, stream);
                 } else if (joining && !open) {
                     commitBase(global, db, table, stream);
@@ -1039,7 +1046,7 @@ class ChangelogConcurrentCommitTest {
                 if (partial || publishBoth) {
                     finishBase(global, db, table, pending);
                 }
-                if ((!delayed && !open) || publishBoth) {
+                if (!open && (!delayed || publishBoth)) {
                     finishBase(global, db, table, writer);
                 }
                 Assertions.assertFalse(attempt.isDone());
@@ -1067,6 +1074,21 @@ class ChangelogConcurrentCommitTest {
                 pass = ChangelogPreparation.resume(leader, table, sender);
                 Assertions.assertEquals(expected, derived.subList(10, derived.size()));
                 Assertions.assertEquals(attempts.subList(0, 10), attempts.subList(10, 20));
+            } else if (collectingOpen) {
+                Assertions.assertNull(pass.prepareActivation());
+                Assertions.assertFalse(table.hasChangelog());
+                Assertions.assertEquals(List.of(first, first, pending, pending), derived);
+                Assertions.assertEquals(TransactionStatus.VISIBLE,
+                        global.getTransactionState(db.getId(), pending).getTransactionStatus());
+                Assertions.assertEquals(TransactionStatus.PREPARE,
+                        global.getTransactionState(db.getId(), stream).getTransactionStatus());
+                commit(global, db, table, stream);
+                finishBase(global, db, table, stream);
+                Assertions.assertNull(pass.prepareActivation());
+                pass = ChangelogPreparation.resume(leader, table, sender);
+                Assertions.assertEquals(List.of(first, first, pending, pending, stream, stream),
+                        derived.subList(4, derived.size()));
+                Assertions.assertEquals(attempts.subList(0, 4), attempts.subList(4, 8));
             } else if (open) {
                 Assertions.assertNull(pass.activation);
                 Assertions.assertFalse(table.hasChangelog());
