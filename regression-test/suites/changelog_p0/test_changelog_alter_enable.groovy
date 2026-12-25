@@ -56,6 +56,12 @@ suite("test_changelog_alter_enable", "changelog_alter,p2") {
     }
     checkOriginalRows()
 
+    // ALTER records a preparation. A previous job with the same table name cannot prove activation.
+    def jobs = {
+        def rows = sql_return_maparray("SHOW ALTER TABLE COLUMN WHERE TableName = 'test_changelog_alter_enable'")
+        rows.findAll { it.IndexName == "CHANGELOG" && it.TableName == "test_changelog_alter_enable" }
+    }
+    def previousIds = jobs().collect { it.JobId.toLong() }.toSet()
     sql """
         ALTER TABLE test_changelog_alter_enable SET (
             "changelog.enable" = "true",
@@ -63,6 +69,26 @@ suite("test_changelog_alter_enable", "changelog_alter,p2") {
             "changelog.ttl_seconds" = "604800"
         )
     """
+    def started = System.nanoTime()
+    def activation = null
+    while (System.nanoTime() - started < 180_000_000_000L) {
+        def currentJobs = jobs().findAll { !previousIds.contains(it.JobId.toLong()) }
+        assertTrue(currentJobs.size() <= 1, "Ambiguous changelog jobs: " + currentJobs)
+        if (!currentJobs.isEmpty()) {
+            def current = currentJobs[0]
+            assertTrue(activation == null || activation.JobId == current.JobId, "Activation job changed")
+            activation = current
+            assertTrue(current.State in ["RUNNING", "FINISHED"], "Changelog activation failed: " + current)
+            if (current.State == "FINISHED") {
+                break
+            }
+        }
+        sleep(200)
+    }
+    assertTrue(activation?.State == "FINISHED", "No confirmed changelog activation: " + activation)
+    def boundary = "ACTIVE period " + activation.JobId + " start TSO "
+    assertTrue(activation.Msg.startsWith(boundary), "Unexpected changelog boundary: " + activation)
+    assertTrue(activation.Msg.substring(boundary.length()).toLong() > 0)
     def ddl = sql("SHOW CREATE TABLE test_changelog_alter_enable")[0][1].toString()
     assertTrue(ddl.contains('"changelog.enable" = "true"'), ddl)
     assertTrue(ddl.contains('"changelog.need_historical_value" = "true"'), ddl)

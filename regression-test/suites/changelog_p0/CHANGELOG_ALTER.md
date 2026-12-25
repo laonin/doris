@@ -50,7 +50,11 @@ Check that the suite reached its final DETAIL query before counting it as verifi
 ## First activation on an existing table (opt-in only)
 
 [test_changelog_alter_enable](test_changelog_alter_enable.groovy) requires a build
-that implements online activation, including publication before ALTER returns.
+that supports online activation. The suite records existing job IDs before ALTER,
+then polls SHOW ALTER TABLE COLUMN for up to 180 seconds. It requires a new
+CHANGELOG job to finish with its own period ID and a positive start TSO.
+Cancellation, a changed job ID, or an unconfirmed journal entry at timeout fails
+the test. Only the test observer waits. The server continues to accept writes.
 The current branch rejects activation. Leave this test unselected until the
 cluster supports it. The environment variable only registers the test. It changes
 no server settings or capability checks. An ALTER rejection fails the selected case.
