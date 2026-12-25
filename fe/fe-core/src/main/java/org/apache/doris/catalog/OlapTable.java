@@ -66,6 +66,7 @@ import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
 import org.apache.doris.persist.ColocatePersistInfo;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.proto.OlapFile.EncryptionAlgorithmPB;
@@ -314,8 +315,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     @SerializedName("changelogSwitchIntent")
     private volatile ChangelogSwitchInfo changelogSwitchIntent;
-    // Leader-only reservation. Never checkpoint or dispatch a request before
-    // its journal acknowledgement. Pending cancellation also hides PREPARING.
+    // Writers see the new mapping immediately. Background PUBLISH waits for the journal.
+    private transient EditLog.ActivationReceipt activationReceipt;
+    // Leader-only intent reservation. Pending cancellation also hides PREPARING.
     private transient ChangelogSwitchInfo pendingChangelogIntent;
 
     // Local prepared fragments can outlive a switch without a base schema change.
@@ -414,7 +416,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         }
         try {
             ActivationDecision installed = installedChangelogActivation;
-            if (jobId <= 0 || installed == null || isDropped || pendingChangelogIntent != null
+            if (jobId <= 0 || installed == null || isDropped || hasPendingChangelogIntent()
                     || changelogSwitchIntent != null || !hasChangelog() || getBaseIndexMeta() == null
                     || changelogPeriodId != jobId || installed.getPeriodId() != jobId
                     || changelogPeriodStartTso != installed.getStartTso()
@@ -450,7 +452,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public boolean hasPendingChangelogIntent() {
-        return pendingChangelogIntent != null;
+        return pendingChangelogIntent != null || (activationReceipt != null && !activationReceipt.isDurable());
     }
 
     // Under the same table lock as version assignment. A queued intent precedes new
@@ -530,7 +532,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     private boolean acceptsChangelogIntent(ChangelogSwitchInfo info) {
-        if (info.getSourcePeriodId() != changelogPeriodId || !info.follows(changelogSwitchIntent)) {
+        if ((activationReceipt != null && !activationReceipt.isDurable())
+                || info.getSourcePeriodId() != changelogPeriodId || !info.follows(changelogSwitchIntent)) {
             return false;
         }
         if (retiredChangelogs != null && !retiredChangelogs.isEmpty()) {
@@ -607,8 +610,22 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                     && changelogPeriodStartTso == decision.getStartTso()
                     && installedChangelogActivation.sameActivation(decision);
         }
+        if (!decision.confirms(changelogSwitchIntent) || !canInstallChangelog(decision)) {
+            return false;
+        }
         ChangelogSwitchInfo job = changelogSwitchIntent;
-        if (!decision.confirms(job) || getId() != job.getTableId() || tableProperty == null
+        ChangelogStagedSchema schema = ChangelogStagedSchema.restoreDescriptor(this, job);
+        Map<Long, MaterializedIndex> indexes = schema.replayCompanions(this, job, decision);
+        if (!versionsMatchActivation(decision)) {
+            return false;
+        }
+        installChangelog(decision, schema, indexes, newActivationBase(schema));
+        return true;
+    }
+
+    private boolean canInstallChangelog(ActivationDecision decision) {
+        ChangelogSwitchInfo job = changelogSwitchIntent;
+        if (job == null || getId() != job.getTableId() || tableProperty == null
                 || autoIncrementGenerator != null || stagedChangelogLsns == null || hasChangelog()
                 || getBaseIndexMeta() == null || getBaseIndexMeta().getChangelogIndexId() > 0
                 || !job.matchesSource(changelogPeriodId, getBaseSchemaVersion(), getChangelogConfig())) {
@@ -625,8 +642,10 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         if (getIndexIdByName(indexName) != null) {
             return false;
         }
-        ChangelogStagedSchema schema = ChangelogStagedSchema.restoreDescriptor(this, job);
-        Map<Long, MaterializedIndex> indexes = schema.replayCompanions(this, job, decision);
+        return true;
+    }
+
+    private MaterializedIndexMeta newActivationBase(ChangelogStagedSchema schema) throws IOException {
         MaterializedIndexMeta base = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(getBaseIndexMeta()),
                 MaterializedIndexMeta.class);
         base.setSchema(new ArrayList<>(schema.getBaseSchema()));
@@ -634,10 +653,17 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         for (Column column : schema.getBaseSchema()) {
             base.setMaxColUniqueId(Math.max(base.getMaxColUniqueId(), column.getUniqueId()));
         }
+        return base;
+    }
+
+    private boolean versionsMatchActivation(ActivationDecision decision) {
         // Check all partitions before modifying the first pointer. The physical
         // bucket order is authoritative even if the replica map was deserialized.
         for (Partition partition : getPartitions()) {
             long id = partition.getId();
+            if (!decision.getCommitted().containsKey(id)) {
+                return false;
+            }
             Long prior = partition.getTso();
             if (prior == null || (prior != -1 && (prior <= 0 || prior >= decision.getStartTso()))
                     || partition.getVisibleVersion() != decision.getCommitted().get(id)
@@ -645,6 +671,12 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 return false;
             }
         }
+        return getPartitions().size() == decision.getCommitted().size();
+    }
+
+    private void installChangelog(ActivationDecision decision, ChangelogStagedSchema schema,
+            Map<Long, MaterializedIndex> indexes, MaterializedIndexMeta base) {
+        String indexName = ChangelogUtils.wrapChangelogIndexName(getName());
         for (Partition partition : getPartitions()) {
             long id = partition.getId();
             MaterializedIndex index = indexes.get(id);
@@ -672,9 +704,114 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         changelogSwitchIntent = null;
         changelogBaseOnlyThrough = null;
         changelogPlanEpoch++;
-        setChangelogConfig(job.getTarget());
+        setChangelogConfig(decision.getPrepared().getTarget());
         rebuildFullSchema();
-        return true;
+    }
+
+    // Prepared before entering journal order. A single table owns the draft and the source
+    // objects are rechecked before the queue position can become irrevocable.
+    public final class ActivationDraft {
+        private final ActivationDecision decision;
+        private final ChangelogStagedSchema schema;
+        private final Map<Long, MaterializedIndex> indexes;
+        private final MaterializedIndexMeta original;
+        private final MaterializedIndexMeta base;
+        private final TabletInvertedIndex.Registration registration = new TabletInvertedIndex.Registration();
+
+        private ActivationDraft(ActivationDecision decision, ChangelogStagedSchema schema,
+                Map<Long, MaterializedIndex> indexes) throws IOException {
+            this.decision = decision;
+            this.schema = schema;
+            this.indexes = indexes;
+            this.original = getBaseIndexMeta();
+            this.base = newActivationBase(schema);
+        }
+
+        private boolean current() {
+            if (!isWriteLockHeldByCurrentThread() || isDropped || hasPendingChangelogIntent()
+                    || installedChangelogActivation != null || original != getBaseIndexMeta()
+                    || changelogSwitchIntent != decision.getPrepared() || !canInstallChangelog(decision)
+                    || !versionsMatchActivation(decision) || hasChangelogLockWaiters()) {
+                return false;
+            }
+            for (Partition part : getPartitions()) {
+                var targets = indexes.get(part.getId()).getTablets();
+                var sources = part.getBaseIndex().getTablets();
+                var property = getPartitionInfo().getDataProperty(part.getId());
+                if (sources.size() != targets.size() || property == null) {
+                    return false;
+                }
+                for (int n = 0; n < sources.size(); n++) {
+                    var source = sources.get(n);
+                    var target = targets.get(n);
+                    if (hasChangelogLockWaiters() || target.getChangelogBaseTabletId() != source.getId()
+                            || registration.tablets.get(target.getId()).getStorageMedium()
+                                    != property.getStorageMedium()) {
+                        return false;
+                    }
+                    for (Replica replica : source.getReplicas()) {
+                        if (registration.originals.get(source.getId(), replica.getBackendIdWithoutException())
+                                != replica) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        public EditLog.EditLogItem tryInstall(TabletInvertedIndex registry, ChangelogStagedSchema.WriteOrder order)
+                throws AnalysisException {
+            if (registry == null || !order.matches(decision) || !current()) {
+                return null;
+            }
+            var accepted = registry.tryOrderRegistration(OlapTable.this, registration, order,
+                    decision.getPrepared().getDbId(), decision.getPeriodId(), decision.getStartTso(),
+                    decision.getCompanionIndexId());
+            if (accepted != null) {
+                activationReceipt = order.receipt();
+                installChangelog(decision, schema, indexes, base);
+            }
+            return accepted;
+        }
+    }
+
+    public ActivationDraft prepareChangelogDraft(ActivationDecision decision, ChangelogStagedSchema schema,
+            Map<Long, MaterializedIndex> indexes) throws AnalysisException, IOException {
+        if (decision == null || indexes == null || !decision.confirms(decision.getPrepared())
+                || !indexes.keySet().equals(decision.getCommitted().keySet()) || isWriteLockHeldByCurrentThread()
+                || !tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            return null;
+        }
+        ActivationDraft draft;
+        try {
+            if (changelogSwitchIntent != decision.getPrepared() || !canInstallChangelog(decision)) {
+                return null;
+            }
+            draft = new ActivationDraft(decision, schema, indexes);
+        } finally {
+            readUnlock();
+        }
+        var job = decision.getPrepared();
+        var remaining = new HashMap<>(job.getPlacement().getPairs());
+        for (var entry : indexes.entrySet()) {
+            if (!tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                return null;
+            }
+            try {
+                Partition part = getPartition(entry.getKey());
+                var property = getPartitionInfo().getDataProperty(entry.getKey());
+                if (part == null || property == null || property.getStorageMedium() == null
+                        || changelogSwitchIntent != job || hasChangelogLockWaiters()
+                        || !draft.registration.capture(job.getDbId(), getId(), part, entry.getValue(),
+                                schema.getChangelogIndex().getSchemaHash(), property.getStorageMedium(), remaining)) {
+                    return null;
+                }
+            } finally {
+                readUnlock();
+            }
+        }
+        return remaining.isEmpty() ? draft : null;
     }
 
     private static boolean hasChangelogLinks(MaterializedIndex index) {

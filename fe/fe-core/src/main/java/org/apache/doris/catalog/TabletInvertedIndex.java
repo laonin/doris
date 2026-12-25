@@ -17,12 +17,14 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.alter.ChangelogStagedSchema.WriteOrder;
 import org.apache.doris.clone.PartitionRebalancer.TabletMove;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.cooldown.CooldownConf;
 import org.apache.doris.master.PartitionInfoCollector.PartitionCollectInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.task.PublishVersionTask.RepublishInfo;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TTablet;
@@ -44,6 +46,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.StampedLock;
 import java.util.stream.Collectors;
 
@@ -71,6 +74,7 @@ public abstract class TabletInvertedIndex {
     private record ReplayOwner(long dbId, long period, long start, long indexId) {
     }
 
+    private final ReentrantLock ownerLock = new ReentrantLock();
     private final Map<Long, ReplayOwner> replayOwners = new HashMap<>();
 
     public TabletInvertedIndex() {
@@ -231,21 +235,99 @@ public abstract class TabletInvertedIndex {
         var owner = new ReplayOwner(dbId, activation.getPeriodId(), activation.getStartTso(), meta.getIndexId());
         // Keep the period check and installation ordered even across distinct restored table instances.
         // Never delete archived entries here. Their physical retirement needs separate proof.
-        synchronized (replayOwners) {
-            ReplayOwner prior = replayOwners.get(table.getId());
-            if (prior != null && !prior.equals(owner)) {
-                var retired = table.getRetiredChangelogPeriod(prior.period());
-                if (prior.dbId() != dbId || prior.period() >= owner.period() || prior.indexId() == owner.indexId()
-                        || retired == null || retired.getClosedPeriod() == null
-                        || retired.getDbId() != dbId || retired.getTableId() != table.getId()
-                        || retired.getSourcePeriodId() != prior.period()
-                        || retired.getClosedPeriod().getIndexId() != prior.indexId()
-                        || retired.getClosedPeriod().getStartTso() != prior.start()) {
-                    throw new AnalysisException("Stale changelog registration for table " + table.getId());
-                }
-            }
+        ownerLock.lock();
+        try {
+            checkChangelogOwner(table, owner);
             installReplayedChangelog(table.getBaseIndexId(), pairs, tablets, replicas);
             replayOwners.put(table.getId(), owner);
+        } finally {
+            ownerLock.unlock();
+        }
+    }
+
+    private void checkChangelogOwner(OlapTable table, ReplayOwner owner) throws AnalysisException {
+        long dbId = owner.dbId();
+        ReplayOwner prior = replayOwners.get(table.getId());
+        if (prior != null && !prior.equals(owner)) {
+            var retired = table.getRetiredChangelogPeriod(prior.period());
+            if (prior.dbId() != dbId || prior.period() >= owner.period() || prior.indexId() == owner.indexId()
+                    || retired == null || retired.getClosedPeriod() == null
+                    || retired.getDbId() != dbId || retired.getTableId() != table.getId()
+                    || retired.getSourcePeriodId() != prior.period()
+                    || retired.getClosedPeriod().getIndexId() != prior.indexId()
+                    || retired.getClosedPeriod().getStartTso() != prior.start()) {
+                throw new AnalysisException("Stale changelog registration for table " + table.getId());
+            }
+        }
+    }
+
+    // The objects staged here are the very same replicas that the table will expose.
+    // No inverted-index lock is taken while building or checking the catalog image.
+    static final class Registration {
+        final Map<Long, TabletMeta> bases = new HashMap<>();
+        final Map<Long, TabletMeta> tablets = new HashMap<>();
+        final Table<Long, Long, Replica> replicas = HashBasedTable.create();
+        final Table<Long, Long, Replica> originals = HashBasedTable.create();
+        final Set<Long> ids = new HashSet<>();
+
+        boolean capture(long dbId, long tableId, Partition partition, MaterializedIndex index,
+                int hash, TStorageMedium medium, Map<Long, ReplicaPair> remaining) throws AnalysisException {
+            var sources = partition.getBaseIndex().getTablets();
+            var targets = index.getTablets();
+            if (sources.size() != targets.size() || sources.isEmpty()) {
+                return false;
+            }
+            for (int n = 0; n < sources.size(); n++) {
+                Tablet source = sources.get(n);
+                Tablet target = targets.get(n);
+                if (!(source instanceof LocalTablet) || !(target instanceof LocalTablet)
+                        || !ids.add(source.getId()) || !ids.add(target.getId())
+                        || target.getChangelogBaseTabletId() != source.getId()
+                        || target.hasChangelogTabletId() || source.hasChangelogTabletId()
+                        || source.hasChangelogBaseTabletId()) {
+                    return false;
+                }
+                var expected = new TabletMeta(dbId, tableId, partition.getId(), index.getId(), hash, medium, true);
+                bases.put(source.getId(), expected);
+                tablets.put(target.getId(), expected);
+                collectChangelogReplicas(source, target, expected, ids, replicas, remaining);
+                for (Replica replica : source.getReplicas()) {
+                    originals.put(source.getId(), replica.getBackendIdWithoutException(), replica);
+                }
+            }
+            return true;
+        }
+    }
+
+    final EditLog.EditLogItem tryOrderRegistration(OlapTable table, Registration plan,
+            WriteOrder order, long dbId, long period, long start, long indexId) throws AnalysisException {
+        if (!(this instanceof LocalTabletInvertedIndex) || !table.isWriteLockHeldByCurrentThread()
+                || Env.isCheckpointThread() || !ownerLock.tryLock()) {
+            return null;
+        }
+        try {
+            var owner = new ReplayOwner(dbId, period, start, indexId);
+            checkChangelogOwner(table, owner);
+            long stamp = lock.tryWriteLock();
+            if (stamp == 0) {
+                return null;
+            }
+            try {
+                var local = (LocalTabletInvertedIndex) this;
+                if (!local.isRegistrationFree(table.getBaseIndexId(), plan) || table.hasChangelogLockWaiters()) {
+                    return null;
+                }
+                EditLog.EditLogItem accepted = order.tryAccept();
+                if (accepted != null) {
+                    local.installRegistration(plan.tablets, plan.replicas);
+                    replayOwners.put(table.getId(), owner);
+                }
+                return accepted;
+            } finally {
+                writeUnlock(stamp);
+            }
+        } finally {
+            ownerLock.unlock();
         }
     }
 
@@ -333,7 +415,8 @@ public abstract class TabletInvertedIndex {
 
     // just for test
     public void clear() {
-        synchronized (replayOwners) {
+        ownerLock.lock();
+        try {
             long stamp = writeLock();
             try {
                 tabletMetaMap.clear();
@@ -342,6 +425,8 @@ public abstract class TabletInvertedIndex {
             } finally {
                 writeUnlock(stamp);
             }
+        } finally {
+            ownerLock.unlock();
         }
     }
 

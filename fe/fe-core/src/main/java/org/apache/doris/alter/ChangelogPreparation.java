@@ -947,8 +947,7 @@ final class ChangelogPreparation {
         }
     }
 
-    // Detached replay and ordering rehearsals only. A successful check does not complete writer handoff or
-    // prove publication safety. No live enqueue or schema change is permitted here.
+    // The live journal is still inaccessible: BE routing and leadership recovery must be verified first.
     static final class PreparedActivation {
         private final CatchUpPass pass;
         private final JournalBatch.Entity entity;
@@ -973,7 +972,24 @@ final class ChangelogPreparation {
                     && !pass.proof.table.hasChangelogLockWaiters();
         }
 
+        // Ordering-only rehearsal. Does not install a writer schema.
         EditLog.EditLogItem tryOrder(BlockingQueue<EditLog.EditLogItem> queue) throws AnalysisException {
+            return order(queue, null);
+        }
+
+        EditLog.EditLogItem tryHandoff(BlockingQueue<EditLog.EditLogItem> queue) throws AnalysisException, IOException {
+            var table = pass.proof.table;
+            if (taken.get() || table.isWriteLockHeldByCurrentThread() || !pass.matchesObservation()) {
+                return null;
+            }
+            var staged = pass.proof.staged;
+            var indexes = staged.buildCompanions(table, pass.job, pass.activation);
+            var draft = table.prepareChangelogDraft(pass.activation, staged, indexes);
+            return draft == null ? null : order(queue, draft);
+        }
+
+        private EditLog.EditLogItem order(BlockingQueue<EditLog.EditLogItem> queue, OlapTable.ActivationDraft draft)
+                throws AnalysisException {
             OlapTable table = pass.proof.table;
             if (table.isWriteLockHeldByCurrentThread() || !taken.compareAndSet(false, true)) {
                 return null;
@@ -985,7 +1001,12 @@ final class ChangelogPreparation {
                     return null;
                 }
                 try {
-                    return matchesUnderLock() ? slot.accept() : null;
+                    if (!matchesUnderLock()) {
+                        return null;
+                    }
+                    return draft == null ? slot.accept()
+                            : draft.tryInstall(pass.proof.env.getTabletInvertedIndex(),
+                                    new ChangelogStagedSchema.WriteOrder(pass.activation, pass.proof.check, slot));
                 } finally {
                     table.writeUnlock();
                 }

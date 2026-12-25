@@ -21,6 +21,7 @@ import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
+import org.apache.doris.journal.Journal;
 import org.apache.doris.journal.JournalBatch;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision.Replay;
 import org.apache.doris.persist.ChangelogSwitchInfo.Placement;
@@ -34,6 +35,7 @@ import org.apache.doris.tso.TSOTimestamp;
 import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -46,7 +48,91 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 
-class ChangelogActivationDecisionTest {
+public class ChangelogActivationDecisionTest {
+    public static byte[] drain(java.util.concurrent.BlockingQueue<EditLog.EditLogItem> queue,
+            EditLog.EditLogItem expected) {
+        var batch = new ArrayList<EditLog.EditLogItem>();
+        queue.drainTo(batch);
+        EditLog.ActivationSlot.filter(batch);
+        if (expected == null) {
+            Assertions.assertTrue(batch.isEmpty());
+            return null;
+        }
+        Assertions.assertEquals(List.of(expected), batch);
+        return expected.entity.getBinaryData();
+    }
+
+    public static void confirm(EditLog.EditLogItem item) throws Exception {
+        Journal journal = Mockito.mock(Journal.class);
+        Mockito.when(journal.write(Mockito.any(JournalBatch.class))).thenReturn(101L);
+        EditLog.persistEditBatch(journal, List.of(item));
+        Assertions.assertTrue(item.finished);
+        Assertions.assertEquals(101L, item.await());
+    }
+
+    @Test
+    void inFlightFlushKeepsReceiptPrivateAndAssignsAdjacentIds() throws Exception {
+        var queue = new ArrayBlockingQueue<EditLog.EditLogItem>(4);
+        var activation = JournalBatch.serialize(OperationType.OP_CHANGELOG_ACTIVATION, out -> out.writeLong(1));
+        var ordinary = JournalBatch.serialize(OperationType.OP_CHANGELOG_SWITCH_INTENT, out -> out.writeLong(2));
+        var first = new EditLog.EditLogItem(ordinary.getOpCode(), ordinary);
+        var last = new EditLog.EditLogItem(ordinary.getOpCode(), ordinary);
+        queue.add(first);
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var resume = new java.util.concurrent.CountDownLatch(1);
+        var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (var pending = EditLog.ActivationSlot.offer(queue, activation);
+                var accepted = EditLog.ActivationSlot.offer(queue, activation)) {
+            var item = accepted.accept();
+            queue.add(last);
+            var batch = new ArrayList<EditLog.EditLogItem>();
+            queue.drainTo(batch);
+            EditLog.ActivationSlot.filter(batch);
+            Journal journal = Mockito.mock(Journal.class);
+            Mockito.when(journal.write(Mockito.any(JournalBatch.class))).thenAnswer(call -> {
+                JournalBatch write = call.getArgument(0);
+                Assertions.assertEquals(List.of(ordinary, activation, ordinary), write.getJournalEntities());
+                entered.countDown();
+                Assertions.assertTrue(resume.await(10, java.util.concurrent.TimeUnit.SECONDS));
+                return 100L;
+            });
+            var flush = worker.submit(() -> {
+                EditLog.persistEditBatch(journal, batch);
+                return true;
+            });
+            Assertions.assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            Assertions.assertFalse(accepted.receipt().isDurable());
+            Assertions.assertFalse(item.finished);
+            Assertions.assertNull(pending.accept());
+            resume.countDown();
+            Assertions.assertTrue(flush.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            Assertions.assertTrue(accepted.receipt().isDurable());
+            Assertions.assertFalse(pending.receipt().isDurable());
+            Assertions.assertEquals(100, first.await());
+            Assertions.assertEquals(101, item.await());
+            Assertions.assertEquals(102, last.await());
+        } finally {
+            resume.countDown();
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
+    void journalFailureNeverPublishesOrAssignsAnId() throws Exception {
+        var queue = new ArrayBlockingQueue<EditLog.EditLogItem>(1);
+        var activation = JournalBatch.serialize(OperationType.OP_CHANGELOG_ACTIVATION, out -> out.writeLong(1));
+        try (var slot = EditLog.ActivationSlot.offer(queue, activation)) {
+            var item = slot.accept();
+            Journal journal = Mockito.mock(Journal.class);
+            Mockito.when(journal.write(Mockito.any(JournalBatch.class))).thenThrow(new java.io.IOException("lost"));
+            Assertions.assertThrows(java.io.IOException.class,
+                    () -> EditLog.persistEditBatch(journal, List.of(queue.remove())));
+            Assertions.assertFalse(slot.receipt().isDurable());
+            Assertions.assertFalse(item.finished);
+            Assertions.assertEquals(-1, item.logId);
+        }
+    }
+
     @Test
     void flusherCancelsOnlyUnconfirmedEntriesAndPreservesWriterOrder() throws Exception {
         var queue = new ArrayBlockingQueue<EditLog.EditLogItem>(5);

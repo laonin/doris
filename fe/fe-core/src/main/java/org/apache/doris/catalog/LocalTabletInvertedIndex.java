@@ -49,6 +49,7 @@ import com.google.common.collect.SetMultimap;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Table;
 import com.google.common.collect.TreeMultimap;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import org.apache.logging.log4j.LogManager;
@@ -69,6 +70,16 @@ import java.util.stream.Collectors;
 
 public class LocalTabletInvertedIndex extends TabletInvertedIndex {
     private static final Logger LOG = LogManager.getLogger(LocalTabletInvertedIndex.class);
+
+    // All changes are under the existing index stamp. Count aliases rather than treating a
+    // single deletion as proof that a replica id is free. No global scan on the handoff path.
+    private final Long2IntOpenHashMap replicaIdCounts = new Long2IntOpenHashMap();
+
+    private void forgetReplica(Replica replica) {
+        if (replica != null && replicaIdCounts.addTo(replica.getId(), -1) == 1) {
+            replicaIdCounts.remove(replica.getId());
+        }
+    }
 
     // tablet id -> (backend id -> replica)
     private Table<Long, Long, Replica> replicaMetaTable = HashBasedTable.create();
@@ -773,20 +784,59 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
                     throw new AnalysisException("Inconsistent backend index for changelog tablet " + tablet);
                 }
             }
-            for (var entry : tablets.entrySet()) {
-                tabletMetaMap.putIfAbsent(entry.getKey().longValue(), entry.getValue());
-            }
-            for (var cell : replicas.cellSet()) {
-                long tablet = cell.getRowKey();
-                long backend = cell.getColumnKey();
-                if (!replicaMetaTable.contains(tablet, backend)) {
-                    replicaMetaTable.put(tablet, backend, cell.getValue());
-                    backingReplicaMetaTable.computeIfAbsent(backend, k -> new Long2ObjectOpenHashMap<>())
-                            .put(tablet, cell.getValue());
-                }
-            }
+            installRegistration(tablets, replicas);
         } finally {
             writeUnlock(stamp);
+        }
+    }
+
+    // Caller holds the index write stamp. A leader can only install fresh destinations.
+    // Unlike replay, a pre-existing matching destination is not evidence of ownership.
+    boolean isRegistrationFree(long baseIndexId, Registration plan) throws AnalysisException {
+        for (var entry : plan.bases.entrySet()) {
+            long id = entry.getKey();
+            TabletMeta expected = entry.getValue();
+            checkTabletOwner(id, expected, baseIndexId, false);
+            if (tabletMetaMap.get(id) == null
+                    || tabletMetaMap.get(id).getStorageMedium() != expected.getStorageMedium()
+                    || replicaMetaTable.row(id).size() != plan.originals.row(id).size()) {
+                return false;
+            }
+        }
+        for (var cell : plan.originals.cellSet()) {
+            if (replicaMetaTable.get(cell.getRowKey(), cell.getColumnKey()) != cell.getValue()) {
+                return false;
+            }
+        }
+        for (long id : plan.tablets.keySet()) {
+            if (tabletMetaMap.containsKey(id) || replicaMetaTable.containsRow(id) || replicaIdCounts.containsKey(id)) {
+                return false;
+            }
+        }
+        for (var cell : plan.replicas.cellSet()) {
+            long id = cell.getValue().getId();
+            Map<Long, Replica> reverse = backingReplicaMetaTable.get(cell.getColumnKey().longValue());
+            if (tabletMetaMap.containsKey(id) || replicaIdCounts.containsKey(id)
+                    || (reverse != null && reverse.containsKey(cell.getRowKey()))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void installRegistration(Map<Long, TabletMeta> tablets, Table<Long, Long, Replica> replicas) {
+        for (var entry : tablets.entrySet()) {
+            tabletMetaMap.putIfAbsent(entry.getKey().longValue(), entry.getValue());
+        }
+        for (var cell : replicas.cellSet()) {
+            long tablet = cell.getRowKey();
+            long backend = cell.getColumnKey();
+            if (!replicaMetaTable.contains(tablet, backend)) {
+                replicaIdCounts.addTo(cell.getValue().getId(), 1);
+                replicaMetaTable.put(tablet, backend, cell.getValue());
+                backingReplicaMetaTable.computeIfAbsent(backend, k -> new Long2ObjectOpenHashMap<>())
+                        .put(tablet, cell.getValue());
+            }
         }
     }
 
@@ -809,6 +859,7 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
         try {
             Map<Long, Replica> replicas = replicaMetaTable.rowMap().remove(tabletId);
             if (replicas != null) {
+                replicas.values().forEach(this::forgetReplica);
                 for (long backendId : replicas.keySet()) {
                     Map<Long, Replica> backendMap = backingReplicaMetaTable.get(backendId);
                     if (backendMap != null) {
@@ -836,7 +887,8 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
             Preconditions.checkState(tabletMetaMap.containsKey(tabletId),
                     "tablet " + tabletId + " not exists, replica " + replica.getId()
                             + ", backend " + backendId);
-            replicaMetaTable.put(tabletId, backendId, replica);
+            forgetReplica(replicaMetaTable.put(tabletId, backendId, replica));
+            replicaIdCounts.addTo(replica.getId(), 1);
             backingReplicaMetaTable.computeIfAbsent(backendId, k -> new Long2ObjectOpenHashMap<>())
                     .put(tabletId, replica);
             if (LOG.isDebugEnabled()) {
@@ -856,6 +908,7 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
                     "tablet " + tabletId + " not exists, backend " + backendId);
             if (replicaMetaTable.containsRow(tabletId)) {
                 Replica replica = replicaMetaTable.remove(tabletId, backendId);
+                forgetReplica(replica);
 
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("delete replica {} of tablet {} in backend {}",
@@ -992,6 +1045,7 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
 
     @Override
     protected void innerClear() {
+        replicaIdCounts.clear();
         replicaMetaTable.clear();
         backingReplicaMetaTable.clear();
     }

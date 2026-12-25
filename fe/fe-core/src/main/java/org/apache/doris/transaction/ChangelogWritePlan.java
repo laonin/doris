@@ -260,6 +260,13 @@ public final class ChangelogWritePlan {
             return job.getDbId();
         }
 
+        // Last local generation read after checking the inverted index. No catalog
+        // lookup, transaction monitor, network access or new locks in this section.
+        public boolean stillClearFor(ChangelogSwitchInfo expected) {
+            return job == expected && pendingWrites.isEmpty()
+                    && activity.startedFor(job.getTableId()) == before;
+        }
+
         CommitStatus recheck(OlapTable table, Activity current) {
             // A pending journal makes the intent invisible. A replayed copy or replacement
             // manager must start a fresh inspection even if IDs and counters happen to match.

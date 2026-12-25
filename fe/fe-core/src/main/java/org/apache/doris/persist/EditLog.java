@@ -176,6 +176,15 @@ public class EditLog {
         }
     }
 
+    // Only this small receipt survives in the table, not the serialized edit or its queue.
+    public static final class ActivationReceipt {
+        private volatile boolean durable;
+
+        public boolean isDurable() {
+            return durable;
+        }
+    }
+
     // The flusher must never wait for a metadata check. Losing the race discards only
     // this provisional entry, before journal ids or batch sizes have been assigned.
     public static final class ActivationSlot implements AutoCloseable {
@@ -184,6 +193,7 @@ public class EditLog {
         private static final int DISCARDED = 2;
 
         private static final class Entry extends EditLogItem {
+            private final ActivationReceipt receipt = new ActivationReceipt();
             private final AtomicInteger state = new AtomicInteger(PENDING);
 
             private Entry(JournalBatch.Entity entity) {
@@ -212,6 +222,16 @@ public class EditLog {
             }
             ActivationSlot slot = new ActivationSlot(entity);
             return queue.offer(slot.entry) ? slot : null;
+        }
+
+        public ActivationReceipt receipt() {
+            return entry.receipt;
+        }
+
+        static void acknowledge(EditLogItem item) {
+            if (item instanceof Entry && item.logId >= 0 && ((Entry) item).state.get() == ACCEPTED) {
+                ((Entry) item).receipt.durable = true;
+            }
         }
 
         public EditLogItem accept() {
@@ -279,6 +299,54 @@ public class EditLog {
         flushThread.start();
     }
 
+    static void persistEditBatch(Journal journal, List<EditLogItem> batch) throws IOException {
+        int itemNum = Math.max(1, Math.min(Config.batch_edit_log_max_item_num, batch.size()));
+        JournalBatch journalBatch = new JournalBatch(itemNum);
+
+        if (DebugPointUtil.isEnable("EditLog.flushEditLog.exception")) {
+            // For debug purpose, throw an exception to test the edit log flush
+            throw new RuntimeException("EditLog.flushEditLog.exception");
+        }
+        // Array to record pairs of logId and num
+        List<long[]> logIdNumPairs = new ArrayList<>();
+        for (EditLogItem req : batch) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("try to flush editLog request: uid={}, op={}", req.uid, req.op);
+            }
+            journalBatch.addEntity(req.entity);
+            if (journalBatch.shouldFlush()) {
+                long logId = journal.write(journalBatch);
+                logIdNumPairs.add(new long[]{logId, journalBatch.getJournalEntities().size()});
+                journalBatch = new JournalBatch(itemNum);
+            }
+        }
+        // Write any remaining entries in the batch
+        if (!journalBatch.getJournalEntities().isEmpty()) {
+            long logId = journal.write(journalBatch);
+            logIdNumPairs.add(new long[]{logId, journalBatch.getJournalEntities().size()});
+        }
+
+        // Notify all producers
+        // For batch with index, assign logId to each request according to the batch flushes
+        int reqIndex = 0;
+        for (long[] pair : logIdNumPairs) {
+            long logId = pair[0];
+            int num = (int) pair[1];
+            for (int i = 0; i < num && reqIndex < batch.size(); i++, reqIndex++) {
+                EditLogItem req = batch.get(reqIndex);
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("notify editLog request: uid={}, op={}", req.uid, req.op);
+                }
+                req.logId = logId + i;
+                ActivationSlot.acknowledge(req);
+                synchronized (req.lock) {
+                    req.finished = true;
+                    req.lock.notifyAll();
+                }
+            }
+        }
+    }
+
     private void flushEditLog() {
         List<EditLogItem> batch = new ArrayList<>();
         try {
@@ -294,50 +362,7 @@ public class EditLog {
                 return;
             }
 
-            int itemNum = Math.max(1, Math.min(Config.batch_edit_log_max_item_num, batch.size()));
-            JournalBatch journalBatch = new JournalBatch(itemNum);
-
-            if (DebugPointUtil.isEnable("EditLog.flushEditLog.exception")) {
-                // For debug purpose, throw an exception to test the edit log flush
-                throw new RuntimeException("EditLog.flushEditLog.exception");
-            }
-            // Array to record pairs of logId and num
-            List<long[]> logIdNumPairs = new ArrayList<>();
-            for (EditLogItem req : batch) {
-                if (LOG.isDebugEnabled()) {
-                    LOG.debug("try to flush editLog request: uid={}, op={}", req.uid, req.op);
-                }
-                journalBatch.addEntity(req.entity);
-                if (journalBatch.shouldFlush()) {
-                    long logId = journal.write(journalBatch);
-                    logIdNumPairs.add(new long[]{logId, journalBatch.getJournalEntities().size()});
-                    journalBatch = new JournalBatch(itemNum);
-                }
-            }
-            // Write any remaining entries in the batch
-            if (!journalBatch.getJournalEntities().isEmpty()) {
-                long logId = journal.write(journalBatch);
-                logIdNumPairs.add(new long[]{logId, journalBatch.getJournalEntities().size()});
-            }
-
-            // Notify all producers
-            // For batch with index, assign logId to each request according to the batch flushes
-            int reqIndex = 0;
-            for (long[] pair : logIdNumPairs) {
-                long logId = pair[0];
-                int num = (int) pair[1];
-                for (int i = 0; i < num && reqIndex < batch.size(); i++, reqIndex++) {
-                    EditLogItem req = batch.get(reqIndex);
-                    if (LOG.isDebugEnabled()) {
-                        LOG.debug("notify editLog request: uid={}, op={}", req.uid, req.op);
-                    }
-                    req.logId = logId + i;
-                    synchronized (req.lock) {
-                        req.finished = true;
-                        req.lock.notifyAll();
-                    }
-                }
-            }
+            persistEditBatch(journal, batch);
         } catch (Throwable t) {
             // Throwable contains all Exception and Error, such as IOException and
             // OutOfMemoryError

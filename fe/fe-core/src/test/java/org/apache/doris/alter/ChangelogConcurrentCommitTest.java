@@ -34,6 +34,9 @@ import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.TabletMeta;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.persist.ChangelogActivationDecisionTest;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -357,6 +360,200 @@ class ChangelogConcurrentCommitTest {
                 release.countDown();
                 worker.shutdownNow();
             }
+        }
+    }
+
+    @Test
+    void writesSeeOrderedActivationBeforeJournalConfirmation() throws Exception {
+        handoff("delayed");
+    }
+
+    @Test
+    void confirmedActivationAndDelayedConfirmationUseSameMapping() throws Exception {
+        handoff("confirmed");
+    }
+
+    @Test
+    void busyInvertedIndexDiscardsOnlyTheActivation() throws Exception {
+        handoff("busy");
+    }
+
+    @Test
+    void conflictingReplicaCannotLeakACompanionOrAnAcceptedEntry() throws Exception {
+        handoff("collision");
+    }
+
+    @Test
+    void earlyFlusherCannotInstallAnUnconfirmedDraft() throws Exception {
+        handoff("drained");
+    }
+
+    @Test
+    void transactionAdmittedAfterPlacementCheckStillVetoesTheSlot() throws Exception {
+        handoff("lastWriter");
+    }
+
+    @Test
+    void replacingAndRemovingOneReplicaDoesNotForgetAnotherOwner() throws Exception {
+        handoff("alias");
+    }
+
+    @Test
+    void deletingLastConflictingTabletReleasesTheId() throws Exception {
+        handoff("removed");
+    }
+
+    private void handoff(String mode) throws Exception {
+        boolean enabled = Config.enable_feature_changelog;
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
+            Partition second = table.getPartition(SECOND_PARTITION);
+            ChangelogSwitchInfo job = replayPreparation(env, db, table);
+            long a = first.getCommittedVersion();
+            long b = second.getCommittedVersion();
+            env.replayChangelogSwitchIntent(job.withFrozenCut(500, Map.of(first.getId(), a, second.getId(), b)));
+            Env leader = Mockito.mock(Env.class);
+            Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
+            Mockito.when(leader.isReady()).thenReturn(true);
+            Mockito.when(leader.isMaster()).thenReturn(true);
+            Mockito.when(leader.getInternalCatalog()).thenReturn(env.getInternalCatalog());
+            ChangelogPreparation.CatchUpPass pass = ChangelogPreparation.resume(leader, table, (be, op) -> {
+                Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
+                return new TStatus(TStatusCode.OK);
+            });
+            Assertions.assertNotNull(pass);
+            Assertions.assertNotNull(pass.activation);
+            var detached = pass.prepareActivation();
+            Assertions.assertNotNull(detached);
+            var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
+            Mockito.when(clock.getTSO()).thenReturn(1000L);
+            Deencapsulation.setField(env, "tsoService", clock);
+            Config.enable_feature_changelog = true;
+            var registry = env.getTabletInvertedIndex();
+            Mockito.when(leader.getTabletInvertedIndex()).thenReturn(registry);
+            var queue = new LinkedBlockingQueue<EditLog.EditLogItem>() {
+                @Override
+                public boolean offer(EditLog.EditLogItem item) {
+                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                    boolean added = super.offer(item);
+                    if ("drained".equals(mode)) {
+                        ChangelogActivationDecisionTest.drain(this, null);
+                    }
+                    return added;
+                }
+            };
+            var pairs = job.getPlacement().getPairs();
+            if ("collision".equals(mode) || "alias".equals(mode) || "removed".equals(mode)) {
+                long alienId = pairs.values().iterator().next().getReplicaId();
+                registry.addTablet(700L, new TabletMeta(db.getId(), 701, 702, 703, 1, TStorageMedium.HDD, false));
+                registry.addReplica(700L, new LocalReplica(alienId, 98, Replica.ReplicaState.NORMAL, 1, 0));
+                registry.addReplica(700L, new LocalReplica(alienId, 97, Replica.ReplicaState.NORMAL, 1, 0));
+                registry.addReplica(700L, new LocalReplica(704, 98, Replica.ReplicaState.NORMAL, 1, 0));
+                registry.deleteReplica(700L, 98);
+                if ("removed".equals(mode)) {
+                    registry.deleteTablet(700L);
+                } else if ("collision".equals(mode)) {
+                    registry.addReplica(700L, new LocalReplica(alienId, 96, Replica.ReplicaState.NORMAL, 1, 0));
+                }
+            }
+            AtomicLong admitted = new AtomicLong();
+            if ("lastWriter".equals(mode)) {
+                Mockito.when(leader.getTabletInvertedIndex()).thenAnswer(call -> {
+                    var joining = new TransactionState.TxnCoordinator(
+                            TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+                    admitted.set(global.beginTransaction(db.getId(), List.of(table.getId()), "late_admission",
+                            joining, LoadJobSourceType.BACKEND_STREAMING, 600));
+                    return registry;
+                });
+            }
+            java.util.concurrent.locks.StampedLock indexLock = Deencapsulation.getField(registry, "lock");
+            long stamp = "busy".equals(mode) ? indexLock.readLock() : 0;
+            EditLog.EditLogItem accepted;
+            try {
+                accepted = detached.tryHandoff(queue);
+            } finally {
+                if (stamp != 0) {
+                    indexLock.unlockRead(stamp);
+                }
+            }
+            boolean successful = "delayed".equals(mode) || "confirmed".equals(mode) || "removed".equals(mode);
+            Assertions.assertEquals("lastWriter".equals(mode), admitted.get() > 0);
+            if (!successful) {
+                Assertions.assertNull(accepted);
+                ChangelogActivationDecisionTest.drain(queue, null);
+                Assertions.assertFalse(table.hasChangelog());
+                Assertions.assertFalse(table.hasPendingChangelogIntent());
+                Assertions.assertSame(pass.job, table.getChangelogSwitchIntent());
+                for (var pair : pairs.values()) {
+                    Assertions.assertNull(registry.getTabletMeta(pair.getCompanionId()));
+                }
+            } else {
+                Assertions.assertNotNull(accepted);
+                Assertions.assertTrue(table.hasChangelog());
+                Assertions.assertTrue(table.hasPendingChangelogIntent());
+                Assertions.assertNull(table.captureChangelogActivation(job.getJobId()));
+                Assertions.assertNull(detached.tryHandoff(queue));
+                if ("confirmed".equals(mode)) {
+                    ChangelogActivationDecisionTest.confirm(accepted);
+                }
+            }
+            byte[] raw = ChangelogActivationDecisionTest.drain(queue, accepted);
+            var coordinator = new TransactionState.TxnCoordinator(
+                    TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+            long writer = admitted.get() > 0 ? admitted.get() : global.beginTransaction(db.getId(),
+                    List.of(table.getId()), "after_order", coordinator, LoadJobSourceType.BACKEND_STREAMING, 600);
+            var schema = plan(db, table, writer);
+            global.registerWriteSchema(db.getId(), writer, schema);
+            // Only report tablets the schema actually planned. No replay, retry or forced mapping.
+            if (!schema.getChangelogMappings().isEmpty()) {
+                var reports = new java.util.ArrayList<TabletCommitInfo>();
+                for (var part : table.getPartitions()) {
+                    for (var bucket : part.getBaseIndex().getTablets()) {
+                        for (var replica : bucket.getReplicas()) {
+                            long be = replica.getBackendIdWithoutException();
+                            reports.add(new TabletCommitInfo(bucket.getId(), be));
+                            long companion = bucket.getChangelogTabletId();
+                            Assertions.assertNotNull(registry.getReplica(companion, be));
+                            reports.add(new TabletCommitInfo(companion, be));
+                        }
+                    }
+                }
+                global.commitTransaction(db, List.of(table), writer, reports, 1000, null);
+            } else {
+                commit(global, db, table, writer);
+            }
+            var txn = log.getTransaction(writer);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
+            Assertions.assertEquals(a + 1, first.getCommittedVersion());
+            Assertions.assertEquals(b + 1, second.getCommittedVersion());
+            Assertions.assertEquals(successful ? 1 : 0, txn.getChangelogWriteMappings(writer).size());
+            if (successful) {
+                Assertions.assertEquals(1000, txn.getCommitTSO());
+                Assertions.assertEquals(schema.getChangelogMappings(), txn.getChangelogWriteMappings(writer));
+                if (!"confirmed".equals(mode)) {
+                    Assertions.assertNull(table.captureChangelogActivation(job.getJobId()));
+                    ChangelogActivationDecisionTest.confirm(accepted);
+                }
+                Assertions.assertFalse(table.hasPendingChangelogIntent());
+                Assertions.assertSame(pass.activation, table.captureChangelogActivation(job.getJobId()));
+                Assertions.assertArrayEquals(pass.activation.serializeForReplay().getBinaryData(), raw);
+                var input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(raw));
+                Assertions.assertEquals(org.apache.doris.persist.OperationType.OP_CHANGELOG_ACTIVATION,
+                        input.readShort());
+                var record = ChangelogSwitchInfo.ActivationRecord.read(input);
+                env.replayChangelogActivation(record);
+                Assertions.assertEquals(a + 1, first.getCommittedVersion());
+                Assertions.assertEquals(b + 1, second.getCommittedVersion());
+            }
+        } finally {
+            Config.enable_feature_changelog = enabled;
         }
     }
 

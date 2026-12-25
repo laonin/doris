@@ -41,6 +41,7 @@ import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
 import org.apache.doris.persist.ChangelogSwitchInfo.Placement;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.thrift.TChangelogDeriveRequest;
 import org.apache.doris.thrift.TChangelogDeriveResult;
 import org.apache.doris.thrift.TChangelogInspectRequest;
@@ -53,6 +54,7 @@ import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TTabletRole;
 import org.apache.doris.thrift.TTabletSchema;
 import org.apache.doris.transaction.ChangelogWriteMapping;
+import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
 
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TException;
@@ -99,6 +101,32 @@ public final class ChangelogStagedSchema {
         this.baseSchema = List.copyOf(baseSchema);
         this.changelogIndex = changelogIndex;
         this.partitionVersions = Map.copyOf(partitionVersions);
+    }
+
+    // Only the preparation code in this package can associate an ordered journal slot
+    // with its checked decision. A caller holding just an image cannot install it live.
+    public static final class WriteOrder {
+        private final ActivationDecision decision;
+        private final CommitCheck check;
+        private final EditLog.ActivationSlot slot;
+
+        WriteOrder(ActivationDecision decision, CommitCheck check, EditLog.ActivationSlot slot) {
+            this.decision = decision;
+            this.check = check;
+            this.slot = slot;
+        }
+
+        public boolean matches(ActivationDecision expected) {
+            return expected == decision;
+        }
+
+        public EditLog.ActivationReceipt receipt() {
+            return slot.receipt();
+        }
+
+        public EditLog.EditLogItem tryAccept() {
+            return check.stillClearFor(decision.getPrepared()) ? slot.accept() : null;
+        }
     }
 
     // Caller holds the table read lock and supplies stable ids and hashes for this job.
