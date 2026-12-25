@@ -17,6 +17,7 @@
 
 package org.apache.doris.alter;
 
+import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
@@ -28,6 +29,7 @@ import org.apache.doris.catalog.LocalReplica;
 import org.apache.doris.catalog.LocalTablet;
 import org.apache.doris.catalog.LocalTabletInvertedIndex;
 import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.MetaIdGenerator;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
@@ -46,6 +48,7 @@ import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogReplicaLookup;
 import org.apache.doris.thrift.TCompressionType;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -53,6 +56,7 @@ import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TStorageType;
+import org.apache.doris.thrift.TTabletInfo;
 
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
@@ -261,6 +265,45 @@ class ChangelogTabletRegistryTest {
         }
         Deencapsulation.invoke(periods, "activate", restored, Map.of(4L, 40L), Map.of(204L, 40L, 205L, 40L));
         Assertions.assertEquals(103, restored.getChangelogPeriodId());
+    }
+
+    @Test
+    void unknownReportedDiskCannotStrandCancellationAfterRestart() throws Exception {
+        Class<?> periods = Class.forName("org.apache.doris.changelog.ChangelogPeriodTest");
+        Assertions.assertTrue((boolean) Deencapsulation.invoke(periods, "disable", restored));
+        restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(restored), OlapTable.class);
+        restored.setEnableLightSchemaChange(true);
+        for (Tablet base : restored.getPartition(4).getBaseIndex().getTablets()) {
+            Replica replica = base.getReplicaByBackendId(9);
+            replica.setSchemaHash(42);
+            replica.setPathHash(309);
+        }
+        Replica second = restored.getPartition(4).getBaseIndex().getTablet(105).getReplicaByBackendId(9);
+        Deencapsulation.invoke(registry, "updateReplicaBasicInfo", second, new TTabletInfo().setPathHash(0));
+        Assertions.assertEquals(0, second.getPathHash());
+
+        Env env = publicationEnv();
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        Mockito.when(db.getId()).thenReturn(1L);
+        Mockito.when(db.getBinlogConfig()).thenReturn(new BinlogConfig());
+        Mockito.when(env.getSchemaChangeHandler()).thenReturn(Mockito.mock(SchemaChangeHandler.class));
+        MetaIdGenerator ids = new MetaIdGenerator(1000);
+        Mockito.when(env.getIdGeneratorBuffer(Mockito.anyLong())).thenAnswer(call ->
+                ids.getIdGeneratorBuffer(call.getArgument(0)));
+        var plan = ChangelogAlterPlan.analyze("t", restored.getChangelogConfig(), Map.of("changelog.enable", "true"));
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogPreparation.begin(env, db, restored, plan));
+        Mockito.verify(env, Mockito.never()).recordChangelogSwitchIntent(Mockito.any());
+
+        // A fresh disk report permits a new attempt. A later move cannot redirect its CANCEL.
+        Deencapsulation.invoke(registry, "updateReplicaBasicInfo", second, new TTabletInfo().setPathHash(309));
+        var intent = ChangelogPreparation.begin(env, db, restored, plan);
+        Mockito.verify(env).recordChangelogSwitchIntent(intent);
+        var cancelled = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(intent.cancelled()), ChangelogSwitchInfo.class);
+        second.setPathHash(999);
+        var request = ChangelogStagedSchema.requestFor(cancelled, second.getId());
+        Assertions.assertEquals(TChangelogPairAction.CANCEL, request.getAction());
+        Assertions.assertEquals(309, request.getPathHash());
+        Assertions.assertEquals(105, request.getCompanion().getBaseTabletId());
     }
 
     private Env publicationEnv() {

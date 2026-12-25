@@ -235,7 +235,7 @@ public final class ChangelogStagedSchema {
         }
         Tablet base = partition.getBaseIndex().getTablet(baseTabletId);
         Replica replica = base == null ? null : base.getReplicaByBackendId(backendId);
-        verifyReplica(replica, start, replicaId, replay);
+        long path = verifiedReplicaPath(replica, start, replicaId, replay);
         TTabletSchema schema = new TTabletSchema();
         schema.setSchemaHash(changelogIndex.getSchemaHash());
         schema.setShortKeyColumnCount(changelogIndex.getShortKeyColumnCount());
@@ -262,7 +262,7 @@ public final class ChangelogStagedSchema {
         request.setJobId(job.getJobId());
         request.setPeriodId(job.getTargetPeriodId());
         request.setBaseReplicaId(replica.getId());
-        request.setPathHash(replica.getPathHash());
+        request.setPathHash(path);
         request.setCompanion(create);
         return request;
     }
@@ -280,16 +280,20 @@ public final class ChangelogStagedSchema {
         }
     }
 
-    private void verifyReplica(Replica replica, long start, long replicaId, boolean replay)
+    private long verifiedReplicaPath(Replica replica, long start, long replicaId, boolean replay)
             throws AnalysisException {
-        if (!replicaReady(replica, start, replicaId, replay)) {
+        // Reports can update the path independently of the table lock. Freeze the value checked here.
+        long path = replica == null ? -1 : replica.getPathHash();
+        if (!replicaReady(replica, start, replicaId, replay, path)) {
             throw new AnalysisException("Base replica is not ready for changelog preparation");
         }
+        return path;
     }
 
-    private boolean replicaReady(Replica replica, long start, long replicaId, boolean replay) {
+    private boolean replicaReady(Replica replica, long start, long replicaId, boolean replay, long path) {
         return replica != null && replica.getId() > 0 && replica.getId() != replicaId
-                && (replay || replica.getPathHash() != -1)
+                // DiskInfo.hasPathHash() rejects zero. A frozen zero could never receive CANCEL.
+                && (replay || (path != -1 && path != 0))
                 && replica.getState() == Replica.ReplicaState.NORMAL && replica.getVersion() >= start
                 && (replica.getSchemaHash() == baseSchemaHash || (replay && replica.getSchemaHash() == -1))
                 && !replica.isBad() && replica.getLastFailedVersion() <= 0;
@@ -332,7 +336,8 @@ public final class ChangelogStagedSchema {
                     if (saved == null || saved.getPartitionId() != id || saved.getBaseTabletId() != tablet.getId()
                             || saved.getBackendId() != replica.getBackendIdWithoutException()
                             || saved.getPathHash() != replica.getPathHash()
-                            || !replicaReady(replica, part.getValue(), saved.getReplicaId(), false)) {
+                            || !replicaReady(replica, part.getValue(), saved.getReplicaId(), false,
+                                    saved.getPathHash())) {
                         return false;
                     }
                 }
@@ -574,8 +579,7 @@ public final class ChangelogStagedSchema {
                         || !ids.add(replica.getId()) || !ids.add(replicaId)) {
                     throw new AnalysisException("Invalid backend or replica for tablet " + base.getId());
                 }
-                verifyReplica(replica, partitionVersions.get(partitionId), replicaId, scan.replay);
-                long path = replica.getPathHash();
+                long path = verifiedReplicaPath(replica, partitionVersions.get(partitionId), replicaId, scan.replay);
                 if (scan.replay && path == -1) {
                     path = job.getPlacement().getPairs().get(replica.getId()).getPathHash();
                 }
