@@ -783,6 +783,16 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void missingReceiptDuringRollingPublicationKeepsTheOlderCursor() throws Exception {
+        handoff("journalPublishedDelayedPartialMissing");
+    }
+
+    @Test
+    void publishingTheLastWriteDuringTheSecondPageFinishesInOneVisit() throws Exception {
+        handoff("journalPublishedDelayedPartialFinish");
+    }
+
+    @Test
     void publishingOnlyTheFirstPendingWriteCannotAuthorizeTheNext() throws Exception {
         handoff("journalPublishedDelayedPartial");
     }
@@ -939,7 +949,9 @@ class ChangelogConcurrentCommitTest {
             Database db, OlapTable table, String mode) throws Exception {
         boolean loseReceipt = "journalPublishedLost".equals(mode);
         boolean delayed = mode.startsWith("journalPublishedDelayed");
-        boolean partial = "journalPublishedDelayedPartial".equals(mode);
+        boolean partial = mode.startsWith("journalPublishedDelayedPartial");
+        boolean missing = "journalPublishedDelayedPartialMissing".equals(mode);
+        boolean lateFinish = "journalPublishedDelayedPartialFinish".equals(mode);
         boolean collecting = mode.startsWith("journalPublishedDelayedCollecting");
         boolean collectingOpen = "journalPublishedDelayedCollectingOpen".equals(mode);
         boolean overlap = collecting || mode.startsWith("journalPublishedDelayedJoining");
@@ -1013,7 +1025,8 @@ class ChangelogConcurrentCommitTest {
                     derived.add(txn);
                     attempts.add(request.deepCopy());
                     // Hold one replica response per transaction while the next stream publishes.
-                    if (derived.size() <= 2 * arrivals && derived.size() % 2 == 1) {
+                    if ((derived.size() <= 2 * arrivals && derived.size() % 2 == 1)
+                            || (lateFinish && derived.size() == 3)) {
                         entered.release();
                         Assertions.assertTrue(Assertions.assertDoesNotThrow(() -> release.tryAcquire(15,
                                 TimeUnit.SECONDS)));
@@ -1021,7 +1034,7 @@ class ChangelogConcurrentCommitTest {
                     long lastTso = burst ? 501L + writers.indexOf(txn) : (delayed ? 503L : 502L);
                     Assertions.assertEquals(txn == first ? 501L : (txn == pending ? 502L : lastTso),
                             request.getEventTso());
-                    if ((loseReceipt && derived.size() == 4) || (lostFinal && derived.size() == 6)) {
+                    if (((loseReceipt || missing) && derived.size() == 4) || (lostFinal && derived.size() == 6)) {
                         return null;
                     }
                     return new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.OK))
@@ -1051,6 +1064,16 @@ class ChangelogConcurrentCommitTest {
                 }
                 Assertions.assertFalse(attempt.isDone());
                 writers.add(writer);
+                release.release();
+            }
+            if (lateFinish) {
+                if (!entered.tryAcquire(10, TimeUnit.SECONDS)) {
+                    attempt.get(1, TimeUnit.SECONDS);
+                    Assertions.fail("No derivation request for the newly visible transaction");
+                }
+                Assertions.assertFalse(table.hasChangelog());
+                finishBase(global, db, table, writers.get(1));
+                Assertions.assertFalse(attempt.isDone());
                 release.release();
             }
             var pass = attempt.get(10, TimeUnit.SECONDS);
@@ -1104,7 +1127,7 @@ class ChangelogConcurrentCommitTest {
                 finishBase(global, db, table, stream);
                 pass = ChangelogPreparation.resume(leader, table, sender);
                 Assertions.assertEquals(List.of(first, first, first, first, stream, stream), derived);
-            } else if (publishBoth) {
+            } else if (publishBoth || lateFinish) {
                 List<Long> all = List.of(first, first, pending, pending, second, second);
                 Assertions.assertEquals(all, derived);
                 for (long id : List.of(first, pending, second)) {
@@ -1119,14 +1142,18 @@ class ChangelogConcurrentCommitTest {
                     Assertions.assertEquals(attempts.subList(0, 6), attempts.subList(6, 12));
                 }
             } else if (delayed) {
-                Assertions.assertEquals(List.of(first, first), derived);
-                Assertions.assertNull(pass.activation);
+                List<Long> prefix = partial ? List.of(first, first, pending, pending) : List.of(first, first);
+                Assertions.assertEquals(prefix, derived);
+                Assertions.assertNull(pass.prepareActivation());
                 Assertions.assertFalse(table.hasChangelog());
+                Assertions.assertEquals(TransactionStatus.COMMITTED,
+                        global.getTransactionState(db.getId(), second).getTransactionStatus());
+                boolean advanced = partial && !missing;
                 for (var part : table.getPartitions()) {
                     long head = pass.cursor.getAfter().get(part.getId());
-                    Assertions.assertEquals(head + (partial ? 1 : 0), part.getVisibleVersion());
-                    Assertions.assertEquals(part.getCommittedVersion() - 1, pass.cursor.getUpper().get(part.getId()));
-                    Assertions.assertEquals(head + 2, part.getCommittedVersion());
+                    Assertions.assertEquals(head + (missing ? 1 : 0), part.getVisibleVersion());
+                    Assertions.assertEquals(head + 1, pass.cursor.getUpper().get(part.getId()));
+                    Assertions.assertEquals(head + (advanced ? 1 : 2), part.getCommittedVersion());
                 }
                 if (!partial) {
                     finishBase(global, db, table, pending);
@@ -1134,8 +1161,10 @@ class ChangelogConcurrentCommitTest {
                 finishBase(global, db, table, second);
                 // Rebuild from a fresh visit with no local cursor, as after a leader restart.
                 pass = ChangelogPreparation.resume(leader, table, sender);
-                Assertions.assertEquals(List.of(first, first, first, first, pending, pending, second, second), derived);
-                Assertions.assertEquals(attempts.subList(0, 2), attempts.subList(2, 4));
+                int offset = prefix.size();
+                Assertions.assertEquals(List.of(first, first, pending, pending, second, second),
+                        derived.subList(offset, derived.size()));
+                Assertions.assertEquals(attempts.subList(0, offset), attempts.subList(offset, offset * 2));
             } else {
                 Assertions.assertEquals(List.of(first, first, second, second), derived);
             }

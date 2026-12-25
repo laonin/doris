@@ -1844,6 +1844,18 @@ public final class ChangelogPreparation {
                 cut = extension.extendedCut;
                 status = Verification.expectedStatus(fresh);
                 published = extension.legs;
+                if (ready.delayedCursor != null) {
+                    // Only a scheduling hint. Activation still requires a new inspection
+                    // with no pending transactions and a complete, independently read tail.
+                    var prefix = ready.reread(env, table, job, epoch, finalCheck);
+                    if (prefix == null || evidence.verify(job, cut, ready.end.getUpper(), prefix) == null
+                            || !endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
+                            || !staged.checkRollingPlacement(table, job)) {
+                        break;
+                    }
+                    cursor = ready.delayedCursor;
+                    pins = endpoints;
+                }
                 if (derived > 0) {
                     derived = extension.ordered.size();
                 }
@@ -1918,15 +1930,8 @@ public final class ChangelogPreparation {
                 throws AnalysisException {
             // The original sample stays pending. It cannot activate: extend() must observe
             // a new generation, re-read the entire ordered range and derive the remaining legs.
-            for (var pending : check.getPendingWrites().entrySet()) {
-                // An uncommitted stream has no visible version in this head. As in
-                // canVerifyPrefix, keep it pending while verifying older publications.
-                if (pending.getValue() == Status.MAY_JOIN || pending.getValue() == Status.COLLECTING) {
-                    continue;
-                }
-                if (pending.getValue() != Status.BE_UNVERIFIED || !check.getProbes().containsKey(pending.getKey())) {
-                    return null;
-                }
+            if (!canVerifyPrefix(check, true)) {
+                return null;
             }
             Map<Long, Long> through = page.getNext().getAfter();
             Map<Long, CatchUpTarget> visible = new HashMap<>();
@@ -2116,8 +2121,14 @@ public final class ChangelogPreparation {
         }
 
         private CommitCut extendedCut;
+        // Unlike end (the checked prefix), this cursor retains the committed upper bound.
+        private ChangelogSourceWindow delayedCursor;
 
         private static boolean canVerifyPrefix(CommitCheck check) {
+            return canVerifyPrefix(check, false);
+        }
+
+        private static boolean canVerifyPrefix(CommitCheck check, boolean delayed) {
             // A joining, collecting or precommitted stream cannot contribute to the
             // visible prefix yet. Keep it pending until a fresh sample proves completion
             // and independently verifies the tail. A probe alone cannot establish this.
@@ -2126,12 +2137,13 @@ public final class ChangelogPreparation {
                 if (status == Status.COLLECTING || status == Status.MAY_JOIN) {
                     continue;
                 }
-                if (status != Status.BE_UNVERIFIED || !check.isPrecommitted(entry.getKey())
-                        || !check.getProbes().containsKey(entry.getKey())) {
+                if (status != Status.BE_UNVERIFIED || !check.getProbes().containsKey(entry.getKey())) {
                     return false;
                 }
             }
-            return check.getProbes().keySet().stream().allMatch(check::isPrecommitted);
+            // A truncated window requires a real committed writer, never just a
+            // collecting stream or a 2PC prepare without an assigned version.
+            return delayed == check.getProbes().keySet().stream().anyMatch(id -> !check.isPrecommitted(id));
         }
 
         private static CommitStatus expectedStatus(CommitCheck check) {
@@ -2144,8 +2156,7 @@ public final class ChangelogPreparation {
                 Map<Long, BooleanSupplier> endpoints, ChangelogStagedSchema.PairSender sender) throws AnalysisException {
             // New writers may already be collecting while the previous tail becomes
             // visible. Derive that tail privately, never treating it as a stable cut.
-            if (fresh == null || fresh == original || !canVerifyPrefix(fresh)
-                    || !currentSample(env, table, job, epoch, fresh)) {
+            if (fresh == null || fresh == original || !currentSample(env, table, job, epoch, fresh)) {
                 return null;
             }
             Map<Long, CatchUpTarget> latest;
@@ -2165,11 +2176,26 @@ public final class ChangelogPreparation {
             } finally {
                 table.readUnlock();
             }
-            if (latest.values().stream().anyMatch(p -> p.committed != p.visible)) {
+            boolean delayed = latest.values().stream().anyMatch(p -> p.committed != p.visible);
+            if (!canVerifyPrefix(fresh, delayed)) {
                 return null;
             }
             Map<Long, Long> upper = new HashMap<>();
-            latest.forEach((id, target) -> upper.put(id, target.committed));
+            latest.forEach((id, target) -> upper.put(id, target.visible));
+            ChangelogSourceWindow.Batch visiblePage = null;
+            if (delayed) {
+                // Never drop an invisible partition from the merge. The next source
+                // of each unfinished partition must be known before advancing any of them.
+                Map<Long, Long> committed = new HashMap<>();
+                latest.forEach((id, target) -> committed.put(id, target.committed));
+                var readable = end.extend(committed).visiblePrefix(upper);
+                visiblePage = readable == null ? null : readWindow(env, job, readable);
+                if (visiblePage == null || visiblePage.getOrdered().isEmpty()
+                        || !visiblePage.getNext().getAfter().equals(upper)
+                        || !visiblePage.getNext().getUpper().equals(committed)) {
+                    return null;
+                }
+            }
             // A rollback changes the writer generation without advancing any version.
             // A nonempty verified range can survive that change only within this pass,
             // with no pending writer, a matching forward scan and a fresh reverse read.
@@ -2195,8 +2221,27 @@ public final class ChangelogPreparation {
             }
             Map<Long, Published> tail = new LinkedHashMap<>();
             entries.forEachRemaining(entry -> tail.put(entry.getKey(), entry.getValue()));
+            Map<Long, CatchUpTarget> checked = latest;
+            if (visiblePage != null) {
+                var page = visiblePage.getOrdered();
+                if (tail.size() != page.size()) {
+                    return null;
+                }
+                checked = new HashMap<>();
+                for (var entry : tail.entrySet()) {
+                    Published source = page.get(entry.getKey());
+                    if (source == null || !ChangelogInspection.sameSource(entry.getValue(), source)) {
+                        return null;
+                    }
+                }
+                for (var entry : latest.entrySet()) {
+                    CatchUpTarget part = entry.getValue();
+                    checked.put(entry.getKey(), new CatchUpTarget(part.start, part.visible, part.visible));
+                }
+                next.delayedCursor = visiblePage.getNext();
+            }
             var cut = new CommitCut(epoch, job.getFrozenCut().getLowerBound(), targets, confirmed,
-                    latest, fresh, next.ordered);
+                    checked, fresh, next.ordered);
             if (!cut.completeOrder || !cut.prefixDebt.isEmpty()) {
                 return null;
             }
