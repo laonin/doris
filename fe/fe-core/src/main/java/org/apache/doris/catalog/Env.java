@@ -221,6 +221,7 @@ import org.apache.doris.persist.AutoIncrementIdUpdateLog;
 import org.apache.doris.persist.BackendReplicasInfo;
 import org.apache.doris.persist.BackendTabletsInfo;
 import org.apache.doris.persist.BinlogGcInfo;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.CleanQueryStatsInfo;
 import org.apache.doris.persist.CreateDbInfo;
 import org.apache.doris.persist.CreateFunctionInfo;
@@ -2825,6 +2826,59 @@ public class Env {
         this.tableStreamManager.write(out);
         LOG.info("finished save TableStreamManager to image");
         return checksum;
+    }
+
+    // A preparation record alone never changes the published schema, recording period or retention.
+    public void recordChangelogSwitchIntent(ChangelogSwitchInfo info) throws UserException {
+        if (!isMaster() || !isReady()) {
+            throw new DdlException("Only a ready leader may record changelog work");
+        }
+        Database db = getInternalCatalog().getDbOrMetaException(info.getDbId());
+        OlapTable table = (OlapTable) db.getTableOrMetaException(info.getTableId(), TableType.OLAP);
+        EditLog.ChangelogSubmission submission = editLog.prepareChangelogSwitchIntent(info);
+        EditLog.EditLogItem item;
+        table.writeLockOrDdlException();
+        try {
+            if (!isMaster() || !isReady() || db.isDropped()) {
+                throw new DdlException("Changelog leadership or database changed");
+            }
+            if (info.isPreparing()
+                    && !info.matchesSource(table.getChangelogPeriodId(), table.getBaseSchemaVersion(),
+                            table.getChangelogConfig())) {
+                throw new DdlException("Changelog source changed before preparation");
+            }
+            table.reserveChangelogIntent(info);
+            try {
+                item = submission.enqueue();
+            } catch (DdlException | RuntimeException e) {
+                table.releaseChangelogIntent(info);
+                throw e;
+            }
+        } finally {
+            table.writeUnlock();
+        }
+        // An indeterminate flush must keep the reservation until recovery.
+        item.await();
+        table.writeLockOrDdlException();
+        try {
+            if (!table.applyChangelogSwitchIntent(info)) {
+                throw new DdlException("Changelog period changed during journal flush");
+            }
+            table.releaseChangelogIntent(info);
+        } finally {
+            table.writeUnlock();
+        }
+    }
+
+    public void replayChangelogSwitchIntent(ChangelogSwitchInfo info) throws MetaNotFoundException {
+        Database db = getInternalCatalog().getDbOrMetaException(info.getDbId());
+        OlapTable table = (OlapTable) db.getTableOrMetaException(info.getTableId(), TableType.OLAP);
+        table.writeLockOrMetaException();
+        try {
+            table.applyChangelogSwitchIntent(info);
+        } finally {
+            table.writeUnlock();
+        }
     }
 
     public void replayTableStreamCleanup(TableStreamCleanupInfo info) {
@@ -7578,6 +7632,8 @@ public class Env {
             Partition partition = olapTable.getPartition(partitionId);
             if (partition != null) {
                 Long oldVersion = partition.getVisibleVersion();
+                // ADMIN SET VERSION bypasses the transaction journal, also on replay.
+                olapTable.invalidateBaseOnlyHistory();
                 partition.updateVisibleVersion(visibleVersion);
                 partition.setNextVersion(visibleVersion + 1);
                 result = 0;

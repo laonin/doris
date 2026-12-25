@@ -18,6 +18,7 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.binlog.BinlogTestUtils;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.thrift.TVariantSerializeType;
@@ -31,6 +32,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 public class OlapTableChangelogSchemaTest {
@@ -65,6 +67,43 @@ public class OlapTableChangelogSchemaTest {
             table.setChangelogIndexMeta(changelogIndexMeta, "changelog");
         }
         return table;
+    }
+
+    @Test
+    void preparedFragmentEpochTracksPendingJournalRollbackAndReplay() throws Exception {
+        OlapTable table = newTestTable(new ChangelogConfig());
+        int version = table.getBaseSchemaVersion();
+        ChangelogSwitchInfo job = new ChangelogSwitchInfo(2, table.getId(), 31, 0, version,
+                Map.of(5L, 10L), new ChangelogConfig(), new ChangelogConfig(true, 86400, false));
+        long initial = table.getChangelogPlanEpoch();
+        table.writeLock();
+        try {
+            table.reserveChangelogIntent(job);
+            long pending = table.getChangelogPlanEpoch();
+            Assertions.assertNotEquals(initial, pending);
+            Assertions.assertNull(table.getChangelogSwitchIntent());
+            table.releaseChangelogIntent(job);
+            long aborted = table.getChangelogPlanEpoch();
+            Assertions.assertNotEquals(pending, aborted);
+            Assertions.assertNotEquals(initial, aborted);
+            Assertions.assertTrue(table.applyChangelogSwitchIntent(job));
+            long replayed = table.getChangelogPlanEpoch();
+            Assertions.assertNotEquals(aborted, replayed);
+            Assertions.assertFalse(table.applyChangelogSwitchIntent(job));
+            Assertions.assertEquals(replayed, table.getChangelogPlanEpoch());
+            ChangelogSwitchInfo cancel = job.cancelled();
+            table.reserveChangelogIntent(cancel);
+            long cancelling = table.getChangelogPlanEpoch();
+            Assertions.assertNotEquals(replayed, cancelling);
+            Assertions.assertTrue(table.applyChangelogSwitchIntent(cancel));
+            table.releaseChangelogIntent(cancel);
+            Assertions.assertNotEquals(cancelling, table.getChangelogPlanEpoch());
+            Assertions.assertEquals(version, table.getBaseSchemaVersion());
+            Assertions.assertFalse(table.hasChangelog());
+            Assertions.assertFalse(GsonUtils.GSON.toJsonTree(table).getAsJsonObject().has("changelogPlanEpoch"));
+        } finally {
+            table.writeUnlock();
+        }
     }
 
     @ParameterizedTest

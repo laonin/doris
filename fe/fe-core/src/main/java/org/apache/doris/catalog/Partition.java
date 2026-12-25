@@ -25,6 +25,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.rpc.RpcException;
+import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
@@ -99,6 +100,11 @@ public class Partition extends MetaObject {
     @SerializedName(value = "tso")
     private long tso = -1;
 
+    // Positive proof of an empty companion. Missing in old images. Any change
+    // to the visible version, including a restore or ADMIN reset, consumes it.
+    @SerializedName("emptyChangelogPeriod")
+    private Long emptyChangelogPeriod;
+
     private transient volatile String remoteMetaChecksum;
 
     protected Partition() {
@@ -120,7 +126,21 @@ public class Partition extends MetaObject {
         this.distributionInfo = distributionInfo;
     }
 
+    // Called only for a newly created empty companion, before exposing the
+    // partition or under the table write lock at the actual activation boundary.
+    public void recordEmptyChangelogPeriod(long periodId, long expectedVersion) {
+        Preconditions.checkState(periodId >= 0 && expectedVersion >= PARTITION_INIT_VERSION
+                && visibleVersion == expectedVersion && getCommittedVersion() == expectedVersion);
+        Preconditions.checkState(periodId != 0 || expectedVersion == PARTITION_INIT_VERSION);
+        emptyChangelogPeriod = periodId;
+    }
+
+    public boolean hasEmptyChangelogPeriod(long periodId) {
+        return emptyChangelogPeriod != null && emptyChangelogPeriod == periodId;
+    }
+
     public void setIdForRestore(long id) {
+        emptyChangelogPeriod = null;
         this.id = id;
     }
 
@@ -145,6 +165,7 @@ public class Partition extends MetaObject {
      * the restored partition version info》
      */
     public void updateVersionForRestore(long visibleVersion) {
+        this.tso = -1;
         this.setVisibleVersion(visibleVersion);
         this.nextVersion = this.visibleVersion + 1;
         LOG.info("update partition {}({}) version for restore: visible: {}, next: {}",
@@ -161,6 +182,18 @@ public class Partition extends MetaObject {
 
     public void updateVisibleVersionAndTime(long visibleVersion, long visibleVersionTime, long tso) {
         this.setVisibleVersionAndTime(visibleVersion, visibleVersionTime, tso);
+    }
+
+    // An image can already contain the base version that preceded a new empty period.
+    // Replaying that exact VISIBLE tuple must not consume its proof. Never infer a proof
+    // from a version alone, or use this exception for a live publish, restore or ADMIN reset.
+    public void replayVisibleVersionAndTime(long version, long versionTime, long commitTso) {
+        if (emptyChangelogPeriod != null && emptyChangelogPeriod > 0 && version > PARTITION_INIT_VERSION
+                && version == visibleVersion && versionTime > 0 && versionTime == visibleVersionTime
+                && commitTso == tso && (commitTso == -1 || (commitTso > 0 && commitTso <= TSOTimestamp.MAX_REAL_TSO))) {
+            return;
+        }
+        updateVisibleVersionAndTime(version, versionTime, commitTso);
     }
 
     /* fromCache is only used in CloudPartition
@@ -188,17 +221,20 @@ public class Partition extends MetaObject {
 
     // The method updateVisibleVersionAndVersionHash is called when fe restart, the visibleVersionTime is updated
     protected void setVisibleVersion(long visibleVersion) {
+        emptyChangelogPeriod = null;
         this.visibleVersion = visibleVersion;
         this.visibleVersionTime = System.currentTimeMillis();
     }
 
     public void setVisibleVersionAndTime(long visibleVersion, long visibleVersionTime) {
+        emptyChangelogPeriod = null;
         this.visibleVersion = visibleVersion;
         this.visibleVersionTime = visibleVersionTime;
         this.tso = -1;
     }
 
     public void setVisibleVersionAndTime(long visibleVersion, long visibleVersionTime, long tso) {
+        emptyChangelogPeriod = null;
         this.visibleVersion = visibleVersion;
         this.visibleVersionTime = visibleVersionTime;
         this.tso = tso;
@@ -214,7 +250,12 @@ public class Partition extends MetaObject {
 
     public void createRollupIndex(MaterializedIndex mIndex) {
         if (mIndex.getState().isVisible()) {
-            this.idToVisibleRollupIndex.put(mIndex.getId(), mIndex);
+            MaterializedIndex previous = idToVisibleRollupIndex.put(mIndex.getId(), mIndex);
+            // Only the creation path may certify an empty period. A replacement may
+            // reuse both the index ID and the changelog flag of its predecessor.
+            if (previous != mIndex && (mIndex.isChangelog() || (previous != null && previous.isChangelog()))) {
+                emptyChangelogPeriod = null;
+            }
         } else {
             this.idToShadowIndex.put(mIndex.getId(), mIndex);
         }
@@ -223,7 +264,11 @@ public class Partition extends MetaObject {
     public MaterializedIndex deleteRollupIndex(long indexId) {
         if (this.idToVisibleRollupIndex.containsKey(indexId)) {
             LOG.info("delete visible rollup index {} in partition {}-{}", indexId, id, name);
-            return idToVisibleRollupIndex.remove(indexId);
+            MaterializedIndex removed = idToVisibleRollupIndex.remove(indexId);
+            if (removed.isChangelog()) {
+                emptyChangelogPeriod = null;
+            }
+            return removed;
         } else {
             LOG.info("delete shadow rollup index {} in partition {}-{}", indexId, id, name);
             return idToShadowIndex.remove(indexId);
@@ -435,7 +480,7 @@ public class Partition extends MetaObject {
         if (isBaseIndex) {
             baseIndex = shadowIdx;
         } else {
-            idToVisibleRollupIndex.put(shadowIndexId, shadowIdx);
+            createRollupIndex(shadowIdx);
         }
         LOG.info("visualise the shadow index: {}", shadowIndexId);
         return true;

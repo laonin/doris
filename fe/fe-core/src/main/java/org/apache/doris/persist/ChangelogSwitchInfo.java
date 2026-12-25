@@ -1,0 +1,293 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.persist;
+
+import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.io.Text;
+import org.apache.doris.common.io.Writable;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.transaction.ChangelogWriteMapping;
+
+import com.google.common.base.Preconditions;
+import com.google.gson.annotations.SerializedName;
+import lombok.AllArgsConstructor;
+import lombok.EqualsAndHashCode;
+import lombok.Getter;
+
+import java.io.DataInput;
+import java.io.DataOutput;
+import java.io.IOException;
+import java.util.Collections;
+import java.util.Map;
+import java.util.Objects;
+
+/**
+ * Durable preparation intent, never an instruction to publish a new schema or to stop recording.
+ * Job ids are allocated by the FE id generator, independently of retention generations.
+ * A cancelled intent remains as a fence against late replies, including after a checkpoint.
+ */
+public final class ChangelogSwitchInfo implements Writable {
+    public enum State {
+        PREPARING, PREPARED, CANCELLED, CLEANED
+    }
+
+    public enum CancelReason {
+        PREPARATION_FAILED, TIMEOUT
+    }
+
+    /** The base replica id is the key. Never redirect a retry to the current replica owner. */
+    @Getter
+    @AllArgsConstructor
+    @EqualsAndHashCode
+    public static final class ReplicaPair {
+        @SerializedName("partition")
+        private final long partitionId;
+        @SerializedName("base")
+        private final long baseTabletId;
+        @SerializedName("be")
+        private final long backendId;
+        @SerializedName("path")
+        private final long pathHash;
+        @SerializedName("tablet")
+        private final long companionId;
+        @SerializedName("replica")
+        private final long replicaId;
+    }
+
+    // One compact Thrift create template per partition, shared by all of its replicas.
+    // Keeping it after cancellation lets a new leader clean up without the old table schema.
+    @EqualsAndHashCode
+    public static final class Placement {
+        @SerializedName("index")
+        @Getter
+        private final long indexId;
+        @SerializedName("templates")
+        private final Map<Long, String> templates;
+        @SerializedName("pairs")
+        private final Map<Long, ReplicaPair> pairs;
+
+        @Getter
+        @SerializedName("sourceIndex")
+        private final long sourceIndexId;
+        @Getter
+        @SerializedName("mapping")
+        private final ChangelogWriteMapping mapping;
+
+        public Placement(long indexId, Map<Long, String> templates, Map<Long, ReplicaPair> pairs) {
+            this(indexId, templates, pairs, 0, null);
+        }
+
+        public Placement(long indexId, Map<Long, String> templates, Map<Long, ReplicaPair> pairs,
+                long sourceIndexId, ChangelogWriteMapping mapping) {
+            Preconditions.checkArgument((sourceIndexId == 0 && mapping == null)
+                    || (sourceIndexId > 0 && sourceIndexId != indexId && mapping != null));
+            this.sourceIndexId = sourceIndexId;
+            this.mapping = mapping;
+            Preconditions.checkArgument(indexId > 0 && !templates.isEmpty() && !pairs.isEmpty());
+            this.indexId = indexId;
+            this.templates = Map.copyOf(templates);
+            this.pairs = Map.copyOf(pairs);
+        }
+
+        public String getTemplate(long partitionId) {
+            return templates.get(partitionId);
+        }
+
+        public Map<Long, ReplicaPair> getPairs() {
+            return Collections.unmodifiableMap(pairs);
+        }
+    }
+
+    @SerializedName("placement")
+    @Getter
+    private final Placement placement;
+    @SerializedName("db")
+    private final long dbId;
+    @SerializedName("table")
+    private final long tableId;
+    @SerializedName("job")
+    private final long jobId;
+    @SerializedName("period")
+    private final long sourcePeriodId;
+    @Getter
+    @SerializedName("created")
+    private final long createTimeMs;
+    @Getter
+    @SerializedName("timeoutSeconds")
+    private final int timeoutSeconds;
+    @Getter
+    @SerializedName("cancelReason")
+    private final CancelReason cancelReason;
+    @Getter
+    @SerializedName("finished")
+    private final long finishTimeMs;
+    @Getter
+    @SerializedName("schemaVersion")
+    private final int schemaVersion;
+    @SerializedName("partitionVersions")
+    private final Map<Long, Long> partitionVersions;
+    @SerializedName("source")
+    private final ChangelogConfig source;
+    @SerializedName("target")
+    private final ChangelogConfig target;
+    @SerializedName("state")
+    private final State state;
+
+    public ChangelogSwitchInfo(long dbId, long tableId, long jobId, long sourcePeriodId, int schemaVersion,
+            Map<Long, Long> partitionVersions, ChangelogConfig source, ChangelogConfig target) {
+        this(dbId, tableId, jobId, sourcePeriodId, schemaVersion, partitionVersions,
+                source, target, State.PREPARING, null, System.currentTimeMillis(), -1,
+                Config.alter_table_timeout_second, null);
+    }
+
+    private ChangelogSwitchInfo(long dbId, long tableId, long jobId, long sourcePeriodId, int schemaVersion,
+            Map<Long, Long> partitionVersions, ChangelogConfig source, ChangelogConfig target, State state,
+            Placement placement, long createTimeMs, long finishTimeMs, int timeoutSeconds, CancelReason cancelReason) {
+        Preconditions.checkArgument(dbId > 0 && tableId > 0 && jobId > 0 && sourcePeriodId >= 0);
+        Preconditions.checkArgument(source.isEnable() != target.isEnable());
+        Preconditions.checkArgument(!target.isEnable() || target.getTtlSeconds() > 0);
+        this.dbId = dbId;
+        this.tableId = tableId;
+        this.jobId = jobId;
+        this.sourcePeriodId = sourcePeriodId;
+        this.schemaVersion = schemaVersion;
+        this.partitionVersions = Map.copyOf(partitionVersions);
+        this.source = new ChangelogConfig(source);
+        this.target = new ChangelogConfig(target);
+        this.state = state;
+        this.placement = placement;
+        this.createTimeMs = createTimeMs;
+        this.timeoutSeconds = timeoutSeconds;
+        this.cancelReason = cancelReason;
+        this.finishTimeMs = finishTimeMs;
+    }
+
+    public ChangelogSwitchInfo withPlacement(Placement plan) {
+        Preconditions.checkState(state == State.PREPARING && target.isEnable() && placement == null);
+        Preconditions.checkArgument(plan.templates.keySet().equals(partitionVersions.keySet()));
+        return new ChangelogSwitchInfo(dbId, tableId, jobId, sourcePeriodId, schemaVersion,
+                partitionVersions, source, target, state, plan, createTimeMs, finishTimeMs,
+                timeoutSeconds, cancelReason);
+    }
+
+    public ChangelogSwitchInfo cleaned() {
+        Preconditions.checkState(state == State.CANCELLED && placement != null);
+        return new ChangelogSwitchInfo(dbId, tableId, jobId, sourcePeriodId, schemaVersion,
+                partitionVersions, source, target, State.CLEANED, placement, createTimeMs,
+                System.currentTimeMillis(), timeoutSeconds, cancelReason);
+    }
+
+    public boolean isPreparing() {
+        return state == State.PREPARING || state == State.PREPARED;
+    }
+
+    public boolean isReleased() {
+        return state == State.CLEANED || (state == State.CANCELLED && placement == null);
+    }
+
+    public ChangelogSwitchInfo prepared() {
+        Preconditions.checkState(state == State.PREPARING && placement != null && target.isEnable());
+        return new ChangelogSwitchInfo(dbId, tableId, jobId, sourcePeriodId, schemaVersion,
+                partitionVersions, source, target, State.PREPARED, placement, createTimeMs, -1,
+                timeoutSeconds, null);
+    }
+
+    public boolean expiredAt(long nowMs) {
+        // Older journals have no deadline. Never infer one from the new leader's configuration.
+        return isPreparing() && timeoutSeconds > 0 && createTimeMs > 0 && nowMs >= createTimeMs
+                && nowMs - createTimeMs >= timeoutSeconds * 1000L;
+    }
+
+    public ChangelogSwitchInfo cancelled() {
+        return cancelled(CancelReason.PREPARATION_FAILED);
+    }
+
+    public ChangelogSwitchInfo cancelled(CancelReason reason) {
+        Preconditions.checkState(isPreparing());
+        return new ChangelogSwitchInfo(dbId, tableId, jobId, sourcePeriodId, schemaVersion,
+                partitionVersions, source, target, State.CANCELLED, placement, createTimeMs,
+                placement == null ? System.currentTimeMillis() : -1, timeoutSeconds, Objects.requireNonNull(reason));
+    }
+
+    public long getDbId() {
+        return dbId;
+    }
+
+    public long getTableId() {
+        return tableId;
+    }
+
+    public long getJobId() {
+        return jobId;
+    }
+
+    public State getState() {
+        return state;
+    }
+
+    public long getSourcePeriodId() {
+        return sourcePeriodId;
+    }
+
+    public long getTargetPeriodId() {
+        return target.isEnable() ? jobId : 0;
+    }
+
+    public Map<Long, Long> getPartitionVersions() {
+        return Collections.unmodifiableMap(partitionVersions);
+    }
+
+    public ChangelogConfig getTarget() {
+        return new ChangelogConfig(target);
+    }
+
+    public boolean matchesSource(long periodId, int version, ChangelogConfig config) {
+        return periodId == sourcePeriodId && schemaVersion == version && source.equals(config);
+    }
+
+    /** Idempotent replay must not replace a newer intent or revive a cancelled job. */
+    public boolean follows(ChangelogSwitchInfo previous) {
+        if (previous == null) {
+            return state == State.PREPARING;
+        }
+        if (jobId != previous.jobId) {
+            // Legacy intents without placement could not dispatch any replicas.
+            return previous.isReleased() && jobId > previous.jobId && state == State.PREPARING
+                    && dbId == previous.dbId && tableId == previous.tableId;
+        }
+        boolean advancing = (previous.isPreparing() && state == State.CANCELLED)
+                || (previous.state == State.PREPARING && state == State.PREPARED && placement != null)
+                || (previous.state == State.CANCELLED && state == State.CLEANED && placement != null);
+        return advancing && timeoutSeconds == previous.timeoutSeconds
+                && (state != State.CLEANED || cancelReason == previous.cancelReason)
+                && dbId == previous.dbId && tableId == previous.tableId
+                && matchesSource(previous.sourcePeriodId, previous.schemaVersion, previous.source)
+                && target.equals(previous.target) && partitionVersions.equals(previous.partitionVersions)
+                && Objects.equals(placement, previous.placement);
+    }
+
+    @Override
+    public void write(DataOutput out) throws IOException {
+        Text.writeString(out, GsonUtils.GSON.toJson(this));
+    }
+
+    public static ChangelogSwitchInfo read(DataInput in) throws IOException {
+        return GsonUtils.GSON.fromJson(Text.readString(in), ChangelogSwitchInfo.class);
+    }
+}

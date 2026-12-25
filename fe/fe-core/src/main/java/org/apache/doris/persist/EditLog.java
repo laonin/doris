@@ -49,6 +49,7 @@ import org.apache.doris.cloud.persist.CloudMetaSyncPoint;
 import org.apache.doris.cloud.persist.UpdateCloudReplicaInfo;
 import org.apache.doris.cloud.snapshot.SnapshotState;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.Pair;
@@ -1053,6 +1054,10 @@ public class EditLog {
                     ModifyTablePropertyOperationLog log = (ModifyTablePropertyOperationLog) journal.getData();
                     env.replayModifyTableProperty(opCode, log);
                     env.getBinlogManager().addModifyTableProperty(log, logId);
+                    break;
+                }
+                case OperationType.OP_CHANGELOG_SWITCH_INTENT: {
+                    env.replayChangelogSwitchIntent((ChangelogSwitchInfo) journal.getData());
                     break;
                 }
                 case OperationType.OP_TABLE_STREAM_CLEANUP: {
@@ -2382,6 +2387,34 @@ public class EditLog {
 
     public void logDynamicPartition(ModifyTablePropertyOperationLog info) {
         logModifyTableProperty(OperationType.OP_DYNAMIC_PARTITION, info);
+    }
+
+    @FunctionalInterface
+    public interface ChangelogSubmission {
+        EditLogItem enqueue() throws DdlException;
+    }
+
+    // A placement can contain thousands of replicas. Serialize the immutable
+    // intent before taking the table lock. Never use the synchronous fallback
+    // or wait for queue capacity in the critical section.
+    public ChangelogSubmission prepareChangelogSwitchIntent(ChangelogSwitchInfo info) throws DdlException {
+        if (!Config.enable_batch_editlog || getNumEditStreams() == 0 || !flushThread.isAlive()) {
+            throw new DdlException("Online changelog preparation requires an asynchronous edit log");
+        }
+        short op = OperationType.OP_CHANGELOG_SWITCH_INTENT;
+        JournalBatch.Entity entity;
+        try {
+            entity = JournalBatch.serialize(op, info);
+        } catch (IOException e) {
+            throw new DdlException("Cannot serialize changelog placement", e);
+        }
+        EditLogItem item = new EditLogItem(op, entity);
+        return () -> {
+            if (!Config.enable_batch_editlog || !flushThread.isAlive() || !logEditQueue.offer(item)) {
+                throw new DdlException("Cannot enqueue changelog preparation");
+            }
+            return item;
+        };
     }
 
     public EditLogItem logTableStreamCleanup(TableStreamCleanupInfo info) {

@@ -125,6 +125,30 @@ public class ChangelogConfig {
         this.ttlSeconds = ttlSeconds;
     }
 
+    /** The same schema restrictions apply to CREATE and in-place activation. */
+    public void validateSchema(KeysType keysType, boolean mergeOnWrite, boolean hasClusterKeys,
+            Iterable<Column> baseSchema) throws AnalysisException {
+        if (!(keysType == KeysType.DUP_KEYS
+                || (keysType == KeysType.UNIQUE_KEYS && mergeOnWrite))) {
+            throw new AnalysisException("Only duplicate and mow table model support changelog");
+        }
+        if (keysType == KeysType.UNIQUE_KEYS && mergeOnWrite && hasClusterKeys) {
+            throw new AnalysisException(
+                    "Unique merge-on-write tables with cluster keys do not support changelog");
+        }
+        if (keysType == KeysType.DUP_KEYS && needHistoricalValue) {
+            throw new AnalysisException("Duplicate table model don't support record historical value");
+        }
+        for (Column column : baseSchema) {
+            if (column.isAutoInc()) {
+                throw new AnalysisException("auto-inc column can't be created on table with changelog");
+            } else if (column.getType().isVariantType() && column.getVariantEnableNestedGroup()) {
+                throw new AnalysisException(
+                        "variant column with nested group can't be created on table with changelog");
+            }
+        }
+    }
+
     public boolean isEnable() {
         return enable;
     }

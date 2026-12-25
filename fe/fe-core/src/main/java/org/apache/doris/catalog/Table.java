@@ -267,6 +267,10 @@ public abstract class Table extends MetaObject implements Writable, TableIf, Gso
         this.rwLock.writeLock().unlock();
     }
 
+    public boolean isWriteLocked() {
+        return rwLock.isWriteLocked();
+    }
+
     public boolean isWriteLockHeldByCurrentThread() {
         return this.rwLock.writeLock().isHeldByCurrentThread();
     }

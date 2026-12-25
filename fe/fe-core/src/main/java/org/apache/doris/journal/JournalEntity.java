@@ -81,6 +81,7 @@ import org.apache.doris.persist.BatchModifyPartitionsInfo;
 import org.apache.doris.persist.BatchRemoveTransactionsOperation;
 import org.apache.doris.persist.BatchRemoveTransactionsOperationV2;
 import org.apache.doris.persist.BinlogGcInfo;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.CleanLabelOperationLog;
 import org.apache.doris.persist.CleanQueryStatsInfo;
 import org.apache.doris.persist.ColocatePersistInfo;
@@ -970,6 +971,11 @@ public class JournalEntity implements Writable {
             }
             case OperationType.OP_LOG_NEW_PARTITION_LOADED: {
                 data = NewPartitionLoadedEvent.read(in);
+                isRead = true;
+                break;
+            }
+            case OperationType.OP_CHANGELOG_SWITCH_INTENT: {
+                data = ChangelogSwitchInfo.read(in);
                 isRead = true;
                 break;
             }

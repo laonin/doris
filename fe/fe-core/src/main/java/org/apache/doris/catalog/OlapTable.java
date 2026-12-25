@@ -61,6 +61,7 @@ import org.apache.doris.mtmv.MTMVVersionSnapshot;
 import org.apache.doris.nereids.hint.Hint;
 import org.apache.doris.nereids.hint.UseMvHint;
 import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ColocatePersistInfo;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -125,6 +126,7 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -239,6 +241,11 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     @SerializedName(value = "aIncg")
     private AutoIncrementGenerator autoIncrementGenerator;
 
+    // Keep the high-water mark across cancelled preparations. A timed-out allocation
+    // can already be durable. Never expose these ranges to an ordinary base load.
+    @SerializedName("stagedChangelogLsns")
+    private AutoIncrementGenerator stagedChangelogLsns;
+
     private volatile Statistics statistics = new Statistics();
 
     // Transient map to coordinate concurrent partition creation tasks per partition name.
@@ -255,6 +262,27 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     private final AtomicLong refreshedTableVersionCacheEpoch = new AtomicLong();
 
     private ReadWriteLock versionLock = Config.isCloudMode() ? new ReentrantReadWriteLock(true) : null;
+
+    // Legacy images have period zero and no switch intent. Retention changes never rotate a period.
+    @SerializedName("changelogPeriodId")
+    private long changelogPeriodId;
+    // Inclusive lower bound of the current recording period. Legacy images lack both fields.
+    @SerializedName("changelogPeriodStartTso")
+    private long changelogPeriodStartTso;
+    @SerializedName("changelogSwitchIntent")
+    private volatile ChangelogSwitchInfo changelogSwitchIntent;
+    // Leader-only reservation. Never checkpoint or dispatch a request before
+    // its journal acknowledgement. Pending cancellation also hides PREPARING.
+    private transient ChangelogSwitchInfo pendingChangelogIntent;
+
+    // Local prepared fragments can outlive a switch without a base schema change.
+    // Only the table write lock advances this hint. It never authorizes publication.
+    private transient volatile long changelogPlanEpoch;
+
+    // Last contiguous, base-only COMMITTED version by partition. Missing in old images.
+    // This is a limit on empty history, never proof that an event was written.
+    @SerializedName("changelogBaseOnlyThrough")
+    private Map<Long, Long> changelogBaseOnlyThrough;
 
     public OlapTable() {
         // for persist
@@ -311,6 +339,124 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     public void setBinlogConfig(BinlogConfig binlogConfig) {
         getOrCreatTableProperty().setBinlogConfig(binlogConfig);
+    }
+
+    public long getChangelogPlanEpoch() {
+        return changelogPlanEpoch;
+    }
+
+    public long getChangelogPeriodId() {
+        return changelogPeriodId;
+    }
+
+    public long getChangelogPeriodStartTso() {
+        return changelogPeriodStartTso;
+    }
+
+    // Lock-free hint for SHOW. Always re-read the intent under the table lock.
+    public boolean hasChangelogSwitchHistory() {
+        return changelogSwitchIntent != null;
+    }
+
+    public ChangelogSwitchInfo getChangelogSwitchIntent() {
+        return pendingChangelogIntent == null ? changelogSwitchIntent : null;
+    }
+
+    public boolean hasPendingChangelogIntent() {
+        return pendingChangelogIntent != null;
+    }
+
+    // Under the same table lock as version assignment. A queued intent precedes new
+    // commits in the journal even while its owner awaits the flush outside the lock.
+    public long getBaseOnlyChangelogJob() {
+        ChangelogSwitchInfo job = pendingChangelogIntent != null ? pendingChangelogIntent : changelogSwitchIntent;
+        if (job == null || !job.isPreparing() || job.getTargetPeriodId() <= 0 || job.getPlacement() == null
+                || job.getSourcePeriodId() != changelogPeriodId || hasChangelog()) {
+            return 0;
+        }
+        return job.getJobId();
+    }
+
+    private void startBaseOnlyHistory(ChangelogSwitchInfo info) {
+        if (info.getState() != ChangelogSwitchInfo.State.PREPARING || info.getPlacement() == null
+                || info.getTargetPeriodId() <= 0 || hasChangelog()) {
+            return;
+        }
+        // Do not scan a large table under the reservation lock. Every COMMITTED
+        // write visits recordBaseOnlyVersion before setNextVersion, including replay
+        // and records without a marker. An untouched partition therefore still has
+        // its pre-intent committed version. A missing map means no proof at all.
+        changelogBaseOnlyThrough = new TreeMap<>();
+    }
+
+    void invalidateBaseOnlyHistory() {
+        changelogBaseOnlyThrough = null;
+    }
+
+    // Freeze each partition's starting point on first touch. Keep the last proven
+    // prefix on a missing marker, a TSO or a gap. Later commits cannot jump over it.
+    public void recordBaseOnlyVersion(long jobId, long partitionId, long version) {
+        if (changelogBaseOnlyThrough == null) {
+            return;
+        }
+        long previous = changelogBaseOnlyThrough.computeIfAbsent(partitionId,
+                id -> getPartition(id).getCommittedVersion());
+        if (jobId > 0 && jobId == getBaseOnlyChangelogJob() && version > 0 && previous == version - 1) {
+            changelogBaseOnlyThrough.put(partitionId, version);
+        }
+    }
+
+    public long getBaseOnlyThrough(long jobId, long partitionId) {
+        if (jobId <= 0 || jobId != getBaseOnlyChangelogJob() || changelogBaseOnlyThrough == null) {
+            return -1;
+        }
+        Partition partition = getPartition(partitionId);
+        return partition == null ? -1
+                : changelogBaseOnlyThrough.getOrDefault(partitionId, partition.getCommittedVersion());
+    }
+
+    void reserveChangelogIntent(ChangelogSwitchInfo info) throws DdlException {
+        Preconditions.checkState(isWriteLockHeldByCurrentThread());
+        if (pendingChangelogIntent != null || info.getTableId() != getId()
+                || info.getSourcePeriodId() != changelogPeriodId || !info.follows(changelogSwitchIntent)) {
+            throw new DdlException("Conflicting or stale changelog switch intent");
+        }
+        startBaseOnlyHistory(info);
+        pendingChangelogIntent = info;
+        changelogPlanEpoch++;
+    }
+
+    void releaseChangelogIntent(ChangelogSwitchInfo info) {
+        Preconditions.checkState(isWriteLockHeldByCurrentThread() && pendingChangelogIntent == info);
+        if (info.getState() == ChangelogSwitchInfo.State.PREPARING && changelogSwitchIntent != info) {
+            changelogBaseOnlyThrough = null;
+        }
+        pendingChangelogIntent = null;
+        changelogPlanEpoch++;
+    }
+
+    boolean applyChangelogSwitchIntent(ChangelogSwitchInfo info) {
+        Preconditions.checkState(isWriteLockHeldByCurrentThread());
+        Preconditions.checkArgument(info.getTableId() == getId());
+        // An image may already describe a later recording period even when
+        // it has no pending job. Job ordering alone cannot fence stale replay.
+        if (info.getSourcePeriodId() != changelogPeriodId || !info.follows(changelogSwitchIntent)) {
+            return false;
+        }
+        if (pendingChangelogIntent == null) {
+            startBaseOnlyHistory(info);
+        }
+        if (!info.isPreparing()) {
+            changelogBaseOnlyThrough = null;
+        }
+        if (info.getState() == ChangelogSwitchInfo.State.PREPARED && info.getPlacement() != null
+                && info.getPlacement().getMapping() != null && info.getTargetPeriodId() > 0
+                && autoIncrementGenerator == null && stagedChangelogLsns == null) {
+            stagedChangelogLsns = new AutoIncrementGenerator(info.getDbId(), id, Column.CHANGELOG_LSN_AUTO_INC_ID, 1L);
+        }
+        changelogSwitchIntent = info;
+        changelogPlanEpoch++;
+        return true;
     }
 
     public ChangelogConfig getChangelogConfig() {
@@ -434,6 +580,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public void setState(OlapTableState state) {
+        if (state == OlapTableState.RESTORE || state == OlapTableState.RESTORE_WITH_LOAD) {
+            invalidateBaseOnlyHistory();
+        }
         this.state = state;
     }
 
@@ -1427,6 +1576,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public void addPartition(Partition partition) {
+        invalidateBaseOnlyHistory();
         Partition previousPartition = idToPartition.put(partition.getId(), partition);
         nameToPartition.put(partition.getName(), partition);
         if (previousPartition == null) {
@@ -2525,14 +2675,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             throws DdlException {
         writeLock();
         try {
-            List<Column> schema = generateTableChangelogSchema();
-            long indexId = idGeneratorBuffer.getNextId();
-            MaterializedIndexMeta changelogIndexMeta = new MaterializedIndexMeta(indexId, schema,
-                    this.getBaseSchemaVersion(), Util.generateSchemaHash(),
-                    this.getBaseIndexMeta().getShortKeyColumnCount(), TStorageType.COLUMN,
-                    KeysType.DUP_KEYS, null, null, getQualifiedDbName(), null);
-            changelogIndexMeta.initSchemaColumnUniqueId();
-            changelogIndexMeta.setChangelogIndexId(indexId);
+            MaterializedIndexMeta changelogIndexMeta = buildChangelogIndexMeta(idGeneratorBuffer.getNextId(),
+                    getBaseSchemaVersion(), Util.generateSchemaHash(), getChangelogConfig());
             this.setChangelogIndexMeta(changelogIndexMeta, ChangelogUtils.wrapChangelogIndexName(this.name));
 
             // todo: support multi column for autoIncrementGenerator
@@ -2574,9 +2718,24 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return indexIdToMeta.get(baseIndexId);
     }
 
+    // Also used to stage an index for an existing table. Do not publish it or change the base index here.
+    public MaterializedIndexMeta buildChangelogIndexMeta(long indexId, int version, int schemaHash,
+            ChangelogConfig config) {
+        List<Column> schema = generateTableChangelogSchema(config.getNeedHistoricalValue());
+        MaterializedIndexMeta meta = new MaterializedIndexMeta(indexId, schema, version, schemaHash,
+                getBaseIndexMeta().getShortKeyColumnCount(), TStorageType.COLUMN,
+                KeysType.DUP_KEYS, null, null, getQualifiedDbName(), null);
+        meta.initSchemaColumnUniqueId();
+        meta.setChangelogIndexId(indexId);
+        return meta;
+    }
+
     public List<Column> generateTableChangelogSchema() {
+        return generateTableChangelogSchema(getChangelogConfig().getNeedHistoricalValue());
+    }
+
+    private List<Column> generateTableChangelogSchema(boolean needHistoricalValue) {
         List<Column> tableChangelogSchema = new ArrayList<>();
-        boolean needHistoricalValue = getChangelogConfig().getNeedHistoricalValue();
         List<Column> beforeColumns = new ArrayList<>();
 
         for (Column column : getBaseSchema(true)) {
@@ -3529,9 +3688,67 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             Preconditions.checkState(autoIncrementGenerator == null);
             MaterializedIndexMeta changelogIndexMeta = getChangelogIndexMeta();
             Preconditions.checkNotNull(changelogIndexMeta);
-            autoIncrementGenerator = new AutoIncrementGenerator(dbId, id, Column.CHANGELOG_LSN_AUTO_INC_ID, 1L);
+            autoIncrementGenerator = stagedChangelogLsns != null ? stagedChangelogLsns
+                    : new AutoIncrementGenerator(dbId, id, Column.CHANGELOG_LSN_AUTO_INC_ID, 1L);
+            stagedChangelogLsns = null;
             autoIncrementGenerator.setEditLog(Env.getCurrentEnv().getEditLog());
         }
+    }
+
+    public void replayAutoIncrementRange(long columnId, long batchEndId) {
+        AutoIncrementGenerator generator = columnId == Column.CHANGELOG_LSN_AUTO_INC_ID
+                && stagedChangelogLsns != null ? stagedChangelogLsns : autoIncrementGenerator;
+        Preconditions.checkState(generator != null);
+        generator.applyChange(columnId, batchEndId);
+    }
+
+    private AutoIncrementGenerator currentLsnSource(Env env, ChangelogSwitchInfo job) {
+        Database db = env.getInternalCatalog().getDbNullable(job.getDbId());
+        if (db == null || db.isDropped() || db.getTableNullable(job.getTableId()) != this) {
+            return null;
+        }
+        if (!tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            return null;
+        }
+        try {
+            if (job != getChangelogSwitchIntent() || job.getState() != ChangelogSwitchInfo.State.PREPARED
+                    || job.getPlacement() == null || job.getPlacement().getMapping() == null
+                    || job.getPlacement().getSourceIndexId() != getBaseIndexId() || hasChangelog()
+                    || !job.matchesSource(changelogPeriodId, getBaseSchemaVersion(), getChangelogConfig())) {
+                return null;
+            }
+            return autoIncrementGenerator == null ? stagedChangelogLsns
+                    : autoIncrementGenerator.getColumnId() == Column.CHANGELOG_LSN_AUTO_INC_ID
+                            ? autoIncrementGenerator : null;
+        } finally {
+            readUnlock();
+        }
+    }
+
+    // Preparation worker only. Journal I/O may block this worker, never the base writer.
+    // Discard a range on a lost race, without resetting the allocator on the next job.
+    public Pair<Long, Long> reserveStagedChangelogLsns(Env env, ChangelogSwitchInfo job, int count)
+            throws UserException {
+        if (job == null || count <= 0 || isWriteLockHeldByCurrentThread() || rwLock.getReadHoldCount() != 0) {
+            return null;
+        }
+        long epoch = env.getEpoch();
+        AutoIncrementGenerator generator = currentLsnSource(env, job);
+        if (generator == null) {
+            return null;
+        }
+        Pair<Long, Long> range;
+        synchronized (generator) {
+            if (!env.isMaster() || !env.isReady() || env.getEpoch() != epoch
+                    || currentLsnSource(env, job) != generator) {
+                return null;
+            }
+            generator.setEditLog(env.getEditLog());
+            range = generator.getAutoIncrementRange(Column.CHANGELOG_LSN_AUTO_INC_ID, count, -1);
+        }
+        return env.isMaster() && env.isReady() && env.getEpoch() == epoch
+                && currentLsnSource(env, job) == generator
+                ? range : null;
     }
 
     public AutoIncrementGenerator getAutoIncrementGenerator() {
