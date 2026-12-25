@@ -944,6 +944,9 @@ class ChangelogWritePlanTest {
             Deencapsulation.setField(log, "flushThread", Thread.currentThread());
             Deencapsulation.setField(log, "journal", journal);
             Deencapsulation.setField(log, "lastEditLogRollTimeMs", System.currentTimeMillis());
+            // Open the same journal session that will receive the frozen cut.
+            Mockito.doCallRealMethod().when(log).open();
+            log.open();
             Mockito.doCallRealMethod().when(log).prepareChangelogSwitchIntent(frozen);
             FutureTask<Void> record = new FutureTask<>(() -> {
                 env.recordChangelogSwitchIntent(frozen);
@@ -1021,6 +1024,7 @@ class ChangelogWritePlanTest {
             Assertions.assertSame(frozen, dup.getChangelogSwitchIntent());
             Assertions.assertFalse(dup.hasPendingChangelogIntent());
             Assertions.assertFalse(dup.hasChangelog());
+            Mockito.verify(journal).open();
             Mockito.verify(journal).write(Mockito.any(JournalBatch.class));
             dup.writeLock();
             try {
