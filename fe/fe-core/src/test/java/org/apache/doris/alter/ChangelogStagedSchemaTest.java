@@ -1200,6 +1200,40 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void progressSamplingDefersTheWholeReportWhenAWriterQueues() throws Exception {
+        for (int at : List.of(1, 2)) {
+            var table = Mockito.spy(existingTable());
+            List<ChangelogSwitchInfo> journal = new ArrayList<>();
+            Env env = journalLeader(table, journal);
+            Database db = env.getInternalCatalog().getDbNullable(1L);
+            startCleanupJob(env, table);
+            ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+            ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+            var handler = new SchemaChangeHandler();
+            var writer = new CompletableFuture<Void>();
+            var reads = new AtomicLong();
+            Mockito.doAnswer(call -> {
+                Object through = call.callRealMethod();
+                if (reads.incrementAndGet() == at) {
+                    queueWriter(table, writer, () -> commitBase(table, 4, 41));
+                }
+                return through;
+            }).when(table).getBaseOnlyThrough(Mockito.eq(job.getJobId()), Mockito.anyLong());
+
+            String deferred = handler.getAlterJobInfosByDb(db).get(0).get(10).toString();
+            writer.get(5, TimeUnit.SECONDS);
+            Assertions.assertEquals(at, reads.get());
+            Assertions.assertTrue(deferred.endsWith("Changelog partition sampling deferred"), deferred);
+            Assertions.assertFalse(deferred.contains("partitions advanced"));
+            String fresh = handler.getAlterJobInfosByDb(db).get(0).get(10).toString();
+            Assertions.assertTrue(fresh.endsWith("1/2 partitions advanced, 1 awaiting visibility"), fresh);
+            Assertions.assertEquals(at + 2, reads.get());
+            Assertions.assertSame(job, table.getChangelogSwitchIntent());
+            Assertions.assertEquals(2, journal.size());
+        }
+    }
+
+    @Test
     void independentlyTracksVisibleAndPendingCommitsWithoutPublishing() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();

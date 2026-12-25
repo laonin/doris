@@ -1088,13 +1088,28 @@ public final class ChangelogPreparation {
 
     static String describeTargets(OlapTable table, ChangelogSwitchInfo job) {
         try {
-            Map<Long, CatchUpTarget> targets = catchUpTargets(table, job);
-            if (targets == null) {
+            // SHOW runs under the source read lock. Count in one pass without retaining
+            // a partition snapshot or scanning it again after a writer has queued.
+            checkTargetSource(table, job);
+            Map<Long, Long> versions = job.getPartitionVersions();
+            int advanced = 0;
+            int publishing = 0;
+            for (var entry : versions.entrySet()) {
+                if (table.hasChangelogLockWaiters()) {
+                    return "Changelog partition sampling deferred";
+                }
+                CatchUpTarget target = catchUpTarget(table, job, entry);
+                if (target.committed > target.start) {
+                    advanced++;
+                }
+                if (target.committed > target.visible) {
+                    publishing++;
+                }
+            }
+            if (table.hasChangelogLockWaiters()) {
                 return "Changelog partition sampling deferred";
             }
-            long advanced = targets.values().stream().filter(t -> t.committed > t.start).count();
-            long publishing = targets.values().stream().filter(t -> t.committed > t.visible).count();
-            return advanced + "/" + targets.size() + " partitions advanced, " + publishing + " awaiting visibility";
+            return advanced + "/" + versions.size() + " partitions advanced, " + publishing + " awaiting visibility";
         } catch (AnalysisException e) {
             return e.getMessage();
         }
