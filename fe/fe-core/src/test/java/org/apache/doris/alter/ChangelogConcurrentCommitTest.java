@@ -623,6 +623,11 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void streamBurstOutrunsOneVisitThenHandsOffWithoutResubmission() throws Exception {
+        handoff("journalPublishedBurst");
+    }
+
+    @Test
     void streamJoiningDuringDerivationRequiresItsOwnVisibleTail() throws Exception {
         handoff("journalPublishedJoining");
     }
@@ -700,8 +705,12 @@ class ChangelogConcurrentCommitTest {
         }
         List<Long> derived = new ArrayList<>();
         List<TChangelogDeriveRequest> attempts = new ArrayList<>();
-        var entered = new CountDownLatch(1);
-        var release = new CountDownLatch(1);
+        boolean burst = "journalPublishedBurst".equals(mode);
+        int arrivals = burst ? 5 : 1;
+        var entered = new java.util.concurrent.Semaphore(0);
+        var release = new java.util.concurrent.Semaphore(0);
+        List<Long> writers = new ArrayList<>();
+        writers.add(first);
         var worker = Executors.newSingleThreadExecutor();
         try {
             var sender = new ChangelogStagedSchema.PairSender() {
@@ -726,12 +735,13 @@ class ChangelogConcurrentCommitTest {
                     long txn = request.getSource().getObserved().getPlan().getWriteTxnId();
                     derived.add(txn);
                     attempts.add(request.deepCopy());
-                    if (derived.size() == 1) {
-                        // The second writer must finish while the first replica RPC is outstanding.
-                        entered.countDown();
-                        Assertions.assertTrue(Assertions.assertDoesNotThrow(() -> release.await(15, TimeUnit.SECONDS)));
+                    // Hold one replica response per transaction while the next stream publishes.
+                    if (derived.size() <= 2 * arrivals && derived.size() % 2 == 1) {
+                        entered.release();
+                        Assertions.assertTrue(Assertions.assertDoesNotThrow(() -> release.tryAcquire(15,
+                                TimeUnit.SECONDS)));
                     }
-                    long lastTso = delayed ? 503L : 502L;
+                    long lastTso = burst ? 501L + writers.indexOf(txn) : (delayed ? 503L : 502L);
                     Assertions.assertEquals(txn == first ? 501L : (txn == pending ? 502L : lastTso),
                             request.getEventTso());
                     if (loseReceipt && derived.size() == 4) {
@@ -743,26 +753,44 @@ class ChangelogConcurrentCommitTest {
                 }
             };
             var attempt = worker.submit(() -> ChangelogPreparation.resume(leader, table, sender));
-            long second;
-            try {
-                if (!entered.await(10, TimeUnit.SECONDS)) {
+            for (int i = 0; i < arrivals; i++) {
+                if (!entered.tryAcquire(10, TimeUnit.SECONDS)) {
                     attempt.get(1, TimeUnit.SECONDS);
-                    Assertions.fail("No derivation request reached the transport");
+                    Assertions.fail("No derivation request reached the transport for arrival " + i);
                 }
-                second = joining ? stream : commitBase(global, db, table, "base_during_derivation");
+                long writer = joining ? stream : commitBase(global, db, table, "base_during_derivation_" + i);
                 if (joining && !open) {
                     commitBase(global, db, table, stream);
                 }
                 if (!delayed && !open) {
-                    finishBase(global, db, table, second);
+                    finishBase(global, db, table, writer);
                 }
                 Assertions.assertFalse(attempt.isDone());
-            } finally {
-                release.countDown();
+                writers.add(writer);
+                release.release();
             }
             var pass = attempt.get(10, TimeUnit.SECONDS);
+            long second = writers.get(1);
             Assertions.assertNotEquals(first, second);
-            if (open) {
+            if (burst) {
+                Assertions.assertNull(pass.prepareActivation());
+                Assertions.assertFalse(table.hasChangelog());
+                Assertions.assertEquals(6, writers.stream().distinct().count());
+                List<Long> expected = writers.stream().flatMap(id -> java.util.stream.Stream.of(id, id)).toList();
+                Assertions.assertEquals(expected.subList(0, 10), derived);
+                for (var part : table.getPartitions()) {
+                    Assertions.assertEquals(part.getVisibleVersion(), part.getCommittedVersion());
+                    Assertions.assertEquals(part.getVisibleVersion() - 1, pass.cursor.getAfter().get(part.getId()));
+                }
+                for (long id : writers) {
+                    Assertions.assertEquals(TransactionStatus.VISIBLE,
+                            global.getTransactionState(db.getId(), id).getTransactionStatus());
+                }
+                // Lose local scheduling state. Only replica work can repeat after recovery.
+                pass = ChangelogPreparation.resume(leader, table, sender);
+                Assertions.assertEquals(expected, derived.subList(10, derived.size()));
+                Assertions.assertEquals(attempts.subList(0, 10), attempts.subList(10, 20));
+            } else if (open) {
                 Assertions.assertNull(pass.activation);
                 Assertions.assertFalse(table.hasChangelog());
                 Assertions.assertEquals(List.of(first, first), derived);
@@ -802,12 +830,12 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(attempts.subList(0, 4), attempts.subList(4, 8));
             }
             Assertions.assertNotNull(pass.activation);
-            long last = delayed ? 503L : 502L;
+            long last = burst ? 506L : (delayed ? 503L : 502L);
             Assertions.assertEquals(Map.of(CatalogTestUtil.testPartitionId2, last, SECOND_PARTITION, last),
                     pass.activation.getLastCommits());
             return pass;
         } finally {
-            release.countDown();
+            release.release(arrivals);
             worker.shutdownNow();
         }
     }
@@ -858,11 +886,13 @@ class ChangelogConcurrentCommitTest {
             ChangelogPreparation.CatchUpPass pass;
             if (mode.startsWith("journalPublished")) {
                 var stagedClock = Mockito.mock(org.apache.doris.tso.TSOService.class);
-                Mockito.when(stagedClock.tryAllocateStagedCommitTso(env)).thenReturn(501L, 502L, 503L);
+                Mockito.when(stagedClock.tryAllocateStagedCommitTso(env))
+                        .thenReturn(501L, 502L, 503L, 504L, 505L, 506L);
                 Deencapsulation.setField(env, "tsoService", stagedClock);
                 Config.enable_feature_changelog = true;
                 pass = movingPublication(leader, global, db, table, mode);
-                int committed = "journalPublishedDelayed".equals(mode) ? 3 : 2;
+                int committed = "journalPublishedBurst".equals(mode) ? 6
+                        : ("journalPublishedDelayed".equals(mode) ? 3 : 2);
                 a += committed;
                 b += committed;
             } else {
