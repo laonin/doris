@@ -1,0 +1,371 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.alter;
+
+import org.apache.doris.catalog.CatalogTestUtil;
+import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.DataProperty;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.FakeEditLog;
+import org.apache.doris.catalog.FakeEnv;
+import org.apache.doris.catalog.LocalReplica;
+import org.apache.doris.catalog.LocalTablet;
+import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.RandomDistributionInfo;
+import org.apache.doris.catalog.Replica;
+import org.apache.doris.catalog.ReplicaAllocation;
+import org.apache.doris.catalog.TabletMeta;
+import org.apache.doris.persist.ChangelogSwitchInfo;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.thrift.TChangelogPairAction;
+import org.apache.doris.thrift.TChangelogWriteColumnMapping;
+import org.apache.doris.thrift.TChangelogWriteColumnMappings;
+import org.apache.doris.thrift.TStatus;
+import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TStorageMedium;
+import org.apache.doris.thrift.TTabletCommitInfo;
+import org.apache.doris.transaction.ChangelogWriteMapping;
+import org.apache.doris.transaction.ChangelogWritePlan;
+import org.apache.doris.transaction.FakeTransactionIDGenerator;
+import org.apache.doris.transaction.GlobalTransactionMgr;
+import org.apache.doris.transaction.SubTransactionState;
+import org.apache.doris.transaction.TabletCommitInfo;
+import org.apache.doris.transaction.TransactionState;
+import org.apache.doris.transaction.TransactionState.LoadJobSourceType;
+import org.apache.doris.transaction.TransactionStatus;
+import org.apache.doris.transaction.TxnWriteSchemaSnapshot;
+
+import com.google.gson.JsonObject;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+
+class ChangelogConcurrentCommitTest {
+    private static final long SECOND_PARTITION = 340;
+    private static final long SECOND_TABLET = 341;
+
+    private void setupTable(Database db, OlapTable table) {
+        int uid = 0;
+        for (Column column : table.getBaseSchema(true)) {
+            column.setUniqueId(++uid);
+        }
+        table.getBaseIndexMeta().setMaxColUniqueId(uid);
+        table.setEnableLightSchemaChange(true);
+        long be = CatalogTestUtil.testBackendId1;
+        Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
+        Replica replica = first.getBaseIndex().getTablet(CatalogTestUtil.testTabletId2).getReplicaByBackendId(be);
+        int hash = table.getBaseIndexMeta().getSchemaHash();
+        replica.setSchemaHash(hash);
+        replica.setPathHash(101);
+        MaterializedIndex index = new MaterializedIndex(table.getBaseIndexId(), MaterializedIndex.IndexState.NORMAL);
+        LocalTablet tablet = new LocalTablet(SECOND_TABLET);
+        index.addTablet(tablet, new TabletMeta(db.getId(), table.getId(), SECOND_PARTITION,
+                table.getBaseIndexId(), hash, TStorageMedium.HDD, false));
+        LocalReplica other = new LocalReplica(342, be, Replica.ReplicaState.NORMAL, 30, hash);
+        other.setPathHash(102);
+        tablet.addReplica(other);
+        Partition second = new Partition(SECOND_PARTITION, "p_other", index, new RandomDistributionInfo(1));
+        second.updateVisibleVersion(30);
+        second.setNextVersion(31);
+        table.getPartitionInfo().setReplicaAllocation(SECOND_PARTITION, new ReplicaAllocation((short) 1));
+        table.getPartitionInfo().setDataProperty(SECOND_PARTITION,
+                new DataProperty(DataProperty.DEFAULT_STORAGE_MEDIUM));
+        table.addPartition(second);
+    }
+
+    private ChangelogSwitchInfo replayPreparation(Env env, Database db, OlapTable table) throws Exception {
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze(table.getName(), new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogSwitchInfo job;
+        table.readLock();
+        try {
+            ChangelogStagedSchema staged = ChangelogStagedSchema.prepare(table, plan, 402, 1234);
+            ChangelogSwitchInfo intent = new ChangelogSwitchInfo(db.getId(), table.getId(), 401, 0,
+                    table.getBaseSchemaVersion(), staged.getPartitionVersions(), table.getChangelogConfig(),
+                    plan.getTarget());
+            job = staged.freezePlacement(table, intent, new AtomicLong(500)::incrementAndGet);
+        } finally {
+            table.readUnlock();
+        }
+        env.replayChangelogSwitchIntent(job);
+        env.replayChangelogSwitchIntent(job.prepared());
+        return table.getChangelogSwitchIntent();
+    }
+
+    private TxnWriteSchemaSnapshot plan(Database db, OlapTable table, long id) {
+        table.readLock();
+        try {
+            return TxnWriteSchemaSnapshot.captureForSink(db.getId(), id, table, false);
+        } finally {
+            table.readUnlock();
+        }
+    }
+
+    private void commit(GlobalTransactionMgr global, Database db, OlapTable table, long id) throws Exception {
+        long be = CatalogTestUtil.testBackendId1;
+        Assertions.assertTrue(table.tryWriteLock(3, TimeUnit.SECONDS), "catch-up held a table lock during RPC");
+        try {
+            global.commitTransaction(db, List.of(table), id, List.of(new TabletCommitInfo(
+                    CatalogTestUtil.testTabletId2, be), new TabletCommitInfo(SECOND_TABLET, be)), 1000, null);
+        } finally {
+            table.writeUnlock();
+        }
+    }
+
+    @Test
+    void precommitBeforeEnableBindsOnlyAtFinalCommitAndSurvivesReplay() throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
+                    TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+            long id = global.beginTransaction(db.getId(), List.of(table.getId()), "two_phase", coordinator,
+                    LoadJobSourceType.BACKEND_STREAMING, 600);
+            global.preCommitTransaction2PC(db, List.of(table), id, List.of(
+                    new TabletCommitInfo(SECOND_TABLET, CatalogTestUtil.testBackendId1)), 1000, null);
+            Assertions.assertFalse(GsonUtils.GSON.toJson(log.getTransaction(id)).contains("baseOnlyJob"));
+            ChangelogSwitchInfo job = replayPreparation(env, db, table);
+            global.commitTransaction2PC(db, List.of(table), id, 1000);
+            TransactionState committed = log.getTransaction(id);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, committed.getTransactionStatus());
+            Assertions.assertEquals(31, table.getBaseOnlyThrough(job.getJobId(), SECOND_PARTITION));
+            String record = GsonUtils.GSON.toJson(committed);
+            Assertions.assertTrue(record.contains("baseOnlyJob"));
+            Env successor = CatalogTestUtil.createTestCatalog();
+            Database restoredDb = successor.getInternalCatalog().getDbOrMetaException(db.getId());
+            OlapTable restored = (OlapTable) restoredDb.getTableOrMetaException(table.getId());
+            setupTable(restoredDb, restored);
+            replayPreparation(successor, restoredDb, restored);
+            GlobalTransactionMgr manager = (GlobalTransactionMgr) successor.getGlobalTransactionMgr();
+            manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(record, TransactionState.class));
+            Assertions.assertEquals(31, restored.getBaseOnlyThrough(job.getJobId(), SECOND_PARTITION));
+            Assertions.assertEquals(31, restored.getPartition(SECOND_PARTITION).getCommittedVersion());
+            Assertions.assertEquals(30, restored.getPartition(SECOND_PARTITION).getVisibleVersion());
+        }
+    }
+
+    @Test
+    void everyChildVersionMustBeBaseOnlyEvenWhenNextVersionIsCoalesced() throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            ChangelogSwitchInfo job = replayPreparation(env, db, table);
+            TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
+                    TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+            long id = global.beginTransaction(db.getId(), List.of(table.getId()), "children", coordinator,
+                    LoadJobSourceType.FRONTEND, 600);
+            long second = global.getNextTransactionId();
+            TransactionState state = global.getTransactionState(db.getId(), id);
+            state.setSubTxnIds(List.of(id, second));
+            List<TTabletCommitInfo> tablets = List.of(
+                    new TTabletCommitInfo(SECOND_TABLET, CatalogTestUtil.testBackendId1));
+            table.writeLock();
+            try {
+                global.commitTransactionWithoutLock(db.getId(), List.of(table), id, List.of(
+                        new SubTransactionState(id, table, tablets, SubTransactionState.SubTransactionType.INSERT),
+                        new SubTransactionState(second, table, tablets, SubTransactionState.SubTransactionType.INSERT)),
+                        1000);
+            } finally {
+                table.writeUnlock();
+            }
+            Assertions.assertEquals(32, table.getBaseOnlyThrough(job.getJobId(), SECOND_PARTITION));
+            Assertions.assertEquals(32, table.getPartition(SECOND_PARTITION).getCommittedVersion());
+            String record = GsonUtils.GSON.toJson(log.getTransaction(id));
+            for (boolean tableMarker : List.of(true, false)) {
+                TransactionState replay = GsonUtils.GSON.fromJson(record, TransactionState.class);
+                if (tableMarker) {
+                    replay.getTableCommitInfoBySubTxnId(id).setCommitTSO(12345);
+                } else {
+                    replay.getTableCommitInfoBySubTxnId(id).getPartitionCommitInfo(SECOND_PARTITION).setTso(12345);
+                }
+                Env successor = CatalogTestUtil.createTestCatalog();
+                Database target = successor.getInternalCatalog().getDbOrMetaException(db.getId());
+                OlapTable restored = (OlapTable) target.getTableOrMetaException(table.getId());
+                setupTable(target, restored);
+                replayPreparation(successor, target, restored);
+                successor.getGlobalTransactionMgr().replayUpsertTransactionState(replay);
+                Assertions.assertEquals(32, restored.getPartition(SECOND_PARTITION).getCommittedVersion());
+                Assertions.assertEquals(30, restored.getBaseOnlyThrough(job.getJobId(), SECOND_PARTITION));
+            }
+        }
+    }
+
+    @Test
+    void replayChecksTheActualChildMappingWithoutHoldingUpTheBaseCommit() throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            ChangelogSwitchInfo job = replayPreparation(env, db, table);
+            TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
+                    TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+            long id = global.beginTransaction(db.getId(), List.of(table.getId()), "mapped_child", coordinator,
+                    LoadJobSourceType.FRONTEND, 600);
+            long child = global.getNextTransactionId();
+            TransactionState state = global.getTransactionState(db.getId(), id);
+            state.setSubTxnIds(List.of(id, child));
+            List<TTabletCommitInfo> tablets = List.of(
+                    new TTabletCommitInfo(SECOND_TABLET, CatalogTestUtil.testBackendId1));
+            table.writeLock();
+            try {
+                global.commitTransactionWithoutLock(db.getId(), List.of(table), id, List.of(
+                        new SubTransactionState(id, table, tablets, SubTransactionState.SubTransactionType.INSERT),
+                        new SubTransactionState(child, table, tablets, SubTransactionState.SubTransactionType.INSERT)),
+                        1000);
+            } finally {
+                table.writeUnlock();
+            }
+            // Replay a mixed record: no TSO, but the persisted dispatch mapping names an event column.
+            ChangelogWriteMapping mapping = ChangelogWriteMapping.fromThrift(new TChangelogWriteColumnMappings()
+                    .setNeedHistoricalValue(false).setEntries(List.of(new TChangelogWriteColumnMapping()
+                            .setSourceColumnUniqueId(1).setCurrentColumnUniqueId(8))));
+            TxnWriteSchemaSnapshot snapshot = new TxnWriteSchemaSnapshot(table.getId(),
+                    TxnWriteSchemaSnapshot.schemaVersions(table), Map.of(table.getBaseIndexId(), mapping), false);
+            for (long mapped : List.of(id, child)) {
+                JsonObject record = GsonUtils.GSON.toJsonTree(log.getTransaction(id)).getAsJsonObject();
+                record.add("writeSchemas", GsonUtils.GSON.toJsonTree(Map.of(mapped, Map.of(table.getId(), snapshot))));
+                TransactionState replay = GsonUtils.GSON.fromJson(record, TransactionState.class);
+                Assertions.assertEquals(Map.of(table.getBaseIndexId(), mapping),
+                        replay.getChangelogWriteMappings(mapped));
+                Env successor = CatalogTestUtil.createTestCatalog();
+                Database target = successor.getInternalCatalog().getDbOrMetaException(db.getId());
+                OlapTable restored = (OlapTable) target.getTableOrMetaException(table.getId());
+                setupTable(target, restored);
+                replayPreparation(successor, target, restored);
+                successor.getGlobalTransactionMgr().replayUpsertTransactionState(replay);
+                Assertions.assertEquals(32, restored.getPartition(SECOND_PARTITION).getCommittedVersion());
+                Assertions.assertEquals(mapped == id ? 30 : 31,
+                        restored.getBaseOnlyThrough(job.getJobId(), SECOND_PARTITION));
+            }
+        }
+    }
+
+    @Test
+    void bothPartitionsAcceptActualCommitsWhileReplicaResponseIsDelayed() throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
+            Partition second = table.getPartition(SECOND_PARTITION);
+            TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
+                    TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+            long old = global.beginTransaction(db.getId(), List.of(table.getId()), "prior", coordinator,
+                    LoadJobSourceType.INSERT_STREAMING, 600);
+            TxnWriteSchemaSnapshot oldPlan = plan(db, table, old);
+            ChangelogSwitchInfo job = replayPreparation(env, db, table);
+            long seed = global.beginTransaction(db.getId(), List.of(table.getId()), "first", coordinator,
+                    LoadJobSourceType.BACKEND_STREAMING, 600);
+            global.registerWriteSchema(db.getId(), seed, plan(db, table, seed));
+            commit(global, db, table, seed);
+            // Simulate only the first visibility report. The next two commits stay in flight.
+            first.updateVisibleVersion(first.getCommittedVersion());
+            second.updateVisibleVersion(second.getCommittedVersion());
+            Env leader = Mockito.mock(Env.class);
+            Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
+            Mockito.when(leader.isReady()).thenReturn(true);
+            Mockito.when(leader.isMaster()).thenReturn(true);
+            Mockito.when(leader.getInternalCatalog()).thenReturn(env.getInternalCatalog());
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            ExecutorService worker = Executors.newSingleThreadExecutor();
+            try {
+                Future<ChangelogPreparation.CatchUpPass> pass = worker.submit(() ->
+                        ChangelogPreparation.resume(leader, table, (be, op) -> {
+                            Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
+                            Assertions.assertEquals(op.getCompanion().getVersion() + 1, op.getCatchUpVersion());
+                            entered.countDown();
+                            Assertions.assertTrue(Assertions.assertDoesNotThrow(() -> release.await(10,
+                                    TimeUnit.SECONDS)));
+                            return new TStatus(TStatusCode.OK);
+                        }));
+                try {
+                    if (!entered.await(5, TimeUnit.SECONDS)) {
+                        pass.get(1, TimeUnit.SECONDS);
+                        Assertions.fail("No catch-up request reached the transport");
+                    }
+                    long fresh = global.beginTransaction(db.getId(), List.of(table.getId()), "current", coordinator,
+                            LoadJobSourceType.BACKEND_STREAMING, 600);
+                    global.registerWriteSchema(db.getId(), fresh, plan(db, table, fresh));
+                    global.registerWriteSchema(db.getId(), old, oldPlan);
+                    for (long id : List.of(fresh, old)) {
+                        commit(global, db, table, id);
+                        Assertions.assertEquals(TransactionStatus.COMMITTED,
+                                log.getTransaction(id).getTransactionStatus());
+                    }
+                    Assertions.assertEquals(15, table.getBaseOnlyThrough(job.getJobId(), first.getId()));
+                    Assertions.assertEquals(33, table.getBaseOnlyThrough(job.getJobId(), second.getId()));
+                    Assertions.assertFalse(pass.isDone());
+                    Assertions.assertEquals(15, first.getCommittedVersion());
+                    Assertions.assertEquals(33, second.getCommittedVersion());
+                    Assertions.assertEquals(ChangelogWritePlan.Status.LEGACY_OR_STALE,
+                            log.getTransaction(old).getChangelogWriteStatus(job));
+                    Assertions.assertEquals(ChangelogWritePlan.Status.BE_UNVERIFIED,
+                            log.getTransaction(fresh).getChangelogWriteStatus(job));
+                    for (long id : List.of(old, fresh)) {
+                        TransactionState replay = GsonUtils.GSON.fromJson(
+                                GsonUtils.GSON.toJson(log.getTransaction(id)), TransactionState.class);
+                        Assertions.assertEquals(log.getTransaction(id).getChangelogWriteStatus(job),
+                                replay.getChangelogWriteStatus(job));
+                        Assertions.assertTrue(replay.getChangelogWriteMappings(id).isEmpty());
+                    }
+                } finally {
+                    release.countDown();
+                }
+                ChangelogPreparation.CatchUpPass report = pass.get(5, TimeUnit.SECONDS);
+                Assertions.assertEquals(ChangelogWritePlan.CommitStatus.CHANGED, report.commitStatus);
+                Assertions.assertEquals(Map.of(first.getId(), 13L, second.getId(), 31L), report.confirmedVersions);
+                Assertions.assertFalse(table.hasChangelog());
+            } finally {
+                release.countDown();
+                worker.shutdownNow();
+            }
+        }
+    }
+}

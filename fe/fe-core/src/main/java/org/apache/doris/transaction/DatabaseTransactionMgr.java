@@ -60,6 +60,7 @@ import org.apache.doris.event.DataChangeEvent;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.persist.BatchRemoveTransactionsOperationV2;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.CleanLabelOperationLog;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
@@ -73,6 +74,9 @@ import org.apache.doris.task.ClearTransactionTask;
 import org.apache.doris.task.PublishVersionTask;
 import org.apache.doris.thrift.TTabletCommitInfo;
 import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
+import org.apache.doris.transaction.ChangelogWritePlan.CommitStatus;
+import org.apache.doris.transaction.TxnWriteSchemaSnapshot.Reports;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
@@ -99,6 +103,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
@@ -139,6 +144,11 @@ public class DatabaseTransactionMgr {
     private static volatile Map<String, Integer> cachedResourceGroupSuccQuorum = Map.of();
 
     private final long dbId;
+    // One weak cursor per live preparation. Only the background reader touches
+    // this monitor. Expiry, replay and concurrent publication can invalidate hints.
+    private final Map<ChangelogSwitchInfo, Iterator<TransactionState>> publishedCursors = new WeakHashMap<>();
+    private static final int PUBLISHED_SCAN_BATCH = 128;
+    private final ChangelogWritePlan.Activity changelogActivity = new ChangelogWritePlan.Activity();
 
     // the lock is used to control the access to transaction states
     // no other locks should be inside this lock
@@ -500,11 +510,12 @@ public class DatabaseTransactionMgr {
         Set<Long> totalInvolvedBackends = Sets.newHashSet();
         Map<Long, Set<Long>> tableToPartition = new HashMap<>();
 
-        checkCommitStatus(tableList, transactionState, tabletCommitInfos, txnCommitAttachment, errorReplicaIds,
-                          tableToPartition, totalInvolvedBackends);
+        List<Reports> reports = checkCommitStatus(tableList, transactionState, tabletCommitInfos,
+                txnCommitAttachment, errorReplicaIds, tableToPartition, totalInvolvedBackends);
 
         EditLog.EditLogItem logItem = null;
         synchronized (transactionState) {
+            transactionState.installChangelogReports(reports);
             unprotectedPreCommitTransaction2PC(transactionState, errorReplicaIds, tableToPartition,
                     totalInvolvedBackends, db);
             if (Config.enable_txn_log_outside_lock) {
@@ -517,10 +528,10 @@ public class DatabaseTransactionMgr {
         LOG.info("transaction:[{}] successfully pre-committed", transactionState);
     }
 
-    private void checkCommitStatus(List<Table> tableList, TransactionState transactionState,
-                                   List<TabletCommitInfo> tabletCommitInfos, TxnCommitAttachment txnCommitAttachment,
-                                   Set<Long> errorReplicaIds, Map<Long, Set<Long>> tableToPartition,
-                                   Set<Long> totalInvolvedBackends) throws UserException {
+    private List<Reports> checkCommitStatus(List<Table> tableList, TransactionState transactionState,
+            List<TabletCommitInfo> tabletCommitInfos, TxnCommitAttachment txnCommitAttachment,
+            Set<Long> errorReplicaIds, Map<Long, Set<Long>> tableToPartition,
+            Set<Long> totalInvolvedBackends) throws UserException {
         long transactionId = transactionState.getTransactionId();
         Database db = env.getInternalCatalog().getDbOrMetaException(dbId);
 
@@ -608,8 +619,13 @@ public class DatabaseTransactionMgr {
         List<Replica> tabletWriteFailedReplicas = Lists.newArrayList();
         List<Replica> tabletVersionFailedReplicas = Lists.newArrayList();
 
+        List<Reports> reports = new ArrayList<>();
         for (long tableId : tableToPartition.keySet()) {
             OlapTable table = (OlapTable) db.getTableOrMetaException(tableId);
+            Reports report = transactionState.collectChangelogReports(table);
+            if (report != null) {
+                reports.add(report);
+            }
             for (Partition partition : table.getAllPartitions()) {
                 if (!tableToPartition.get(tableId).contains(partition.getId())) {
                     continue;
@@ -686,6 +702,9 @@ public class DatabaseTransactionMgr {
                                 // for example, a replica is in clone state
                                 if (replica.getLastFailedVersion() < 0) {
                                     tabletSuccReplicas.add(replica);
+                                    if (report != null) {
+                                        report.add(index.getId(), partition.getId(), tabletId, tabletBackend, replica);
+                                    }
                                 } else {
                                     tabletVersionFailedReplicas.add(replica);
                                 }
@@ -754,6 +773,8 @@ public class DatabaseTransactionMgr {
                 }
             }
         }
+        reports.forEach(Reports::finish);
+        return reports;
     }
 
     private static Map<String, Integer> getResourceGroupSuccQuorum() {
@@ -920,6 +941,19 @@ public class DatabaseTransactionMgr {
     public void commitTransaction(List<Table> tableList, long transactionId, List<TabletCommitInfo> tabletCommitInfos,
                                   TxnCommitAttachment txnCommitAttachment, Boolean is2PC)
             throws UserException {
+        // Cover TSO acquisition, callbacks, the in-memory transition, journal and version
+        // advancement in the existing commit order. A failed attempt invalidates only the check.
+        changelogActivity.enter();
+        try {
+            commitSingleTransaction(tableList, transactionId, tabletCommitInfos, txnCommitAttachment, is2PC);
+        } finally {
+            changelogActivity.leave();
+        }
+    }
+
+    private void commitSingleTransaction(List<Table> tableList, long transactionId,
+            List<TabletCommitInfo> tabletCommitInfos, TxnCommitAttachment txnCommitAttachment, boolean is2PC)
+            throws UserException {
         env.debugBlockAllOnGlobalLock("FE.BLOCK_IMPORT_LOCK");
         // check status
         // the caller method already own tables' write lock
@@ -944,9 +978,10 @@ public class DatabaseTransactionMgr {
         Set<Long> errorReplicaIds = Sets.newHashSet();
         Set<Long> totalInvolvedBackends = Sets.newHashSet();
         Map<Long, Set<Long>> tableToPartition = new HashMap<>();
+        List<Reports> reports = List.of();
         if (!is2PC) {
-            checkCommitStatus(tableList, transactionState, tabletCommitInfos, txnCommitAttachment, errorReplicaIds,
-                    tableToPartition, totalInvolvedBackends);
+            reports = checkCommitStatus(tableList, transactionState, tabletCommitInfos,
+                    txnCommitAttachment, errorReplicaIds, tableToPartition, totalInvolvedBackends);
         }
         // Fetch before callbacks can acquire job locks or mark a job as committing. A disabled or
         // unavailable TSO service must fail without leaving callback state behind.
@@ -966,6 +1001,7 @@ public class DatabaseTransactionMgr {
                 if (is2PC) {
                     unprotectedCommitTransaction2PC(transactionState, db, commitTSO);
                 } else {
+                    transactionState.installChangelogReports(reports);
                     unprotectedCommitTransaction(transactionState, errorReplicaIds,
                             tableToPartition, totalInvolvedBackends, db, commitTSO);
                 }
@@ -994,6 +1030,16 @@ public class DatabaseTransactionMgr {
     }
 
     protected void commitTransaction(long transactionId, List<Table> tableList,
+            List<SubTransactionState> subTransactionStates) throws UserException {
+        changelogActivity.enter();
+        try {
+            commitSubTransactions(transactionId, tableList, subTransactionStates);
+        } finally {
+            changelogActivity.leave();
+        }
+    }
+
+    private void commitSubTransactions(long transactionId, List<Table> tableList,
             List<SubTransactionState> subTransactionStates) throws UserException {
         // check status
         // the caller method already own tables' write lock
@@ -1334,6 +1380,8 @@ public class DatabaseTransactionMgr {
             return;
         }
         PublishResult publishResult;
+        // The running entry disappears before the catalog version becomes visible.
+        changelogActivity.enter();
         try {
             // add all commit errors and publish errors to a single set
             Set<Long> errorReplicaIds = transactionState.getErrorReplicas();
@@ -1386,8 +1434,9 @@ public class DatabaseTransactionMgr {
             if (txnOperated) {
                 awaitTransactionState(logItem, transactionState);
             }
-            updateCatalogAfterVisible(transactionState, db, partitionVisibleVersions, backendPartitions);
+            updateCatalogAfterVisible(transactionState, db, partitionVisibleVersions, backendPartitions, false);
         } finally {
+            changelogActivity.leave();
             MetaLockUtils.writeUnlockTables(tableList);
         }
         // Here, we only wait for the EventProcessor to finish processing the event,
@@ -1783,6 +1832,8 @@ public class DatabaseTransactionMgr {
         for (long tableId : tableToPartition.keySet()) {
             OlapTable table = (OlapTable) db.getTableNullable(tableId);
             TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
+            transactionState.markBaseOnlyCommit(transactionState.getTransactionId(),
+                    tableCommitInfo, table.getBaseOnlyChangelogJob());
             if (Config.enable_feature_changelog && table.enableTso()) {
                 tableCommitInfo.setCommitTSO(commitTSO);
             }
@@ -1845,6 +1896,8 @@ public class DatabaseTransactionMgr {
                     continue;
                 }
                 TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
+                transactionState.markBaseOnlyCommit(subTransactionState.getSubTransactionId(),
+                        tableCommitInfo, table.getBaseOnlyChangelogJob());
                 tableCommitInfo.setVersion(tableNextVersion);
                 tableCommitInfo.setVersionTime(System.currentTimeMillis());
                 if (Config.enable_feature_changelog && table.enableTso()) {
@@ -1913,6 +1966,9 @@ public class DatabaseTransactionMgr {
             if (Config.enable_feature_changelog && table.enableTso()) {
                 tableCommitInfo.setCommitTSO(commitTSO);
             }
+            // Two-phase commit chooses the period at final version allocation, not at precommit.
+            transactionState.markBaseOnlyCommit(transactionState.getTransactionId(),
+                    tableCommitInfo, table.getBaseOnlyChangelogJob());
             Iterator<PartitionCommitInfo> partitionCommitInfoIterator
                     = tableCommitInfo.getIdToPartitionCommitInfo().values().iterator();
             while (partitionCommitInfoIterator.hasNext()) {
@@ -1960,6 +2016,7 @@ public class DatabaseTransactionMgr {
      */
     protected void unprotectUpdateInMemoryState(TransactionState transactionState, boolean isReplay) {
         if (!transactionState.getTransactionStatus().isFinalStatus()) {
+            transactionState.trackChangelogActivity(changelogActivity);
             if (idToRunningTransactionState.put(transactionState.getTransactionId(), transactionState) == null) {
                 runningTxnNums.incrementAndGet();
             }
@@ -1994,6 +2051,9 @@ public class DatabaseTransactionMgr {
                 }
             }
         }
+        // Covers admission, 2PC, both commit paths, visibility, abort and replay. A load
+        // can disappear from the running index before the next scan visits its bucket.
+        changelogActivity.changed();
         if (isReplay) {
             updateTxnLabels(transactionState);
         }
@@ -2590,6 +2650,11 @@ public class DatabaseTransactionMgr {
                         }
                     }
                 }
+                // Apply every child version before coalescing the partition's next version.
+                // An unmarked or event-bearing first write must also freeze the old
+                // version so the new committed version cannot be mistaken for history.
+                long jobId = partitionCommitInfo.getTso() == -1 ? tableCommitInfo.getBaseOnlyJob() : 0;
+                table.recordBaseOnlyVersion(jobId, partitionId, partitionCommitInfo.getVersion());
                 if (!partitionToVersionMap.containsKey(partition)
                         || partitionToVersionMap.get(partition) < partitionCommitInfo.getVersion()) {
                     partitionToVersionMap.put(partition, partitionCommitInfo.getVersion());
@@ -2609,7 +2674,7 @@ public class DatabaseTransactionMgr {
     }
 
     private boolean updateCatalogAfterVisible(TransactionState transactionState, Database db,
-            Map<Long, Long> partitionVisibleVersions, Map<Long, Set<Long>> backendPartitions) {
+            Map<Long, Long> partitionVisibleVersions, Map<Long, Set<Long>> backendPartitions, boolean isReplay) {
         Set<Long> errorReplicaIds = transactionState.getErrorReplicas();
         AnalysisManager analysisManager = Env.getCurrentEnv().getAnalysisManager();
         List<Long> newPartitionLoadedTableIds = new ArrayList<>();
@@ -2736,7 +2801,11 @@ public class DatabaseTransactionMgr {
             long versionTime = entry.getValue().getMiddle().first;
             long tso = entry.getValue().getMiddle().second;
             Partition partition = entry.getValue().getRight();
-            partition.updateVisibleVersionAndTime(version, versionTime, tso);
+            if (isReplay) {
+                partition.replayVisibleVersionAndTime(version, versionTime, tso);
+            } else {
+                partition.updateVisibleVersionAndTime(version, versionTime, tso);
+            }
             partitionVisibleVersions.put(partition.getId(), version);
             if (LOG.isDebugEnabled()) {
                 LOG.debug("transaction state {} set partition {}'s visible version to [{}]",
@@ -2753,6 +2822,73 @@ public class DatabaseTransactionMgr {
         analysisManager.updateUpdatedRows(transactionState.getTableIdToTabletDeltaRows(),
                 db.getId(), transactionState.getTransactionId());
         return true;
+    }
+
+    ChangelogWritePlan.Activity getChangelogActivity() {
+        return changelogActivity;
+    }
+
+    private Map<Long, ChangelogWritePlan.Published> publishedSources(ChangelogSwitchInfo job) {
+        Map<Long, ChangelogWritePlan.Published> result = new HashMap<>();
+        synchronized (publishedCursors) {
+            Iterator<TransactionState> cursor = publishedCursors.computeIfAbsent(job,
+                    ignored -> idToFinalStatusTransactionState.values().iterator());
+            for (int n = 0; n < PUBLISHED_SCAN_BATCH && cursor.hasNext(); n++) {
+                TransactionState state = cursor.next();
+                long id = state.getTransactionId();
+                if (idToFinalStatusTransactionState.get(id) != state) {
+                    continue;
+                }
+                ChangelogWritePlan.Published source = state.getPublishedChangelogSource(job);
+                if (source != null && idToFinalStatusTransactionState.get(id) == state) {
+                    result.put(id, source);
+                }
+            }
+            if (!cursor.hasNext()) {
+                publishedCursors.remove(job);
+            }
+        }
+        return result;
+    }
+
+    public CommitCheck inspectChangelogCommits(ChangelogSwitchInfo job) throws AnalysisException {
+        if (!ChangelogWritePlan.isPreparingEnable(job) || job.getDbId() != dbId) {
+            throw new AnalysisException("Missing or stale changelog preparation for database " + dbId);
+        }
+        long before = changelogActivity.completed();
+        Map<Long, ChangelogWritePlan.Status> pending = getPendingChangelogWrites(job);
+        Map<Long, ChangelogWritePlan.Probe> probes = new HashMap<>();
+        pending.forEach((id, status) -> {
+            if (status == ChangelogWritePlan.Status.BE_UNVERIFIED) {
+                TransactionState txn = idToRunningTransactionState.get(id);
+                ChangelogWritePlan.Probe probe = txn == null ? null : txn.getChangelogProbe(job);
+                if (probe != null) {
+                    probes.put(id, probe);
+                }
+            }
+        });
+        return new CommitCheck(job, changelogActivity, before, pending, probes, publishedSources(job));
+    }
+
+    public CommitStatus recheckChangelogCommits(OlapTable table, CommitCheck check) {
+        return check.recheck(table, changelogActivity);
+    }
+
+    /**
+     * Advisory work list for a preparing job. Iterate the concurrent index without holding up
+     * begin/commit, including transactions whose table list is still open. Even an empty sample
+     * cannot authorize publication: new and unsent plans require commit-order revalidation.
+     */
+    public Map<Long, ChangelogWritePlan.Status> getPendingChangelogWrites(ChangelogSwitchInfo job) {
+        Preconditions.checkArgument(ChangelogWritePlan.isPreparingEnable(job) && dbId == job.getDbId());
+        Map<Long, ChangelogWritePlan.Status> pending = new HashMap<>();
+        idToRunningTransactionState.forEach((id, txn) -> {
+            ChangelogWritePlan.Status status = txn.getChangelogWriteStatus(job);
+            if (status != ChangelogWritePlan.Status.FINISHED && status != ChangelogWritePlan.Status.UNRELATED) {
+                pending.put(id, status);
+            }
+        });
+        return pending;
     }
 
     public List<TransactionState> getUnFinishedPreviousLoad(long endTransactionId, List<Long> tableIdList) {
@@ -2890,16 +3026,18 @@ public class DatabaseTransactionMgr {
             tableList = MetaLockUtils.writeLockTablesIfExist(tableList);
         }
         writeLock();
+        changelogActivity.enter();
         try {
             // set transaction status will call txn state change listener
             transactionState.replaySetTransactionStatus();
             if (transactionState.getTransactionStatus() == TransactionStatus.COMMITTED) {
                 updateCatalogAfterCommitted(transactionState, db, true);
             } else if (transactionState.getTransactionStatus() == TransactionStatus.VISIBLE) {
-                updateCatalogAfterVisible(transactionState, db, Maps.newHashMap(), Maps.newHashMap());
+                updateCatalogAfterVisible(transactionState, db, Maps.newHashMap(), Maps.newHashMap(), true);
             }
             unprotectUpsertTransactionState(transactionState, true);
         } finally {
+            changelogActivity.leave();
             writeUnlock();
             LOG.info("replay a {} transaction {}",
                      transactionState.getTransactionStatus(), transactionState);

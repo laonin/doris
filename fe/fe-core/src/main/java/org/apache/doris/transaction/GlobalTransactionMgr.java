@@ -38,6 +38,7 @@ import org.apache.doris.metric.GaugeMetricImpl;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.persist.BatchRemoveTransactionsOperation;
 import org.apache.doris.persist.BatchRemoveTransactionsOperationV2;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.Frontend;
@@ -45,6 +46,8 @@ import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.thrift.TWaitingTxnStatusRequest;
 import org.apache.doris.thrift.TWaitingTxnStatusResult;
+import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
+import org.apache.doris.transaction.ChangelogWritePlan.CommitStatus;
 import org.apache.doris.transaction.TransactionState.LoadJobSourceType;
 import org.apache.doris.transaction.TransactionState.TxnCoordinator;
 
@@ -120,6 +123,25 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
             throw new AnalysisException("databaseTransactionMgr[" + dbId + "] does not exist");
         }
         return dbTransactionMgr;
+    }
+
+    // Planning can race with database removal. Never fail a write to update a local observation.
+    ChangelogWritePlan.Activity getChangelogActivity(long dbId) {
+        DatabaseTransactionMgr manager = dbIdToDatabaseTransactionMgrs.get(dbId);
+        return manager == null ? null : manager.getChangelogActivity();
+    }
+
+    @Override
+    public CommitCheck inspectChangelogCommits(ChangelogSwitchInfo job) throws AnalysisException {
+        if (job == null) {
+            throw new AnalysisException("Missing changelog preparation");
+        }
+        return getDatabaseTransactionMgr(job.getDbId()).inspectChangelogCommits(job);
+    }
+
+    @Override
+    public CommitStatus recheckChangelogCommits(OlapTable table, CommitCheck check) throws AnalysisException {
+        return getDatabaseTransactionMgr(check.getDbId()).recheckChangelogCommits(table, check);
     }
 
     @Override

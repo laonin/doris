@@ -18,9 +18,14 @@
 package org.apache.doris.transaction;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.LocalReplica;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Replica;
+import org.apache.doris.persist.ChangelogSwitchInfo;
+import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.persist.gson.GsonPostProcessable;
+import org.apache.doris.thrift.TOlapTableSchemaParam;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableListMultimap;
@@ -45,6 +50,19 @@ public final class TxnWriteSchemaSnapshot implements GsonPostProcessable {
     @SerializedName("partialUpdate")
     private final boolean partialUpdate;
     private transient PartialUpdateSchema partialSchema;
+    // Keep a candidate separate from active publish mappings and schema equality.
+    // A retry during a switch can lose eligibility, never fail the original write.
+    @SerializedName("stagedPlan")
+    private ChangelogWritePlan stagedPlan;
+    // Observing a job and including it in a sink are distinct, even with identical schema IDs.
+    // This bit never attests to delivery or durable events. Old images default to observation only.
+    @SerializedName("stagedAttached")
+    private boolean stagedAttached;
+    // Populated only by FE commit validation. Never copy from a sink registration.
+    @SerializedName("stagedReports")
+    private Map<Long, ReplicaPair> stagedReports;
+    // Older placements have no UID evidence. Never upgrade one on replay.
+    private transient ChangelogWritePlan observedPlan;
 
     // Width checks are the only commit-time consumers of the original columns. Freeze the
     // scalar values so a later change to a Column or its ScalarType cannot affect this write.
@@ -94,6 +112,14 @@ public final class TxnWriteSchemaSnapshot implements GsonPostProcessable {
         this.partialUpdate = partialUpdate;
     }
 
+    // A VALUES begin or a standalone schema capture is not evidence of the plan eventually sent.
+    public static TxnWriteSchemaSnapshot captureForSink(long dbId, long writeTxnId, OlapTable table,
+            boolean partialUpdate) {
+        TxnWriteSchemaSnapshot snapshot = capture(table, partialUpdate);
+        snapshot.bindPlan(ChangelogWritePlan.capture(dbId, writeTxnId, table));
+        return snapshot;
+    }
+
     public static TxnWriteSchemaSnapshot capture(OlapTable table, boolean partialUpdate) {
         Map<Long, Integer> versions = schemaVersions(table);
         Map<Long, ChangelogWriteMapping> mappings = new TreeMap<>();
@@ -117,8 +143,108 @@ public final class TxnWriteSchemaSnapshot implements GsonPostProcessable {
         return ImmutableMap.copyOf(versions);
     }
 
-    TxnWriteSchemaSnapshot persistentIdentity() {
-        return new TxnWriteSchemaSnapshot(tableId, indexSchemaVersions, changelogMappings, partialUpdate);
+    TxnWriteSchemaSnapshot forRegistration(ChangelogWritePlan plan) {
+        TxnWriteSchemaSnapshot copy = new TxnWriteSchemaSnapshot(tableId, indexSchemaVersions,
+                changelogMappings, partialUpdate);
+        copy.bindPlan(plan);
+        copy.stagedAttached = stagedAttached && copy.stagedPlan != null;
+        return copy;
+    }
+
+    /** One validation pass. Publish its result only if this exact registration is still current. */
+    static final class Reports {
+        private final TxnWriteSchemaSnapshot original;
+        private final long sourceIndex;
+        private final Map<Long, Long> startVersions;
+        private final Map<Long, ReplicaPair> placement;
+        private final Map<Long, ReplicaPair> successful = new HashMap<>();
+        private TxnWriteSchemaSnapshot result;
+
+        Reports(TxnWriteSchemaSnapshot original, ChangelogSwitchInfo job) {
+            this.original = original;
+            this.startVersions = job.getPartitionVersions();
+            this.sourceIndex = job.getPlacement().getSourceIndexId();
+            this.placement = job.getPlacement().getPairs();
+        }
+
+        void add(long index, long partition, long tablet, long backend, Replica replica) {
+            if (index != sourceIndex || !(replica instanceof LocalReplica) || replica.isBad()
+                    || replica.getState() != Replica.ReplicaState.NORMAL
+                    || replica.getBackendIdWithoutException() != backend) {
+                return;
+            }
+            Long start = startVersions.get(partition);
+            if (start == null || replica.getVersion() < start) {
+                return;
+            }
+            ReplicaPair pair = placement.get(replica.getId());
+            if (pair != null && replica.getId() > 0 && pair.getReplicaId() > 0 && pair.getReplicaId() != replica.getId()
+                    && pair.getCompanionId() > 0 && pair.getCompanionId() != tablet
+                    && pair.getBaseTabletId() == tablet && pair.getPartitionId() == partition
+                    && pair.getBackendId() == backend && pair.getPathHash() != -1
+                    && pair.getPathHash() == replica.getPathHash()) {
+                successful.put(replica.getId(), pair);
+            }
+        }
+
+        void finish() {
+            if (!successful.isEmpty()) {
+                result = original.forRegistration(original.stagedPlan);
+                result.stagedReports = Map.copyOf(successful);
+            }
+        }
+
+        TxnWriteSchemaSnapshot original() {
+            return original;
+        }
+
+        TxnWriteSchemaSnapshot result() {
+            return result;
+        }
+    }
+
+    ChangelogWritePlan.Probe probe(long txnId, ChangelogSwitchInfo job) {
+        if (!stagedAttached || stagedReports == null || stagedReports.isEmpty()
+                || job.getState() != ChangelogSwitchInfo.State.PREPARED || !stagedPlan.matches(txnId, job)
+                || !job.getPlacement().getPairs().entrySet().containsAll(stagedReports.entrySet())) {
+            return null;
+        }
+        return new ChangelogWritePlan.Probe(stagedPlan, stagedReports);
+    }
+
+    private void bindPlan(ChangelogWritePlan plan) {
+        if (plan != null && plan.boundTo(tableId, indexSchemaVersions)) {
+            stagedPlan = plan;
+        } else if (plan != null && plan.legacyObservation()) {
+            observedPlan = plan;
+        }
+    }
+
+    ChangelogWritePlan getChangelogWritePlan() {
+        return stagedPlan == null ? observedPlan : stagedPlan;
+    }
+
+    boolean hasStagedAttachment() {
+        return stagedAttached;
+    }
+
+    /** Only a prepared, full-row sink can carry a candidate. Never add it to live index routing. */
+    public TxnWriteSchemaSnapshot attachStagedWrite(TOlapTableSchemaParam schema, long txnId, OlapTable table) {
+        if (stagedPlan == null || partialUpdate || !changelogMappings.isEmpty() || table.hasChangelog()) {
+            return this;
+        }
+        ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+        if (job != null && job.getState() == ChangelogSwitchInfo.State.PREPARED
+                && job.getDbId() == schema.getDbId() && job.getTableId() == schema.getTableId()
+                && job.getSchemaVersion() == schema.getVersion() && table.getId() == tableId
+                && job.getPlacement() != null && table.getBaseIndexId() == job.getPlacement().getSourceIndexId()
+                && stagedPlan.matches(txnId, job)) {
+            schema.setStagedChangelogWrite(stagedPlan.toThrift());
+            TxnWriteSchemaSnapshot attached = forRegistration(stagedPlan);
+            attached.stagedAttached = true;
+            return attached;
+        }
+        return this;
     }
 
     public long getTableId() {
@@ -149,6 +275,17 @@ public final class TxnWriteSchemaSnapshot implements GsonPostProcessable {
     public void gsonPostProcess() throws IOException {
         indexSchemaVersions = ImmutableMap.copyOf(indexSchemaVersions);
         changelogMappings = ImmutableMap.copyOf(changelogMappings);
+        if (stagedPlan != null && !stagedPlan.boundTo(tableId, indexSchemaVersions)) {
+            stagedPlan = null;
+        }
+        if (stagedPlan == null || partialUpdate || !changelogMappings.isEmpty()) {
+            stagedAttached = false;
+        }
+        if (!stagedAttached) {
+            stagedReports = null;
+        } else if (stagedReports != null) {
+            stagedReports = Map.copyOf(stagedReports);
+        }
     }
 
     @Override

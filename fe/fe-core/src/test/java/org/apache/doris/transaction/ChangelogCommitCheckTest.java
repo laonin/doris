@@ -1,0 +1,281 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.transaction;
+
+import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.TupleId;
+import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MaterializedIndexMeta;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.load.GroupCommitManager;
+import org.apache.doris.persist.ChangelogSwitchInfo;
+import org.apache.doris.persist.ChangelogSwitchInfo.Placement;
+import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.planner.GroupCommitBlockSink;
+import org.apache.doris.planner.GroupCommitPlanner;
+import org.apache.doris.proto.InternalService.PGroupCommitInsertResponse;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.rpc.BackendServiceProxy;
+import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TPipelineFragmentParamsList;
+import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
+import org.apache.doris.transaction.ChangelogWritePlan.CommitStatus;
+import org.apache.doris.transaction.ChangelogWritePlan.Status;
+import org.apache.doris.transaction.TransactionState.LoadJobSourceType;
+
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+class ChangelogCommitCheckTest {
+    private final Env env = Mockito.mock(Env.class);
+    private final OlapTable table = Mockito.mock(OlapTable.class);
+    private final GlobalTransactionMgr global = new GlobalTransactionMgr(env);
+    private final ChangelogSwitchInfo job = new ChangelogSwitchInfo(1, 2, 40, 7, 4, Map.of(5L, 10L),
+            new ChangelogConfig(), new ChangelogConfig(true, 86400, false))
+            .withPlacement(new Placement(6, Map.of(5L, "template"),
+                    Map.of(11L, new ReplicaPair(5, 12, 13, 14, 15, 16)))).prepared();
+    private DatabaseTransactionMgr manager;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        global.addDatabaseTransactionMgr(1L);
+        manager = global.getDatabaseTransactionMgr(1);
+        MaterializedIndexMeta base = Mockito.mock(MaterializedIndexMeta.class);
+        Mockito.when(base.getSchemaVersion()).thenReturn(4);
+        Mockito.when(table.getId()).thenReturn(2L);
+        Mockito.when(table.getBaseIndexId()).thenReturn(3L);
+        Mockito.when(table.getBaseSchemaVersion()).thenReturn(4);
+        Mockito.when(table.getIndexMetaByIndexId(3)).thenReturn(base);
+        Mockito.when(table.getIndexIdToMeta(true)).thenReturn(Map.of(3L, base));
+        Mockito.when(table.getIndexIdToMeta()).thenReturn(Map.of(3L, base));
+        Mockito.when(table.getChangelogConfig()).thenReturn(new ChangelogConfig());
+        Mockito.when(table.getChangelogPeriodId()).thenReturn(7L);
+        Mockito.when(table.getChangelogSwitchIntent()).thenReturn(job);
+    }
+
+    private TransactionState admit(long id, LoadJobSourceType source, long tableId) throws Exception {
+        TransactionState txn = Mockito.spy(new TransactionState(1, new ArrayList<>(List.of(tableId)), id,
+                "load_" + id, null, source,
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1),
+                -1, 60000));
+        Mockito.doNothing().when(txn).replaySetTransactionStatus();
+        manager.replayUpsertTransactionState(txn);
+        return txn;
+    }
+
+    @Test
+    void groupSinkNeverBindsAnApparentTransactionId() throws Exception {
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(global);
+            CommitCheck check = global.inspectChangelogCommits(job);
+            GroupCommitBlockSink sink = new GroupCommitBlockSink(table, new TupleDescriptor(new TupleId(1)),
+                    List.of(), "async_mode", 0);
+            sink.init(new TUniqueId(1, 2), 20, 1, 60, 1, false, false, 60);
+            Deencapsulation.invoke(sink, "createSchema", 1L, table);
+            TxnWriteSchemaSnapshot snapshot = Deencapsulation.getField(sink, "writeSchemaSnapshot");
+            Assertions.assertNull(snapshot.getChangelogWritePlan());
+            Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, check));
+            CommitCheck serialized = global.inspectChangelogCommits(job);
+            Deencapsulation.invoke(sink, "toThrift");
+            Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, serialized));
+        }
+    }
+
+    @Test
+    void cachedGroupDispatchAndLostReplyInvalidateEvenAnEmptyInspection() throws Exception {
+        GroupCommitManager groups = Mockito.mock(GroupCommitManager.class);
+        Mockito.when(env.getGroupCommitManager()).thenReturn(groups);
+        Backend backend = Mockito.mock(Backend.class);
+        Mockito.when(backend.getHost()).thenReturn("localhost");
+        ConnectContext context = new ConnectContext();
+        Mockito.when(groups.selectBackendForGroupCommit(2, context)).thenAnswer(call -> {
+            CommitCheck selecting = global.inspectChangelogCommits(job);
+            Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, selecting));
+            return backend;
+        });
+        GroupCommitPlanner cached = Mockito.mock(GroupCommitPlanner.class, Mockito.CALLS_REAL_METHODS);
+        Deencapsulation.setField(cached, "db", new Database(1, "group_db"));
+        Deencapsulation.setField(cached, "table", table);
+        Deencapsulation.setField(cached, "loadId", new TUniqueId(1, 2));
+        TPipelineFragmentParamsList params = new TPipelineFragmentParamsList();
+        params.setParamsList(List.of());
+        Deencapsulation.setField(cached, "execPlanFragmentParams", params);
+        BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class);
+                MockedStatic<BackendServiceProxy> rpc = Mockito.mockStatic(BackendServiceProxy.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(global);
+            rpc.when(BackendServiceProxy::getInstance).thenReturn(proxy);
+            CommitCheck before = global.inspectChangelogCommits(job);
+            Future<PGroupCommitInsertResponse> reply = Mockito.mock(Future.class);
+            Mockito.when(proxy.groupCommitInsert(Mockito.any(), Mockito.any())).thenReturn(reply);
+            Mockito.when(reply.get()).thenAnswer(call -> {
+                CommitCheck during = global.inspectChangelogCommits(job);
+                Assertions.assertTrue(during.getPendingWrites().isEmpty());
+                Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, during));
+                throw new ExecutionException(new Exception("lost reply"));
+            });
+            Assertions.assertThrows(ExecutionException.class,
+                    () -> cached.executeGroupCommitInsert(context, List.of()));
+            Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, before));
+            Assertions.assertEquals(CommitStatus.BE_UNVERIFIED,
+                    global.recheckChangelogCommits(table, global.inspectChangelogCommits(job)));
+        }
+    }
+
+    @Test
+    void childMissingFromInitialTableListAndPlanRemainsPending() throws Exception {
+        TransactionState parent = admit(20, LoadJobSourceType.BACKEND_STREAMING, 99);
+        parent.setSubTxnIds(List.of(20L, 21L));
+        parent.getSubTxnIdToTableCommitInfo().put(21L, new TableCommitInfo(2));
+        parent.setTransactionStatus(TransactionStatus.COMMITTED);
+        Assertions.assertEquals(Map.of(20L, Status.UNKNOWN), global.inspectChangelogCommits(job).getPendingWrites());
+        TransactionState replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(parent), TransactionState.class);
+        Assertions.assertEquals(Status.UNKNOWN, replay.getChangelogWriteStatus(job));
+    }
+
+    @Test
+    void emptySampleIsNotPermissionAndCannotBeReusedAfterReplacement() throws Exception {
+        CommitCheck check = global.inspectChangelogCommits(job);
+        Assertions.assertTrue(check.getPendingWrites().isEmpty());
+        Assertions.assertThrows(AnalysisException.class, () -> global.inspectChangelogCommits(null));
+        Assertions.assertEquals(CommitStatus.STALE_JOB, global.recheckChangelogCommits(null, check));
+        Assertions.assertEquals(CommitStatus.BE_UNVERIFIED, global.recheckChangelogCommits(table, check));
+        Mockito.when(table.getChangelogSwitchIntent()).thenReturn(null, job.cancelled(),
+                GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(job), ChangelogSwitchInfo.class), job);
+        for (int i = 0; i < 3; i++) {
+            Assertions.assertEquals(CommitStatus.STALE_JOB, global.recheckChangelogCommits(table, check));
+        }
+        Mockito.when(table.getBaseSchemaVersion()).thenReturn(5);
+        Assertions.assertEquals(CommitStatus.STALE_JOB, global.recheckChangelogCommits(table, check));
+        Mockito.when(table.getBaseSchemaVersion()).thenReturn(4);
+        global.removeDatabaseTransactionMgr(1L);
+        global.addDatabaseTransactionMgr(1L);
+        Assertions.assertEquals(CommitStatus.STALE_JOB, global.recheckChangelogCommits(table, check));
+        Assertions.assertThrows(AnalysisException.class, () -> global.inspectChangelogCommits(job.cancelled()));
+    }
+
+    @Test
+    void registrationAndLateTableMutationsInvalidateIndependentChecks() throws Exception {
+        TransactionState load = admit(22, LoadJobSourceType.BACKEND_STREAMING, 99);
+        CommitCheck first = global.inspectChangelogCommits(job);
+        Assertions.assertEquals(Map.of(22L, Status.MAY_JOIN), first.getPendingWrites());
+        Assertions.assertEquals(CommitStatus.PENDING_WRITES, global.recheckChangelogCommits(table, first));
+        global.updateMultiTableRunningTransactionTableIds(1L, 22L, List.of(99L, 2L));
+        Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, first));
+        CommitCheck second = manager.inspectChangelogCommits(job);
+        load.registerWriteSchema(22, TxnWriteSchemaSnapshot.captureForSink(1, 22, table, false));
+        Assertions.assertEquals(CommitStatus.CHANGED, manager.recheckChangelogCommits(table, second));
+        CommitCheck third = manager.inspectChangelogCommits(job);
+        Assertions.assertEquals(Map.of(22L, Status.COLLECTING), third.getPendingWrites());
+        load.registerWriteSchema(22, TxnWriteSchemaSnapshot.capture(table, false));
+        Assertions.assertEquals(CommitStatus.CHANGED, manager.recheckChangelogCommits(table, third));
+        Assertions.assertEquals(Status.LEGACY_OR_STALE, load.getChangelogWriteStatus(job));
+        Assertions.assertEquals(Map.of(22L, Status.MAY_JOIN), first.getPendingWrites());
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> first.getPendingWrites().clear());
+    }
+
+    @Test
+    void writersCanEnterAndLeaveDuringInspectionWithoutAppearingInEitherSample() throws Exception {
+        TransactionState fixed = admit(32, LoadJobSourceType.BATCH_LOAD_JOB, 99);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Mockito.doAnswer(call -> {
+            entered.countDown();
+            Assertions.assertTrue(release.await(10, TimeUnit.SECONDS));
+            return call.callRealMethod();
+        }).when(fixed).getChangelogWriteStatus(job);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<CommitCheck> inspection = executor.submit(() -> global.inspectChangelogCommits(job));
+            try {
+                Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+                TransactionState first = admit(33, LoadJobSourceType.INSERT_STREAMING, 99);
+                TransactionState second = admit(34, LoadJobSourceType.BACKEND_STREAMING, 2);
+                first.addTableId(2);
+                first.registerWriteSchema(33, TxnWriteSchemaSnapshot.captureForSink(1, 33, table, false));
+                for (TransactionState txn : List.of(second, first)) {
+                    txn.setTransactionStatus(TransactionStatus.ABORTED);
+                    manager.replayUpsertTransactionState(txn);
+                }
+                Assertions.assertFalse(inspection.isDone());
+            } finally {
+                release.countDown();
+            }
+            CommitCheck before = inspection.get(5, TimeUnit.SECONDS);
+            Assertions.assertTrue(before.getPendingWrites().isEmpty());
+            Assertions.assertTrue(manager.getPendingChangelogWrites(job).isEmpty());
+            Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, before));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void overlappingCommitAttemptsAreCountedIndividuallyAndFailureReleasesThem() throws Exception {
+        CountDownLatch entered = new CountDownLatch(2);
+        CountDownLatch release = new CountDownLatch(1);
+        Mockito.when(env.getInternalCatalog()).thenAnswer(call -> {
+            entered.countDown();
+            Assertions.assertTrue(release.await(10, TimeUnit.SECONDS));
+            throw new IllegalStateException("catalog unavailable");
+        });
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> twoPhase = executor.submit(() -> Assertions.assertThrows(IllegalStateException.class,
+                    () -> manager.commitTransaction(null, 71, null, null, true)));
+            Future<?> children = executor.submit(() -> Assertions.assertThrows(IllegalStateException.class,
+                    () -> manager.commitTransaction(72, List.of(table), List.of())));
+            CommitCheck during;
+            try {
+                Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+                during = manager.inspectChangelogCommits(job);
+                Assertions.assertTrue(during.getPendingWrites().isEmpty());
+                Assertions.assertEquals(CommitStatus.CHANGED, manager.recheckChangelogCommits(table, during));
+            } finally {
+                release.countDown();
+            }
+            children.get(5, TimeUnit.SECONDS);
+            twoPhase.get(5, TimeUnit.SECONDS);
+            Assertions.assertEquals(CommitStatus.CHANGED, manager.recheckChangelogCommits(table, during));
+            Assertions.assertEquals(CommitStatus.BE_UNVERIFIED,
+                    manager.recheckChangelogCommits(table, manager.inspectChangelogCommits(job)));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+}

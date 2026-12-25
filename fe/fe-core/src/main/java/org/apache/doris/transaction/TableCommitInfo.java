@@ -42,6 +42,18 @@ public class TableCommitInfo {
     @SerializedName(value = "ctso", alternate = {"commitTSO"})
     private long commitTSO = -1;
 
+    // Only written during online enable. An older journal has no such proof.
+    @SerializedName("baseOnlyJob")
+    private Long baseOnlyJob;
+
+    void markBaseOnly(long jobId) {
+        baseOnlyJob = jobId > 0 ? jobId : null;
+    }
+
+    long getBaseOnlyJob() {
+        return baseOnlyJob == null || commitTSO != -1 ? 0 : baseOnlyJob;
+    }
+
     public TableCommitInfo() {
 
     }

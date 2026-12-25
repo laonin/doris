@@ -19,6 +19,7 @@ package org.apache.doris.transaction;
 
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.stream.TableStreamUpdateInfo;
 import org.apache.doris.cloud.proto.Cloud.CommitTxnResponse;
@@ -31,10 +32,13 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.BatchRemoveTransactionsOperation;
 import org.apache.doris.persist.BatchRemoveTransactionsOperationV2;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.thrift.TWaitingTxnStatusRequest;
 import org.apache.doris.thrift.TWaitingTxnStatusResult;
+import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
+import org.apache.doris.transaction.ChangelogWritePlan.CommitStatus;
 import org.apache.doris.transaction.TransactionState.LoadJobSourceType;
 import org.apache.doris.transaction.TransactionState.TxnCoordinator;
 
@@ -186,6 +190,16 @@ public interface GlobalTransactionMgrIface extends Writable {
     public Long getTransactionId(Long dbId, String label) throws AnalysisException;
 
     public TransactionState getTransactionState(long dbId, long transactionId);
+
+    /** Start before reading catch-up targets. Run the transaction scan outside table locks. */
+    default CommitCheck inspectChangelogCommits(ChangelogSwitchInfo job) throws AnalysisException {
+        throw new AnalysisException("Changelog commit inspection requires shared-nothing transactions");
+    }
+
+    /** Caller holds the existing table lock. This diagnostic does not establish a commit boundary. */
+    default CommitStatus recheckChangelogCommits(OlapTable table, CommitCheck check) throws AnalysisException {
+        throw new AnalysisException("Changelog commit inspection requires shared-nothing transactions");
+    }
 
     default void registerWriteSchema(long dbId, long writeTxnId, TxnWriteSchemaSnapshot snapshot)
             throws UserException {

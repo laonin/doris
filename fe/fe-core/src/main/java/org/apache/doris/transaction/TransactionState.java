@@ -25,11 +25,15 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.task.PublishVersionTask;
 import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.ChangelogWritePlan.Status;
 import org.apache.doris.transaction.TxnWriteSchemaSnapshot.PartialUpdateSchema;
+import org.apache.doris.transaction.TxnWriteSchemaSnapshot.Reports;
+import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
@@ -200,8 +204,6 @@ public class TransactionState implements Writable, GsonPostProcessable {
     @SerializedName(value = "dbId")
     private long dbId;
     @SerializedName(value = "tableIdList")
-    @Setter
-    @Getter
     private List<Long> tableIdList;
     @SerializedName(value = "txnId")
     private long transactionId;
@@ -216,7 +218,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
     @SerializedName(value = "txnCoordinator")
     private TxnCoordinator txnCoordinator;
     @SerializedName(value = "txnStatus")
-    private TransactionStatus transactionStatus;
+    private volatile TransactionStatus transactionStatus;
     @SerializedName(value = "sourceType")
     private LoadJobSourceType sourceType;
     @SerializedName(value = "prepareTime")
@@ -302,7 +304,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
 
     @Getter
     @SerializedName(value = "sti")
-    private List<Long> subTxnIds;
+    private volatile List<Long> subTxnIds;
     @Getter
     @SerializedName(value = "stot")
     private Map<Long, TableCommitInfo> subTxnIdToTableCommitInfo = new TreeMap<>();
@@ -326,9 +328,42 @@ public class TransactionState implements Writable, GsonPostProcessable {
     @SerializedName("writeSchemas")
     private volatile Map<Long, Map<Long, TxnWriteSchemaSnapshot>> writeSchemas = ImmutableMap.of();
 
+    // Installed before the transaction enters its manager's running index. Reattached on replay.
+    private transient volatile ChangelogWritePlan.Activity changelogActivity;
+
+    void trackChangelogActivity(ChangelogWritePlan.Activity activity) {
+        changelogActivity = activity;
+    }
+
+    private void changelogWriteChanged() {
+        ChangelogWritePlan.Activity activity = changelogActivity;
+        if (activity != null) {
+            activity.changed();
+        }
+    }
+
+    // Forwarded children can supply table IDs absent from the parent's initial list.
+    // The list itself may change. Only test its presence and read immutable registrations.
+    public boolean hasSubTransactionsOrWriteSchema(long tableId) {
+        return subTxnIds != null || writeSchemas.values().stream().anyMatch(tables -> tables.containsKey(tableId));
+    }
+
     public boolean hasChangelogWriteMappings() {
         return writeSchemas.values().stream().flatMap(tables -> tables.values().stream())
                 .anyMatch(snapshot -> !snapshot.getChangelogMappings().isEmpty());
+    }
+
+    // Consult the same per-child, per-table snapshot used by PublishVersionDaemon.
+    // A mapping is evidence against empty history, not a receipt for a durable event.
+    // Never suppress publication or make a writer retry on account of the switch.
+    void markBaseOnlyCommit(long writeTxnId, TableCommitInfo info, long jobId) {
+        if (jobId <= 0) {
+            return;
+        }
+        TxnWriteSchemaSnapshot snapshot = writeSchemas.getOrDefault(writeTxnId, ImmutableMap.of())
+                .get(info.getTableId());
+        boolean mapped = snapshot != null && !snapshot.getChangelogMappings().isEmpty();
+        info.markBaseOnly(mapped ? 0 : jobId);
     }
 
     public synchronized TxnWriteSchemaSnapshot getWriteSchema(long writeTxnId, long tableId) {
@@ -348,16 +383,18 @@ public class TransactionState implements Writable, GsonPostProcessable {
         if (previous != null) {
             Preconditions.checkState(previous.equals(snapshot),
                     "Write schema changed for transaction %s, table %s", writeTxnId, snapshot.getTableId());
+            // Multiple plans can share one schema. A mixed retry permanently loses its binding,
+            // regardless of arrival order, without rejecting either write.
+            ChangelogWritePlan plan = previous.getChangelogWritePlan();
+            if (plan != null && (!plan.equals(snapshot.getChangelogWritePlan())
+                    || previous.hasStagedAttachment() != snapshot.hasStagedAttachment())) {
+                putWriteSchema(writeTxnId, previous.forRegistration(null));
+            }
             return;
         }
         Preconditions.checkState(transactionStatus == TransactionStatus.PREPARE,
                 "Write schemas frozen for transaction %s (%s)", writeTxnId, transactionStatus);
-        Map<Long, TxnWriteSchemaSnapshot> tables = new TreeMap<>(
-                writeSchemas.getOrDefault(writeTxnId, ImmutableMap.of()));
-        tables.put(snapshot.getTableId(), snapshot.persistentIdentity());
-        Map<Long, Map<Long, TxnWriteSchemaSnapshot>> all = new TreeMap<>(writeSchemas);
-        all.put(writeTxnId, ImmutableMap.copyOf(tables));
-        writeSchemas = ImmutableMap.copyOf(all);
+        putWriteSchema(writeTxnId, snapshot.forRegistration(snapshot.getChangelogWritePlan()));
         loadedTblIndexes.computeIfAbsent(snapshot.getTableId(), id -> Sets.newHashSet(snapshot.getIndexIds()));
         if (snapshot.isPartialUpdate()) {
             isPartialUpdate = true;
@@ -365,6 +402,147 @@ public class TransactionState implements Writable, GsonPostProcessable {
                 txnSchemas.put(snapshot.getTableId(), snapshot.getPartialSchema());
             }
         }
+    }
+
+    Reports collectChangelogReports(OlapTable table) {
+        TxnWriteSchemaSnapshot snapshot = writeSchemas.getOrDefault(transactionId, Map.of()).get(table.getId());
+        if (snapshot == null || !snapshot.hasStagedAttachment() || subTxnIds != null || table.hasChangelog()
+                || snapshot.isPartialUpdate() || !snapshot.getChangelogMappings().isEmpty()) {
+            return null;
+        }
+        ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+        if (job == null || job.getState() != ChangelogSwitchInfo.State.PREPARED || job.getDbId() != dbId
+                || !job.matchesSource(table.getChangelogPeriodId(), table.getBaseSchemaVersion(),
+                        table.getChangelogConfig())
+                || !snapshot.getChangelogWritePlan().matches(transactionId, job)
+                || job.getPlacement().getSourceIndexId() != table.getBaseIndexId()) {
+            return null;
+        }
+        return new Reports(snapshot, job);
+    }
+
+    // Called under the existing transaction monitor immediately before sealing the transaction.
+    void installChangelogReports(List<Reports> reports) {
+        if (transactionStatus != TransactionStatus.PREPARE || subTxnIds != null) {
+            return;
+        }
+        for (Reports report : reports) {
+            TxnWriteSchemaSnapshot result = report.result();
+            if (result != null && writeSchemas.getOrDefault(transactionId, Map.of())
+                    .get(result.getTableId()) == report.original()) {
+                putWriteSchema(transactionId, result);
+            }
+        }
+    }
+
+    ChangelogWritePlan.Probe getChangelogProbe(ChangelogSwitchInfo job) {
+        if (getChangelogWriteStatus(job) != Status.BE_UNVERIFIED) {
+            return null;
+        }
+        TxnWriteSchemaSnapshot snapshot = writeSchemas.getOrDefault(transactionId, Map.of()).get(job.getTableId());
+        return snapshot == null ? null : snapshot.probe(transactionId, job);
+    }
+
+    // Final state is retained in the transaction journal and image. Do not recover a
+    // version from the latest partition, a transaction id, or the publication time.
+    ChangelogWritePlan.Published getPublishedChangelogSource(ChangelogSwitchInfo job) {
+        if (transactionStatus != TransactionStatus.VISIBLE || subTxnIds != null
+                || !subTxnIdToTableCommitInfo.isEmpty() || !ChangelogWritePlan.isPreparingEnable(job)
+                || job.getDbId() != dbId || writeSchemas.size() != 1 || errorReplicas == null) {
+            return null;
+        }
+        TxnWriteSchemaSnapshot snapshot = writeSchemas.getOrDefault(transactionId, Map.of()).get(job.getTableId());
+        if (snapshot == null || snapshot.getChangelogWritePlan() == null) {
+            return null;
+        }
+        ChangelogWritePlan.Probe probe = snapshot.probe(transactionId, job);
+        TableCommitInfo info = idToTableCommitInfos.get(job.getTableId());
+        if (probe == null || info == null || info.getTableId() != job.getTableId()
+                || info.getIdToPartitionCommitInfo() == null) {
+            return null;
+        }
+        long timestamp = info.getCommitTSO();
+        // Another table in the same transaction may have a positive TSO. Only
+        // the per-table marker authorizes inspection of pre-activation history.
+        if (timestamp == -1 ? info.getBaseOnlyJob() != job.getJobId()
+                : timestamp <= 0 || timestamp > TSOTimestamp.MAX_REAL_TSO || timestamp != commitTSO) {
+            return null;
+        }
+        Map<Long, Long> versions = new HashMap<>();
+        for (var entry : probe.getTargets().entrySet()) {
+            long partitionId = entry.getValue().getPartitionId();
+            Long start = job.getPartitionVersions().get(partitionId);
+            PartitionCommitInfo partition = info.getPartitionCommitInfo(partitionId);
+            if (errorReplicas.contains(entry.getKey()) || partition == null || start == null
+                    || partition.getPartitionId() != partitionId || partition.isTempPartition()
+                    || partition.getVersion() <= start || partition.getTso() != timestamp) {
+                return null;
+            }
+            versions.put(partitionId, partition.getVersion());
+        }
+        return new ChangelogWritePlan.Published(probe, versions, timestamp);
+    }
+
+    private void putWriteSchema(long writeTxnId, TxnWriteSchemaSnapshot snapshot) {
+        Map<Long, TxnWriteSchemaSnapshot> tables = new TreeMap<>(
+                writeSchemas.getOrDefault(writeTxnId, ImmutableMap.of()));
+        tables.put(snapshot.getTableId(), snapshot);
+        Map<Long, Map<Long, TxnWriteSchemaSnapshot>> all = new TreeMap<>(writeSchemas);
+        all.put(writeTxnId, ImmutableMap.copyOf(tables));
+        writeSchemas = ImmutableMap.copyOf(all);
+        changelogWriteChanged();
+    }
+
+    // Read a single immutable schema map without taking the writer's monitor. A PREPARE can
+    // register more writes even after the first matching sink. There is no txn-id watermark.
+    public Status getChangelogWriteStatus(ChangelogSwitchInfo job) {
+        TransactionStatus status = transactionStatus;
+        if (status != null && status.isFinalStatus()) {
+            return Status.FINISHED;
+        }
+        if (!ChangelogWritePlan.isPreparingEnable(job) || job.getDbId() != dbId
+                || status == null || status == TransactionStatus.UNKNOWN || sourceType == null) {
+            return Status.UNKNOWN;
+        }
+        boolean found = false;
+        Map<Long, Map<Long, TxnWriteSchemaSnapshot>> schemas = writeSchemas;
+        for (Map.Entry<Long, Map<Long, TxnWriteSchemaSnapshot>> entry : schemas.entrySet()) {
+            TxnWriteSchemaSnapshot snapshot = entry.getValue().get(job.getTableId());
+            if (snapshot != null) {
+                ChangelogWritePlan plan = snapshot.getChangelogWritePlan();
+                if (plan == null || !plan.matches(entry.getKey(), job)) {
+                    return Status.LEGACY_OR_STALE;
+                }
+                found = true;
+            }
+        }
+        if (!found) {
+            // TransactionEntry appends tables and multi-table Stream Load replaces the list
+            // at commit. Never traverse the mutable list to exclude these transactions.
+            if (status != TransactionStatus.COMMITTED && (sourceType == LoadJobSourceType.INSERT_STREAMING
+                    || sourceType == LoadJobSourceType.BACKEND_STREAMING)) {
+                return Status.MAY_JOIN;
+            }
+            // Forwarded multi-statement INSERT can supply child table IDs only in the
+            // commit request. The parent's original list is then incomplete, also on replay.
+            if (subTxnIds != null) {
+                return Status.UNKNOWN;
+            }
+            List<Long> tables = tableIdList;
+            if (tables == null || tables.isEmpty() || tables.contains(job.getTableId())) {
+                return Status.UNKNOWN;
+            }
+            return Status.UNRELATED;
+        }
+        if (status == TransactionStatus.PREPARE) {
+            return Status.COLLECTING;
+        }
+        // Publish may prune the child list concurrently. A snapshot of registrations alone
+        // cannot prove the set of children complete, so never enumerate that mutable list.
+        if (subTxnIds != null || schemas.size() != 1 || !schemas.containsKey(transactionId)) {
+            return Status.UNKNOWN;
+        }
+        return Status.BE_UNVERIFIED;
     }
 
     private void checkWriteSchemaRegistrationStatus() {
@@ -380,6 +558,14 @@ public class TransactionState implements Writable, GsonPostProcessable {
         Map<Long, Map<Long, TxnWriteSchemaSnapshot>> snapshots = new TreeMap<>();
         writeSchemas.forEach((txnId, tables) -> snapshots.put(txnId, ImmutableMap.copyOf(tables)));
         writeSchemas = ImmutableMap.copyOf(snapshots);
+        // Mixed-version logs can contain the old base-only marker alongside a
+        // dispatch mapping. On recovery only revoke a marker, never infer one.
+        if (!writeSchemas.isEmpty()) {
+            for (TableCommitInfo info : idToTableCommitInfos.values()) {
+                markBaseOnlyCommit(transactionId, info, info.getBaseOnlyJob());
+            }
+            subTxnIdToTableCommitInfo.forEach((id, info) -> markBaseOnlyCommit(id, info, info.getBaseOnlyJob()));
+        }
     }
 
     public TransactionState() {
@@ -693,6 +879,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
     // TODO should we add a lock between addTableId, removeTableId and getTableIdList?
     public void addTableId(long tableId) {
         this.tableIdList.add(tableId);
+        changelogWriteChanged();
     }
 
     public void removeTableId(long tableId) {
@@ -701,6 +888,12 @@ public class TransactionState implements Writable, GsonPostProcessable {
                 "table id is not match, expect: %s, actual: %s", tableId,
                 this.tableIdList.get(this.tableIdList.size() - 1));
         this.tableIdList.remove(this.tableIdList.size() - 1);
+        changelogWriteChanged();
+    }
+
+    public void setTableIdList(List<Long> tableIdList) {
+        this.tableIdList = tableIdList;
+        changelogWriteChanged();
     }
 
     public List<Long> getTableIdList() {
@@ -881,6 +1074,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
 
     public void setSubTxnIds(List<Long> subTxnIds) {
         this.subTxnIds = subTxnIds;
+        changelogWriteChanged();
     }
 
     public TableCommitInfo getTableCommitInfoBySubTxnId(long subTxnId) {

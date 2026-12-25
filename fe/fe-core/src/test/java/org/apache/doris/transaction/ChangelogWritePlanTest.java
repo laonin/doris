@@ -1,0 +1,605 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.transaction;
+
+import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.TupleId;
+import org.apache.doris.catalog.CatalogTestUtil;
+import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.FakeEditLog;
+import org.apache.doris.catalog.FakeEnv;
+import org.apache.doris.catalog.LocalReplica;
+import org.apache.doris.catalog.MaterializedIndexMeta;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.Replica;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.persist.ChangelogSwitchInfo;
+import org.apache.doris.persist.ChangelogSwitchInfo.Placement;
+import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.planner.GroupCommitBlockSink;
+import org.apache.doris.planner.OlapTableSink;
+import org.apache.doris.thrift.TChangelogWriteColumnMapping;
+import org.apache.doris.thrift.TChangelogWriteColumnMappings;
+import org.apache.doris.thrift.TOlapTableSchemaParam;
+import org.apache.doris.thrift.TStagedChangelogWrite;
+import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.ChangelogWritePlan.Status;
+import org.apache.doris.transaction.TransactionState.LoadJobSourceType;
+
+import org.apache.thrift.TDeserializer;
+import org.apache.thrift.TSerializer;
+import org.apache.thrift.protocol.TCompactProtocol;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+class ChangelogWritePlanTest {
+    private final OlapTable table = Mockito.mock(OlapTable.class);
+    private final ChangelogSwitchInfo job = enable(40, 7);
+
+    private static ChangelogSwitchInfo enable(long jobId, long period) {
+        return new ChangelogSwitchInfo(1, 2, jobId, period, 4, Map.of(5L, 10L),
+                new ChangelogConfig(), new ChangelogConfig(true, 86400, false))
+                .withPlacement(new Placement(6, Map.of(5L, "template"),
+                        Map.of(11L, new ReplicaPair(5, 12, 13, 14, 15, 16))));
+    }
+
+    @BeforeEach
+    void setUp() {
+        MaterializedIndexMeta base = Mockito.mock(MaterializedIndexMeta.class);
+        Mockito.when(base.getSchemaVersion()).thenReturn(4);
+        Mockito.when(table.getId()).thenReturn(2L);
+        Mockito.when(table.getBaseIndexId()).thenReturn(3L);
+        Mockito.when(table.getBaseSchemaVersion()).thenReturn(4);
+        Mockito.when(table.getIndexMetaByIndexId(3)).thenReturn(base);
+        Mockito.when(table.getIndexIdToMeta(true)).thenReturn(Map.of(3L, base));
+        Mockito.when(table.getIndexIdToMeta()).thenReturn(Map.of(3L, base));
+        Mockito.when(table.getChangelogConfig()).thenReturn(new ChangelogConfig());
+        Mockito.when(table.getChangelogPeriodId()).thenReturn(7L);
+        Mockito.when(table.getChangelogSwitchIntent()).thenReturn(job);
+    }
+
+    private TransactionState txn(long id, LoadJobSourceType source, Long... tables) {
+        return new TransactionState(1, new ArrayList<>(List.of(tables)), id, "load_" + id, null,
+                source, new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1),
+                -1, 60000);
+    }
+
+    private TxnWriteSchemaSnapshot plan(long id) {
+        return TxnWriteSchemaSnapshot.captureForSink(1, id, table, false);
+    }
+
+    private ChangelogSwitchInfo mappedJob() {
+        ChangelogWriteMapping mapping = ChangelogWriteMapping.fromThrift(new TChangelogWriteColumnMappings()
+                .setNeedHistoricalValue(false).setEntries(List.of(new TChangelogWriteColumnMapping()
+                        .setSourceColumnUniqueId(1).setCurrentColumnUniqueId(8))));
+        return new ChangelogSwitchInfo(1, 2, 40, 7, 4, Map.of(5L, 10L),
+                new ChangelogConfig(), new ChangelogConfig(true, 86400, false))
+                .withPlacement(new Placement(6, Map.of(5L, "template"),
+                        Map.of(11L, new ReplicaPair(5, 12, 13, 14, 15, 16)), 3, mapping)).prepared();
+    }
+
+    @Test
+    void retryWithoutWireCandidateDowngradesBothOrdersEvenAcrossReplay() throws Exception {
+        ChangelogSwitchInfo intent = mappedJob();
+        Mockito.when(table.getChangelogSwitchIntent()).thenReturn(intent);
+        OlapTableSink sink = new OlapTableSink(table, new TupleDescriptor(new TupleId(1)), List.of());
+        sink.init(new TUniqueId(1, 2), 20, 1, 60, 1, false, false, 60);
+        TOlapTableSchemaParam schema = Deencapsulation.invoke(sink, "createSchema", 1L, table);
+        Assertions.assertTrue(schema.isSetStagedChangelogWrite());
+        TxnWriteSchemaSnapshot attached = Deencapsulation.getField(sink, "writeSchemaSnapshot");
+        TxnWriteSchemaSnapshot observation = plan(20);
+        Assertions.assertEquals(attached, observation);
+        for (boolean withWireFirst : List.of(true, false)) {
+            TransactionState load = txn(20, LoadJobSourceType.BACKEND_STREAMING, 2L);
+            load.registerWriteSchema(20, withWireFirst ? attached : observation);
+            TransactionState replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(load), TransactionState.class);
+            replay.registerWriteSchema(20, withWireFirst ? attached : observation);
+            Assertions.assertEquals(Status.COLLECTING, replay.getChangelogWriteStatus(intent));
+            replay.registerWriteSchema(20, withWireFirst ? observation : attached);
+            replay.registerWriteSchema(20, attached);
+            Assertions.assertEquals(Status.LEGACY_OR_STALE, replay.getChangelogWriteStatus(intent));
+            replay.setTransactionStatus(TransactionStatus.PRECOMMITTED);
+            Assertions.assertEquals(Status.LEGACY_OR_STALE, replay.getChangelogWriteStatus(intent));
+            Assertions.assertEquals(observation, replay.getWriteSchema(20, 2));
+            Assertions.assertTrue(replay.getChangelogWriteMappings(20).isEmpty());
+        }
+    }
+
+    @Test
+    void preparedSinkCarriesSeparateCandidateWithoutPublishingAnIndex() throws Exception {
+        ChangelogSwitchInfo intent = mappedJob();
+        ChangelogWriteMapping mapping = intent.getPlacement().getMapping();
+        Mockito.when(table.getChangelogSwitchIntent()).thenReturn(intent);
+        OlapTableSink sink = new OlapTableSink(table, new TupleDescriptor(new TupleId(1)), List.of());
+        sink.init(new TUniqueId(1, 2), 20, 1, 60, 1, false, false, 60);
+        TOlapTableSchemaParam schema = Deencapsulation.invoke(sink, "createSchema", 1L, table);
+        Assertions.assertEquals(1, schema.getIndexesSize());
+        Assertions.assertEquals(0, schema.getChangelogIndexSchemasSize());
+        Assertions.assertFalse(schema.getIndexes().get(0).isSetChangelogColumnMappings());
+        Assertions.assertTrue(schema.isSetStagedChangelogWrite());
+        // The mock tuple has no slots. Supply the required empty list for wire serialization.
+        schema.setSlotDescs(List.of());
+        byte[] bytes = new TSerializer(new TCompactProtocol.Factory()).serialize(schema);
+        TOlapTableSchemaParam copy = new TOlapTableSchemaParam();
+        new TDeserializer(new TCompactProtocol.Factory()).deserialize(copy, bytes);
+        TStagedChangelogWrite staged = copy.getStagedChangelogWrite();
+        Assertions.assertNotNull(staged);
+        Assertions.assertEquals(1, staged.getDbId());
+        Assertions.assertEquals(2, staged.getTableId());
+        Assertions.assertEquals(4, staged.getSchemaVersion());
+        Assertions.assertEquals(20, staged.getWriteTxnId());
+        Assertions.assertEquals(40, staged.getJobId());
+        Assertions.assertEquals(7, staged.getSourcePeriodId());
+        Assertions.assertEquals(40, staged.getTargetPeriodId());
+        Assertions.assertEquals(3, staged.getSourceIndexId());
+        Assertions.assertEquals(6, staged.getCompanionIndexId());
+        Assertions.assertEquals(mapping, ChangelogWriteMapping.fromThrift(staged.getMapping()));
+        TxnWriteSchemaSnapshot full = plan(20);
+        TxnWriteSchemaSnapshot partial = TxnWriteSchemaSnapshot.captureForSink(1, 20, table, true);
+        copy.unsetStagedChangelogWrite();
+        partial.attachStagedWrite(copy, 20, table);
+        Assertions.assertFalse(copy.isSetStagedChangelogWrite());
+        full.attachStagedWrite(copy, 21, table);
+        Assertions.assertFalse(copy.isSetStagedChangelogWrite());
+        Mockito.when(table.getChangelogSwitchIntent()).thenReturn(intent.cancelled());
+        full.attachStagedWrite(copy, 20, table);
+        Assertions.assertFalse(copy.isSetStagedChangelogWrite());
+    }
+
+    @Test
+    void actualSinkCapturesBothPreparationStatesWithoutPublishingAnIndex() throws Exception {
+        TransactionState load = txn(20, LoadJobSourceType.BACKEND_STREAMING, 2L);
+        for (ChangelogSwitchInfo intent : List.of(job, job.prepared())) {
+            Mockito.when(table.getChangelogSwitchIntent()).thenReturn(intent);
+            OlapTableSink sink = new OlapTableSink(table, new TupleDescriptor(new TupleId(1)), List.of());
+            sink.init(new TUniqueId(1, 2), 20, 1, 60, 1, false, false, 60);
+            TOlapTableSchemaParam schema = Deencapsulation.invoke(sink, "createSchema", 1L, table);
+            Assertions.assertEquals(1, schema.getIndexesSize());
+            Assertions.assertEquals(0, schema.getChangelogIndexSchemasSize());
+            TxnWriteSchemaSnapshot snapshot = Deencapsulation.getField(sink, "writeSchemaSnapshot");
+            load.registerWriteSchema(20, snapshot);
+            Assertions.assertTrue(load.getChangelogWriteMappings(20).isEmpty());
+            Assertions.assertEquals(Status.COLLECTING, load.getChangelogWriteStatus(intent));
+        }
+        load.setTransactionStatus(TransactionStatus.PRECOMMITTED);
+        Assertions.assertEquals(Status.BE_UNVERIFIED, load.getChangelogWriteStatus(job.prepared()));
+        Assertions.assertEquals(Status.LEGACY_OR_STALE, load.getChangelogWriteStatus(enable(41, 7)));
+        Assertions.assertEquals(Status.LEGACY_OR_STALE, load.getChangelogWriteStatus(enable(40, 8)));
+        Assertions.assertEquals(Status.UNKNOWN, load.getChangelogWriteStatus(job.cancelled()));
+    }
+
+    @Test
+    void pendingJournalAndCancelledOrInconsistentIntentsNeverBind() {
+        Mockito.when(table.getChangelogSwitchIntent()).thenReturn(null, job.cancelled(), job.cancelled().cleaned(),
+                enable(40, 8), job);
+        for (int i = 0; i < 4; i++) {
+            Assertions.assertNull(plan(20).getChangelogWritePlan());
+        }
+        Assertions.assertNull(TxnWriteSchemaSnapshot.captureForSink(9, 20, table, false).getChangelogWritePlan());
+        Assertions.assertNull(plan(-1).getChangelogWritePlan());
+        Mockito.when(table.getBaseSchemaVersion()).thenReturn(5);
+        Assertions.assertNull(plan(20).getChangelogWritePlan());
+        Mockito.when(table.getBaseSchemaVersion()).thenReturn(4);
+        table.getChangelogConfig().setConfigVersion(1);
+        Assertions.assertNull(plan(20).getChangelogWritePlan());
+    }
+
+    @Test
+    void retriesCannotUpgradeOldPlansOrRejectSameSchemaWrites() {
+        Mockito.when(table.getChangelogSwitchIntent()).thenReturn(null, job);
+        TxnWriteSchemaSnapshot old = plan(20);
+        TxnWriteSchemaSnapshot current = plan(20);
+        Assertions.assertEquals(old, current);
+        Assertions.assertEquals(old.hashCode(), current.hashCode());
+        for (TxnWriteSchemaSnapshot first : List.of(old, current)) {
+            TransactionState load = txn(20, LoadJobSourceType.INSERT_STREAMING, 2L);
+            load.registerWriteSchema(20, first);
+            load.registerWriteSchema(20, old);
+            load.registerWriteSchema(20, current);
+            Assertions.assertEquals(Status.LEGACY_OR_STALE, load.getChangelogWriteStatus(job));
+        }
+        TransactionState load = txn(20, LoadJobSourceType.INSERT_STREAMING, 2L);
+        load.registerWriteSchema(20, current);
+        Mockito.when(table.getChangelogSwitchIntent()).thenReturn(enable(41, 7));
+        load.registerWriteSchema(20, plan(20));
+        Assertions.assertEquals(Status.LEGACY_OR_STALE, load.getChangelogWriteStatus(job));
+        Assertions.assertEquals(Status.LEGACY_OR_STALE, load.getChangelogWriteStatus(enable(41, 7)));
+        Assertions.assertThrows(IllegalStateException.class, () -> load.registerWriteSchema(20,
+                new TxnWriteSchemaSnapshot(2, Map.of(3L, 5), Map.of(), false)));
+    }
+
+    @Test
+    void beginSchemaAndReplayedSnapshotsCannotStandInForTheDispatchedPlan() {
+        TransactionState values = txn(20, LoadJobSourceType.INSERT_STREAMING, 2L);
+        values.registerWriteSchema(20, TxnWriteSchemaSnapshot.capture(table, false));
+        values.registerWriteSchema(20, plan(20));
+        Assertions.assertEquals(Status.LEGACY_OR_STALE, values.getChangelogWriteStatus(job));
+        TransactionState load = txn(21, LoadJobSourceType.BATCH_LOAD_JOB, 2L);
+        load.registerWriteSchema(21, plan(21));
+        load.setTransactionStatus(TransactionStatus.PRECOMMITTED);
+        String json = GsonUtils.GSON.toJson(load);
+        Assertions.assertFalse(json.contains("changelogWritePlan"));
+        TransactionState replay = GsonUtils.GSON.fromJson(json, TransactionState.class);
+        replay.registerWriteSchema(21, plan(21));
+        Assertions.assertEquals(Status.LEGACY_OR_STALE, replay.getChangelogWriteStatus(job));
+        Assertions.assertEquals(load.getWriteSchema(21, 2), replay.getWriteSchema(21, 2));
+    }
+
+    @Test
+    void onlyTheMappedTargetLosesItsBaseOnlyMarker() {
+        TransactionState load = txn(20, LoadJobSourceType.BACKEND_STREAMING, 2L, 99L);
+        ChangelogWriteMapping mapping = ChangelogWriteMapping.fromThrift(new TChangelogWriteColumnMappings()
+                .setNeedHistoricalValue(false).setEntries(List.of(new TChangelogWriteColumnMapping()
+                        .setSourceColumnUniqueId(1).setCurrentColumnUniqueId(8))));
+        load.registerWriteSchema(20, new TxnWriteSchemaSnapshot(2, Map.of(3L, 4), Map.of(3L, mapping), false));
+        TableCommitInfo mapped = new TableCommitInfo(2);
+        TableCommitInfo other = new TableCommitInfo(99);
+        load.markBaseOnlyCommit(20, mapped, job.getJobId());
+        load.markBaseOnlyCommit(20, other, 72);
+        Assertions.assertEquals(0, mapped.getBaseOnlyJob());
+        Assertions.assertEquals(72, other.getBaseOnlyJob());
+        Assertions.assertEquals(Map.of(3L, mapping), load.getChangelogWriteMappings(20));
+        mapped.markBaseOnly(job.getJobId());
+        load.putIdToTableCommitInfo(2, mapped);
+        load.putIdToTableCommitInfo(99, other);
+        TransactionState replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(load), TransactionState.class);
+        Assertions.assertEquals(0, replay.getTableCommitInfo(2).getBaseOnlyJob());
+        Assertions.assertEquals(72, replay.getTableCommitInfo(99).getBaseOnlyJob());
+        Assertions.assertEquals(Map.of(3L, mapping), replay.getChangelogWriteMappings(20));
+    }
+
+    @Test
+    void checksEveryChildAndTheActualWriteId() {
+        TransactionState mixed = txn(20, LoadJobSourceType.INSERT_STREAMING, 2L);
+        mixed.registerWriteSchema(20, plan(20));
+        mixed.registerWriteSchema(21, TxnWriteSchemaSnapshot.capture(table, false));
+        Assertions.assertEquals(Status.LEGACY_OR_STALE, mixed.getChangelogWriteStatus(job));
+        TransactionState wrongId = txn(30, LoadJobSourceType.BATCH_LOAD_JOB, 2L);
+        wrongId.registerWriteSchema(30, plan(31));
+        Assertions.assertEquals(Status.LEGACY_OR_STALE, wrongId.getChangelogWriteStatus(job));
+        TransactionState missing = txn(40, LoadJobSourceType.INSERT_STREAMING, 2L);
+        missing.registerWriteSchema(40, plan(40));
+        missing.setSubTxnIds(List.of(40L, 41L));
+        missing.setTransactionStatus(TransactionStatus.COMMITTED);
+        Assertions.assertEquals(Status.UNKNOWN, missing.getChangelogWriteStatus(job));
+    }
+
+    @Test
+    void lateTablesStayInTheSampleEvenWhenTheDdlWatermarkMissesThem() throws Exception {
+        DatabaseTransactionMgr manager = new DatabaseTransactionMgr(1, Mockito.mock(Env.class), null);
+        for (LoadJobSourceType source : List.of(LoadJobSourceType.INSERT_STREAMING,
+                LoadJobSourceType.BACKEND_STREAMING)) {
+            long id = 100 + source.value();
+            TransactionState load = Mockito.spy(txn(id, source, 99L));
+            Mockito.doNothing().when(load).replaySetTransactionStatus();
+            manager.replayUpsertTransactionState(load);
+            Assertions.assertTrue(manager.isPreviousTransactionsFinished(id, List.of(2L)));
+            Assertions.assertEquals(Map.of(id, Status.MAY_JOIN), manager.getPendingChangelogWrites(job));
+            load.addTableId(2);
+            load.registerWriteSchema(id, plan(id));
+            Assertions.assertEquals(Status.COLLECTING, manager.getPendingChangelogWrites(job).get(id));
+            load.setTransactionStatus(TransactionStatus.ABORTED);
+            manager.replayUpsertTransactionState(load);
+            Assertions.assertTrue(manager.getPendingChangelogWrites(job).isEmpty());
+        }
+    }
+
+    @Test
+    void groupCommitWithoutRegistrationAndUnknownSourcesCannotBeExcluded() throws Exception {
+        GroupCommitBlockSink group = new GroupCommitBlockSink(table, new TupleDescriptor(new TupleId(1)),
+                List.of(), "async_mode", 0);
+        group.init(new TUniqueId(1, 2), -1, 1, 60, 1, false, false, 60);
+        Deencapsulation.invoke(group, "createSchema", 1L, table);
+        TxnWriteSchemaSnapshot snapshot = Deencapsulation.getField(group, "writeSchemaSnapshot");
+        Assertions.assertNull(snapshot.getChangelogWritePlan());
+        TransactionState streaming = txn(21, LoadJobSourceType.BACKEND_STREAMING, 2L);
+        streaming.setTransactionStatus(TransactionStatus.PRECOMMITTED);
+        Assertions.assertEquals(Status.MAY_JOIN, streaming.getChangelogWriteStatus(job));
+        Assertions.assertEquals(Status.UNKNOWN, txn(22, null, 99L).getChangelogWriteStatus(job));
+        Assertions.assertEquals(Status.UNKNOWN, txn(23, LoadJobSourceType.FRONTEND).getChangelogWriteStatus(job));
+        TransactionState fixed = txn(24, LoadJobSourceType.BATCH_LOAD_JOB, 99L);
+        Assertions.assertEquals(Status.UNRELATED, fixed.getChangelogWriteStatus(job));
+        fixed.setTransactionStatus(TransactionStatus.UNKNOWN);
+        Assertions.assertEquals(Status.UNKNOWN, fixed.getChangelogWriteStatus(job));
+    }
+
+    @Test
+    void concurrentRegistrationAndStalePlacementCannotReviveReports() throws Exception {
+        ChangelogSwitchInfo prepared = mappedJob();
+        Mockito.when(table.getChangelogSwitchIntent()).thenReturn(prepared);
+        LocalReplica replica = Mockito.mock(LocalReplica.class);
+        Mockito.when(replica.getId()).thenReturn(11L);
+        Mockito.when(replica.getBackendIdWithoutException()).thenReturn(13L);
+        Mockito.when(replica.getPathHash()).thenReturn(14L);
+        Mockito.when(replica.getState()).thenReturn(Replica.ReplicaState.NORMAL);
+        for (String mode : List.of("changed", "same", "stale", "rollup")) {
+            Mockito.when(replica.getVersion()).thenReturn(mode.equals("stale") ? 9L : 10L);
+            TransactionState load = txn(20, LoadJobSourceType.BACKEND_STREAMING, 2L);
+            TxnWriteSchemaSnapshot observed = plan(20);
+            TOlapTableSchemaParam wire = new TOlapTableSchemaParam().setDbId(1).setTableId(2).setVersion(4);
+            load.registerWriteSchema(20, observed.attachStagedWrite(wire, 20, table));
+            TxnWriteSchemaSnapshot.Reports reports = load.collectChangelogReports(table);
+            reports.add(mode.equals("rollup") ? 30 : 3, 5, 12, 13, replica);
+            reports.finish();
+            if (mode.equals("changed")) {
+                load.registerWriteSchema(20, observed);
+            }
+            synchronized (load) {
+                load.installChangelogReports(List.of(reports));
+                load.setTransactionStatus(TransactionStatus.COMMITTED);
+            }
+            if (mode.equals("same")) {
+                Assertions.assertNotNull(load.getChangelogProbe(prepared));
+                ChangelogSwitchInfo replaced = new ChangelogSwitchInfo(1, 2, 40, 7, 4, Map.of(5L, 10L),
+                        new ChangelogConfig(), new ChangelogConfig(true, 86400, false))
+                        .withPlacement(new Placement(6, Map.of(5L, "template"),
+                                Map.of(11L, new ReplicaPair(5, 12, 13, 14, 15, 160)), 3,
+                                prepared.getPlacement().getMapping())).prepared();
+                Assertions.assertNull(load.getChangelogProbe(replaced));
+            } else {
+                Assertions.assertNull(load.getChangelogProbe(prepared), mode);
+            }
+        }
+    }
+
+    @Test
+    void onlyAttachedAndConfirmedBaseReplicasSurviveCommitAndReplay() throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable dup = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            Partition partition = dup.getPartition(CatalogTestUtil.testPartitionId2);
+            long backend = CatalogTestUtil.testBackendId1;
+            long tablet = CatalogTestUtil.testTabletId2;
+            long replica = CatalogTestUtil.testReplicaId4;
+            partition.getBaseIndex().getTablet(tablet).getReplicaByBackendId(backend).setPathHash(14);
+            ReplicaPair pair = new ReplicaPair(partition.getId(), tablet, backend, 14, 42, 43);
+            ChangelogSwitchInfo intent = new ChangelogSwitchInfo(db.getId(), dup.getId(), 40, 0,
+                    dup.getBaseSchemaVersion(), Map.of(partition.getId(), partition.getVisibleVersion()),
+                    dup.getChangelogConfig(), new ChangelogConfig(true, 86400, false))
+                    .withPlacement(new Placement(41, Map.of(partition.getId(), "template"),
+                            Map.of(replica, pair, 111L, new ReplicaPair(partition.getId(), tablet, 112, 15, 42, 44)),
+                            dup.getBaseIndexId(), mappedJob().getPlacement().getMapping()));
+            ChangelogSwitchInfo prepared = intent.prepared();
+            dup.writeLock();
+            try {
+                Assertions.assertTrue((boolean) Deencapsulation.invoke(dup, "applyChangelogSwitchIntent", intent));
+                Assertions.assertTrue((boolean) Deencapsulation.invoke(dup, "applyChangelogSwitchIntent", prepared));
+            } finally {
+                dup.writeUnlock();
+            }
+            TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
+                    TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+            for (String mode : List.of("normal", "two_phase", "observed", "wrong_disk", "mixed")) {
+                long id = global.beginTransaction(db.getId(), List.of(dup.getId()), mode, coordinator,
+                        LoadJobSourceType.BACKEND_STREAMING, 600);
+                OlapTableSink sink = new OlapTableSink(dup, new TupleDescriptor(new TupleId(1)), List.of());
+                sink.init(new TUniqueId(1, id), id, db.getId(), 60, 1, false, false, 60);
+                TxnWriteSchemaSnapshot seen = captureLocked(db, dup, id);
+                TOlapTableSchemaParam wire;
+                dup.readLock();
+                try {
+                    wire = Deencapsulation.invoke(sink, "createSchema", db.getId(), dup);
+                } finally {
+                    dup.readUnlock();
+                }
+                TxnWriteSchemaSnapshot attached = Deencapsulation.getField(sink, "writeSchemaSnapshot");
+                Assertions.assertTrue(wire.isSetStagedChangelogWrite());
+                global.registerWriteSchema(db.getId(), id, mode.equals("observed") ? seen : attached);
+                if (mode.equals("mixed")) {
+                    global.registerWriteSchema(db.getId(), id, seen);
+                }
+                partition.getBaseIndex().getTablet(tablet).getReplicaByBackendId(backend)
+                        .setPathHash(mode.equals("wrong_disk") ? 15 : 14);
+                Assertions.assertFalse(global.inspectChangelogCommits(prepared).getProbes().containsKey(id));
+                // A reported backend in the placement but absent from the tablet cannot become a target.
+                List<TabletCommitInfo> info = List.of(new TabletCommitInfo(tablet, backend),
+                        new TabletCommitInfo(tablet, 112));
+                if (mode.equals("two_phase")) {
+                    global.preCommitTransaction2PC(db, List.of(dup), id, info, 1000, null);
+                    Assertions.assertEquals(Map.of(replica, pair),
+                            global.inspectChangelogCommits(prepared).getProbes().get(id).getTargets());
+                    global.commitTransaction2PC(db, List.of(dup), id, 1000);
+                } else {
+                    global.commitTransaction(db, List.of(dup), id, info, 1000, null);
+                }
+                TransactionState committed = log.getTransaction(id);
+                Assertions.assertEquals(TransactionStatus.COMMITTED, committed.getTransactionStatus());
+                String json = GsonUtils.GSON.toJson(committed);
+                TransactionState replay = GsonUtils.GSON.fromJson(json, TransactionState.class);
+                ChangelogWritePlan.CommitCheck check = global.inspectChangelogCommits(prepared);
+                Assertions.assertTrue(check.getPendingWrites().containsKey(id));
+                Assertions.assertTrue(check.getPublished().isEmpty());
+                TransactionState visible = GsonUtils.GSON.fromJson(json, TransactionState.class);
+                visible.setTransactionStatus(TransactionStatus.VISIBLE);
+                DatabaseTransactionMgr restored = new DatabaseTransactionMgr(db.getId(), env, null);
+                restored.unprotectUpdateInMemoryState(visible, true);
+                ChangelogWritePlan.CommitCheck after = restored.inspectChangelogCommits(prepared);
+                Assertions.assertTrue(after.getPendingWrites().isEmpty());
+                if (mode.equals("normal") || mode.equals("two_phase")) {
+                    ChangelogWritePlan.Published history = after.getPublished().get(id);
+                    Assertions.assertNotNull(history, mode);
+                    Assertions.assertTrue(history.isBaseOnly());
+                    Assertions.assertEquals(Map.of(replica, pair), history.getProbe().getTargets());
+                    TableCommitInfo tableCommit = visible.getTableCommitInfo(dup.getId());
+                    PartitionCommitInfo part = tableCommit.getPartitionCommitInfo(partition.getId());
+                    long version = part.getVersion();
+                    Assertions.assertEquals(version, history.getVersion(partition.getId()));
+                    Assertions.assertEquals(0, history.getVersion(-1));
+                    tableCommit.markBaseOnly(0);
+                    Assertions.assertNull(visible.getPublishedChangelogSource(prepared));
+                    part.setTso(900);
+                    tableCommit.setCommitTSO(900);
+                    Assertions.assertNull(visible.getPublishedChangelogSource(prepared));
+                    visible.setCommitTSO(900);
+                    ChangelogWritePlan.Published timestamped = visible.getPublishedChangelogSource(prepared);
+                    Assertions.assertNotNull(timestamped);
+                    Assertions.assertFalse(timestamped.isBaseOnly());
+                    Assertions.assertEquals(900, timestamped.getCommitTso());
+                    part.setVersion(prepared.getPartitionVersions().get(partition.getId()));
+                    Assertions.assertNull(visible.getPublishedChangelogSource(prepared));
+                    Assertions.assertEquals(version, history.getVersion(partition.getId()));
+                    part.setVersion(version);
+                    part.setTso(901);
+                    Assertions.assertNull(visible.getPublishedChangelogSource(prepared));
+                    part.setTso(900);
+                    visible.setErrorReplicas(java.util.Set.of(replica));
+                    Assertions.assertNull(visible.getPublishedChangelogSource(prepared));
+                    Assertions.assertNull(visible.getPublishedChangelogSource(prepared.cancelled()));
+                } else {
+                    Assertions.assertTrue(after.getPublished().isEmpty());
+                }
+                if (mode.equals("normal") || mode.equals("two_phase")) {
+                    Assertions.assertEquals(Status.BE_UNVERIFIED, check.getPendingWrites().get(id));
+                    ChangelogWritePlan.Probe probe = check.getProbes().get(id);
+                    Assertions.assertNotNull(probe, mode);
+                    Assertions.assertEquals(Map.of(replica, pair), probe.getTargets());
+                    Assertions.assertThrows(UnsupportedOperationException.class, () -> probe.getTargets().clear());
+                    probe.toThrift().setWriteTxnId(-1);
+                    Assertions.assertEquals(wire.getStagedChangelogWrite(), probe.toThrift());
+                    Assertions.assertEquals(probe.getTargets(), replay.getChangelogProbe(prepared).getTargets());
+                    Assertions.assertNull(replay.getChangelogProbe(intent));
+                    Assertions.assertNull(replay.getChangelogProbe(prepared.cancelled()));
+                    Assertions.assertNull(GsonUtils.GSON.fromJson(json.replace("stagedReports", "unknownField"),
+                            TransactionState.class).getChangelogProbe(prepared));
+                    replay.registerWriteSchema(id, seen);
+                    Assertions.assertNull(replay.getChangelogProbe(prepared));
+                } else {
+                    Assertions.assertNull(check.getProbes().get(id), mode);
+                    Assertions.assertNull(replay.getChangelogProbe(prepared), mode);
+                }
+                Assertions.assertFalse(dup.hasChangelog());
+            }
+        }
+    }
+
+    @Test
+    void delayedInspectionDoesNotHoldUpNewOrOldCommits() throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            DatabaseTransactionMgr manager = global.getDatabaseTransactionMgr(db.getId());
+            OlapTable dup = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            Partition partition = dup.getPartition(CatalogTestUtil.testPartitionId2);
+            long next = partition.getNextVersion();
+            ChangelogSwitchInfo intent = new ChangelogSwitchInfo(db.getId(), dup.getId(), 40, 0,
+                    dup.getBaseSchemaVersion(), Map.of(partition.getId(), partition.getVisibleVersion()),
+                    dup.getChangelogConfig(), new ChangelogConfig(true, 86400, false))
+                    .withPlacement(new Placement(41, Map.of(partition.getId(), "template"),
+                            Map.of(CatalogTestUtil.testReplicaId4, new ReplicaPair(partition.getId(),
+                                    CatalogTestUtil.testTabletId2, CatalogTestUtil.testBackendId1, 14, 42, 43))));
+            TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
+                    TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+            long old = global.beginTransaction(db.getId(), List.of(dup.getId()), "old_load", coordinator,
+                    LoadJobSourceType.INSERT_STREAMING, 600);
+            TxnWriteSchemaSnapshot oldPlan = captureLocked(db, dup, old);
+            ChangelogSwitchInfo prepared = intent.prepared();
+            dup.writeLock();
+            try {
+                Deencapsulation.invoke(dup, "reserveChangelogIntent", intent);
+                Assertions.assertNull(dup.getChangelogSwitchIntent());
+                Assertions.assertNull(TxnWriteSchemaSnapshot.captureForSink(db.getId(), old, dup, false)
+                        .getChangelogWritePlan());
+                Deencapsulation.invoke(dup, "releaseChangelogIntent", intent);
+                Assertions.assertTrue((boolean) Deencapsulation.invoke(dup, "applyChangelogSwitchIntent", intent));
+                Assertions.assertTrue((boolean) Deencapsulation.invoke(dup, "applyChangelogSwitchIntent", prepared));
+            } finally {
+                dup.writeUnlock();
+            }
+            // Hold a real scan inside the iteration. The writer must finish before the scan resumes.
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch resume = new CountDownLatch(1);
+            TransactionState slow = Mockito.spy(txn(91, LoadJobSourceType.BACKEND_STREAMING, 99L));
+            Mockito.doAnswer(call -> {
+                if (entered.getCount() > 0) {
+                    entered.countDown();
+                    Assertions.assertTrue(resume.await(10, TimeUnit.SECONDS));
+                }
+                return call.callRealMethod();
+            }).when(slow).getChangelogWriteStatus(prepared);
+            manager.replayUpsertTransactionState(slow);
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                Future<Map<Long, Status>> scan = executor.submit(() -> manager.getPendingChangelogWrites(prepared));
+                try {
+                    Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+                    long fresh = global.beginTransaction(db.getId(), List.of(dup.getId()), "new_load", coordinator,
+                            LoadJobSourceType.BACKEND_STREAMING, 600);
+                    global.registerWriteSchema(db.getId(), fresh, captureLocked(db, dup, fresh));
+                    global.registerWriteSchema(db.getId(), old, oldPlan);
+                    for (long id : List.of(fresh, old)) {
+                        ChangelogWritePlan.CommitCheck check = global.inspectChangelogCommits(prepared);
+                        global.commitTransaction(db, List.of(dup), id, List.of(new TabletCommitInfo(
+                                CatalogTestUtil.testTabletId2, CatalogTestUtil.testBackendId1)), 1000, null);
+                        Assertions.assertEquals(TransactionStatus.COMMITTED,
+                                log.getTransaction(id).getTransactionStatus());
+                        dup.readLock();
+                        try {
+                            Assertions.assertEquals(ChangelogWritePlan.CommitStatus.CHANGED,
+                                    global.recheckChangelogCommits(dup, check));
+                        } finally {
+                            dup.readUnlock();
+                        }
+                    }
+                    Assertions.assertEquals(next + 2, partition.getNextVersion());
+                    Assertions.assertEquals(Status.BE_UNVERIFIED, log.getTransaction(fresh)
+                            .getChangelogWriteStatus(intent));
+                    Assertions.assertEquals(Status.LEGACY_OR_STALE, log.getTransaction(old)
+                            .getChangelogWriteStatus(intent));
+                    Assertions.assertFalse(dup.hasChangelog());
+                    Assertions.assertFalse(scan.isDone());
+                } finally {
+                    resume.countDown();
+                }
+                Assertions.assertEquals(Status.MAY_JOIN, scan.get(5, TimeUnit.SECONDS).get(91L));
+            } finally {
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    private TxnWriteSchemaSnapshot captureLocked(Database db, OlapTable target, long txnId) {
+        target.readLock();
+        try {
+            return TxnWriteSchemaSnapshot.captureForSink(db.getId(), txnId, target, false);
+        } finally {
+            target.readUnlock();
+        }
+    }
+}
