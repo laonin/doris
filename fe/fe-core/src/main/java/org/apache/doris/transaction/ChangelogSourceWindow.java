@@ -44,9 +44,16 @@ public final class ChangelogSourceWindow {
     private final Map<Long, Long> after;
     private final Map<Long, Long> upper;
     private final long lastTso;
+    private final Map<Long, Long> visibilityLimits;
 
     private ChangelogSourceWindow(ChangelogSwitchInfo job, Map<Long, Long> after, Map<Long, Long> upper,
             long lastTso) {
+        this(job, after, upper, lastTso, Map.of());
+    }
+
+    private ChangelogSourceWindow(ChangelogSwitchInfo job, Map<Long, Long> after, Map<Long, Long> upper,
+            long lastTso, Map<Long, Long> visibilityLimits) {
+        this.visibilityLimits = Map.copyOf(visibilityLimits);
         this.job = job;
         this.after = Map.copyOf(after);
         this.upper = Map.copyOf(upper);
@@ -76,6 +83,33 @@ public final class ChangelogSourceWindow {
             throw new AnalysisException("Cannot extend an unfinished changelog source window");
         }
         return freeze(job, after, newUpper, lastTso + 1);
+    }
+
+    /**
+     * Limit one private page to visible versions, without truncating the committed range.
+     * The merge needs a known head from every unfinished partition. Its next cursor must
+     * sample visibility again, including after a partial page or publication delay.
+     */
+    public ChangelogSourceWindow visiblePrefix(Map<Long, Long> visible) {
+        if (!upper.keySet().equals(visible.keySet())) {
+            return null;
+        }
+        Map<Long, Long> limits = new HashMap<>();
+        for (var entry : upper.entrySet()) {
+            long id = entry.getKey();
+            Long version = visible.get(id);
+            if (version == null || version < after.get(id)) {
+                return null;
+            }
+            if (version < entry.getValue()) {
+                if (version.equals(after.get(id))) {
+                    return null;
+                }
+                limits.put(id, version);
+            }
+        }
+        return limits.isEmpty() && visibilityLimits.isEmpty() ? this
+                : new ChangelogSourceWindow(job, after, upper, lastTso, limits);
     }
 
     public Map<Long, Long> getAfter() {
@@ -256,17 +290,21 @@ public final class ChangelogSourceWindow {
                     || !source.getVersions().keySet().equals(first.getValue()) || ordered.containsKey(txn)) {
                 throw new AnalysisException("Missing or inconsistent changelog manifest for transaction " + txn);
             }
+            boolean atLimit = false;
             for (var leg : source.getVersions().entrySet()) {
                 if (leg.getValue() != through.get(leg.getKey()) + 1
                         || index.require(new Key(job.getTableId(), leg.getKey(), leg.getValue())).txn != txn) {
                     throw new AnalysisException("Non-contiguous changelog transaction " + txn);
                 }
+                atLimit |= leg.getValue().equals(visibilityLimits.get(leg.getKey()));
             }
             ordered.put(txn, source);
             sampled.put(txn, state);
             previous = first.getKey();
             through.putAll(source.getVersions());
-            if (ordered.size() == PAGE_SIZE) {
+            // Stop only after consuming the complete transaction. Once a partition's
+            // next head is invisible it could precede every other known head.
+            if (ordered.size() == PAGE_SIZE || atLimit) {
                 break;
             }
             for (var leg : source.getVersions().entrySet()) {

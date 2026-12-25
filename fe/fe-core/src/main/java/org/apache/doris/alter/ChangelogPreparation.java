@@ -1583,8 +1583,16 @@ public final class ChangelogPreparation {
                 ready.end = cursor;
             }
         } else if (!quiet && candidate && cut.prefixDebt.isEmpty() && requested == acknowledged
-                && visibleThrough(cursor, current) && staged.checkRollingPlacement(table, job)) {
-            ChangelogSourceWindow.Batch page = readWindow(env, job, cursor);
+                && staged.checkRollingPlacement(table, job)) {
+            // Unlike a final verification, ordinary paging can make progress before
+            // every partition publishes its full frozen range.
+            ChangelogSourceWindow readable = cursor;
+            if (!visibleThrough(cursor, current)) {
+                Map<Long, Long> visible = new HashMap<>();
+                current.forEach((id, target) -> visible.put(id, target.visible));
+                readable = cursor.visiblePrefix(visible);
+            }
+            ChangelogSourceWindow.Batch page = readable == null ? null : readWindow(env, job, readable);
             if (page != null && !page.getOrdered().isEmpty()
                     && page.getOrdered().keySet().stream().noneMatch(check.getPendingWrites()::containsKey)) {
                 boolean complete = ChangelogInspection.derive(job, cut, page.getOrdered(), sender, endpoints,

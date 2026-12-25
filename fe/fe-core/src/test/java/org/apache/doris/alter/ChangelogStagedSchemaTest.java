@@ -3779,20 +3779,81 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
-    void rangeWaitsForEveryPartitionWithoutWaitingForFutureCommits() throws Exception {
+    void visiblePrefixStopsBeforeAnUnknownHeadAndKeepsTheOriginalUpperBound() throws Exception {
         EventPass pass = new EventPass();
         commitBase(pass.table, 5, 52);
+        // 73 is visible on both partitions. The unpublished 52 might precede
+        // transaction 12, so even its visible version 43 cannot be consumed yet.
+        pass.run(1);
+        var partial = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNull(partial.activation);
+        Assertions.assertEquals(Map.of(4L, 42L, 5L, 51L), partial.cursor.getAfter());
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 52L), partial.cursor.getUpper());
+        Assertions.assertFalse(partial.cursor.isComplete());
+        Assertions.assertEquals(4, pass.calls.size());
+        Assertions.assertTrue(pass.calls.stream().allMatch(request -> request.getEventTso() == 500));
+        int pages = pass.starts.size();
         pass.run(0);
-        Assertions.assertTrue(pass.starts.isEmpty());
+        Assertions.assertEquals(pages, pass.starts.size());
         Assertions.assertTrue(pass.calls.isEmpty());
+        // A new commit above the frozen range cannot delay the last two transactions.
         commitBase(pass.table, 4, 44);
         pass.table.getPartition(5).setVisibleVersionAndTime(52, 123470);
         pass.manifests = new HashMap<>(pass.check.getPublished());
         pass.manifests.put(74L, pass.published(74, Map.of(5L, 52L), 502));
-        pass.run(3);
-        Assertions.assertEquals(8, pass.calls.size());
+        pass.run(2);
+        Assertions.assertEquals(4, pass.calls.size());
+        Assertions.assertTrue(pass.recovery.lastObservation(pass.job).cursor.isComplete());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
         pass.run(0);
         Assertions.assertTrue(pass.calls.isEmpty());
+    }
+
+    @Test
+    void delayedEarlierCommitStaysAheadOfAnAlreadyVisibleLaterPartition() throws Exception {
+        EventPass pass = new EventPass();
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        pass.manifests.put(12L, pass.published(12, Map.of(4L, 43L), 502));
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.of());
+        commitBase(pass.table, 5, 52);
+        pass.run(1);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.manifests.put(74L, pass.published(74, Map.of(5L, 52L), 501));
+        pass.table.getPartition(5).setVisibleVersionAndTime(52, 123470);
+        pass.run(2);
+        Assertions.assertEquals(List.of(501L, 501L, 502L, 502L),
+                pass.calls.stream().map(TChangelogDeriveRequest::getEventTso).toList());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        var verified = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(verified.activation);
+        Assertions.assertEquals(Map.of(4L, 502L, 5L, 501L), verified.activation.getLastCommits());
+    }
+
+    @Test
+    void lostReplyOnVisiblePrefixCannotAdvanceOrSkipItsFirstTransaction() throws Exception {
+        EventPass pass = new EventPass();
+        commitBase(pass.table, 4, 44);
+        pass.loseReplyAt = 6;
+        pass.run(0);
+        var first = List.copyOf(pass.calls);
+        Assertions.assertEquals(6, first.size());
+        Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(),
+                pass.recovery.lastObservation(pass.job).cursor.getAfter());
+        pass.loseReplyAt = 0;
+        pass.run(2);
+        Assertions.assertEquals(first, pass.calls);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        pass.manifests.put(1172L, pass.published(1172, Map.of(4L, 44L), 502));
+        pass.table.getPartition(4).setVisibleVersionAndTime(44, 123470);
+        pass.run(1);
+        Assertions.assertEquals(2, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
     }
 
     @Test
