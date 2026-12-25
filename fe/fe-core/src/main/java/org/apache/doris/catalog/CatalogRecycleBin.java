@@ -30,6 +30,7 @@ import org.apache.doris.common.util.DynamicPartitionUtil;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.RecoverInfo;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.GlobalVariable;
@@ -58,6 +59,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -187,6 +189,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
 
             // recycle db
             RecycleDatabaseInfo databaseInfo = new RecycleDatabaseInfo(db, tableNames, tableIds);
+            databaseInfo.dropPending = !isReplay;
             idToDatabase.put(db.getId(), databaseInfo);
             if (isForceDrop) {
                 // The 'force drop' database should be recycle immediately.
@@ -290,6 +293,27 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
         return info != null && info.getDbId() == dbId ? info.getTable() : null;
     }
 
+    public void confirmDatabaseDrop(Database db) {
+        RecycleDatabaseInfo info = idToDatabase.get(db.getId());
+        if (info != null && info.getDb() == db) {
+            info.dropPending = false;
+        }
+    }
+
+    // DROP DATABASE recycles an empty DB. Require its original membership and the
+    // separate table entry. A name match alone never identifies a database or table.
+    public Table getRecycledChangelogTable(long dbId, long tableId) {
+        RecycleDatabaseInfo owner = idToDatabase.get(dbId);
+        if (owner == null || owner.dropPending || owner.getDb().getId() != dbId
+                || !owner.getTableIds().contains(tableId)) {
+            return null;
+        }
+        Table table = getRecycledTable(dbId, tableId);
+        return table instanceof OlapTable && table.getId() == tableId
+                && owner.getTableNames().contains(table.getName()) && idToDatabase.get(dbId) == owner
+                ? table : null;
+    }
+
     public List<OlapTable> getRecycledChangelogTables() {
         List<OlapTable> tables = new ArrayList<>();
         for (RecycleTableInfo info : idToTable.values()) {
@@ -329,6 +353,42 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 && latency > Config.catalog_trash_expire_second * 1000L;
     }
 
+    public static void checkChangelogTableErasure(Table table) throws DdlException {
+        // The recycle entry owns the frozen destinations until the last CANCEL is journaled.
+        // Erasure holds the recycle lock, opposite to DROP. Never wait for the table here.
+        if (table instanceof OlapTable) {
+            OlapTable olap = (OlapTable) table;
+            if (!olap.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                throw new DdlException("Cannot erase busy table " + table.getId());
+            }
+            try {
+                ChangelogSwitchInfo job = olap.getChangelogSwitchIntent();
+                if (olap.hasPendingChangelogIntent() || (job != null && job.getTargetPeriodId() > 0
+                        && !job.isReleased())) {
+                    throw new DdlException("Changelog cleanup pending for table " + table.getId());
+                }
+            } finally {
+                olap.readUnlock();
+            }
+        }
+    }
+
+    // Called with the recycle write lock. Check before removing any DB evidence,
+    // including when a table was separately recycled before DROP DATABASE.
+    private boolean canEraseDatabase(RecycleDatabaseInfo info) {
+        long dbId = info.getDb().getId();
+        for (RecycleTableInfo entry : idToTable.values()) {
+            if (entry.getDbId() == dbId) {
+                try {
+                    checkChangelogTableErasure(entry.getTable());
+                } catch (DdlException pending) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     private void eraseDatabase(long currentTimeMs, int keepNum) {
         int eraseNum = 0;
         StopWatch watch = StopWatch.createStarted();
@@ -351,10 +411,11 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 List<Function> dbFunctions = Collections.emptyList();
                 writeLock();
                 try {
-                    RecycleDatabaseInfo dbInfo = idToDatabase.remove(dbId);
-                    if (dbInfo == null) {
+                    RecycleDatabaseInfo dbInfo = idToDatabase.get(dbId);
+                    if (dbInfo == null || !canEraseDatabase(dbInfo)) {
                         continue;
                     }
+                    idToDatabase.remove(dbId);
                     Database db = dbInfo.getDb();
                     dbFunctions = db.getFunctions();
                     idToRecycleTime.remove(dbId);
@@ -408,7 +469,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             writeLock();
             try {
                 RecycleDatabaseInfo dbInfo = idToDatabase.get(dbId);
-                if (dbInfo == null || !isExpireMinLatency(dbId, currentTimeMs)) {
+                if (dbInfo == null || !isExpireMinLatency(dbId, currentTimeMs) || !canEraseDatabase(dbInfo)) {
                     continue;
                 }
                 if (!eraseAllTables(dbInfo)) {
@@ -1240,6 +1301,9 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
         try {
             dbInfo = idToDatabase.get(dbId);
             if (dbInfo != null) {
+                if (!canEraseDatabase(dbInfo)) {
+                    throw new DdlException("Changelog cleanup pending for database " + dbId);
+                }
                 dbFunctions = dbInfo.getDb().getFunctions();
                 Env.getCurrentEnv().eraseDatabase(dbId, true);
                 idToDatabase.remove(dbId);
@@ -1744,6 +1808,8 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
         private Database db;
         private Set<String> tableNames;
         private Set<Long> tableIds;
+        // Replayed drops and checkpoint entries already have durable catalog evidence.
+        private transient volatile boolean dropPending;
         // for compatibility in the future
         @SerializedName("u")
         private String unused;

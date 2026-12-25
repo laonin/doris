@@ -2829,7 +2829,22 @@ public class Env {
     }
 
     // Only cancellation and its final receipt may follow a table into the recycle bin.
-    private OlapTable changelogTable(Database db, ChangelogSwitchInfo info) throws MetaNotFoundException {
+    private OlapTable changelogTable(ChangelogSwitchInfo info) throws MetaNotFoundException {
+        Database db;
+        try {
+            db = getInternalCatalog().getDbOrMetaException(info.getDbId());
+        } catch (MetaNotFoundException missing) {
+            if (!info.isPreparing() && getInternalCatalog().getDbNullable(info.getDbId()) == null) {
+                Table recycled = getRecycleBin().getRecycledChangelogTable(info.getDbId(), info.getTableId());
+                if (recycled instanceof OlapTable) {
+                    return (OlapTable) recycled;
+                }
+            }
+            throw missing;
+        }
+        if (db.isDropped()) {
+            throw new MetaNotFoundException("Changelog database drop in progress " + info.getDbId());
+        }
         try {
             return (OlapTable) db.getTableOrMetaException(info.getTableId(), TableType.OLAP);
         } catch (MetaNotFoundException missing) {
@@ -2848,13 +2863,12 @@ public class Env {
         if (!isMaster() || !isReady()) {
             throw new DdlException("Only a ready leader may record changelog work");
         }
-        Database db = getInternalCatalog().getDbOrMetaException(info.getDbId());
-        OlapTable table = changelogTable(db, info);
+        OlapTable table = changelogTable(info);
         EditLog.ChangelogSubmission submission = editLog.prepareChangelogSwitchIntent(info);
         EditLog.EditLogItem item;
         table.writeLock();
         try {
-            if (!isMaster() || !isReady() || db.isDropped() || changelogTable(db, info) != table
+            if (!isMaster() || !isReady() || changelogTable(info) != table
                     || (info.isPreparing() && table.isDropped)) {
                 throw new DdlException("Changelog leadership or database changed");
             }
@@ -2889,8 +2903,7 @@ public class Env {
     }
 
     public void replayChangelogSwitchIntent(ChangelogSwitchInfo info) throws MetaNotFoundException {
-        Database db = getInternalCatalog().getDbOrMetaException(info.getDbId());
-        OlapTable table = changelogTable(db, info);
+        OlapTable table = changelogTable(info);
         table.writeLock();
         try {
             table.applyChangelogSwitchIntent(info);

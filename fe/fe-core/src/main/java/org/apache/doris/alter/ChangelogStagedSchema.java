@@ -515,17 +515,24 @@ final class ChangelogStagedSchema {
     }
 
     private static boolean matchesIntent(Env env, OlapTable table, ChangelogSwitchInfo job, boolean allowRecycled) {
-        Database db = env.getInternalCatalog().getDbNullable(job.getDbId());
-        if (!env.isMaster() || !env.isReady() || db == null || db.isDropped()) {
-            return false;
-        }
         table.readLock();
         try {
+            if (!env.isMaster() || !env.isReady() || table.getId() != job.getTableId()
+                    || table.getChangelogSwitchIntent() != job
+                    || table.getChangelogPeriodId() != job.getSourcePeriodId()) {
+                return false;
+            }
+            Database db = env.getInternalCatalog().getDbNullable(job.getDbId());
+            if (db == null) {
+                return allowRecycled && env.getRecycleBin()
+                        .getRecycledChangelogTable(job.getDbId(), job.getTableId()) == table;
+            }
+            if (db.isDropped()) {
+                return false;
+            }
             Table active = db.getTableNullable(job.getTableId());
-            return ((active == table && !table.isDropped) || (allowRecycled && active == null
-                    && env.getRecycleBin().getRecycledTable(job.getDbId(), job.getTableId()) == table))
-                    && table.getChangelogSwitchIntent() == job
-                    && table.getChangelogPeriodId() == job.getSourcePeriodId();
+            return (active == table && !table.isDropped) || (allowRecycled && active == null
+                    && env.getRecycleBin().getRecycledTable(job.getDbId(), job.getTableId()) == table);
         } finally {
             table.readUnlock();
         }

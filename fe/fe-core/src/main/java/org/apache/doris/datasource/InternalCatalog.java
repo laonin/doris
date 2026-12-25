@@ -28,6 +28,7 @@ import org.apache.doris.analysis.PartitionKeyDesc;
 import org.apache.doris.analysis.SinglePartitionDesc;
 import org.apache.doris.backup.RestoreJob;
 import org.apache.doris.catalog.BinlogConfig;
+import org.apache.doris.catalog.CatalogRecycleBin;
 import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.ColocateGroupSchema;
 import org.apache.doris.catalog.ColocateTableIndex;
@@ -507,6 +508,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             // 2. drop tables in db
             Database db = this.fullNameToDb.get(dbName);
             boolean dropsConsumers = false;
+            List<ChangelogSwitchInfo> cleanup = new ArrayList<>();
             db.writeLock();
             long recycleTime = 0;
             try {
@@ -550,6 +552,14 @@ public class InternalCatalog implements CatalogIf<Database> {
                     if (dropsConsumers) {
                         consumerDbDropsStarted++;
                     }
+                    for (Table table : tableList) {
+                        if (table instanceof OlapTable) {
+                            ChangelogSwitchInfo job = ((OlapTable) table).getChangelogSwitchIntent();
+                            if (job != null && !job.isReleased()) {
+                                cleanup.add(job);
+                            }
+                        }
+                    }
                     unprotectDropDb(db, force, false, 0);
                 } finally {
                     MetaLockUtils.writeUnlockTables(tableList);
@@ -569,6 +579,10 @@ public class InternalCatalog implements CatalogIf<Database> {
             Env.getCurrentEnv().getQueryStats().clear(Env.getCurrentEnv().getCurrentCatalog().getId(), db.getId());
             Env.getCurrentEnv().getDictionaryManager().dropDbDictionaries(dbName);
             Env.getCurrentEnv().getEditLog().logDropDb(info);
+            Env.getCurrentRecycleBin().confirmDatabaseDrop(db);
+            for (ChangelogSwitchInfo job : cleanup) {
+                Env.getCurrentEnv().getSchemaChangeHandler().trackChangelogPreparation(job);
+            }
             if (dropsConsumers) {
                 consumerDbDropsLogged++;
             }
@@ -1184,22 +1198,8 @@ public class InternalCatalog implements CatalogIf<Database> {
 
     /** Check whether a recycle-bin table can be erased before starting any external cleanup. */
     public void beforeEraseTable(long dbId, Table table, boolean isReplay) throws DdlException {
-        // The recycle entry owns the frozen destinations until the last CANCEL is journaled.
-        // Erasure holds the recycle lock, opposite to DROP. Never wait for the table here.
-        if (!isReplay && table instanceof OlapTable) {
-            OlapTable olap = (OlapTable) table;
-            if (!olap.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-                throw new DdlException("Cannot erase busy table " + table.getId());
-            }
-            try {
-                ChangelogSwitchInfo job = olap.getChangelogSwitchIntent();
-                if (olap.hasPendingChangelogIntent() || (job != null && job.getTargetPeriodId() > 0
-                        && !job.isReleased())) {
-                    throw new DdlException("Changelog cleanup pending for table " + table.getId());
-                }
-            } finally {
-                olap.readUnlock();
-            }
+        if (!isReplay) {
+            CatalogRecycleBin.checkChangelogTableErasure(table);
         }
         // dropTableInternal publishes the recycle entry under the table write lock, then
         // reads its recycle time and journals DROP. Erasing it early can leave the consumer

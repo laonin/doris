@@ -70,6 +70,8 @@
 #include "storage/rowset/rowset_writer.h"
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/rowset_id.h"
+#include "storage/changelog_types.h"
+#include "storage/iterators.h"
 #include "storage/schema.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet.h"
@@ -672,7 +674,46 @@ protected:
         return next;
     }
 
-    void check_published_source(bool history, bool incomplete = false, bool overlap = false);
+    void check_published_source(bool history, bool incomplete = false, bool overlap = false,
+                                bool derive = false);
+
+    static void verify_private_events(const TxnManager::PendingChangelogEvents& pending,
+                                      const TabletSharedPtr& staged) {
+        ASSERT_EQ(6, pending.version);
+        ASSERT_EQ(500, pending.commit_tso);
+        ASSERT_TRUE(pending.identity);
+        ASSERT_TRUE(pending.source);
+        ASSERT_TRUE(pending.events);
+        EXPECT_EQ(73, pending.events->txn_id());
+        EXPECT_EQ(COMMITTED, pending.events->rowset_meta_state());
+        EXPECT_TRUE(pending.events->rowset_meta()->is_changelog());
+        EXPECT_EQ(2, pending.events->num_rows());
+        EXPECT_EQ(2, pending.events->num_segments());
+        auto beta = std::dynamic_pointer_cast<BetaRowset>(pending.events);
+        ASSERT_TRUE(beta);
+        auto schema = pending.events->tablet_schema();
+        auto read_schema = std::make_shared<ReadSchema>(schema->columns());
+        for (int i = 0; i < 2; ++i) {
+            segment_v2::SegmentSharedPtr segment;
+            ASSERT_TRUE(beta->load_segment(i, nullptr, &segment).ok());
+            OlapReaderStatistics stats;
+            StorageReadOptions options(stats);
+            std::unique_ptr<RowwiseIterator> iter;
+            ASSERT_TRUE(segment->new_iterator(read_schema, options, &iter).ok());
+            auto block = schema->create_storage_block();
+            auto st = iter->next_batch(&block);
+            ASSERT_TRUE(st.ok()) << st;
+            ASSERT_EQ(1, block.rows());
+            EXPECT_EQ(10 + i, block.get_by_position(0).column->get_int(0));
+            EXPECT_EQ(57 - i, block.get_by_position(schema->changelog_lsn_col_idx()).column->get_int(0));
+            EXPECT_EQ(static_cast<int64_t>(ChangelogOp::APPEND),
+                      block.get_by_position(schema->changelog_op_col_idx()).column->get_int(0));
+            EXPECT_TRUE(block.get_by_position(schema->changelog_tso_col_idx()).column->is_null_at(0));
+        }
+        std::shared_lock lock(staged->get_header_lock());
+        EXPECT_FALSE(staged->get_rowset_by_version(Version(6, 6)));
+        EXPECT_EQ(0, staged->tablet_meta()->changelog_tablet_id());
+    }
 
     test::ScopedTempDirectory root {"ChangelogPairManagerTest"};
     std::unique_ptr<BaseStorageEngine> previous;
@@ -704,7 +745,12 @@ TEST_F(ChangelogPairManagerTest, ReusedIdInSecondSegmentRejectsOnlyActivation) {
     check_published_source(false, false, true);
 }
 
-void ChangelogPairManagerTest::check_published_source(bool history, bool incomplete, bool overlap) {
+TEST_F(ChangelogPairManagerTest, RecoverPrivateEventsAfterBaseCheckpoint) {
+    check_published_source(false, false, false, true);
+}
+
+void ChangelogPairManagerTest::check_published_source(bool history, bool incomplete, bool overlap,
+                                                      bool derive) {
     auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
     auto service = std::make_shared<BackendService>(engine);
     BackendServiceProcessor processor(service);
@@ -800,6 +846,13 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
             RETURN_IF_ERROR(writer->flush());
         } else {
             for (int i = 0; i < 2; ++i) {
+                if (derive && i == 1) {
+                    block = context.tablet_schema->create_storage_block();
+                    auto cols = block.mutate_columns_scoped();
+                    int32_t next = 11;
+                    cols.mutable_columns()[0]->insert_data(reinterpret_cast<const char*>(&next),
+                                                           sizeof(next));
+                }
                 auto id = DORIS_TRY(writer->allocate_segment_id());
                 int64_t bytes = 0;
                 auto lsns = std::make_shared<const std::vector<int64_t>>(1, overlap ? 57 : 57 - i);
@@ -889,6 +942,14 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         EXPECT_FALSE(inspect(500).ok());
         EXPECT_FALSE(pinned);
     }
+    std::unique_ptr<TxnManager::PendingChangelogEvents> draft;
+    auto build_events = [&](int64_t tso) {
+        return txns->build_staged_changelog_events(received, pair, 456, 6, tso, &draft);
+    };
+    if (history || incomplete || overlap) {
+        EXPECT_FALSE(build_events(500).ok());
+        EXPECT_FALSE(draft);
+    }
     if (incomplete || overlap) {
         EXPECT_FALSE(round_trip(visible).__isset.observed);
         EXPECT_FALSE(inspect(500).ok());
@@ -922,6 +983,28 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     }
     ASSERT_TRUE(RowsetMetaManager::remove(dir->get_meta(), base->tablet_uid(), rows->rowset_id()).ok());
     EXPECT_EQ(published_reply, round_trip(visible));
+    if (derive) {
+        ASSERT_FALSE(build_events(501).ok());
+        ASSERT_FALSE(draft);
+        auto st = build_events(500);
+        ASSERT_TRUE(st.ok()) << st;
+        ASSERT_TRUE(draft);
+        ASSERT_NO_FATAL_FAILURE(verify_private_events(*draft, staged));
+        auto id = draft->events->rowset_id();
+        EXPECT_TRUE(engine.pending_local_rowsets().contains(id));
+        EXPECT_FALSE(build_events(501).ok());
+        auto changed = received;
+        changed.set_write_txn_id(74);
+        EXPECT_FALSE(txns->build_staged_changelog_events(changed, pair, 456, 6, 500, &draft).ok());
+        ASSERT_TRUE(build_events(500).ok());
+        EXPECT_EQ(id, draft->events->rowset_id());
+        {
+            std::shared_lock lock(base->get_header_lock());
+            ASSERT_EQ(rows, base->get_rowset_by_version(Version(6, 6)));
+        }
+        draft.reset();
+        EXPECT_FALSE(engine.pending_local_rowsets().contains(id));
+    }
     auto checkpoint = verify_source();
     ASSERT_TRUE(checkpoint.ok()) << checkpoint;
     ASSERT_TRUE(observed);
@@ -929,6 +1012,10 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     EXPECT_EQ(history ? RowsetSharedPtr {} : rows, pinned);
     EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
     ASSERT_TRUE(cancel(op).ok());
+    if (derive) {
+        EXPECT_FALSE(build_events(500).ok());
+        EXPECT_FALSE(draft);
+    }
     EXPECT_FALSE(verify_source().ok());
     EXPECT_FALSE(round_trip(visible).__isset.observed);
     EXPECT_FALSE(pinned);

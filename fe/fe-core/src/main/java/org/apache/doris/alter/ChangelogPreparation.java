@@ -162,12 +162,17 @@ final class ChangelogPreparation {
                 return;
             }
             Database db = env.getInternalCatalog().getDbNullable(hint.getDbId());
-            if (db == null || db.isDropped()) {
-                return;
-            }
-            Table entry = db.getTableNullable(hint.getTableId());
-            if (entry == null) {
-                entry = env.getRecycleBin().getRecycledTable(hint.getDbId(), hint.getTableId());
+            Table entry;
+            if (db == null) {
+                entry = env.getRecycleBin().getRecycledChangelogTable(hint.getDbId(), hint.getTableId());
+            } else {
+                if (db.isDropped()) {
+                    return;
+                }
+                entry = db.getTableNullable(hint.getTableId());
+                if (entry == null) {
+                    entry = env.getRecycleBin().getRecycledTable(hint.getDbId(), hint.getTableId());
+                }
             }
             if (!(entry instanceof OlapTable)) {
                 // DROP unregisters before recycling. A missing entry cannot retire the hint.
@@ -181,6 +186,10 @@ final class ChangelogPreparation {
                     return;
                 }
                 ChangelogSwitchInfo current = table.getChangelogSwitchIntent();
+                if (current != null && (current.getDbId() != hint.getDbId()
+                        || current.getTableId() != table.getId())) {
+                    return;
+                }
                 if (current == null || current.isReleased() || current.getJobId() != hint.getJobId()) {
                     observations.remove(hint.getTableId());
                     tracked.remove(hint.getTableId(), hint);

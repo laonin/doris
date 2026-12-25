@@ -38,7 +38,11 @@
 #include "common/logging.h"
 #include "common/status.h"
 #include "load/delta_writer/delta_writer.h"
+#include "core/block/block.h"
 #include "storage/changelog.h"
+#include "storage/iterators.h"
+#include "storage/rowset/rowset_writer.h"
+#include "storage/schema.h"
 #include "storage/data_dir.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
@@ -565,7 +569,7 @@ static Status verify_staged_segments(const RowsetSharedPtr& visible, const Rowse
         rows.segment_ids_size() != 0 || !rows.has_num_segments() || rows.num_segments() <= 0 ||
         !rows.has_num_rows() || rows.num_rows() < rows.num_segments() ||
         rows.num_rows() > segment_v2::StagedSegmentLsns::MAX_ROWS ||
-        visible->num_segments() != rows.num_segments() || visible->num_rows() != rows.num_rows()) {
+        visible->num_segments() != rows.num_segments() || visible->num_rows() != static_cast<size_t>(rows.num_rows())) {
         return Status::Aborted("Incomplete staged segment manifest");
     }
     auto beta = std::dynamic_pointer_cast<BetaRowset>(visible);
@@ -609,10 +613,163 @@ Status TxnManager::inspect_visible_staged_write(
     return _inspect_staged_write(plan, pair, partition_id, version, commit_tso, result, pinned);
 }
 
+TxnManager::PendingChangelogEvents::~PendingChangelogEvents() {
+    if (events) {
+        engine.add_unused_rowset(events);
+    }
+}
+
+// No query predicates, delete bitmap, ordering or merge across segments. Each
+// physical row must consume its own saved ID, including tombstones. A batch
+// is written only to the private changelog writer, never to the base writer.
+static Status replay_staged_segment(const segment_v2::SegmentSharedPtr& segment,
+                                    const RowsetWriterContext& context, int64_t job,
+                                    int64_t base_id, RowsetWriter* writer) {
+    const auto& source = context.write_changelog_opt().write_changelog_config().source;
+    auto ids = segment->read_staged_lsns(job, base_id, context.txn_id);
+    if (!ids || ids->size() != segment->num_rows()) {
+        return Status::Aborted("Staged segment order changed during replay");
+    }
+    OlapReaderStatistics stats;
+    StorageReadOptions options(stats);
+    auto schema = std::make_shared<ReadSchema>(source.tablet_schema->columns());
+    std::unique_ptr<RowwiseIterator> iterator;
+    RETURN_IF_ERROR(segment->new_iterator(schema, options, &iterator));
+    size_t offset = 0;
+    while (true) {
+        Block block = source.tablet_schema->create_storage_block();
+        auto status = iterator->next_batch(&block);
+        if (status.is<ErrorCode::END_OF_FILE>()) {
+            break;
+        }
+        RETURN_IF_ERROR(status);
+        const auto count = block.rows();
+        if (count == 0 || count > ids->size() - offset ||
+            block.columns() != source.tablet_schema->num_columns()) {
+            return Status::Aborted("Staged replay did not preserve source shape");
+        }
+        auto batch = std::make_shared<const std::vector<int64_t>>(ids->begin() + offset,
+                                                                  ids->begin() + offset + count);
+        const auto dest = DORIS_TRY(writer->allocate_segment_id());
+        context.allocated_lsn_map->insert_segment_allocated_lsns(dest, std::move(batch));
+        RETURN_IF_ERROR(writer->flush_single_block(&block, dest));
+        if (context.allocated_lsn_map->contains_segment(dest)) {
+            return Status::Aborted("Changelog writer skipped staged row identifiers");
+        }
+        offset += count;
+    }
+    if (offset != ids->size()) {
+        return Status::Aborted("Staged replay missed physical rows");
+    }
+    return Status::OK();
+}
+
+static Status build_private_events(const PStagedChangelogWrite& plan,
+                                   const TabletSharedPtr& base, const TabletSharedPtr& companion,
+                                   const RowsetSharedPtr& visible,
+                                   const std::shared_ptr<const changelog::ResolvedChangelogLayout>& layout,
+                                   TxnManager::PendingChangelogEvents* draft) {
+    const auto& schema = layout->source_schema;
+    // A before-image probe must use version V-1. Do not let the normal direct
+    // writer probe a newer tablet snapshot. Sequence suppression needs its own
+    // publication bitmap as well.
+    if (layout->need_historical_value || schema->sequence_col_idx() >= 0 ||
+        (schema->keys_type() != DUP_KEYS &&
+         (schema->keys_type() != UNIQUE_KEYS || !base->enable_unique_key_merge_on_write() ||
+          visible->num_segments() != 1))) {
+        return Status::Aborted("Staged replay needs historical or sequence resolution");
+    }
+
+    RowsetWriterContext context;
+    context.txn_id = plan.write_txn_id();
+    context.load_id = visible->load_id();
+    context.db_id = plan.db_id();
+    context.table_id = plan.table_id();
+    context.index_id = plan.companion_index_id();
+    context.tablet = companion;
+    context.tablet_id = companion->tablet_id();
+    context.tablet_schema = layout->target_schema;
+    context.rowset_state = PREPARED;
+    context.segments_overlap = OVERLAPPING;
+    context.newest_write_timestamp = visible->newest_write_timestamp();
+    context.write_type = DataWriteType::TYPE_DIRECT;
+    context.enable_segcompaction = false;
+    context.allocated_lsn_map = std::make_shared<segment_v2::SegmentAllocatedLsnMap>();
+    context.write_changelog_opt().enable = true;
+    auto& cfg = context.write_changelog_opt().write_changelog_config();
+    cfg.write_before = false;
+    cfg.layout = layout;
+    cfg.source.tablet_schema = schema;
+    cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
+    cfg.source.base_tablet = base;
+    auto writer = DORIS_TRY(companion->create_rowset_writer(context, false));
+    draft->guard = draft->engine.pending_local_rowsets().add(context.rowset_id);
+    auto beta = std::dynamic_pointer_cast<BetaRowset>(visible);
+    if (!beta) {
+        return Status::Aborted("Staged source is not a local beta rowset");
+    }
+    for (int64_t i = 0; i < visible->num_segments(); ++i) {
+        segment_v2::SegmentSharedPtr segment;
+        RETURN_IF_ERROR(beta->load_segment(i, nullptr, &segment));
+        if (!segment || segment->id() != i || segment->rowset_id() != visible->rowset_id()) {
+            return Status::Aborted("Staged physical source changed");
+        }
+        RETURN_IF_ERROR(replay_staged_segment(segment, context, plan.job_id(), base->tablet_id(),
+                                               writer.get()));
+    }
+    RETURN_IF_ERROR(writer->build(draft->events));
+    const auto& events = draft->events;
+    if (!events || !events->rowset_meta()->is_changelog() ||
+        events->rowset_meta_state() != COMMITTED || events->num_rows() != visible->num_rows() ||
+        events->txn_id() != plan.write_txn_id() || events->rowset_id() != context.rowset_id ||
+        events->rowset_meta()->tablet_id() != companion->tablet_id()) {
+        return Status::Aborted("Staged derived rowset is inconsistent");
+    }
+    return Status::OK();
+}
+
+Status TxnManager::build_staged_changelog_events(
+        const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
+        int64_t version, int64_t commit_tso, std::unique_ptr<PendingChangelogEvents>* result) {
+    if (!result || version <= pair.start_version() || version <= 0 || commit_tso <= 0) {
+        return Status::InvalidArgument("Invalid staged event request");
+    }
+    if (*result) {
+        // The same preparation worker can retry after losing its completion
+        // notification. A matching version alone says nothing about a replaced
+        // source, cancelled pair, new job or a second load of the same txn.
+        const auto& saved = **result;
+        if (&saved.engine != &_engine || !saved.identity || !saved.events ||
+            saved.version != version || saved.commit_tso != commit_tso ||
+            saved.events->rowset_meta_state() != COMMITTED ||
+            !saved.events->rowset_meta()->is_changelog() ||
+            !_engine.pending_local_rowsets().contains(saved.events->rowset_id())) {
+            return Status::Aborted("Conflicting staged event retry");
+        }
+        RowsetSharedPtr source;
+        std::shared_ptr<const changelog_pair::StagedWriteSource> current;
+        RETURN_IF_ERROR(inspect_visible_staged_write(plan, pair, partition_id, version,
+                                                      commit_tso, &current, &source));
+        if (source != saved.source || !current || *current != *saved.identity ||
+            !saved.events->check_rowset_segment()) {
+            return Status::Aborted("Staged event retry lost its original source or files");
+        }
+        return Status::OK();
+    }
+    auto draft = std::make_unique<PendingChangelogEvents>(_engine);
+    RETURN_IF_ERROR(_inspect_staged_write(plan, pair, partition_id, version, commit_tso,
+                                          &draft->identity, &draft->source, draft.get()));
+    draft->version = version;
+    draft->commit_tso = commit_tso;
+    *result = std::move(draft);
+    return Status::OK();
+}
+
 Status TxnManager::_inspect_staged_write(
         const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
         int64_t version, int64_t commit_tso,
-        std::shared_ptr<const changelog_pair::StagedWriteSource>* result, RowsetSharedPtr* pinned) {
+        std::shared_ptr<const changelog_pair::StagedWriteSource>* result, RowsetSharedPtr* pinned,
+        PendingChangelogEvents* draft) {
     result->reset();
     const auto txn_id = plan.write_txn_id();
     if (txn_id <= 0 || partition_id <= 0 || !changelog_pair::valid(pair) ||
@@ -728,6 +885,23 @@ Status TxnManager::_inspect_staged_write(
     RETURN_IF_ERROR(changelog::resolve_layout(input, output, plan.mapping(), &layout));
     if (pinned && commit_tso > 0) {
         RETURN_IF_ERROR(verify_staged_segments(visible, rows, plan.job_id()));
+        if (draft) {
+            // Fence only the unpublished destination while building its files.
+            std::shared_lock migration(companion->get_migration_lock(), std::try_to_lock);
+            if (!migration || !companion->is_used() ||
+                companion->data_dir()->reach_capacity_limit(visible->data_disk_size())) {
+                return Status::Aborted("Staged destination is unavailable or full");
+            }
+            RETURN_IF_ERROR(build_private_events(plan, base, companion, visible, layout, draft));
+            // A later installer must recheck the same identities and version
+            // under the destination header lock before publishing any event.
+            std::shared_lock header(companion->get_header_lock(), std::try_to_lock);
+            if (!header || !companion->tablet_meta()->changelog_pair() ||
+                companion->tablet_meta()->changelog_pair()->phase() != ChangelogPairPB::PREPARED ||
+                !changelog_pair::matches(*companion->tablet_meta()->changelog_pair(), pair)) {
+                return Status::Aborted("Staged destination changed during derivation");
+            }
+        }
     }
     if (pinned) {
         // The disk read can race with compaction. Do not hand a stale source to

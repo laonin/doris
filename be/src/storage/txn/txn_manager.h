@@ -280,6 +280,28 @@ public:
             std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
             RowsetSharedPtr* pinned);
 
+    // Owned by the preparation worker only. A failed recheck or an abandoned
+    // attempt retires its private files, without changing either tablet header.
+    struct PendingChangelogEvents {
+        explicit PendingChangelogEvents(StorageEngine& owner) : engine(owner) {}
+        PendingChangelogEvents(const PendingChangelogEvents&) = delete;
+        PendingChangelogEvents& operator=(const PendingChangelogEvents&) = delete;
+        ~PendingChangelogEvents();
+
+        StorageEngine& engine;
+        PendingRowsetGuard guard;
+        RowsetSharedPtr events;
+        RowsetSharedPtr source;
+        std::shared_ptr<const changelog_pair::StagedWriteSource> identity;
+        int64_t version = 0;
+        int64_t commit_tso = 0;
+    };
+
+    Status build_staged_changelog_events(const PStagedChangelogWrite& plan,
+                                         const ChangelogPairPB& pair, TPartitionId partition_id,
+                                         int64_t version, int64_t commit_tso,
+                                         std::unique_ptr<PendingChangelogEvents>* result);
+
     void get_all_commit_tablet_txn_info_by_tablet(
             const Tablet& tablet, CommitTabletTxnInfoVec* commit_tablet_txn_info_vec);
 
@@ -297,7 +319,7 @@ private:
             const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
             TPartitionId partition_id, int64_t version, int64_t commit_tso,
             std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
-            RowsetSharedPtr* pinned);
+            RowsetSharedPtr* pinned, PendingChangelogEvents* draft = nullptr);
 
     using TxnKey = std::pair<int64_t, int64_t>; // partition_id, transaction_id;
 
