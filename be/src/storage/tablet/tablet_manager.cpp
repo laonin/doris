@@ -417,6 +417,8 @@ static Status check_pending_activation(DataDir* dir, const ChangelogPairPB& tag,
     return Status::OK();
 }
 
+static void collect_cold_publications(DataDir* dir);
+
 Status TabletManager::recover_changelog_activations(DataDir* dir) {
     constexpr auto cf = ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX;
     auto* store = dir->get_meta();
@@ -484,6 +486,7 @@ Status TabletManager::recover_changelog_activations(DataDir* dir) {
         RETURN_IF_ERROR(store->put(cf, key, bytes, true));
         RETURN_IF_ERROR(store->remove(cf, activation_key(p, r.base_uid())));
     }
+    collect_cold_publications(dir);
     return Status::OK();
 }
 
@@ -560,6 +563,226 @@ static bool owns_cleanup_history(const TabletMetaPB& disk, const TabletUid& base
         tso = proof.event_tso();
     }
     return prefix >= pair.start_version();
+}
+
+// Cold load only, after all activation folds, before transaction recovery.
+// A committed replay uses the full header receipt. Never infer a previous GC
+// from a missing publication: the last deleted binding travels in the same batch.
+static void collect_checkpointed_publications(DataDir* dir, const std::string& id, size_t count) {
+    using namespace changelog_pair;
+    constexpr auto cf = ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX;
+    auto* meta = dir->get_meta();
+    auto unique_header = [&](const std::string& tablet, TabletMetaPB* out) {
+        auto prefix = fmt::format("{}{}_", HEADER_PREFIX, tablet);
+        size_t seen = 0;
+        bool valid = false;
+        auto st = meta->iterate(cf, prefix, [&](std::string_view key, std::string_view value) {
+            valid = ++seen == 1 && value.size() <= std::numeric_limits<int>::max() &&
+                    out->ParseFromArray(value.data(), static_cast<int>(value.size())) &&
+                    out->has_tablet_role() && out->has_tablet_state() &&
+                    out->tablet_state() == PB_RUNNING &&
+                    key == fmt::format("{}{}_{}", HEADER_PREFIX, out->tablet_id(), out->schema_hash());
+            return valid;
+        });
+        return st.ok() && valid;
+    };
+    TabletMetaPB owner, child;
+    if (!unique_header(id, &owner)) {
+        return;
+    }
+    const auto& published = owner.changelog_pair();
+    const auto& cut = published.activation();
+    if (!published.has_activation() || owner.changelog_tablet_id() != published.companion_tablet_id() ||
+        dir->path_hash() != static_cast<size_t>(published.path_hash()) ||
+        !unique_header(std::to_string(published.companion_tablet_id()), &child) ||
+        !activation_identity(published, owner, child) ||
+        !suffix_detail::valid_cut(child.changelog_pair(), cut)) {
+        return;
+    }
+
+    auto empty = [&](const std::string& prefix) {
+        bool found = false;
+        auto st = meta->iterate(cf, prefix, [&](std::string_view, std::string_view) {
+            found = true;
+            return false;
+        });
+        return st.ok() && !found;
+    };
+    if (!empty(fmt::format("{}{}_", ACTIVATION_PREFIX, owner.tablet_id()))) {
+        return;
+    }
+    using Rows = std::map<int64_t, const RowsetMetaPB*>;
+    std::set<std::string_view> ids;
+    std::set<int64_t> txns;
+    const auto mapping = cut.mapping().SerializeAsString();
+    Rows originals;
+    TabletMetaPB prefix;
+    prefix.set_table_id(child.table_id());
+    prefix.set_partition_id(child.partition_id());
+    *prefix.mutable_tablet_uid() = child.tablet_uid();
+    *prefix.mutable_changelog_pair() = child.changelog_pair();
+    auto checkpoint = [&](const TabletMetaPB& header, Rows* tail) {
+        // Even one standalone rowset may represent an unfinished publish.
+        if (header.inc_rs_metas_size() || header.stale_rs_metas_size() ||
+            !empty(ROWSET_PREFIX + TabletUid(header.tablet_uid()).to_string() + "_") ||
+            !empty(fmt::format("{}{}_", PENDING_PUBLISH_INFO, header.tablet_id())) ||
+            !empty(fmt::format("{}{}_", PARTIAL_UPDATE_INFO_PREFIX, header.tablet_id()))) {
+            return false;
+        }
+        Rows ordered;
+        for (const auto& row : header.rs_metas()) {
+            if (!row.has_start_version() || !row.has_end_version() || !row.has_rowset_state() ||
+                row.rowset_state() != VISIBLE || row.is_recycled() || row.rowset_id_v2().empty() ||
+                (row.has_tablet_uid() && !same_id(row.tablet_uid(), header.tablet_uid())) ||
+                (row.has_tablet_id() && row.tablet_id() != header.tablet_id()) ||
+                (row.has_partition_id() && row.partition_id() != header.partition_id()) ||
+                !ids.insert(row.rowset_id_v2()).second ||
+                !ordered.emplace(row.start_version(), &row).second) {
+                return false;
+            }
+        }
+        int64_t last = -1;
+        for (const auto& [v, row] : ordered) {
+            if (v != last + 1 || row->end_version() < v ||
+                row->end_version() == std::numeric_limits<int64_t>::max()) {
+                return false;
+            }
+            last = row->end_version();
+            if (last <= cut.committed()) {
+                if (row->has_changelog_group()) {
+                    return false;
+                }
+                if (&header == &owner) {
+                    if (row->has_staged_event()) {
+                        return false;
+                    }
+                    if (v == last) {
+                        originals.emplace(v, row);
+                    }
+                    continue;
+                }
+                *prefix.add_rs_metas() = *row;
+                if (row->has_staged_event() != (last > cut.frozen())) {
+                    return false;
+                }
+                if (!row->has_staged_event()) {
+                    continue;
+                }
+                const auto& event = row->staged_event();
+                const auto& plan = event.source().plan();
+                auto it = originals.find(v);
+                if (event.prefix_version() != cut.frozen() || event.lower_bound() != cut.start_tso() ||
+                    (last == cut.committed() && event.event_tso() != cut.last_event_tso()) ||
+                    plan.db_id() != cut.db_id() || plan.source_period_id() != cut.source_period_id() ||
+                    plan.source_index_id() != cut.base_index_id() ||
+                    plan.companion_index_id() != cut.companion_index_id() ||
+                    plan.mapping().SerializeAsString() != mapping || it == originals.end() ||
+                    !matches_staged_rowset(plan, *it->second) ||
+                    it->second->staged_changelog().SerializeAsString() != event.source().SerializeAsString() ||
+                    it->second->txn_id() != row->txn_id() || it->second->num_rows() != event.event_rows() ||
+                    it->second->table_id() != cut.table_id() || it->second->db_id() != cut.db_id() ||
+                    it->second->index_id() != cut.base_index_id() || !txns.insert(row->txn_id()).second) {
+                    return false;
+                }
+            } else if (v != last) {
+                return false;
+            } else {
+                tail->emplace(v, row);
+            }
+        }
+        return last > cut.committed();
+    };
+
+    Rows left, right;
+    if (!checkpoint(owner, &left) || !checkpoint(child, &right) || left.size() != right.size() ||
+        count > left.size() || !owns_cleanup_history(prefix, TabletUid(cut.base_uid()),
+                                                     cut.base_schema_hash())) {
+        return;
+    }
+    const auto cursor = "clgc1_" + activation_key(published, cut.base_uid());
+    std::string previous;
+    auto status = meta->get(cf, cursor, &previous);
+    const size_t skipped = left.size() - count;
+    if (skipped ? !status.ok() : !status.is<META_KEY_NOT_FOUND>()) {
+        return;
+    }
+
+    rocksdb::WriteBatch batch;
+    auto* handle = meta->get_handle(cf);
+    int64_t tso = cut.has_last_event_tso() ? cut.last_event_tso() : cut.start_tso() - 1;
+    size_t index = 0;
+    for (const auto& [version, row] : left) {
+        auto it = right.find(version);
+        if (it == right.end()) {
+            return;
+        }
+        const auto& a = *row;
+        const auto& b = *it->second;
+        const auto& group = a.changelog_group();
+        auto current = a.commit_tso().start_tso();
+        if (!visible_detail::valid_rows(a, b) || !matches(published, group.prepared()) ||
+            !same_id(group.base_uid(), cut.base_uid()) ||
+            !same_id(group.companion_uid(), cut.companion_uid()) ||
+            current <= tso || !txns.insert(a.txn_id()).second ||
+            !suffix_detail::visible_half(a, published, cut, group, current, false) ||
+            !suffix_detail::visible_half(b, published, cut, group, current, true)) {
+            return;
+        }
+        tso = current;
+        auto anchor = [&] {
+            return fmt::format("{}:", tso) + visible_detail::binding(a, b) + published.SerializeAsString();
+        };
+        if (++index <= skipped) {
+            if (index == skipped && previous != anchor()) {
+                return;
+            }
+            continue;
+        }
+        PendingPublishInfoPB proof;
+        if (!read_visible_publish(meta, a, b, &proof).ok() ||
+            proof.changelog_column_mappings().SerializeAsString() != mapping ||
+            !batch.Delete(handle, visible_detail::key(a)).ok()) {
+            return;
+        }
+        if (index == left.size() && !batch.Put(handle, cursor, anchor()).ok()) {
+            return;
+        }
+    }
+    // Failure retains the old cursor and all keys for a later cold load.
+    if (!meta->put(&batch).ok()) {
+        LOG(WARNING) << "Failed to collect changelog publications for tablet " << id;
+    }
+}
+
+static void collect_cold_publications(DataDir* dir) {
+    // Count every slot for the tablet, including conflicting owners or periods.
+    // Only exact regenerated keys are deleted. Version order is numeric in the headers.
+    std::map<std::string, size_t> counts;
+    bool identified = true;
+    auto st = dir->get_meta()->iterate(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, "clv1_",
+            [&](std::string_view key, std::string_view) {
+                key.remove_prefix(5);
+                for (int i = 0; i < 2; ++i) {
+                    auto pos = key.find('_');
+                    if (pos == std::string_view::npos || pos == 0) {
+                        identified = false;
+                        return false;
+                    }
+                    key.remove_prefix(pos + 1);
+                }
+                auto id = key.substr(0, key.find('_'));
+                identified = !id.empty() && id.front() != '0' && id.size() <= 19 &&
+                             id.find_first_not_of("0123456789") == std::string_view::npos;
+                if (identified) {
+                    ++counts[std::string(id)];
+                }
+                return identified;
+            });
+    if (st.ok() && identified) {
+        for (const auto& [id, count] : counts) {
+            collect_checkpointed_publications(dir, id, count);
+        }
+    }
 }
 
 // A sweep may have detached both tablets in one batch. Look up only this
@@ -1388,8 +1611,12 @@ static Status read_publish_base_rows(Tablet* base, const TabletMetaPB& owner, in
         return Status::Aborted("Ambiguous changelog base history");
     }
     auto add = [&](const RowsetMetaPB& row, bool standalone) {
-        if (row.end_version() > through) {
+        if (row.end_version() > through ||
+            (standalone && row.has_rowset_state() && row.rowset_state() == COMMITTED)) {
             return tail->add(row, false, standalone);
+        }
+        if (!tail->pending().disjoint(row)) {
+            return false;
         }
         if (row.has_changelog_group() || !row.has_rowset_state() || row.rowset_state() != VISIBLE || !row.has_start_version() ||
             !row.has_end_version() || row.start_version() < 0 || row.end_version() > through ||
@@ -1656,15 +1883,16 @@ Status TabletManager::_apply_changelog_publish(const TChangelogPairRequest& op,
         std::map<int64_t, PublishBaseRow> persisted;
         changelog_pair::ActivationTail tail(published.activation().committed());
         if (!replay) {
-            int64_t partition = 0;
-            std::set<int64_t> txns;
-            _engine.txn_manager()->get_tablet_related_txns(child->tablet_id(), child->tablet_uid(),
-                                                          &partition, &txns);
-            bool pending = !txns.empty();
-            txns.clear();
-            partition = 0;
-            _engine.txn_manager()->get_tablet_related_txns(base->tablet_id(), base->tablet_uid(),
-                                                          &partition, &txns);
+            changelog_pair::ActivationPending::Groups registered;
+            auto snapshot = [&]() {
+                return _engine.txn_manager()->try_get_pending_changelog_groups(
+                        base.get(), child.get(), published, &registered);
+            };
+            RETURN_IF_ERROR(snapshot());
+            if (!tail.pending().begin(std::move(registered), published)) {
+                return Status::Aborted("Foreign in-flight changelog transaction");
+            }
+            bool pending = false;
             // A durable partial-update marker can precede in-memory registration.
             // Use a delimited tablet prefix so a different tablet cannot veto this one.
             for (auto id : {base->tablet_id(), child->tablet_id()}) {
@@ -1676,13 +1904,18 @@ Status TabletManager::_apply_changelog_publish(const TChangelogPairRequest& op,
                             return false;
                         }));
             }
-            if (pending || !txns.empty()) {
+            if (pending) {
                 return Status::Aborted("Changelog activation has in-flight writes");
             }
             RETURN_IF_ERROR(read_publish_base_rows(
                     base.get(), owner, decision.partitions.at(req.partition_id).committed,
                     &persisted, &tail));
             RETURN_IF_ERROR(read_activation_tail(child.get(), &disk, published, &tail));
+            registered.clear();
+            RETURN_IF_ERROR(snapshot());
+            if (!tail.pending().confirm(registered)) {
+                return Status::Aborted("Changed or incomplete in-flight changelog group");
+            }
         }
 
         std::shared_lock child_header(child->get_header_lock(), std::try_to_lock);

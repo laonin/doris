@@ -26,6 +26,81 @@
 
 namespace doris::changelog_pair {
 
+// COMMITTED groups do not extend the visible interval. They are admissible
+// only when both individual keys agree with the exact live transaction snapshot.
+// No opaque transaction id, attachment alone, or empty history is sufficient.
+class ActivationPending {
+public:
+    using Groups = std::map<int64_t, PChangelogGroupBinding>;
+
+    bool begin(Groups groups, const ChangelogPairPB& owner) {
+        const auto& cut = owner.activation();
+        if (owner.phase() != ChangelogPairPB::PUBLISHED || !owner.has_activation()) {
+            return false;
+        }
+        for (const auto& [txn, g] : groups) {
+            if (txn <= 0 || g.txn_id() != txn || g.version() != 1 || !g.IsInitialized() ||
+                !suffix_detail::valid_cut(g.prepared(), cut) || !matches(owner, g.prepared()) ||
+                g.table_id() != cut.table_id() || g.partition_id() != cut.partition_id() ||
+                !same_id(g.base_uid(), cut.base_uid()) ||
+                !same_id(g.companion_uid(), cut.companion_uid()) ||
+                g.base_rowset().empty() || g.companion_rowset().empty() ||
+                !_ids.insert(g.base_rowset()).second || !_ids.insert(g.companion_rowset()).second) {
+                return false;
+            }
+        }
+        _db = cut.db_id();
+        _base_index = cut.base_index_id();
+        _child_index = cut.companion_index_id();
+        _base_schema = cut.base_schema_hash();
+        _groups = std::move(groups);
+        return true;
+    }
+
+    bool disjoint(const RowsetMetaPB& row) const {
+        return !_groups.contains(row.txn_id()) && !_ids.contains(row.rowset_id_v2()) &&
+               (!row.has_staged_event() ||
+                !_ids.contains(row.staged_event().source().rowset_id()));
+    }
+
+    bool add(const RowsetMetaPB& row, bool child) {
+        auto i = _groups.find(row.txn_id());
+        if (i == _groups.end() || !row.IsInitialized() || !row.has_changelog_group() ||
+            row.has_source_tablet_id() || row.has_source_rowset_id() ||
+            row.db_id() != _db || row.index_id() != (child ? _child_index : _base_index) ||
+            !row.has_tablet_schema_hash() || (!child && row.tablet_schema_hash() != _base_schema) ||
+            !group_half(i->second, row, child) ||
+            row.changelog_group().SerializeAsString() != i->second.SerializeAsString()) {
+            return false;
+        }
+        return (child ? _right : _left).insert(row.txn_id()).second;
+    }
+
+    bool confirm(const Groups& current) const {
+        if (_left.size() != _groups.size() || _right.size() != _groups.size() ||
+            current.size() != _groups.size()) {
+            return false;
+        }
+        for (const auto& [txn, g] : _groups) {
+            auto i = current.find(txn);
+            if (i == current.end() || g.SerializeAsString() != i->second.SerializeAsString()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    int64_t _db = 0;
+    int64_t _base_index = 0;
+    int64_t _child_index = 0;
+    int32_t _base_schema = 0;
+    Groups _groups;
+    std::set<int64_t> _left;
+    std::set<int64_t> _right;
+    std::set<std::string> _ids;
+};
+
 // Transient view of one observation. Checkpointed rowsets can also have an
 // individual key. They count only once, and the two identities must agree.
 // Never change the FE cut to the observed high-water mark.
@@ -33,7 +108,15 @@ class ActivationTail {
 public:
     explicit ActivationTail(int64_t cut) : _cut(cut) {}
 
+    ActivationPending& pending() { return _pending; }
+
     bool add(const RowsetMetaPB& row, bool child, bool individual) {
+        if (individual && row.has_rowset_state() && row.rowset_state() == COMMITTED) {
+            return _pending.add(row, child);
+        }
+        if (!_pending.disjoint(row)) {
+            return false;
+        }
         if (!row.has_start_version() || !row.has_end_version() ||
             row.start_version() <= _cut || row.start_version() != row.end_version() ||
             !row.has_rowset_state() || row.rowset_state() != VISIBLE ||
@@ -57,7 +140,7 @@ public:
         for (int n = rows->size(); n > 0; --n) {
             const auto& row = rows->Get(n - 1);
             if (row.end_version() <= _cut) {
-                if (row.has_changelog_group()) {
+                if (row.has_changelog_group() || !_pending.disjoint(row)) {
                     return false;
                 }
                 continue;
@@ -145,6 +228,7 @@ private:
                row.has_delete_predicate() == ref.has_delete_predicate();
     }
 
+    ActivationPending _pending;
     int64_t _cut;
     std::map<int64_t, RowsetMetaPB> _base;
     std::map<int64_t, RowsetMetaPB> _child;

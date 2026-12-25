@@ -52,8 +52,10 @@ class OlapMeta;
 class PChangelogWriteColumnMappings;
 class PStagedChangelogWrite;
 class ChangelogPairPB;
+class PChangelogGroupBinding;
 namespace changelog_pair {
 class StagedWriteSource;
+struct PendingGroup;
 } // namespace changelog_pair
 struct TabletPublishStatistics;
 struct PartialUpdateInfo;
@@ -110,6 +112,8 @@ struct TabletTxnInfo {
     int64_t next_visible_version;
 
     TxnState state {TxnState::PREPARED};
+    // Optional in-process proof for the activation observer. Never reconstructed from attach.
+    std::shared_ptr<const changelog_pair::PendingGroup> pending_changelog;
     TabletTxnInfo() = default;
 
     TabletTxnInfo(PUniqueId load_id, RowsetSharedPtr rowset)
@@ -237,6 +241,12 @@ public:
     // tablet as their independent changelog tablet.
     void get_tablet_related_txns(TTabletId tablet_id, TabletUid tablet_uid, int64_t* partition_id,
                                  std::set<int64_t>* transaction_ids);
+
+    // Caller pins both placements and independently reconciles all durable
+    // COMMITTED rowsets and partial markers. A successful scan is not a fence.
+    Status try_get_pending_changelog_groups(
+            const Tablet* base, const Tablet* child, const ChangelogPairPB& published,
+            std::map<int64_t, PChangelogGroupBinding>* groups);
 
     void get_txn_related_tablets(
             const TTransactionId transaction_id, TPartitionId partition_ids,

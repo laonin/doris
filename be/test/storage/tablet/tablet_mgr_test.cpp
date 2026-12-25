@@ -64,6 +64,7 @@
 #include "storage/olap_define.h"
 #include "storage/olap_meta.h"
 #include "storage/options.h"
+#include "storage/partial_update_info.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_meta.h"
@@ -81,6 +82,7 @@
 #include "storage/schema.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/changelog_group.h"
+#include "storage/tablet/changelog_visible_publish.h"
 #include "storage/tablet/tablet.h"
 #include "storage/txn/txn_manager.h"
 #include "storage/utils.h"
@@ -897,7 +899,8 @@ protected:
     // Publish via the transaction manager with an independently supplied mapping.
     // Keep the standalone keys until a normal checkpoint. Zero-row transactions
     // are still versions; neither tablet may be inferred from the other.
-    Status publish_after_cut(const Activation& d, int64_t version, bool add_child = true) {
+    Status publish_after_cut(const Activation& d, int64_t version, bool add_child = true,
+                             bool switch_after_commit = false) {
         auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
         auto* txns = engine.txn_manager();
         const int64_t txn = 67 + version;
@@ -946,7 +949,18 @@ protected:
         RETURN_IF_ERROR(txns->prepare_txn(456, *base, txn, load));
         auto guard = engine.pending_local_rowsets().add(left->rowset_id());
         RETURN_IF_ERROR(txns->commit_txn(456, *base, txn, load, left, std::move(guard),
-                                         false, nullptr, attached));
+                                         false, std::make_shared<PartialUpdateInfo>(), attached));
+        if (switch_after_commit) {
+            RETURN_IF_ERROR(verify_activation(d));
+            auto request = op;
+            request.__set_action(Action::PUBLISH);
+            auto lookup = [&](auto, auto) { return std::make_shared<const Activation>(d); };
+            RETURN_IF_ERROR(mgr->switch_changelog_pair(request, lookup));
+            for (const auto& tablet : {base, child}) {
+                std::shared_lock header(tablet->get_header_lock());
+                EXPECT_EQ(version - 1, tablet->max_version_unlocked());
+            }
+        }
         TabletPublishStatistics stats;
         std::shared_ptr<TabletTxnInfo> lifetime;
         RETURN_IF_ERROR(txns->publish_txn(456, base, txn, {version, version}, &stats, lifetime,
@@ -1276,6 +1290,34 @@ TEST_F(ChangelogPairManagerTest, PublishHeaderSyncLeavesRegistrationOpenForGroup
     EXPECT_EQ(1, writes);
 }
 
+TEST_F(ChangelogPairManagerTest, ActivateWithVisibleAndCommittedGroupsWithoutResending) {
+    Activation d;
+    ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore_backend([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    ASSERT_TRUE(publish_after_cut(d, 7).ok());
+    // Switch after both COMMITTED rows for version 8 were saved, before publish.
+    // There is one prepare, one commit and one publish per group.
+    auto result = publish_after_cut(d, 8, true, true);
+    ASSERT_TRUE(result.ok()) << result;
+    for (auto id : {101, 102}) {
+        auto tablet = mgr->get_tablet(id);
+        std::shared_lock header(tablet->get_header_lock());
+        EXPECT_EQ(8, tablet->max_version_unlocked());
+        ASSERT_TRUE(tablet->get_rowset_by_version({7, 7}));
+        auto final = tablet->get_rowset_by_version({8, 8});
+        ASSERT_TRUE(final);
+        EXPECT_EQ(75, final->txn_id());
+        EXPECT_EQ(502, final->commit_tso().start_tso());
+        if (id == 101) {
+            ASSERT_TRUE(tablet->tablet_meta()->changelog_pair());
+            EXPECT_EQ(6, tablet->tablet_meta()->changelog_pair()->activation().committed());
+            EXPECT_EQ(102, tablet->tablet_meta()->changelog_tablet_id());
+        }
+    }
+}
+
 TEST_F(ChangelogPairManagerTest, ActivateBehindTwoVisibleGroupsKeepsOriginalCut) {
     Activation d;
     ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
@@ -1307,6 +1349,63 @@ TEST_F(ChangelogPairManagerTest, ActivateBehindTwoVisibleGroupsKeepsOriginalCut)
             EXPECT_EQ(500, cut.last_event_tso());
             EXPECT_EQ(102, tablet->tablet_meta()->changelog_tablet_id());
         }
+    }
+}
+
+TEST_F(ChangelogPairManagerTest, ColdGcRequiresBothCheckpointsAndPreservesPublishReplay) {
+    Activation d;
+    ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore_backend([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    ASSERT_TRUE(publish_after_cut(d, 7).ok());
+    ASSERT_TRUE(publish_after_cut(d, 8).ok());
+    auto request = op;
+    request.__set_action(Action::PUBLISH);
+    auto lookup = [&](auto, auto) { return std::make_shared<const Activation>(d); };
+    ASSERT_TRUE(mgr->switch_changelog_pair(request, lookup).ok());
+
+    std::vector<std::string> keys;
+    auto checkpoint = [&](int64_t id) {
+        auto tablet = mgr->get_tablet(id);
+        ASSERT_TRUE(tablet);
+        std::unique_lock lock(tablet->get_header_lock());
+        tablet->save_meta();
+        for (auto v : {7, 8}) {
+            auto row = tablet->get_rowset_by_version({v, v});
+            ASSERT_TRUE(row);
+            if (id == 101) {
+                keys.push_back(changelog_pair::visible_detail::key(row->rowset_meta()->get_rowset_pb()));
+            }
+            ASSERT_TRUE(RowsetMetaManager::remove(dir->get_meta(), tablet->tablet_uid(),
+                                                   row->rowset_id()).ok());
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(checkpoint(101));
+    ASSERT_EQ(2, keys.size());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    constexpr auto cf = ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX;
+    std::string bytes;
+    for (const auto& key : keys) {
+        ASSERT_TRUE(dir->get_meta()->get(cf, key, &bytes).ok());
+    }
+    ASSERT_NO_FATAL_FAILURE(checkpoint(102));
+    for (int retry = 0; retry < 2; ++retry) {
+        ASSERT_TRUE(open_store().ok());
+        ASSERT_TRUE(dir->load().ok());
+        for (const auto& key : keys) {
+            EXPECT_TRUE(dir->get_meta()->get(cf, key, &bytes).is<ErrorCode::META_KEY_NOT_FOUND>());
+        }
+        ASSERT_TRUE(mgr->switch_changelog_pair(request, lookup).ok());
+        for (auto id : {101, 102}) {
+            ASSERT_TRUE(mgr->get_tablet(id));
+            EXPECT_EQ(8, mgr->get_tablet(id)->max_version().second);
+        }
+        const auto& owner = mgr->get_tablet(101)->tablet_meta();
+        ASSERT_TRUE(owner->changelog_pair());
+        EXPECT_EQ(6, owner->changelog_pair()->activation().committed());
+        EXPECT_EQ(102, owner->changelog_tablet_id());
     }
 }
 

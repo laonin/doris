@@ -23,6 +23,7 @@
 #include <thrift/protocol/TDebugProtocol.h>
 #include <time.h>
 
+#include <atomic>
 #include <filesystem>
 #include <iterator>
 #include <list>
@@ -63,6 +64,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/staged_changelog_write.h"
 #include "storage/tablet/changelog_group.h"
+#include "storage/tablet/changelog_suffix.h"
 #include "storage/tablet/changelog_visible_publish.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
@@ -337,6 +339,51 @@ void TxnManager::set_txn_related_delete_bitmap(
     }
 }
 
+// Capture only after validating both COMMITTED protobufs. Publish mutates live
+// rowsets outside the transaction map lock, even on a failed save. Never read
+// their mutable protobufs from an activation observer.
+struct changelog_pair::PendingGroup {
+    PChangelogGroupBinding binding;
+    int64_t db_id;
+    int64_t base_index;
+    int64_t child_index;
+    int32_t base_hash;
+    std::shared_ptr<const PChangelogWriteColumnMappings> mapping;
+    std::weak_ptr<Rowset> left;
+    std::weak_ptr<Rowset> right;
+    mutable std::atomic<bool> publishing {false};
+};
+
+static std::shared_ptr<const changelog_pair::PendingGroup> capture_pending_group(
+        const RowsetMetaPB& a, const RowsetMetaPB& b, const RowsetSharedPtr& base,
+        const ChangelogTxnInfo& attached,
+        const std::shared_ptr<PartialUpdateInfo>& update) {
+    const auto& g = a.changelog_group();
+    auto full = [](const RowsetMetaPB& row) {
+        return row.IsInitialized() && row.has_load_id() && row.has_tablet_schema_hash() &&
+               !row.has_start_version() && !row.has_end_version() && !row.has_commit_tso() &&
+               !row.has_source_tablet_id() && !row.has_source_rowset_id() &&
+               !row.has_delete_predicate();
+    };
+    if (!attached.tablet || !attached.column_mappings || !update || update->is_partial_update() ||
+        !g.has_load_id() || g.prepared().job_id() != g.prepared().period_id() ||
+        !full(a) || !full(b) || a.db_id() != b.db_id() ||
+        base->rowset_id().to_string() != g.base_rowset() ||
+        attached.rowset->rowset_id().to_string() != g.companion_rowset()) {
+        return nullptr;
+    }
+    auto proof = std::make_shared<changelog_pair::PendingGroup>();
+    proof->binding = g;
+    proof->db_id = a.db_id();
+    proof->base_index = a.index_id();
+    proof->child_index = b.index_id();
+    proof->base_hash = a.tablet_schema_hash();
+    proof->mapping = attached.column_mappings;
+    proof->left = base;
+    proof->right = attached.rowset;
+    return proof;
+}
+
 Status TxnManager::commit_txn(OlapMeta* meta, TPartitionId partition_id,
                               TTransactionId transaction_id, TTabletId tablet_id,
                               TabletUid tablet_uid, const PUniqueId& load_id,
@@ -360,15 +407,22 @@ Status TxnManager::commit_txn(OlapMeta* meta, TPartitionId partition_id,
                 key.first, key.second, tablet_info.to_string());
     }
 
+    std::shared_ptr<const changelog_pair::PendingGroup> pending;
     const auto* group = rowset_ptr->rowset_meta()->changelog_group();
     const auto& companion = attach_changelog.rowset;
     if (group || (companion && companion->rowset_meta()->changelog_group())) {
         if (!group || !companion || group->txn_id() != transaction_id ||
             group->partition_id() != partition_id || group->prepared().base_tablet_id() != tablet_id ||
-            !(tablet_uid == group->base_uid()) || !changelog_pair::same_id(load_id, group->load_id()) ||
-            !changelog_pair::committed_group(rowset_ptr->rowset_meta()->get_rowset_pb(true),
-                                             companion->rowset_meta()->get_rowset_pb(true))) {
+            !(tablet_uid == group->base_uid()) || !changelog_pair::same_id(load_id, group->load_id())) {
             return Status::Aborted("Incomplete changelog transaction group");
+        }
+        const auto a = rowset_ptr->rowset_meta()->get_rowset_pb(true);
+        const auto b = companion->rowset_meta()->get_rowset_pb(true);
+        if (!changelog_pair::committed_group(a, b)) {
+            return Status::Aborted("Incomplete changelog transaction group");
+        }
+        if (!is_recovery) {
+            pending = capture_pending_group(a, b, rowset_ptr, attach_changelog, partial_update_info);
         }
     }
 
@@ -549,7 +603,16 @@ Status TxnManager::commit_txn(OlapMeta* meta, TPartitionId partition_id,
         load_info->commit();
 
         txn_tablet_map_t& txn_tablet_map = _get_txn_tablet_map(transaction_id);
-        txn_tablet_map[key][tablet_info] = std::move(load_info);
+        auto& slot = txn_tablet_map[key][tablet_info];
+        // Only the same PREPARED registration observed by GroupRowsetBuilder
+        // can become evidence. Missing proof never changes the write outcome.
+        if (pending && slot && slot->state == TxnState::PREPARED && !slot->ingest &&
+            !slot->rowset && !slot->attach_changelog.rowset &&
+            slot->attach_changelog.tablet == attach_changelog.tablet &&
+            changelog_pair::same_id(slot->load_id, load_id)) {
+            load_info->pending_changelog = std::move(pending);
+        }
+        slot = std::move(load_info);
         _insert_txn_partition_map_unlocked(transaction_id, partition_id);
         VLOG_NOTICE << "commit transaction to engine successfully."
                     << " partition_id: " << key.first << ", transaction_id: " << key.second
@@ -1285,6 +1348,11 @@ Status TxnManager::publish_txn(
     // it is under a single txn lock
     // TODO(ygl): rowset is already set version here, memory is changed, if save failed
     // it maybe a fatal error
+    // A failed publish can leave VISIBLE memory over COMMITTED disk. Never
+    // re-enable the old registration as evidence, including on retry.
+    if (const auto& pending = tablet_txn_info->pending_changelog) {
+        pending->publishing.store(true);
+    }
     rowset->make_visible(version, commit_tso);
 
     // Make the attached changelog rowset visible together.
@@ -1552,6 +1620,111 @@ Status TxnManager::delete_txn(OlapMeta* meta, TPartitionId partition_id,
         _clear_txn_partition_map_unlocked(transaction_id, partition_id);
     }
     return st;
+}
+
+Status TxnManager::try_get_pending_changelog_groups(
+        const Tablet* base, const Tablet* child, const ChangelogPairPB& published,
+        std::map<int64_t, PChangelogGroupBinding>* groups) {
+    if (!groups) {
+        return Status::InvalidArgument("Missing pending changelog output");
+    }
+    groups->clear();
+    const auto& cut = published.activation();
+    auto prepared = published;
+    prepared.clear_activation();
+    prepared.set_phase(ChangelogPairPB::PREPARED);
+    if (!base || !child || published.phase() != ChangelogPairPB::PUBLISHED ||
+        !published.has_activation() || !changelog_pair::suffix_detail::valid_cut(prepared, cut) ||
+        !base->data_dir() || base->data_dir() != child->data_dir() ||
+        static_cast<int64_t>(base->data_dir()->path_hash()) != prepared.path_hash() ||
+        base->tablet_id() != prepared.base_tablet_id() ||
+        child->tablet_id() != prepared.companion_tablet_id() ||
+        base->replica_id() != prepared.base_replica_id() ||
+        child->replica_id() != prepared.companion_replica_id() ||
+        base->schema_hash() != cut.base_schema_hash() || child->schema_hash() != prepared.schema_hash() ||
+        base->partition_id() != cut.partition_id() || child->partition_id() != cut.partition_id() ||
+        base->table_id() != cut.table_id() || child->table_id() != cut.table_id() ||
+        !(base->tablet_uid() == cut.base_uid()) || !(child->tablet_uid() == cut.companion_uid())) {
+        return Status::Aborted("Changed pending changelog placement");
+    }
+
+    using Proof = std::shared_ptr<const changelog_pair::PendingGroup>;
+    using Snapshot = std::map<int64_t, Proof>;
+    auto related = [&](int64_t id) {
+        return id == prepared.base_tablet_id() || id == prepared.companion_tablet_id();
+    };
+    // One try-lock at a time. No rowset update lock, protobuf serialization,
+    // disk lookup or tablet manager lookup while observing a transaction shard.
+    auto collect = [&](Snapshot* snapshot) {
+        for (int32_t i = 0; i < _txn_map_shard_size; ++i) {
+            std::shared_lock lock(_txn_map_locks[i], std::try_to_lock);
+            if (!lock) {
+                return false;
+            }
+            for (const auto& [key, tablets] : _txn_tablet_maps[i]) {
+                for (const auto& [id, info] : tablets) {
+                    if (!info) {
+                        return false;
+                    }
+                    const auto& attached = info->attach_changelog;
+                    if (!related(id.tablet_id) &&
+                        !(attached.tablet && related(attached.tablet->tablet_id()))) {
+                        continue;
+                    }
+                    const auto& proof = info->pending_changelog;
+                    if (id.tablet_id != prepared.base_tablet_id() ||
+                        !(id.tablet_uid == cut.base_uid()) || key.first != cut.partition_id() ||
+                        !info->rowset || !attached.rowset || attached.tablet.get() != child ||
+                        !proof || proof->publishing.load() || info->state != TxnState::COMMITTED ||
+                        info->ingest || (info->partial_update_info &&
+                                         info->partial_update_info->is_partial_update()) ||
+                        attached.column_mappings != proof->mapping ||
+                        key.second != proof->binding.txn_id() ||
+                        !changelog_pair::same_id(info->load_id, proof->binding.load_id()) ||
+                        info->rowset != proof->left.lock() || attached.rowset != proof->right.lock() ||
+                        !snapshot->emplace(key.second, proof).second) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+
+    Snapshot first;
+    if (!collect(&first)) {
+        return Status::Aborted("Busy or unpaired pending changelog transaction");
+    }
+    std::map<int64_t, PChangelogGroupBinding> verified;
+    std::set<std::string> ids;
+    const auto mapping = cut.mapping().SerializeAsString();
+    for (const auto& [txn, proof] : first) {
+        const auto& g = proof->binding;
+        if (!changelog_pair::matches(prepared, g.prepared()) ||
+            g.table_id() != cut.table_id() || g.partition_id() != cut.partition_id() ||
+            !changelog_pair::same_id(g.base_uid(), cut.base_uid()) ||
+            !changelog_pair::same_id(g.companion_uid(), cut.companion_uid()) ||
+            proof->db_id != cut.db_id() || proof->base_index != cut.base_index_id() ||
+            proof->child_index != cut.companion_index_id() || proof->base_hash != cut.base_schema_hash() ||
+            !proof->mapping || proof->mapping->SerializeAsString() != mapping ||
+            !ids.insert(g.base_rowset()).second || !ids.insert(g.companion_rowset()).second) {
+            return Status::Aborted("Pending changelog group differs from activation");
+        }
+        verified.emplace(txn, g);
+    }
+    // Identity comparison detects replacement even with identical transaction
+    // numbers. This is an observation, never a reservation across the switch.
+    Snapshot again;
+    if (!collect(&again) || again != first) {
+        return Status::Aborted("Pending changelog registration changed");
+    }
+    for (const auto& [txn, proof] : first) {
+        if (proof->publishing.load()) {
+            return Status::Aborted("Pending changelog publish started");
+        }
+    }
+    groups->swap(verified);
+    return Status::OK();
 }
 
 void TxnManager::get_tablet_related_txns(TTabletId tablet_id, TabletUid tablet_uid,

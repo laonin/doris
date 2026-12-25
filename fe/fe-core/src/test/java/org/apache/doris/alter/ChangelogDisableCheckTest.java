@@ -369,6 +369,39 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void missingScanInAlreadyRegisteredQueryVetoesFreshDisable() throws Exception {
+        TUniqueId query = new TUniqueId(6201L, 1L);
+        CoordinatorContext context = Mockito.mock(CoordinatorContext.class);
+        Deencapsulation.setField(context, "scanNodes", java.util.Collections.singletonList(null));
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        Mockito.when(coordinator.getCoordinatorContext()).thenReturn(context);
+        verifyUncertainReader(query, coordinator);
+    }
+
+    @Test
+    void inaccessibleRegisteredReaderVetoesFreshDisable() throws Exception {
+        TUniqueId query = new TUniqueId(6202L, 2L);
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        Mockito.when(coordinator.getCoordinatorContext()).thenThrow(new IllegalStateException("unavailable"));
+        verifyUncertainReader(query, coordinator);
+    }
+
+    private void verifyUncertainReader(TUniqueId query, Coordinator coordinator) throws Exception {
+        Mockito.when(coordinator.getQueryOptions()).thenReturn(new TQueryOptions());
+        QeProcessorImpl.INSTANCE.registerQuery(query, new QeProcessorImpl.QueryInfo(coordinator));
+        try {
+            AnalysisException unavailable = Assertions.assertThrows(AnalysisException.class, this::check);
+            Assertions.assertTrue(unavailable.getMessage().contains(DebugUtil.printId(query)),
+                    unavailable.getMessage());
+            Assertions.assertTrue(table.hasChangelog());
+            Assertions.assertSame(coordinator, QeProcessorImpl.INSTANCE.getCoordinator(query));
+        } finally {
+            QeProcessorImpl.INSTANCE.unregisterQuery(query);
+        }
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
     void missingReaderPlanCannotProveDetachment() throws Exception {
         TUniqueId query = new TUniqueId(5604L, 4L);
         Coordinator coordinator = Mockito.mock(Coordinator.class);

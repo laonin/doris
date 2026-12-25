@@ -261,23 +261,33 @@ public final class ChangelogDisableCheck {
     // establish retirement of a checkpoint, or rule out a reader on another FE.
     private static void verifyNoLocalReaders(long tableId) throws AnalysisException {
         for (var query : QeProcessorImpl.INSTANCE.getQueryInfoMap().entrySet()) {
-            var coordinator = query.getValue().getCoord();
-            var context = coordinator == null ? null : coordinator.getCoordinatorContext();
-            if (context == null || context.scanNodes == null) {
-                throw new AnalysisException("Cannot verify changelog reads for query " + query.getKey());
-            }
-            for (var node : context.scanNodes) {
-                if (!(node instanceof OlapScanNode scan)) {
-                    continue;
-                }
-                OlapTable source = scan.getOlapTable();
-                if (source == null) {
+            try {
+                var coordinator = query.getValue().getCoord();
+                var context = coordinator == null ? null : coordinator.getCoordinatorContext();
+                if (context == null || context.scanNodes == null) {
                     throw new AnalysisException("Cannot verify changelog reads for query " + query.getKey());
                 }
-                if (source instanceof OlapChangelogTableWrapper && source.getId() == tableId) {
-                    throw new AnalysisException("Changelog reader " + query.getKey()
-                            + " still depends on table " + tableId);
+                for (var node : context.scanNodes) {
+                    if (node == null) {
+                        throw new AnalysisException("Cannot verify changelog reads for query " + query.getKey());
+                    }
+                    if (!(node instanceof OlapScanNode scan)) {
+                        continue;
+                    }
+                    OlapTable source = scan.getOlapTable();
+                    if (source == null) {
+                        throw new AnalysisException("Cannot verify changelog reads for query " + query.getKey());
+                    }
+                    if (source instanceof OlapChangelogTableWrapper && source.getId() == tableId) {
+                        throw new AnalysisException("Changelog reader " + query.getKey()
+                                + " still depends on table " + tableId);
+                    }
                 }
+            } catch (RuntimeException unavailable) {
+                // The reader may predate this preflight. Its registration sequence
+                // alone cannot rule out a dependency when the plan is unavailable.
+                throw new AnalysisException("Cannot verify changelog reads for query " + query.getKey(),
+                        unavailable);
             }
         }
     }
