@@ -78,6 +78,7 @@
 #include "storage/iterators.h"
 #include "storage/schema.h"
 #include "storage/storage_engine.h"
+#include "storage/tablet/changelog_group.h"
 #include "storage/tablet/tablet.h"
 #include "storage/txn/txn_manager.h"
 #include "storage/utils.h"
@@ -558,6 +559,51 @@ protected:
         EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
         job->staged_path = staged->tablet_path();
     }
+
+    void save_unpublished_group(bool both) {
+        ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+        auto base = mgr->get_tablet(101);
+        auto child = mgr->get_tablet(102);
+        ASSERT_TRUE(base && child);
+        ASSERT_TRUE(child->tablet_meta()->changelog_pair());
+        PUniqueId load;
+        load.set_hi(13);
+        load.set_lo(14);
+        auto make = [&](const TabletSharedPtr& tablet) {
+            RowsetMeta row;
+            row.set_tablet_id(tablet->tablet_id());
+            row.set_tablet_uid(tablet->tablet_uid());
+            row.set_tablet_schema_hash(tablet->schema_hash());
+            row.set_partition_id(tablet->partition_id());
+            row.set_table_id(tablet->table_id());
+            row.set_rowset_type(BETA_ROWSET);
+            row.set_tablet_schema(tablet->tablet_schema());
+            row.set_txn_id(73);
+            row.set_load_id(load);
+            row.set_rowset_state(COMMITTED);
+            row.set_rowset_id(ExecEnv::GetInstance()->storage_engine().to_local().next_rowset_id());
+            if (tablet->is_changelog_tablet()) {
+                row.mark_changelog();
+            }
+            return row.get_rowset_pb();
+        };
+        auto a = make(base);
+        auto b = make(child);
+        PChangelogGroupBinding binding;
+        ASSERT_TRUE(changelog_pair::bind_group(*child->tablet_meta()->changelog_pair(), a, b,
+                                                &binding));
+        *a.mutable_changelog_group() = binding;
+        *b.mutable_changelog_group() = binding;
+        RowsetId id;
+        id.init(a.rowset_id_v2());
+        if (both) {
+            ASSERT_TRUE(RowsetMetaManager::save(dir->get_meta(), base->tablet_uid(), id, a,
+                                                BinlogFormatPB::CHANGELOG, b).ok());
+        } else {
+            ASSERT_TRUE(RowsetMetaManager::save(dir->get_meta(), base->tablet_uid(), id, a).ok());
+        }
+    }
+
 
     Status persist_unlinked_rowset() {
         auto staged = mgr->get_tablet(102);
@@ -2555,6 +2601,43 @@ TEST_F(ChangelogPairManagerTest, CancelRechecksLateCompanionBeforeDrop) {
     EXPECT_FALSE(cancel(op).ok());
     EXPECT_TRUE(advance(101, 6).ok());
 }
+
+TEST_F(ChangelogPairManagerTest, RecoversCommittedGroupBeforeActivationLink) {
+    ASSERT_NO_FATAL_FAILURE(save_unpublished_group(true));
+    for (int reboot = 0; reboot < 2; ++reboot) {
+        ASSERT_TRUE(open_store().ok());
+        ASSERT_TRUE(dir->load().ok());
+        auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+        for (auto id : {101, 102}) {
+            auto tablet = mgr->get_tablet(id);
+            ASSERT_TRUE(tablet);
+            EXPECT_EQ(0, tablet->tablet_meta()->changelog_tablet_id());
+            int64_t partition_id = 0;
+            std::set<int64_t> txns;
+            engine.txn_manager()->get_tablet_related_txns(id, tablet->tablet_uid(), &partition_id,
+                                                         &txns);
+            EXPECT_EQ(456, partition_id);
+            EXPECT_EQ(std::set<int64_t> {73}, txns);
+        }
+        EXPECT_FALSE(cancel(op).ok());
+    }
+}
+
+TEST_F(ChangelogPairManagerTest, MissingGroupMemberCannotRestoreBaseTransactionAlone) {
+    ASSERT_NO_FATAL_FAILURE(save_unpublished_group(false));
+    ASSERT_TRUE(open_store().ok());
+    auto status = dir->load();
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("committed changelog group")) << status;
+    auto base = mgr->get_tablet(101);
+    ASSERT_TRUE(base);
+    int64_t partition_id = 0;
+    std::set<int64_t> txns;
+    auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+    engine.txn_manager()->get_tablet_related_txns(101, base->tablet_uid(), &partition_id, &txns);
+    EXPECT_TRUE(txns.empty());
+}
+
 
 TEST_F(ChangelogPairManagerTest, DurableAttachmentDefersSwitchAfterRestart) {
     ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());

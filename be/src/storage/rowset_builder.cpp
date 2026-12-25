@@ -49,6 +49,7 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/schema_change/schema_change.h"
 #include "storage/storage_engine.h"
+#include "storage/tablet/changelog_group.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
@@ -638,6 +639,39 @@ Status GroupRowsetBuilder::commit_txn() {
     attach_changelog.rowset = _changelog_rowset_builder->rowset();
     attach_changelog.tablet =
             std::static_pointer_cast<Tablet>(_changelog_rowset_builder->tablet_sptr());
+    // The child retains the original PREPARED tag even when its owner is
+    // publishing. Do not wait on an exclusive owner header to discover the link.
+    auto child = std::static_pointer_cast<Tablet>(_changelog_rowset_builder->tablet_sptr());
+    auto owner = std::static_pointer_cast<Tablet>(_txn_rs_builder->tablet_sptr());
+    std::optional<ChangelogPairPB> tag;
+    {
+        std::shared_lock lock(child->get_header_lock());
+        tag = child->tablet_meta()->changelog_pair();
+    }
+    if (tag) {
+        std::shared_lock lock(owner->get_header_lock(), std::try_to_lock);
+        if (lock && owner->tablet_meta()->changelog_tablet_id() == child->tablet_id()) {
+            tag.reset(); // The existing durable link suffices after publication.
+        }
+    }
+    if (tag) {
+        const auto& a = _txn_rs_builder->rowset()->rowset_meta();
+        const auto& b = attach_changelog.rowset->rowset_meta();
+        PChangelogGroupBinding group;
+        if (!changelog_pair::bind_group(*tag, a->get_rowset_pb(true), b->get_rowset_pb(true),
+                                        &group) ||
+            owner->data_dir() != child->data_dir() || owner->replica_id() != tag->base_replica_id() ||
+            child->replica_id() != tag->companion_replica_id() ||
+            !(owner->tablet_uid() == group.base_uid()) ||
+            !(child->tablet_uid() == group.companion_uid()) ||
+            group.txn_id() != _req.txn_id || group.partition_id() != _req.partition_id ||
+            !changelog_pair::same_id(group.load_id(), _req.load_id)) {
+            return Status::Aborted("Inconsistent staged changelog group");
+        }
+        // TxnManager saves these two rowset metas in one existing atomic batch.
+        a->set_changelog_group(group);
+        b->set_changelog_group(group);
+    }
     RETURN_IF_ERROR(_txn_rs_builder->attach_changelog_to_txn(attach_changelog));
     auto st = _txn_rs_builder->commit_txn();
     if (st.ok()) {

@@ -61,6 +61,7 @@
 #include "storage/rowset/rowset_meta_manager.h"
 #include "storage/storage_engine.h"
 #include "storage/storage_policy.h"
+#include "storage/tablet/changelog_group.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta_manager.h"
@@ -358,7 +359,8 @@ Status DataDir::load() {
 
     std::vector<RowsetMetaSharedPtr> dir_rowset_metas;
     LOG(INFO) << "begin loading rowset from meta";
-    auto load_rowset_func = [&dir_rowset_metas, this](TabletUid tablet_uid, RowsetId rowset_id,
+    bool wrong_group_key = false;
+    auto load_rowset_func = [&dir_rowset_metas, &wrong_group_key, this](TabletUid tablet_uid, RowsetId rowset_id,
                                                       std::string_view meta_str) -> bool {
         RowsetMetaSharedPtr rowset_meta(new RowsetMeta());
         bool parsed = rowset_meta->init(meta_str);
@@ -368,6 +370,11 @@ Status DataDir::load() {
             return true;
         }
 
+        if (rowset_meta->rowset_state() == COMMITTED && rowset_meta->changelog_group() &&
+            (rowset_meta->tablet_uid() != tablet_uid || rowset_meta->rowset_id() != rowset_id)) {
+            wrong_group_key = true;
+            return false;
+        }
         if (rowset_meta->has_delete_predicate()) {
             // copy the delete sub pred v1 to check then
             auto orig_delete_sub_pred = rowset_meta->delete_predicate().sub_predicates();
@@ -411,6 +418,9 @@ Status DataDir::load() {
     rs_timer.start();
     Status load_rowset_status = RowsetMetaManager::traverse_rowset_metas(_meta, load_rowset_func);
     rs_timer.stop();
+    if (wrong_group_key) {
+        return Status::Aborted("Changelog group rowset key does not match its payload");
+    }
     if (!load_rowset_status) {
         LOG(WARNING) << "errors when load rowset meta from meta env, skip this data dir:" << _path;
     } else {
@@ -527,10 +537,58 @@ Status DataDir::load() {
     // Changelog rowset is now a normal rowset under its own changelog tablet, loaded above.
     // Index them by txn and tablet id so each base rowset can re-attach its paired changelog
     // rowset.
+    changelog_pair::GroupRecovery<RowsetMetaSharedPtr> groups;
+    for (const auto& row : dir_rowset_metas) {
+        groups.add(row);
+    }
+    auto owned = [&](const PChangelogGroupBinding& g) {
+        const auto& p = g.prepared();
+        auto a = _engine.tablet_manager()->get_tablet(p.base_tablet_id());
+        auto b = _engine.tablet_manager()->get_tablet(p.companion_tablet_id());
+        if (!a || !b || a->data_dir() != this || b->data_dir() != this ||
+            path_hash() != static_cast<size_t>(p.path_hash()) ||
+            !a->is_used() || !b->is_used() || a->is_changelog_tablet() ||
+            !b->is_changelog_tablet() || a->table_id() != g.table_id() ||
+            b->table_id() != g.table_id() || a->partition_id() != g.partition_id() ||
+            b->partition_id() != g.partition_id() || a->replica_id() != p.base_replica_id() ||
+            b->replica_id() != p.companion_replica_id() || b->schema_hash() != p.schema_hash() ||
+            !(a->tablet_uid() == g.base_uid()) || !(b->tablet_uid() == g.companion_uid())) {
+            return false;
+        }
+        const auto& owner = a->tablet_meta()->changelog_pair();
+        const auto& tag = b->tablet_meta()->changelog_pair();
+        return owner && tag && b->tablet_meta()->changelog_tablet_id() == 0 &&
+               changelog_pair::recovery_owner(*owner, *tag, g,
+                                               a->tablet_meta()->changelog_tablet_id());
+    };
+    for (const auto& row : dir_rowset_metas) {
+        if (!groups.check(row, owned)) {
+            return Status::Aborted("Missing or mismatched committed changelog group, txn {}",
+                                   row->txn_id());
+        }
+    }
     std::map<std::pair<int64_t, int64_t>, RowsetMetaSharedPtr> changelog_metas;
     for (auto&& rowset_meta : dir_rowset_metas) {
         if (rowset_meta->is_changelog()) {
             changelog_metas[{rowset_meta->txn_id(), rowset_meta->tablet_id()}] = rowset_meta;
+        }
+    }
+
+    // Legacy, unlinked records have no proof. A matching pending child is
+    // enough to veto a base-only restore, never enough to authorize pairing.
+    for (const auto& row : dir_rowset_metas) {
+        if (row->is_changelog() || row->rowset_state() != COMMITTED || row->changelog_group()) {
+            continue;
+        }
+        auto base = _engine.tablet_manager()->get_tablet(row->tablet_id());
+        if (!base || base->tablet_uid() != row->tablet_uid() ||
+            base->tablet_meta()->changelog_tablet_id() != 0) {
+            continue;
+        }
+        const auto& tag = base->tablet_meta()->changelog_pair();
+        if (tag && tag->phase() == ChangelogPairPB::PREPARED &&
+            changelog_metas.contains({row->txn_id(), tag->companion_tablet_id()})) {
+            return Status::Aborted("Unproven committed changelog group, txn {}", row->txn_id());
         }
     }
 
@@ -564,13 +622,24 @@ Status DataDir::load() {
         }
 
         ChangelogTxnInfo attach_changelog;
-        if (auto it = changelog_metas.find(
-                    {rowset_meta->txn_id(), tablet->tablet_meta()->changelog_tablet_id()});
-            it != changelog_metas.end()) {
-            const RowsetMetaSharedPtr& attach_changelog_rowset_meta = it->second;
+        const bool grouped = rowset_meta->rowset_state() == COMMITTED &&
+                             rowset_meta->changelog_group() != nullptr;
+        const auto link = tablet->tablet_meta()->changelog_tablet_id();
+        const auto it = changelog_metas.find({rowset_meta->txn_id(), link});
+        if (grouped || it != changelog_metas.end()) {
+            const auto attach_changelog_rowset_meta =
+                    grouped ? groups.companion(rowset_meta) : it->second;
+            if (!attach_changelog_rowset_meta) {
+                return Status::Aborted("Lost validated changelog companion");
+            }
             DCHECK_EQ(attach_changelog_rowset_meta->rowset_state(), rowset_meta->rowset_state());
             TabletSharedPtr changelog_tablet =
                     _engine.tablet_manager()->get_tablet(attach_changelog_rowset_meta->tablet_id());
+            if (grouped && (changelog_tablet == nullptr ||
+                            !(changelog_tablet->tablet_uid() ==
+                              rowset_meta->changelog_group()->companion_uid()))) {
+                return Status::Aborted("Validated changelog tablet changed during recovery");
+            }
             if (changelog_tablet == nullptr) {
                 LOG(WARNING) << "could not find changelog tablet: "
                              << attach_changelog_rowset_meta->tablet_id()
@@ -585,6 +654,9 @@ Status DataDir::load() {
             Status attach_create_status = changelog_tablet->create_rowset(
                     attach_changelog_rowset_meta, &attach_changelog.rowset);
             if (!attach_create_status.ok()) {
+                if (grouped) {
+                    return attach_create_status;
+                }
                 LOG(WARNING) << "could not create rowset from changelog rowset meta: "
                              << " rowset_id: " << attach_changelog_rowset_meta->rowset_id()
                              << " rowset_type: " << attach_changelog_rowset_meta->rowset_type()
@@ -598,6 +670,9 @@ Status DataDir::load() {
         RowsetSharedPtr rowset;
         Status create_status = tablet->create_rowset(rowset_meta, &rowset);
         if (!create_status) {
+            if (grouped) {
+                return create_status;
+            }
             LOG(WARNING) << "could not create rowset from rowsetmeta: "
                          << " rowset_id: " << rowset_meta->rowset_id()
                          << " rowset_type: " << rowset_meta->rowset_type()
@@ -634,6 +709,9 @@ Status DataDir::load() {
                     rowset_meta->tablet_id(), rowset_meta->tablet_uid(), rowset_meta->load_id(),
                     rowset, _engine.pending_local_rowsets().add(rowset_ids), true, nullptr,
                     attach_changelog);
+            if (grouped && !commit_txn_status) {
+                return commit_txn_status;
+            }
             if (commit_txn_status || commit_txn_status.is<PUSH_TRANSACTION_ALREADY_EXIST>()) {
                 LOG(INFO) << "successfully to add committed rowset: " << rowset_meta->rowset_id()
                           << " to tablet: " << rowset_meta->tablet_id()

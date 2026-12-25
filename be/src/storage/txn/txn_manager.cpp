@@ -62,6 +62,7 @@
 #include "storage/segment/staged_segment_lsns.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/staged_changelog_write.h"
+#include "storage/tablet/changelog_group.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_meta_manager.h"
@@ -356,6 +357,18 @@ Status TxnManager::commit_txn(OlapMeta* meta, TPartitionId partition_id,
                 "could not commit txn because rowset ptr is null. partition_id: {}, "
                 "transaction_id: {}, tablet: {}",
                 key.first, key.second, tablet_info.to_string());
+    }
+
+    const auto* group = rowset_ptr->rowset_meta()->changelog_group();
+    const auto& companion = attach_changelog.rowset;
+    if (group || (companion && companion->rowset_meta()->changelog_group())) {
+        if (!group || !companion || group->txn_id() != transaction_id ||
+            group->partition_id() != partition_id || group->prepared().base_tablet_id() != tablet_id ||
+            !(tablet_uid == group->base_uid()) || !changelog_pair::same_id(load_id, group->load_id()) ||
+            !changelog_pair::committed_group(rowset_ptr->rowset_meta()->get_rowset_pb(true),
+                                             companion->rowset_meta()->get_rowset_pb(true))) {
+            return Status::Aborted("Incomplete changelog transaction group");
+        }
     }
 
     DBUG_EXECUTE_IF("TxnManager.commit_txn.random_failed", {
@@ -1182,6 +1195,26 @@ Status TxnManager::publish_txn(
                 partition_id, transaction_id, tablet_info.to_string(), commit_tso);
     }
     const auto& attached_changelog = tablet_txn_info->attach_changelog.rowset;
+    if (!rowset->rowset_meta()->changelog_group() && attached_changelog &&
+        attached_changelog->rowset_meta()->changelog_group()) {
+        return Status::Aborted("Missing changelog group on base rowset");
+    }
+    if (const auto* group = rowset->rowset_meta()->changelog_group()) {
+        if (!attached_changelog || !attached_changelog->rowset_meta()->changelog_group() ||
+            !tablet_txn_info->attach_changelog.tablet ||
+            group->txn_id() != transaction_id || group->partition_id() != partition_id ||
+            group->prepared().base_tablet_id() != tablet_id ||
+            group->prepared().companion_tablet_id() != attached_changelog->rowset_meta()->tablet_id() ||
+            !(tablet_uid == group->base_uid()) ||
+            !(attached_changelog->rowset_meta()->tablet_uid() == group->companion_uid()) ||
+            !(tablet_txn_info->attach_changelog.tablet->tablet_uid() == group->companion_uid()) ||
+            group->base_rowset() != rowset->rowset_id().to_string() ||
+            group->companion_rowset() != attached_changelog->rowset_id().to_string() ||
+            group->SerializeAsString() !=
+                    attached_changelog->rowset_meta()->changelog_group()->SerializeAsString()) {
+            return Status::Aborted("Changelog group changed before transaction publish");
+        }
+    }
     std::shared_ptr<const changelog::ResolvedChangelogLayout> changelog_layout;
     if (attached_changelog != nullptr) {
         // Recovery has the rowsets but no in-memory writer. The transaction's FE

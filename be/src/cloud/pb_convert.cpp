@@ -132,6 +132,11 @@ void doris_rowset_meta_to_cloud(RowsetMetaCloudPB* out, const RowsetMetaPB& in) 
     } else {
         out->clear_staged_changelog();
     }
+    if (in.has_changelog_group()) {
+        out->mutable_changelog_group()->CopyFrom(in.changelog_group());
+    } else {
+        out->clear_changelog_group();
+    }
     if (in.has_staged_event()) {
         out->mutable_staged_event()->CopyFrom(in.staged_event());
     } else {
@@ -247,6 +252,11 @@ void doris_rowset_meta_to_cloud(RowsetMetaCloudPB* out, RowsetMetaPB&& in) {
         out->mutable_staged_changelog()->CopyFrom(in.staged_changelog());
     } else {
         out->clear_staged_changelog();
+    }
+    if (in.has_changelog_group()) {
+        out->mutable_changelog_group()->CopyFrom(in.changelog_group());
+    } else {
+        out->clear_changelog_group();
     }
     if (in.has_staged_event()) {
         out->mutable_staged_event()->CopyFrom(in.staged_event());
@@ -374,6 +384,11 @@ void cloud_rowset_meta_to_doris(RowsetMetaPB* out, const RowsetMetaCloudPB& in) 
     } else {
         out->clear_staged_changelog();
     }
+    if (in.has_changelog_group()) {
+        out->mutable_changelog_group()->CopyFrom(in.changelog_group());
+    } else {
+        out->clear_changelog_group();
+    }
     if (in.has_staged_event()) {
         out->mutable_staged_event()->CopyFrom(in.staged_event());
     } else {
@@ -488,6 +503,11 @@ void cloud_rowset_meta_to_doris(RowsetMetaPB* out, RowsetMetaCloudPB&& in) {
         out->mutable_staged_changelog()->CopyFrom(in.staged_changelog());
     } else {
         out->clear_staged_changelog();
+    }
+    if (in.has_changelog_group()) {
+        out->mutable_changelog_group()->CopyFrom(in.changelog_group());
+    } else {
+        out->clear_changelog_group();
     }
     if (in.has_staged_event()) {
         out->mutable_staged_event()->CopyFrom(in.staged_event());

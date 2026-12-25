@@ -348,6 +348,14 @@ public:
 
     bool bind_staged_changelog(const PStagedChangelogWrite& plan);
 
+    void set_changelog_group(const PChangelogGroupBinding& binding) {
+        _rowset_meta_pb.mutable_changelog_group()->CopyFrom(binding);
+    }
+
+    const PChangelogGroupBinding* changelog_group() const {
+        return _rowset_meta_pb.has_changelog_group() ? &_rowset_meta_pb.changelog_group() : nullptr;
+    }
+
     void set_staged_event(const PStagedEventReceipt& receipt) {
         _rowset_meta_pb.mutable_staged_event()->CopyFrom(receipt);
     }
