@@ -83,11 +83,24 @@ public final class ChangelogStagedSchema {
     private final MaterializedIndexMeta changelogIndex;
     private final Map<Long, Long> partitionVersions;
 
-    private ChangelogStagedSchema(OlapTable table, ChangelogConfig target,
-            List<Column> baseSchema, MaterializedIndexMeta changelogIndex,
-            Map<Long, Long> partitionVersions) throws AnalysisException {
-        this.tableId = table.getId();
-        this.sourceIndexId = table.getBaseIndexId();
+    // Captured under a read lock. Only the copied original columns feed the companion;
+    // the additional hidden columns belong to the staged base alone.
+    record Snapshot(long tableId, long baseIndexId, int baseHash, int baseVersion,
+            OlapTable.ChangelogIndexSource source, long indexId, int schemaHash, ChangelogConfig target,
+            List<Column> columns, int originalCount, Map<Long, Long> versions) {
+        ChangelogStagedSchema build() throws AnalysisException {
+            MaterializedIndexMeta meta = source.build(indexId, Math.incrementExact(baseVersion), schemaHash,
+                    columns.subList(0, originalCount));
+            return new ChangelogStagedSchema(this, meta);
+        }
+    }
+
+    private ChangelogStagedSchema(Snapshot snapshot, MaterializedIndexMeta changelogIndex) throws AnalysisException {
+        this.tableId = snapshot.tableId();
+        this.sourceIndexId = snapshot.baseIndexId();
+        this.baseSchemaHash = snapshot.baseHash();
+        this.target = new ChangelogConfig(snapshot.target());
+        this.baseSchema = List.copyOf(snapshot.columns());
         // Freeze once per descriptor. No writer should reconstruct a placement
         // or resolve column names against a possibly newer schema at commit.
         try {
@@ -96,11 +109,8 @@ public final class ChangelogStagedSchema {
         } catch (IllegalArgumentException | IllegalStateException e) {
             throw new AnalysisException("Cannot bind staged changelog columns", e);
         }
-        this.baseSchemaHash = table.getBaseIndexMeta().getSchemaHash();
-        this.target = new ChangelogConfig(target);
-        this.baseSchema = List.copyOf(baseSchema);
         this.changelogIndex = changelogIndex;
-        this.partitionVersions = Map.copyOf(partitionVersions);
+        this.partitionVersions = Map.copyOf(snapshot.versions());
     }
 
     // Only the preparation code in this package can associate an ordered journal slot
@@ -133,10 +143,16 @@ public final class ChangelogStagedSchema {
     // A null result asks the initiator to drop the lock and retry the whole snapshot.
     static ChangelogStagedSchema prepare(OlapTable table, ChangelogAlterPlan plan, long indexId, int schemaHash)
             throws AnalysisException {
+        Snapshot snapshot = capture(table, plan, indexId, schemaHash);
+        return snapshot == null ? null : snapshot.build();
+    }
+
+    static Snapshot capture(OlapTable table, ChangelogAlterPlan plan, long indexId, int schemaHash)
+            throws AnalysisException {
         if (plan.getKind() != ChangelogAlterPlan.Kind.ENABLE) {
             throw new AnalysisException("Expected an enable plan");
         }
-        return build(table, plan.getTarget(), indexId, schemaHash, null);
+        return capture(table, plan.getTarget(), indexId, schemaHash, null);
     }
 
     // A new leader must use the original start versions even if writes have
@@ -154,13 +170,13 @@ public final class ChangelogStagedSchema {
         }
         long first = saved.getPairs().keySet().iterator().next();
         int hash = readCompanion(job, first).getTabletSchema().getSchemaHash();
-        ChangelogStagedSchema staged = build(table, job.getTarget(), saved.getIndexId(),
-                hash, job.getPartitionVersions());
+        ChangelogStagedSchema staged = capture(table, job.getTarget(), saved.getIndexId(),
+                hash, job.getPartitionVersions()).build();
         staged.verifySource(table, job);
         return staged;
     }
 
-    private static ChangelogStagedSchema build(OlapTable table, ChangelogConfig config, long indexId,
+    private static Snapshot capture(OlapTable table, ChangelogConfig config, long indexId,
             int schemaHash, Map<Long, Long> frozen) throws AnalysisException {
         if (!config.isEnable() || table.hasChangelog() || indexId <= 0
                 || table.getIndexIdToMeta(true).containsKey(indexId)) {
@@ -180,6 +196,7 @@ public final class ChangelogStagedSchema {
             maxId = Math.max(maxId, id);
             columns.add(new Column(column));
         }
+        int originalCount = columns.size();
         List<ColumnDefinition> additions = new ArrayList<>();
         CreateTableInfo.addChangelogHiddenColumns(additions, table.getKeysType(),
                 table.getEnableUniqueKeyMergeOnWrite(), config);
@@ -220,9 +237,9 @@ public final class ChangelogStagedSchema {
         if (frozen == null && table.hasChangelogLockWaiters()) {
             return null;
         }
-        MaterializedIndexMeta meta = table.buildChangelogIndexMeta(indexId,
-                Math.incrementExact(table.getBaseSchemaVersion()), schemaHash, config);
-        return new ChangelogStagedSchema(table, config, columns, meta, versions);
+        return new Snapshot(table.getId(), table.getBaseIndexId(), table.getBaseIndexMeta().getSchemaHash(),
+                table.getBaseSchemaVersion(), table.captureChangelogIndexSource(config), indexId, schemaHash,
+                config, columns, originalCount, versions);
     }
 
     // Under the table read lock. Use the frozen partition version even when the

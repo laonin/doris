@@ -3270,24 +3270,43 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     // Also used to stage an index for an existing table. Do not publish it or change the base index here.
     public MaterializedIndexMeta buildChangelogIndexMeta(long indexId, int version, int schemaHash,
             ChangelogConfig config) {
-        List<Column> schema = generateTableChangelogSchema(config.getNeedHistoricalValue());
-        MaterializedIndexMeta meta = new MaterializedIndexMeta(indexId, schema, version, schemaHash,
-                getBaseIndexMeta().getShortKeyColumnCount(), TStorageType.COLUMN,
-                KeysType.DUP_KEYS, null, null, getQualifiedDbName(), null);
-        meta.initSchemaColumnUniqueId();
-        meta.setChangelogIndexId(indexId);
-        return meta;
+        return captureChangelogIndexSource(config).build(indexId, version, schemaHash, getBaseSchema(true));
+    }
+
+    // No table reference is needed to turn captured base columns into a changelog index.
+    public record ChangelogIndexSource(short shortKeys, String dbName, boolean history) {
+        public MaterializedIndexMeta build(long indexId, int version, int schemaHash, List<Column> base) {
+            List<Column> schema = generateTableChangelogSchema(base, history);
+            MaterializedIndexMeta meta = new MaterializedIndexMeta(indexId, schema, version, schemaHash,
+                    shortKeys, TStorageType.COLUMN, KeysType.DUP_KEYS, null, null, dbName, null);
+            meta.initSchemaColumnUniqueId();
+            meta.setChangelogIndexId(indexId);
+            return meta;
+        }
+    }
+
+    public ChangelogIndexSource captureChangelogIndexSource(ChangelogConfig config) {
+        return new ChangelogIndexSource(getBaseIndexMeta().getShortKeyColumnCount(), getQualifiedDbName(),
+                checkChangelogHistory(config));
+    }
+
+    private boolean checkChangelogHistory(ChangelogConfig config) {
+        boolean history = config.getNeedHistoricalValue();
+        Preconditions.checkState(!history || keysType == KeysType.PRIMARY_KEYS
+                        || (keysType == KeysType.UNIQUE_KEYS && getEnableUniqueKeyMergeOnWrite()),
+                "only mow table support record historical value");
+        return history;
     }
 
     public List<Column> generateTableChangelogSchema() {
-        return generateTableChangelogSchema(getChangelogConfig().getNeedHistoricalValue());
+        return generateTableChangelogSchema(getBaseSchema(true), checkChangelogHistory(getChangelogConfig()));
     }
 
-    private List<Column> generateTableChangelogSchema(boolean needHistoricalValue) {
+    private static List<Column> generateTableChangelogSchema(List<Column> base, boolean needHistoricalValue) {
         List<Column> tableChangelogSchema = new ArrayList<>();
         List<Column> beforeColumns = new ArrayList<>();
 
-        for (Column column : getBaseSchema(true)) {
+        for (Column column : base) {
             if (!column.isVisible() && !column.isKey()) {
                 continue;
             }
@@ -3304,9 +3323,6 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         }
 
         if (needHistoricalValue) {
-            Preconditions.checkState(keysType == KeysType.PRIMARY_KEYS
-                            || (keysType == KeysType.UNIQUE_KEYS && getEnableUniqueKeyMergeOnWrite()),
-                    "only mow table support record historical value");
             tableChangelogSchema.addAll(beforeColumns);
         }
 

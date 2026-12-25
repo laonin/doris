@@ -17,6 +17,7 @@
 
 package org.apache.doris.alter;
 
+import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.Env;
@@ -916,8 +917,9 @@ public final class ChangelogPreparation {
         long jobId = 0;
         long indexId = 0;
         int hash = Util.generateSchemaHash();
-        ChangelogStagedSchema staged;
-        ChangelogSwitchInfo draft;
+        ChangelogStagedSchema.Snapshot snapshot;
+        ChangelogConfig source;
+        long sourcePeriod;
         // On either pass, drop the fair read lock for queued writers and discard partial counts.
         // Never reserve a second range or carry a layout across a handoff without rechecking it.
         int yields = 0;
@@ -934,11 +936,10 @@ public final class ChangelogPreparation {
                     if (size != required) {
                         throw new DdlException("Changelog replica layout changed during id reservation");
                     }
-                    staged = ChangelogStagedSchema.prepare(table, plan, indexId, hash);
-                    if (staged != null) {
-                        draft = new ChangelogSwitchInfo(db.getId(), table.getId(), jobId,
-                                table.getChangelogPeriodId(), table.getBaseSchemaVersion(),
-                                staged.getPartitionVersions(), table.getChangelogConfig(), plan.getTarget());
+                    snapshot = ChangelogStagedSchema.capture(table, plan, indexId, hash);
+                    if (snapshot != null) {
+                        source = new ChangelogConfig(table.getChangelogConfig());
+                        sourcePeriod = table.getChangelogPeriodId();
                         break;
                     }
                 }
@@ -958,6 +959,11 @@ public final class ChangelogPreparation {
             jobId = ids.getNextId();
             indexId = ids.getNextId();
         }
+        // Derive index columns and bind the write mapping without excluding base commits.
+        // freezePlacement rechecks the original schema and partitions before any journal entry.
+        ChangelogStagedSchema staged = snapshot.build();
+        ChangelogSwitchInfo draft = new ChangelogSwitchInfo(db.getId(), snapshot.tableId(), jobId,
+                sourcePeriod, snapshot.baseVersion(), staged.getPartitionVersions(), source, snapshot.target());
         // A concurrent layout change must never exhaust the buffer or borrow another job's IDs.
         PrimitiveIterator.OfLong reserved = LongStream.rangeClosed(indexId + 1, ids.getBatchEndId()).iterator();
         ChangelogSwitchInfo intent = staged.freezePlacement(table, draft,

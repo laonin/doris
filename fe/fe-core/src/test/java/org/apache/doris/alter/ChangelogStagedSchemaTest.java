@@ -1498,6 +1498,59 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void initialIndexGenerationAllowsAWriterBeforeBindingColumns() throws Exception {
+        checkIndexGenerationHandoff(false);
+    }
+
+    @Test
+    void competingSchemaChangeDuringIndexGenerationPreventsReservation() throws Exception {
+        checkIndexGenerationHandoff(true);
+    }
+
+    private void checkIndexGenerationHandoff(boolean competingDdl) throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        AtomicLong generated = new AtomicLong();
+        try (var columns = Mockito.mockStatic(Column.class, Mockito.CALLS_REAL_METHODS)) {
+            columns.when(() -> Column.generateChangelogKeyColumn(Mockito.any(Column.class))).thenAnswer(call -> {
+                if (generated.incrementAndGet() == 1) {
+                    boolean acquired = CompletableFuture.supplyAsync(() -> {
+                        if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+                            return false;
+                        }
+                        try {
+                            if (competingDdl) {
+                                table.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
+                            } else {
+                                commitBase(table, 4, 41);
+                            }
+                            return true;
+                        } finally {
+                            table.writeUnlock();
+                        }
+                    }).get(5, TimeUnit.SECONDS);
+                    Assertions.assertTrue(acquired, "index generation held the table lock");
+                }
+                return call.callRealMethod();
+            });
+            if (competingDdl) {
+                Assertions.assertThrows(AnalysisException.class, () -> startCleanupJob(env, table));
+                Assertions.assertTrue(journal.isEmpty());
+                Assertions.assertNull(table.getChangelogSwitchIntent());
+            } else {
+                ChangelogSwitchInfo job = startCleanupJob(env, table);
+                Assertions.assertEquals(41, table.getPartition(4).getCommittedVersion());
+                Assertions.assertEquals(40, job.getPartitionVersions().get(4L));
+                Assertions.assertEquals(1, journal.size());
+                Assertions.assertEquals(job.getPlacement(), journal.get(0).getPlacement());
+            }
+        }
+        Assertions.assertEquals(1, generated.get());
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+    }
+
+    @Test
     void initialVersionCaptureYieldsBeforeReadingAnotherPartition() throws Exception {
         OlapTable table = Mockito.spy(existingTable());
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
