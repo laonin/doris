@@ -21,9 +21,10 @@ if (!stage) {
     return
 }
 suite("test_changelog_reader_resume", "changelog_alter,p2") {
-    assertTrue(stage in ["save", "resume", "save-old", "reopened"])
+    boolean splitRead = stage in ["save-old-split", "reopened-split"]
+    assertTrue(splitRead || (stage in ["save", "resume", "save-old", "reopened"]))
     assertFalse(isCloudMode(), "Use a disposable integrated cluster")
-    boolean exact = stage in ["save-old", "reopened"]
+    boolean exact = splitRead || (stage in ["save-old", "reopened"])
     String tbl = exact ? "reader_resume_period" : "reader_resume_time"
     def boundary = {
         long now = sql("SELECT CURRENT_TSO_PHYSICAL_TIME FROM information_schema.tso_status")[0][0] as long
@@ -70,7 +71,39 @@ suite("test_changelog_reader_resume", "changelog_alter,p2") {
         assertTrue(period > 0)
         assertEquals(Long.parseLong(System.getenv("DORIS_READER_TABLE_ID")), id)
     }
-    if (stage == "save-old") {
+
+    // Opt in with save-old-split, then reopened-split on the same externally reopened
+    // reader_resume_period(k INT, v INT). Use two RANGE(k) partitions (<100, <200)
+    // and HASH(k) BUCKETS 2. Insert only (2,20) during the gap, as for reopened.
+    // Pass BOTH logged DORIS_READER_CURSOR and DORIS_READER_LAYOUT to the second run.
+    // Table ID and period inputs are the usual exact-stage variables above.
+    def layout = []
+    if (splitRead) {
+        def partitions = sql_return_maparray("SHOW PARTITIONS FROM ${tbl}")
+        assertEquals(2, partitions.size())
+        partitions.each { part ->
+            String name = part.PartitionName.toString()
+            assertTrue(name ==~ /[A-Za-z_][A-Za-z_0-9]*/)
+            long partId = part.PartitionId as long
+            assertTrue(partId > 0)
+            assertEquals(2, part.Buckets as int)
+            String clause = "PARTITION (`${name}`)"
+            def replicas = sql_return_maparray("SHOW TABLETS FROM ${tbl} ${clause}")
+            // SHOW TABLETS returns one row per replica. Read each logical tablet once.
+            def ids = { boolean companion ->
+                def tablets = replicas.findAll { it.IsChangelog.toString() == companion.toString() }
+                        .collect { it.TabletId as long }.unique().sort()
+                assertEquals(2, tablets.size())
+                assertTrue(tablets.first() > 0)
+                return tablets
+            }
+            layout.add([name: name, partId: partId, clause: clause, base: ids(false), logIds: ids(true)])
+        }
+        layout.sort { it.partId }
+        assertTrue(layout[0].partId != layout[1].partId)
+        assertEquals(8, layout.collectMany { it.base + it.logIds }.toSet().size())
+    }
+    if (stage == "save-old" || stage == "save-old-split") {
         test {
             sql "SELECT k,v FROM reader_resume_period ORDER BY k"
             result([])
@@ -84,6 +117,10 @@ suite("test_changelog_reader_resume", "changelog_alter,p2") {
             result([[1,10]])
         }
         logger.info("DORIS_READER_CURSOR=${id}:${period}:${next}")
+        if (splitRead) {
+            def groups = layout.collect { ([it.partId] + it.base + it.logIds).join(",") }
+            logger.info("DORIS_READER_LAYOUT=${id}:${period}:${next}|${groups.join('|')}")
+        }
         return
     }
 
@@ -134,6 +171,90 @@ suite("test_changelog_reader_resume", "changelog_alter,p2") {
         sql "SELECT k,v FROM reader_resume_period ORDER BY k"
         result([[1,10],[2,20]])
     }
+    if (splitRead) {
+        // Bind the old physical IDs to this exact checkpoint before writing anything.
+        assertTrue(period > oldPeriod)
+        String previous = System.getenv("DORIS_READER_LAYOUT")
+        assertTrue(previous != null)
+        def groups = previous.split(/[|]/, -1)
+        assertEquals(3, groups.length)
+        assertEquals(saved, groups[0])
+        def oldIds = []
+        layout.eachWithIndex { part, i ->
+            assertTrue(groups[i + 1] ==~ /[1-9][0-9]*(,[1-9][0-9]*){4}/)
+            def values = groups[i + 1].split(",").collect { Long.parseLong(it) }
+            assertEquals([part.partId] + part.base, values.take(3))
+            oldIds.addAll(values.drop(3))
+        }
+        def activeIds = layout.collectMany { it.base + it.logIds }
+        assertEquals(4, oldIds.toSet().size())
+        assertTrue(oldIds.intersect(activeIds).isEmpty())
+        // Verify the supplied current period and lower bound against the FE before INSERT.
+        test {
+            sql """SELECT k FROM ${tbl}@incr('incrementType'='DETAIL',
+                   'periodId'='${oldPeriod}','startTso'='${start}')"""
+            exception "period_id=${period}, period_start_tso=${lower}, requested_period_id=${oldPeriod}"
+        }
+
+        // One VALUES statement crosses both partitions. Observe the raw
+        // commit and verify every event, including multiplicity, in its one-tick range.
+        def keys = (3..18).toList() + (103..118).toList()
+        String tuples = keys.collect { "(${it},${it * 10})" }.join(",")
+        sql "INSERT INTO ${tbl} VALUES ${tuples}"
+        long batchTso = commit(3)
+        assertTrue(batchTso >= lower)
+        long upper = Math.addExact(batchTso, 1L)
+        String scan = """${tbl}@incr('incrementType'='DETAIL','periodId'='${period}',
+                         'startTso'='${batchTso}','endTso'='${upper}')"""
+        def events = { String source ->
+            sql("""SELECT k,v,__DORIS_CHANGELOG_TSO__,__DORIS_CHANGELOG_LSN__
+                   FROM ${source} ORDER BY k""").collect { row -> row.collect { it as long } }
+        }
+        def read = { String suffix -> events("${scan} ${suffix}") }
+        def whole = read("")
+        // A multi-tablet list spanning both partitions must succeed with only current IDs.
+        def allLogIds = layout.collectMany { it.logIds }
+        assertEquals(whole, read("TABLET (${allLogIds.join(',')})"))
+        assertEquals(keys.collect { [it as long, it * 10L, batchTso] }, whole.collect { it.take(3) })
+        String invalid = "does not belong to the selected partitions of the current changelog period"
+        def byPartition = []
+        layout.eachWithIndex { part, i ->
+            def rows = read(part.clause)
+            def baseKeys = sql("SELECT k FROM ${tbl} ${part.clause} WHERE k >= 3 ORDER BY k")
+                    .collect { it[0] as long }
+            assertEquals(baseKeys, rows.collect { it[0] })
+            byPartition.addAll(rows)
+            def byTablet = []
+            part.logIds.each { tablet ->
+                String selector = "TABLET (${tablet})"
+                def bucket = read("${part.clause} ${selector}")
+                assertFalse(bucket.isEmpty(), "No event for ${part.clause} ${selector}")
+                assertEquals(bucket, read(selector))
+                // The raw TVF takes properties, not an INCR relation suffix.
+                String raw = "changelog('table'='${tbl}','partition'='${part.name}','tablet'='${tablet}')"
+                assertEquals(bucket, events("${raw} WHERE __DORIS_CHANGELOG_TSO__ = ${batchTso}"))
+                byTablet.addAll(bucket)
+            }
+            assertEquals(rows, byTablet.sort { it[0] })
+            // Keep a valid tablet in each list so silent intersection cannot pass.
+            long current = part.logIds.first()
+            long foreign = layout[1 - i].logIds.first()
+            test {
+                sql "SELECT k FROM ${scan} ${part.clause} TABLET (${current},${foreign})"
+                exception "INCR tablet ${foreign} ${invalid}"
+            }
+        }
+        assertEquals(whole, byPartition.sort { it[0] })
+        long validId = layout.first().logIds.first()
+        oldIds.each { retired ->
+            test {
+                sql "SELECT k FROM ${scan} TABLET (${validId},${retired})"
+                exception "INCR tablet ${retired} ${invalid}"
+            }
+        }
+        return
+    }
+
     // Both negative reads now span a real post-reopen commit.
     sql "INSERT INTO reader_resume_period VALUES (3,30)"
     long snapshot = commit(3)
