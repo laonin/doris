@@ -964,6 +964,68 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void preflightYieldsDuringTheFirstEmptyPartition() throws Exception {
+        checkRetentionContention(1, false);
+    }
+
+    @Test
+    void finalRetentionSweepYieldsWithoutRetiringAnything() throws Exception {
+        checkRetentionContention(4, false);
+    }
+
+    @Test
+    void replayDoesNotDependOnQueuedWritersDuringRetentionSweep() throws Exception {
+        checkRetentionContention(1, true);
+    }
+
+    private void checkRetentionContention(int at, boolean replay) throws Exception {
+        var decision = replay ? simulatedClose() : null;
+        table = Mockito.spy(table);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table);
+        Mockito.when(db.getTables()).thenReturn(List.of(table));
+        var first = Mockito.spy(table.getPartition(4));
+        var last = Mockito.spy(table.getPartition(5));
+        Mockito.doReturn(List.of(first, last)).when(table).getPartitions();
+        AtomicInteger observed = new AtomicInteger();
+        CompletableFuture<Void> writer = new CompletableFuture<>();
+        Mockito.doAnswer(call -> {
+            if (observed.incrementAndGet() == at) {
+                CompletableFuture.runAsync(() -> {
+                    table.writeLock();
+                    table.writeUnlock();
+                    writer.complete(null);
+                });
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!table.hasChangelogLockWaiters() && System.nanoTime() < until) {
+                    Thread.yield();
+                }
+                Assertions.assertTrue(table.hasChangelogLockWaiters());
+            }
+            return call.callRealMethod();
+        }).when(first).getTso();
+        if (replay) {
+            table.writeLock();
+            try {
+                Assertions.assertTrue(ChangelogDisableCheck.matchesReplay(table, decision));
+            } finally {
+                table.writeUnlock();
+            }
+        } else {
+            AnalysisException busy = Assertions.assertThrows(AnalysisException.class,
+                    () -> check().recheck(env, db, table, ExternalConsumers.DETACHED));
+            Assertions.assertTrue(busy.getMessage().contains("retention scan deferred"), busy.getMessage());
+        }
+        writer.get(5, TimeUnit.SECONDS);
+        Assertions.assertEquals(at, observed.get());
+        Mockito.verify(last, Mockito.times(replay ? 1 : at - 1)).getTso();
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertNotNull(table.getPartition(4).getIndex(16));
+        if (!replay) {
+            check().recheck(env, db, table, ExternalConsumers.DETACHED);
+        }
+    }
+
+    @Test
     void emptyAndExpiredPartitionsNeedNoPhysicalCleanup() throws Exception {
         check();
         commit(4, 8, EXPIRED);

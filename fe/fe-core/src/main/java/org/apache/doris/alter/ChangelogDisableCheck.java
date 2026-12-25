@@ -101,8 +101,8 @@ public final class ChangelogDisableCheck {
     private final Map<Long, Long> versions = new HashMap<>();
     private final Map<Long, Long> lastCommits = new HashMap<>();
 
-    private ChangelogDisableCheck(long dbId, OlapTable table, long referenceTso, CatalogCheck catalogCheck)
-            throws AnalysisException {
+    private ChangelogDisableCheck(long dbId, OlapTable table, long referenceTso, CatalogCheck catalogCheck,
+            boolean replay) throws AnalysisException {
         this.catalogCheck = catalogCheck;
         this.dbId = dbId;
         tableId = table.getId();
@@ -137,6 +137,8 @@ public final class ChangelogDisableCheck {
         companionId = meta.getIndexId();
         long cutoff = TSOTimestamp.calculateCutoff(referenceTso, config.getTtlSeconds());
         for (Partition partition : table.getPartitions()) {
+            // A partial scan cannot prove expiry. Journal replay must depend only on persisted state.
+            checkScanAvailable(table, replay);
             long id = partition.getId();
             MaterializedIndex base = partition.getBaseIndex();
             if (partition instanceof CloudPartition || base == null || base.getId() != baseIndexId
@@ -176,8 +178,15 @@ public final class ChangelogDisableCheck {
             }
             lastCommits.put(id, latest);
         }
+        checkScanAvailable(table, replay);
         if (versions.isEmpty()) {
             throw new AnalysisException("No partition versions available to verify changelog retention");
+        }
+    }
+
+    private static void checkScanAvailable(OlapTable table, boolean replay) throws AnalysisException {
+        if (!replay && table.hasChangelogLockWaiters()) {
+            throw new AnalysisException("Changelog retention scan deferred for a waiting writer");
         }
     }
 
@@ -193,7 +202,8 @@ public final class ChangelogDisableCheck {
             return false;
         }
         try {
-            ChangelogDisableCheck snapshot = new ChangelogDisableCheck(info.getDbId(), table, closed.getEndTso(), null);
+            ChangelogDisableCheck snapshot = new ChangelogDisableCheck(
+                    info.getDbId(), table, closed.getEndTso(), null, true);
             return snapshot.nextTableVersion == closed.getNextTableVersion()
                     && snapshot.companionId == closed.getIndexId()
                     && snapshot.versions.equals(info.getPartitionVersions())
@@ -213,7 +223,7 @@ public final class ChangelogDisableCheck {
             throw new AnalysisException("Cannot inspect changelog during a table change");
         }
         try {
-            return new ChangelogDisableCheck(dbId, table, referenceTso, catalogCheck);
+            return new ChangelogDisableCheck(dbId, table, referenceTso, catalogCheck, false);
         } finally {
             table.readUnlock();
         }
@@ -544,7 +554,7 @@ public final class ChangelogDisableCheck {
             if (job != null) {
                 verifyIntent(table, job, endTso);
             }
-            snapshot = new ChangelogDisableCheck(dbId, table, endTso, null);
+            snapshot = new ChangelogDisableCheck(dbId, table, endTso, null, false);
         } finally {
             table.readUnlock();
         }
