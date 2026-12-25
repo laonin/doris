@@ -5394,6 +5394,57 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void timeoutAfterDeferredVerificationKeepsWritersAndRetriesEveryCancellation() throws Exception {
+        EventPass pass = completedTwoPages();
+        collectingWriter(pass);
+        pass.run(0, ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        pass.run(0, ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        var held = pass.recovery.lastObservation(pass.job);
+        Assertions.assertTrue(held.cursor.isComplete());
+        Assertions.assertNull(held.prepareActivation());
+        long deadline = pass.job.getCreateTimeMs() + pass.job.getTimeoutSeconds() * 1000L;
+        Map<Long, TChangelogPairRequest> sent = new HashMap<>();
+        ChangelogPreparation.resumeAt(pass.env, pass.table, (backend, request) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, request.getAction());
+            Assertions.assertEquals(ChangelogSwitchInfo.CancelReason.TIMEOUT, pass.journal.get(3).getCancelReason());
+            Assertions.assertNull(sent.put(request.getBaseReplicaId(), request.deepCopy()));
+            if (sent.size() == 1) {
+                Assertions.assertFalse(pass.table.isWriteLockHeldByCurrentThread());
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    commitBase(pass.table, 4, 172);
+                    pass.table.getPartition(4).setVisibleVersionAndTime(172, 123471);
+                } finally {
+                    pass.table.writeUnlock();
+                }
+                throw new TException("lost cancellation reply during write");
+            }
+            return new TStatus(TStatusCode.OK);
+        }, deadline);
+        Assertions.assertEquals(pass.job.getPlacement().getPairs().keySet(), sent.keySet());
+        Assertions.assertEquals(4, sent.size());
+        Assertions.assertEquals(4, pass.journal.size());
+        Assertions.assertFalse(pass.table.getChangelogSwitchIntent().isReleased());
+        Assertions.assertFalse(pass.table.hasChangelog());
+        Assertions.assertEquals(172, pass.table.getPartition(4).getVisibleVersion());
+
+        // The recovery worker still has its previous scheduling hint when it sees CANCELLED.
+        pass.recovery.schedule(pass.env, Runnable::run, (backend, request) -> {
+            Assertions.assertEquals(sent.remove(request.getBaseReplicaId()), request);
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertTrue(sent.isEmpty());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job));
+        Assertions.assertEquals(5, pass.journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, pass.journal.get(4).getState());
+        Assertions.assertEquals(pass.job.getFrozenCut(), pass.journal.get(4).getFrozenCut());
+        Assertions.assertEquals(172, pass.table.getPartition(4).getVisibleVersion());
+        Assertions.assertEquals(172, pass.table.getPartition(4).getCommittedVersion());
+        Assertions.assertFalse(pass.table.hasChangelog());
+    }
+
+    @Test
     void timeoutCancelsOnlyTheUnpublishedSwitchAndKeepsCleaningAcrossRestart() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
