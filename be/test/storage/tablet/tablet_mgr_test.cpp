@@ -763,7 +763,8 @@ protected:
 
     void check_published_source(bool history, bool incomplete = false, bool overlap = false,
                                 bool derive = false, bool install = false, bool leave_private = false,
-                                TChangelogDeriveResult* lost = nullptr);
+                                TChangelogDeriveResult* lost = nullptr,
+                                TChangelogInspectResult* ready = nullptr);
 
     // Install through the normal derive path, lose the reply, then compact
     // the real two-segment source into [0,6]. Reopen without a stale index so
@@ -2177,7 +2178,8 @@ TEST_F(ChangelogPairManagerTest, CompactedOrphanRequiresUnambiguousPrivateReceip
 
 void ChangelogPairManagerTest::check_published_source(bool history, bool incomplete, bool overlap,
                                                       bool derive, bool install, bool leave_private,
-                                                      TChangelogDeriveResult* lost) {
+                                                      TChangelogDeriveResult* lost,
+                                                      TChangelogInspectResult* ready) {
     auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
     auto service = std::make_shared<BackendService>(engine);
     BackendServiceProcessor processor(service);
@@ -2478,6 +2480,11 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     EXPECT_EQ(*pending, *observed);
     EXPECT_EQ(history ? RowsetSharedPtr {} : rows, pinned);
     EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
+    if (ready) {
+        // Leave the real published source and empty companion for the dispatch tests.
+        *ready = published_reply;
+        return;
+    }
     if (install) {
         TChangelogDeriveRequest command;
         command.__set_source(published_reply);
@@ -2582,6 +2589,159 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     EXPECT_FALSE(observed);
     EXPECT_FALSE(round_trip(request).__isset.observed);
     EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
+}
+
+static TChangelogReplicaLookup evidence_dispatch(const TChangelogInspectRequest& source,
+                                                 int64_t serial) {
+    TUniqueId id;
+    id.__set_hi(41);
+    id.__set_lo(serial);
+    TChangelogReplicaLookup ask;
+    ask.__set_dispatch_id(id);
+    ask.__set_leader_epoch(31);
+    ask.__set_backend_id(source.backend_id);
+    ask.__set_process_epoch(5001);
+    ask.__set_base_replica_id(source.base_replica_id);
+    ask.__set_path_hash(source.path_hash);
+    return ask;
+}
+
+TEST_F(ChangelogPairManagerTest, EvidenceDispatchRejectsWrongWireActionAndRouteBeforeInstall) {
+    TChangelogInspectResult source;
+    ASSERT_NO_FATAL_FAILURE(check_published_source(true, false, false, true, false, false, nullptr,
+                                                   &source));
+    auto* txns = ExecEnv::GetInstance()->storage_engine().to_local().txn_manager();
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    TNetworkAddress master;
+    master.__set_hostname("leader");
+    master.__set_port(9020);
+    ClusterInfo cluster;
+    cluster.update_changelog_route(master, 31, 91, 5001);
+    TChangelogDeriveRequest wire;
+    wire.__set_source(source);
+    wire.__set_prefix_version(5);
+    wire.__set_lower_bound(500);
+    wire.__set_event_tso(500);
+    wire.__set_dispatch(evidence_dispatch(source.observed, 1));
+    int calls = 0;
+    auto reject = [&](const TChangelogDeriveRequest& request, TChangelogEvidenceGrant grant,
+                      bool change_route = false, bool lost = false) {
+        auto result = changelog_pair::derive_evidence(
+                *txns, &cluster, request, [&](const auto& dest, const auto& ask, auto& answer) {
+                    ++calls;
+                    EXPECT_EQ(master, dest);
+                    EXPECT_EQ(request.dispatch, ask);
+                    answer = grant;
+                    if (change_route) {
+                        cluster.update_changelog_route(master, 32, 91, 5001);
+                    }
+                    return lost ? Status::RpcError("lost grant") : Status::OK();
+                });
+        EXPECT_EQ(TStatusCode::THRIFT_RPC_ERROR, result.status.status_code);
+        EXPECT_FALSE(result.__isset.observed);
+        EXPECT_FALSE(result.__isset.event_rowset_id);
+        EXPECT_EQ(Version(0, 5), mgr->get_tablet(102)->max_version());
+    };
+    TChangelogEvidenceGrant exact;
+    exact.__set_derivation(wire);
+    auto invalid = [&](auto change) {
+        auto req = wire;
+        change(req);
+        TChangelogEvidenceGrant matching;
+        matching.__set_derivation(req);
+        reject(req, matching);
+    };
+    invalid([](auto& r) { r.__isset.dispatch = false; });
+    invalid([](auto& r) { r.dispatch.process_epoch++; });
+    invalid([](auto& r) { r.dispatch.backend_id++; });
+    invalid([](auto& r) { r.dispatch.base_replica_id++; });
+    invalid([](auto& r) { r.dispatch.path_hash ^= 1; });
+    invalid([](auto& r) { r.source.observed.__set_dispatch(r.dispatch); });
+    EXPECT_EQ(0, calls);
+    auto changed = exact;
+    changed.derivation.source.load_id.lo++;
+    reject(wire, changed);
+    changed = exact;
+    changed.derivation.event_tso++;
+    reject(wire, changed);
+    changed = exact;
+    changed.derivation.dispatch.dispatch_id.lo++;
+    reject(wire, changed);
+    changed = exact;
+    changed.__set_inspection(source.observed);
+    reject(wire, changed);
+    changed.__isset.derivation = false;
+    reject(wire, changed);
+    reject(wire, TChangelogEvidenceGrant());
+    reject(wire, exact, false, true);
+    reject(wire, exact, true);
+    reject(wire, exact); // stale term is now rejected without a callback
+    EXPECT_EQ(8, calls);
+    auto disk = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 102, 4444, disk).ok());
+    TabletMetaPB header;
+    disk->to_meta_pb(&header, false);
+    ASSERT_EQ(1, header.rs_metas_size());
+    EXPECT_FALSE(header.rs_metas(0).has_staged_event());
+}
+
+TEST_F(ChangelogPairManagerTest, EvidenceDispatchReturnsOriginalObservationAndPrivateReceipt) {
+    TChangelogInspectResult source;
+    ASSERT_NO_FATAL_FAILURE(check_published_source(true, false, false, true, false, false, nullptr,
+                                                   &source));
+    auto* txns = ExecEnv::GetInstance()->storage_engine().to_local().txn_manager();
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    TNetworkAddress master;
+    master.__set_hostname("leader");
+    master.__set_port(9020);
+    ClusterInfo cluster;
+    cluster.update_changelog_route(master, 31, 91, 5001);
+    auto read = source.observed;
+    read.__set_dispatch(evidence_dispatch(read, 1));
+    int calls = 0;
+    TChangelogEvidenceGrant grant;
+    auto fetch = [&](const auto& dest, const auto& ask, auto& answer) {
+        EXPECT_EQ(master, dest);
+        EXPECT_EQ(++calls, ask.dispatch_id.lo);
+        answer = grant;
+        return Status::OK();
+    };
+    grant.__set_inspection(read);
+    grant.inspection.plan.mapping.entries.front().current_column_unique_id++;
+    auto denied = changelog_pair::inspect_evidence(*txns, &cluster, read, fetch);
+    EXPECT_EQ(TStatusCode::THRIFT_RPC_ERROR, denied.status.status_code);
+    EXPECT_FALSE(denied.__isset.observed);
+    read.__set_dispatch(evidence_dispatch(read, 2));
+    grant.__set_inspection(read);
+    auto observed = changelog_pair::inspect_evidence(*txns, &cluster, read, fetch);
+    ASSERT_EQ(source, observed);
+    EXPECT_FALSE(observed.observed.__isset.dispatch);
+    EXPECT_TRUE(read.__isset.dispatch);
+
+    TChangelogDeriveRequest command;
+    command.__set_source(observed);
+    command.__set_prefix_version(5);
+    command.__set_lower_bound(500);
+    command.__set_event_tso(500);
+    auto write = command;
+    write.__set_dispatch(evidence_dispatch(read, 3));
+    grant = TChangelogEvidenceGrant();
+    grant.__set_derivation(write);
+    auto result = changelog_pair::derive_evidence(*txns, &cluster, write, fetch);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code) << result.status;
+    ASSERT_TRUE(result.__isset.observed);
+    EXPECT_EQ(command, result.observed);
+    EXPECT_FALSE(result.observed.__isset.dispatch);
+    EXPECT_FALSE(result.observed.source.observed.__isset.dispatch);
+    EXPECT_TRUE(write.__isset.dispatch);
+    EXPECT_EQ(2, result.event_rows);
+    EXPECT_FALSE(result.event_rowset_id.empty());
+    EXPECT_EQ(Version(6, 6), mgr->get_tablet(102)->max_version());
+    EXPECT_EQ(3, calls);
 }
 
 TEST_F(ChangelogPairManagerTest, RejectUnavailableDiskBeforeRecordingIntent) {

@@ -21,12 +21,27 @@
 #include <gen_cpp/FrontendService_types.h>
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 
 #include "runtime/cluster_info.h"
 #include "storage/tablet/tablet_manager.h"
 
+namespace doris {
+class TxnManager;
+}
+
 namespace doris::changelog_pair {
+
+using EvidenceLookup = std::function<Status(const TNetworkAddress&, const TChangelogReplicaLookup&,
+                                            TChangelogEvidenceGrant&)>;
+
+TChangelogInspectResult inspect_evidence(TxnManager& manager, const ClusterInfo* cluster,
+                                         const TChangelogInspectRequest& wire,
+                                         const EvidenceLookup& lookup);
+TChangelogDeriveResult derive_evidence(TxnManager& manager, const ClusterInfo* cluster,
+                                       const TChangelogDeriveRequest& wire,
+                                       const EvidenceLookup& lookup);
 
 // A preparation grant covers one request, never a published activation. Consume it
 // before registering either tablet. Even a valid grant must pass all local checks.

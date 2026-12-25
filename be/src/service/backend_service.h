@@ -168,11 +168,11 @@ public:
 
 #if defined(BE_TEST) && !defined(BE_BENCHMARK)
     explicit BackendService(StorageEngine& engine);
+#endif
     void derive_changelog_events(TChangelogDeriveResult& result,
                                  const TChangelogDeriveRequest& request) override;
     void inspect_changelog_write(TChangelogInspectResult& result,
                                  const TChangelogInspectRequest& request) override;
-#endif
     void switch_changelog_pair(TStatus& result, const TChangelogPairRequest& request) override;
 
     Status start_thrift_dependencies() override;

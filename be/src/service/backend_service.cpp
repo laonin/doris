@@ -77,10 +77,10 @@
 #include "udf/python/python_env.h"
 #include "service/changelog_activation.h"
 #include "util/client_cache.h"
-#if defined(BE_TEST) && !defined(BE_BENCHMARK)
 #include "service/backend_options.h"
 #include "storage/changelog.h"
 #include "storage/tablet/staged_changelog_write.h"
+#if defined(BE_TEST) && !defined(BE_BENCHMARK)
 #include "util/debug_points.h"
 #endif
 #include "util/defer_op.h"
@@ -693,7 +693,7 @@ BaseBackendService::BaseBackendService(ExecEnv* exec_env)
 
 BaseBackendService::~BaseBackendService() = default;
 
-// Cloud and production backends cannot verify a preparation grant for this job.
+// Backends without local evidence support must reject these requests.
 // A master heartbeat alone does not establish who sent this request.
 void BaseBackendService::derive_changelog_events(TChangelogDeriveResult& result,
                                                 const TChangelogDeriveRequest&) {
@@ -724,6 +724,8 @@ BackendService::~BackendService() = default;
 BaseBackendService::BaseBackendService() = default;
 
 BackendService::BackendService(StorageEngine& engine) : _engine(engine) {}
+
+#endif
 
 static Status inspect_changelog_source(TxnManager& manager, const TChangelogInspectRequest& req,
                                        TChangelogInspectResult* result,
@@ -819,10 +821,111 @@ static Status inspect_changelog_source(TxnManager& manager, const TChangelogInsp
     return Status::OK();
 }
 
+// Authenticate the entire original wire before any local inspection or installation.
+// Derivation consumes its own dispatch, never the one that produced the observation.
+static Status confirm_evidence(const ClusterInfo* cluster, const TChangelogInspectRequest& req,
+                               const TChangelogDeriveRequest* derive,
+                               const changelog_pair::EvidenceLookup& lookup) {
+    if (!cluster || !lookup ||
+        (derive ? (!derive->__isset.dispatch || !derive->__isset.source ||
+                   !derive->source.__isset.observed || req.__isset.dispatch)
+                : !req.__isset.dispatch)) {
+        return Status::RpcError("Missing or ambiguous changelog evidence dispatch");
+    }
+    const auto& ask = derive ? derive->dispatch : req.dispatch;
+    const auto& f = ask.__isset;
+    const auto route = cluster->changelog_route();
+    if (!route || !f.dispatch_id || (ask.dispatch_id.hi == 0 && ask.dispatch_id.lo == 0) ||
+        !f.leader_epoch || ask.leader_epoch != route->leader_epoch || !f.process_epoch ||
+        ask.process_epoch != route->process_epoch || !f.backend_id ||
+        ask.backend_id != route->backend || !req.__isset.backend_id ||
+        req.backend_id != route->backend || !f.base_replica_id || ask.base_replica_id <= 0 ||
+        !req.__isset.base_replica_id || ask.base_replica_id != req.base_replica_id ||
+        !f.path_hash || ask.path_hash == -1 || !req.__isset.path_hash ||
+        ask.path_hash != req.path_hash) {
+        return Status::RpcError("Changelog evidence endpoint changed");
+    }
+    TChangelogEvidenceGrant grant;
+    if (!lookup(route->master, ask, grant).ok() ||
+        grant.__isset.inspection == grant.__isset.derivation ||
+        (derive ? (!grant.__isset.derivation || !(grant.derivation == *derive))
+                : (!grant.__isset.inspection || !(grant.inspection == req))) ||
+        cluster->changelog_route() != route) {
+        return Status::RpcError("Unconfirmed changelog evidence dispatch");
+    }
+    return Status::OK();
+}
+
+TChangelogInspectResult changelog_pair::inspect_evidence(
+        TxnManager& manager, const ClusterInfo* cluster, const TChangelogInspectRequest& wire,
+        const EvidenceLookup& lookup) {
+    TChangelogInspectResult result;
+    auto status = confirm_evidence(cluster, wire, nullptr, lookup);
+    if (status.ok()) {
+        auto local = wire;
+        local.dispatch = TChangelogReplicaLookup();
+        local.__isset.dispatch = false;
+        status = inspect_changelog_source(manager, local, &result);
+    }
+    result.__set_status(status.to_thrift());
+    return result;
+}
+
+TChangelogDeriveResult changelog_pair::derive_evidence(
+        TxnManager& manager, const ClusterInfo* cluster, const TChangelogDeriveRequest& wire,
+        const EvidenceLookup& lookup) {
+    TChangelogDeriveResult result;
+    auto status = confirm_evidence(cluster, wire.source.observed, &wire, lookup);
+    if (status.ok()) {
+        auto local = wire;
+        local.dispatch = TChangelogReplicaLookup();
+        local.__isset.dispatch = false;
+        TChangelogInspectResult observed;
+        status = inspect_changelog_source(manager, local.source.observed, &observed, &local, &result);
+    }
+    result.__set_status(status.to_thrift());
+    return result;
+}
+
+template <typename Lookup>
+static Status lookup_once(ExecEnv* env, const TNetworkAddress& master, Lookup&& lookup) {
+    auto* cache = env ? env->frontend_client_cache() : nullptr;
+    if (!cache) {
+        return Status::RpcError("Missing frontend client cache");
+    }
+    // Each callback consumes a single dispatch. Only the FE may start a new attempt.
+    Status status;
+    FrontendServiceConnection client(cache, master, config::thrift_rpc_timeout_ms, &status,
+                                     /*max_retries=*/0);
+    if (!status.ok()) {
+        return status;
+    }
+    try {
+        lookup(client);
+    } catch (const std::exception&) {
+        client.discard();
+        return Status::RpcError("Changelog decision lookup failed");
+    }
+    return Status::OK();
+}
+
+#if !defined(BE_TEST) || defined(BE_BENCHMARK)
+static changelog_pair::EvidenceLookup evidence_lookup(ExecEnv* env) {
+    return [env](const TNetworkAddress& master, const TChangelogReplicaLookup& ask,
+                 TChangelogEvidenceGrant& answer) {
+        return lookup_once(env, master, [&](FrontendServiceConnection& client) {
+            client->lookupChangelogEvidence(answer, ask);
+        });
+    };
+}
+#endif
+
 void BackendService::derive_changelog_events(TChangelogDeriveResult& result,
                                              const TChangelogDeriveRequest& request) {
+#if defined(BE_TEST) && !defined(BE_BENCHMARK)
     const auto& req = request.source.observed;
-    if (config::is_cloud_mode() || !request.__isset.source || !request.source.__isset.observed ||
+    if (config::is_cloud_mode() || request.__isset.dispatch || req.__isset.dispatch ||
+        !request.__isset.source || !request.source.__isset.observed ||
         !req.__isset.plan || !req.plan.__isset.job_id || !req.plan.__isset.target_period_id ||
         !DebugPoints::instance()->is_enable(fmt::format("BackendService.changelog_pair.{}.{}",
                                                         req.plan.job_id, req.plan.target_period_id))) {
@@ -835,11 +938,22 @@ void BackendService::derive_changelog_events(TChangelogDeriveResult& result,
     inspect_changelog_source(*_engine.txn_manager(), req, &observed, &request, &result)
             .to_thrift(&status);
     result.__set_status(status);
+#else
+    if (config::is_cloud_mode() || !config::enable_feature_changelog) {
+        BaseBackendService::derive_changelog_events(result, request);
+        return;
+    }
+    result = changelog_pair::derive_evidence(
+            *_engine.txn_manager(), _exec_env ? _exec_env->cluster_info() : nullptr, request,
+            evidence_lookup(_exec_env));
+#endif
 }
 
 void BackendService::inspect_changelog_write(TChangelogInspectResult& result,
                                             const TChangelogInspectRequest& request) {
-    if (config::is_cloud_mode() || !request.__isset.plan || !request.plan.__isset.job_id ||
+#if defined(BE_TEST) && !defined(BE_BENCHMARK)
+    if (config::is_cloud_mode() || request.__isset.dispatch || !request.__isset.plan ||
+        !request.plan.__isset.job_id ||
         !request.plan.__isset.target_period_id ||
         !DebugPoints::instance()->is_enable(fmt::format("BackendService.changelog_pair.{}.{}",
                                                         request.plan.job_id,
@@ -851,9 +965,16 @@ void BackendService::inspect_changelog_write(TChangelogInspectResult& result,
     TStatus status;
     inspect_changelog_source(*_engine.txn_manager(), request, &result).to_thrift(&status);
     result.__set_status(status);
-}
-
+#else
+    if (config::is_cloud_mode() || !config::enable_feature_changelog) {
+        BaseBackendService::inspect_changelog_write(result, request);
+        return;
+    }
+    result = changelog_pair::inspect_evidence(
+            *_engine.txn_manager(), _exec_env ? _exec_env->cluster_info() : nullptr, request,
+            evidence_lookup(_exec_env));
 #endif
+}
 
 void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPairRequest& request) {
 #if defined(BE_TEST) && !defined(BE_BENCHMARK)
@@ -875,26 +996,6 @@ void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPair
         return;
     }
 #endif
-    auto lookup_once = [this](const TNetworkAddress& master, auto&& lookup) -> Status {
-        auto* cache = _exec_env->frontend_client_cache();
-        if (!cache) {
-            return Status::RpcError("Missing frontend client cache");
-        }
-        // Each callback consumes a single dispatch. Only the FE may start a new attempt.
-        Status status;
-        FrontendServiceConnection client(cache, master, config::thrift_rpc_timeout_ms, &status,
-                                         /*max_retries=*/0);
-        if (!status.ok()) {
-            return status;
-        }
-        try {
-            lookup(client);
-        } catch (const std::exception&) {
-            client.discard();
-            return Status::RpcError("Changelog decision lookup failed");
-        }
-        return Status::OK();
-    };
     if (request.action == TChangelogPairAction::PUBLISH) {
         if (!_exec_env || !_exec_env->cluster_info() || !request.__isset.dispatch_id ||
             !request.__isset.leader_epoch || !request.__isset.dispatch_db_id) {
@@ -903,7 +1004,7 @@ void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPair
         }
         auto fetch = [&](const TNetworkAddress& master, const TChangelogReplicaLookup& ask,
                          TChangelogReplicaActivation& answer) {
-            return lookup_once(master, [&](FrontendServiceConnection& client) {
+            return lookup_once(_exec_env, master, [&](FrontendServiceConnection& client) {
                 client->lookupChangelogReplica(answer, ask);
             });
         };
@@ -935,7 +1036,7 @@ void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPair
 #else
     auto fetch = [&](const TNetworkAddress& master, const TChangelogReplicaLookup& ask,
                      TChangelogPreparationGrant& grant) {
-        return lookup_once(master, [&](FrontendServiceConnection& client) {
+        return lookup_once(_exec_env, master, [&](FrontendServiceConnection& client) {
             client->lookupChangelogPreparation(grant, ask);
         });
     };
