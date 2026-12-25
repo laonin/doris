@@ -163,6 +163,48 @@ class ChangelogTabletRegistryTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void draftAllowsWriterDuringSchemaRebuildAndRejectsAnAdvancedCut(boolean commit) throws Exception {
+        OlapTable table = preparedTable;
+        var job = activation.getPrepared();
+        var indexes = staged.buildCompanions(table, job, activation);
+        var schema = Mockito.spy(staged);
+        var attempts = new AtomicLong();
+        var original = table.getBaseIndexMeta();
+        Mockito.doAnswer(call -> {
+            if (attempts.getAndIncrement() == 0) {
+                boolean acquired = CompletableFuture.supplyAsync(() -> {
+                    if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+                        return false;
+                    }
+                    try {
+                        if (commit) {
+                            table.getPartition(4).setNextVersion(42);
+                        }
+                        return true;
+                    } finally {
+                        table.writeUnlock();
+                    }
+                }).get(5, TimeUnit.SECONDS);
+                Assertions.assertTrue(acquired, "schema rebuild held the table lock");
+            }
+            return call.callRealMethod();
+        }).when(schema).getBaseSchema();
+        var draft = table.prepareChangelogDraft(activation, schema, indexes);
+        Assertions.assertTrue(attempts.get() > 0);
+        if (commit) {
+            Assertions.assertNull(draft);
+        } else {
+            Assertions.assertNotNull(draft);
+        }
+        Assertions.assertEquals(commit ? 41 : 40, table.getPartition(4).getCommittedVersion());
+        Assertions.assertSame(original, table.getBaseIndexMeta());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertNull(table.getPartition(4).getIndex(20));
+    }
+
     @Test
     void draftYieldsBeforeSecondTabletWhenWriterQueuesDuringFirstCapture() throws Exception {
         OlapTable table = preparedTable;

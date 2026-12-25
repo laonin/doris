@@ -649,7 +649,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         if (!versionsMatchActivation(decision)) {
             return false;
         }
-        installChangelog(decision, schema, indexes, newActivationBase(schema));
+        String snapshot = GsonUtils.GSON.toJson(getBaseIndexMeta());
+        installChangelog(decision, schema, indexes, newActivationBase(schema, snapshot));
         return true;
     }
 
@@ -675,9 +676,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return true;
     }
 
-    private MaterializedIndexMeta newActivationBase(ChangelogStagedSchema schema) throws IOException {
-        MaterializedIndexMeta base = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(getBaseIndexMeta()),
-                MaterializedIndexMeta.class);
+    private static MaterializedIndexMeta newActivationBase(ChangelogStagedSchema schema, String snapshot)
+            throws IOException {
+        MaterializedIndexMeta base = GsonUtils.GSON.fromJson(snapshot, MaterializedIndexMeta.class);
         base.setSchema(new ArrayList<>(schema.getBaseSchema()));
         base.setSchemaVersion(schema.getChangelogIndex().getSchemaVersion());
         for (Column column : schema.getBaseSchema()) {
@@ -753,12 +754,13 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         private final TabletInvertedIndex.Registration registration = new TabletInvertedIndex.Registration();
 
         private ActivationDraft(ActivationDecision decision, ChangelogStagedSchema schema,
-                Map<Long, MaterializedIndex> indexes) throws IOException {
+                Map<Long, MaterializedIndex> indexes, MaterializedIndexMeta original, String snapshot)
+                throws IOException {
             this.decision = decision;
             this.schema = schema;
             this.indexes = indexes;
-            this.original = getBaseIndexMeta();
-            this.base = newActivationBase(schema);
+            this.original = original;
+            this.base = newActivationBase(schema, snapshot);
         }
 
         private boolean current() {
@@ -826,15 +828,21 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 || !tryReadLock(0, TimeUnit.MILLISECONDS)) {
             return null;
         }
-        ActivationDraft draft;
+        MaterializedIndexMeta original;
+        String snapshot;
         try {
-            if (changelogSwitchIntent != decision.getPrepared() || !canInstallChangelog(decision)) {
+            if (changelogSwitchIntent != decision.getPrepared() || !canInstallChangelog(decision)
+                    || hasChangelogLockWaiters()) {
                 return null;
             }
-            draft = new ActivationDraft(decision, schema, indexes);
+            original = getBaseIndexMeta();
+            snapshot = GsonUtils.GSON.toJson(original);
         } finally {
             readUnlock();
         }
+        // Decode the snapshot, parse expressions and rebuild the column maps without a table lock.
+        // A writer may advance any partition here. Recheck each cut during capture and again at order.
+        ActivationDraft draft = new ActivationDraft(decision, schema, indexes, original, snapshot);
         var job = decision.getPrepared();
         var remaining = new HashMap<>(job.getPlacement().getPairs());
         for (var entry : indexes.entrySet()) {
@@ -846,6 +854,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 var property = getPartitionInfo().getDataProperty(entry.getKey());
                 if (part == null || property == null || property.getStorageMedium() == null
                         || changelogSwitchIntent != job || hasChangelogLockWaiters()
+                        || original != getBaseIndexMeta()
+                        || !matchesActivationVersion(part, decision.getCommitted().get(entry.getKey()),
+                                decision.getStartTso())
                         || !draft.registration.capture(job.getDbId(), this, part, entry.getValue(),
                                 schema.getChangelogIndex().getSchemaHash(), property.getStorageMedium(), remaining)) {
                     return null;
