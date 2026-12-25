@@ -569,9 +569,32 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 || changelogPeriodStartTso <= last.getClosedPeriod().getEndTso();
     }
 
-    private boolean acceptsChangelogIntent(ChangelogSwitchInfo info) {
+    // Both journal records are immutable. Compare partitions, cuts and replica maps before
+    // reserving the write lock. Only these exact records may reuse the result after a flush.
+    static final class ChangelogTransition {
+        private final ChangelogSwitchInfo previous;
+        private final ChangelogSwitchInfo next;
+        private final boolean valid;
+
+        private ChangelogTransition(ChangelogSwitchInfo previous, ChangelogSwitchInfo next) {
+            this.previous = previous;
+            this.next = next;
+            this.valid = next.follows(previous);
+        }
+    }
+
+    ChangelogTransition checkChangelogTransition(ChangelogSwitchInfo info) {
+        return new ChangelogTransition(changelogSwitchIntent, info);
+    }
+
+    private boolean acceptsChangelogIntent(ChangelogSwitchInfo info, ChangelogTransition checked) {
         if ((activationReceipt != null && !activationReceipt.isDurable())
-                || info.getSourcePeriodId() != changelogPeriodId || !info.follows(changelogSwitchIntent)) {
+                || info.getSourcePeriodId() != changelogPeriodId) {
+            return false;
+        }
+        // Replay has no live reservation and must always validate its own predecessor.
+        if (checked == null ? !info.follows(changelogSwitchIntent)
+                : !checked.valid || checked.previous != changelogSwitchIntent || checked.next != info) {
             return false;
         }
         if (retiredChangelogs != null && !retiredChangelogs.isEmpty()) {
@@ -588,9 +611,14 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     void reserveChangelogIntent(ChangelogSwitchInfo info) throws DdlException {
+        reserveChangelogIntent(checkChangelogTransition(info));
+    }
+
+    void reserveChangelogIntent(ChangelogTransition checked) throws DdlException {
         Preconditions.checkState(isWriteLockHeldByCurrentThread());
+        ChangelogSwitchInfo info = checked.next;
         if (pendingChangelogIntent != null || info.getTableId() != getId()
-                || info.getState() == ChangelogSwitchInfo.State.DISABLED || !acceptsChangelogIntent(info)) {
+                || info.getState() == ChangelogSwitchInfo.State.DISABLED || !acceptsChangelogIntent(info, checked)) {
             throw new DdlException("Conflicting or stale changelog switch intent");
         }
         startBaseOnlyHistory(info);
@@ -608,11 +636,20 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     boolean applyChangelogSwitchIntent(ChangelogSwitchInfo info) {
+        return applyChangelogSwitchIntent(info, null);
+    }
+
+    boolean applyReservedChangelogIntent(ChangelogTransition checked) {
+        Preconditions.checkState(isWriteLockHeldByCurrentThread() && pendingChangelogIntent == checked.next);
+        return applyChangelogSwitchIntent(checked.next, checked);
+    }
+
+    private boolean applyChangelogSwitchIntent(ChangelogSwitchInfo info, ChangelogTransition checked) {
         Preconditions.checkState(isWriteLockHeldByCurrentThread());
         Preconditions.checkArgument(info.getTableId() == getId());
         // An image may already describe a later recording period even when
         // it has no pending job. Job ordering alone cannot fence stale replay.
-        if (!acceptsChangelogIntent(info)) {
+        if (!acceptsChangelogIntent(info, checked)) {
             return false;
         }
         if (info.getState() == ChangelogSwitchInfo.State.DISABLED && !retireChangelog(info)) {

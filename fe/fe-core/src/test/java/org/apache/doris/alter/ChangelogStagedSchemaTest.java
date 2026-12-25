@@ -1255,6 +1255,61 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void frozenCutValidationDoesNotHoldTheWriterLockOrRepeatAfterFlush() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo ready = startCleanupJob(env, table).prepared();
+        env.recordChangelogSwitchIntent(ready);
+        var frozen = Mockito.spy(reload(ready.withFrozenCut(500, ready.getPartitionVersions())));
+        AtomicLong comparisons = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            comparisons.incrementAndGet();
+            boolean acquired = CompletableFuture.supplyAsync(() -> {
+                if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+                    return false;
+                }
+                try {
+                    commitBase(table, 4, 41);
+                    return true;
+                } finally {
+                    table.writeUnlock();
+                }
+            }).get(5, TimeUnit.SECONDS);
+            Assertions.assertTrue(acquired, "partition comparison excluded concurrent commits");
+            return call.callRealMethod();
+        }).when(frozen).follows(ready);
+        env.recordChangelogSwitchIntent(frozen);
+        Assertions.assertEquals(1, comparisons.get());
+        Assertions.assertSame(frozen, table.getChangelogSwitchIntent());
+        Assertions.assertEquals(41, table.getPartition(4).getCommittedVersion());
+        Assertions.assertEquals(41, table.getBaseOnlyThrough(frozen.getJobId(), 4));
+        Assertions.assertEquals(3, journal.size());
+        Assertions.assertTrue(journal.get(2).follows(journal.get(1)));
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+    }
+
+    @Test
+    void cancelledPredecessorCannotAcceptAlreadyComparedPreparation() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo first = startCleanupJob(env, table);
+        ChangelogSwitchInfo cancelled = first.cancelled();
+        ChangelogSwitchInfo prepared = Mockito.spy(first.prepared());
+        Mockito.doAnswer(call -> {
+            boolean valid = (boolean) call.callRealMethod();
+            Assertions.assertTrue(valid);
+            env.replayChangelogSwitchIntent(cancelled);
+            return true;
+        }).when(prepared).follows(first);
+        Assertions.assertThrows(DdlException.class, () -> env.recordChangelogSwitchIntent(prepared));
+        Assertions.assertSame(cancelled, table.getChangelogSwitchIntent());
+        Assertions.assertEquals(1, journal.size());
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+    }
+
+    @Test
     void commitsDuringJournalAcknowledgementAreNotLostOrUsedToDispatch() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>() {

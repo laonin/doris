@@ -2883,6 +2883,7 @@ public class Env {
         }
         OlapTable table = changelogTable(info);
         EditLog.ChangelogSubmission submission = editLog.prepareChangelogSwitchIntent(info);
+        OlapTable.ChangelogTransition checked = table.checkChangelogTransition(info);
         EditLog.EditLogItem item;
         // An already committed entry must be installed, but before enqueue a busy
         // writer can simply win. Retry cleanup with new receipts on the next pass.
@@ -2905,7 +2906,7 @@ public class Env {
             if (cleanup != null && !cleanup.matches(table)) {
                 return false;
             }
-            table.reserveChangelogIntent(info);
+            table.reserveChangelogIntent(checked);
             try {
                 // Serialization and lock acquisition may have outlived the original receipts.
                 if (cleanup != null && !cleanup.stillCurrent(this)) {
@@ -2926,7 +2927,7 @@ public class Env {
         // Finish its reservation on that object so recovery can see the durable intent.
         table.writeLock();
         try {
-            if (!table.applyChangelogSwitchIntent(info)) {
+            if (!table.applyReservedChangelogIntent(checked)) {
                 throw new DdlException("Changelog period changed during journal flush");
             }
             table.releaseChangelogIntent(info);
