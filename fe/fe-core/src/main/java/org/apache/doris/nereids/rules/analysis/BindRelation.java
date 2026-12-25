@@ -292,6 +292,12 @@ public class BindRelation extends OneAnalysisRuleFactory {
             Pair<Long, Long> timestampRange = resolveChangelogRange(requested, originTable,
                     exact || changeScanType == StreamScanType.MIN_DELTA,
                     cascadesContext.getStatementContext());
+            // A restored checkpoint needs a provable retention window. Validate the original
+            // period and bounds above before diagnosing a missing cutoff in the table image.
+            if (exact && !originTable.hasChangelogTtl()) {
+                throw new AnalysisException("Cannot verify exact INCR retention without positive changelog.ttl_seconds"
+                        + " for period_id=" + originTable.getChangelogPeriodId());
+            }
             // Keep period errors first. Compare the original endpoints, never a TTL-clipped start.
             if (!exact && originTable.getChangelogPeriodId() > 0 && requested.first != null
                     && requested.second != null && requested.first >= requested.second) {

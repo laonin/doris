@@ -536,6 +536,37 @@ class ChangelogPeriodTest {
     }
 
     @Test
+    void exactResumeCannotTreatInvalidRestoredTtlAsUnlimitedHistory() throws Exception {
+        OlapTable table = closed();
+        reopen(table);
+        long now = TSOTimestamp.composePhysicalTimestamp(TSOTimestamp.extractPhysicalTime(REOPEN) + 10_000);
+        long firstRetained = TSOTimestamp.nextTso(TSOTimestamp.calculateCutoff(now, 10));
+        var cursor = Map.of("incrementType", "DETAIL", "periodId", "103", "startTso", Long.toString(REOPEN));
+        rejected(table, cursor, now, ChangelogUtils.CHANGELOG_OFFSET_EXPIRED);
+        Assertions.assertEquals(Pair.of(firstRetained, FOLLOWING),
+                scan(table, exact(103, firstRetained, FOLLOWING), now));
+
+        // Inject inconsistent image metadata, without changing the period or the checkpoint.
+        for (long ttl : List.of(0L, -1L)) {
+            ChangelogConfig invalid = new ChangelogConfig(table.getChangelogConfig());
+            invalid.setTtlSeconds(ttl);
+            table.writeLock();
+            try {
+                table.setChangelogConfig(invalid);
+            } finally {
+                table.writeUnlock();
+            }
+            OlapTable restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+            Assertions.assertTrue(restored.hasChangelog());
+            Assertions.assertEquals(ttl, restored.getChangelogConfig().getTtlSeconds());
+            rejected(restored, cursor, now, "Cannot verify exact INCR retention");
+            rejected(restored, exact(103, firstRetained, FOLLOWING), now, "Cannot verify exact INCR retention");
+            rejected(restored, exact(101, REOPEN, FOLLOWING), now, "period mismatch");
+            rejected(restored, exact(103, GAP, FOLLOWING), now, "outside the current recording period");
+        }
+    }
+
+    @Test
     void restoredCheckpointAfterReopen() throws Exception {
         OlapTable table = closed();
         rejected(table, exact(101, REQUEST, FOLLOWING), FOLLOWING, "requires changelog enabled");
