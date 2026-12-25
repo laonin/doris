@@ -784,6 +784,7 @@ public final class ChangelogStagedSchema {
         }
         long epoch = env.getEpoch();
         List<BooleanSupplier> receipts = new ArrayList<>();
+        Set<Long> destinationPartitions = new HashSet<>();
         AnalysisException firstFailure = null;
         for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
             if (!canCleanup(env, table, job) || env.getEpoch() != epoch) {
@@ -791,6 +792,7 @@ public final class ChangelogStagedSchema {
             }
             try {
                 TChangelogPairRequest request = requestFor(job, entry.getKey());
+                destinationPartitions.add(entry.getValue().getPartitionId());
                 receipts.add(sender.cancel(entry.getValue().getBackendId(), request));
             } catch (AnalysisException e) {
                 // Keep the fence and report the error after attempting the other frozen destinations.
@@ -803,6 +805,11 @@ public final class ChangelogStagedSchema {
         }
         if (firstFailure != null) {
             throw firstFailure;
+        }
+        // A replayed placement may still have every template but no pairs for a whole partition.
+        // Cancel all known destinations first. Never infer the missing ones from live tablets.
+        if (!destinationPartitions.equals(job.getPartitionVersions().keySet())) {
+            throw new AnalysisException("Incomplete partition coverage for cancelled job " + job.getJobId());
         }
         // The ownership check can wait for the table lock. Recheck every
         // endpoint afterwards so a restart or disk change during that wait invalidates the pass.

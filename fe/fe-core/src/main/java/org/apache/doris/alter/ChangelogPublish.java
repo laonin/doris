@@ -22,32 +22,45 @@ import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.ClientPool;
+import org.apache.doris.common.GenericPool;
 import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationRecord;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.BackendService;
 import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TChangelogReplicaActivation;
+import org.apache.doris.thrift.TChangelogReplicaLookup;
 import org.apache.doris.thrift.TChangelogWriteColumnMappings;
 import org.apache.doris.thrift.TCreateTabletReq;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.ChangelogWriteMapping;
 
+import com.google.common.net.InetAddresses;
 import org.apache.thrift.TException;
 
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Local projection of an applied v2 journal record for TabletManager::ChangelogActivation. */
-final class ChangelogPublish {
+public final class ChangelogPublish {
     // Only an authoritative reader of committed, applied and still active records
     // may implement this. Decoding bytes or observing PREPARED is not that proof.
     @FunctionalInterface
@@ -192,6 +205,15 @@ final class ChangelogPublish {
         if (replica == null || epoch != snapshot.epoch || !requester.equals(snapshot.endpoint(replica))) {
             throw new AnalysisException("Changelog replica does not belong to this requester");
         }
+        TChangelogReplicaActivation result = projectReplica(applied, replica, requester, epoch, baseReplicaId);
+        if (!requester.equals(snapshot.endpoint(replica)) || !snapshot.current()) {
+            throw new AnalysisException("Changelog activation changed during replica lookup");
+        }
+        return result;
+    }
+
+    private static TChangelogReplicaActivation projectReplica(ChangelogPublish applied, Replica replica,
+            Endpoint requester, long epoch, long baseReplicaId) {
         Range range = applied.partitions.get(replica.partitionId);
         TChangelogReplicaActivation result = new TChangelogReplicaActivation()
                 .setActivationVersion(applied.version).setLeaderEpoch(epoch).setBackendId(replica.backendId)
@@ -207,10 +229,71 @@ final class ChangelogPublish {
                 .setMapping(applied.mapping()).setFrozen(range.frozen()).setCommitted(range.committed())
                 .setContinuousThrough(replica.continuousThrough);
         range.lastEventTso().ifPresent(result::setLastEventTso);
-        if (!requester.equals(snapshot.endpoint(replica)) || !snapshot.current()) {
-            throw new AnalysisException("Changelog activation changed during replica lookup");
-        }
         return result;
+    }
+
+    @FunctionalInterface
+    interface RpcPublisher {
+        TStatus publish(Endpoint target, TChangelogPairRequest request) throws TException;
+    }
+
+    private record Dispatch(Retry owner, Endpoint target, long replicaId, AtomicBoolean answered) {
+    }
+
+    // The callback is valid only for the lifetime of one outbound RPC. Never restore a
+    // dispatch after failover or reuse its id for a retry after an ambiguous response.
+    private static final ConcurrentMap<UUID, Dispatch> DISPATCHES = new ConcurrentHashMap<>();
+
+    private static boolean samePeer(String host, String client) {
+        if (client == null || !InetAddresses.isInetAddress(client)) {
+            return false;
+        }
+        InetAddress actual = InetAddresses.forString(client);
+        try {
+            for (InetAddress address : InetAddress.getAllByName(host)) {
+                if (address.equals(actual)) {
+                    return true;
+                }
+            }
+        } catch (UnknownHostException unavailable) {
+            return false;
+        }
+        return false;
+    }
+
+    public static TChangelogReplicaActivation lookupDispatched(TNetworkAddress peer,
+            TChangelogReplicaLookup request) {
+        TChangelogReplicaActivation unavailable = new TChangelogReplicaActivation();
+        if (peer == null || request == null || !request.isSetDispatchId() || !request.isSetLeaderEpoch()
+                || !request.isSetBackendId() || !request.isSetProcessEpoch()
+                || !request.isSetBaseReplicaId() || !request.isSetPathHash()) {
+            return unavailable;
+        }
+        TUniqueId key = request.getDispatchId();
+        UUID id = new UUID(key.getHi(), key.getLo());
+        Dispatch pending = DISPATCHES.get(id);
+        if (pending == null || pending.answered().get()) {
+            return unavailable;
+        }
+        Retry owner = pending.owner();
+        Endpoint target = pending.target();
+        if (request.getLeaderEpoch() != owner.epoch || request.getBackendId() != target.backendId()
+                || request.getProcessEpoch() != target.processEpoch() || request.getPathHash() != target.pathHash()
+                || request.getBaseReplicaId() != pending.replicaId() || !samePeer(target.host(), peer.getHostname())) {
+            return unavailable;
+        }
+        // The callback may run on another thread. Do not touch the sender's retry ledger.
+        Replica replica = owner.projection.baseReplicas.get(pending.replicaId());
+        if (!owner.sameCatalog() || !target.equals(owner.endpoint(replica))) {
+            return unavailable;
+        }
+        TChangelogReplicaActivation reply = projectReplica(owner.projection, replica, target,
+                owner.epoch, pending.replicaId());
+        if (!target.equals(owner.endpoint(replica)) || !owner.sameCatalog()
+                || DISPATCHES.get(id) != pending || !pending.answered().compareAndSet(false, true)) {
+            return unavailable;
+        }
+        return reply;
     }
 
     record Reply(Endpoint endpoint, long epoch, TChangelogPairRequest pair, TStatus status) {
@@ -250,11 +333,15 @@ final class ChangelogPublish {
             this.projection = projection;
         }
 
-        private boolean current() {
-            if (!stale && env.getInternalCatalog().getDbNullable(projection.dbId) == db && !db.isDropped()
+        private boolean sameCatalog() {
+            return env.getInternalCatalog().getDbNullable(projection.dbId) == db && !db.isDropped()
                     && db.getTableNullable(projection.tableId) == table
                     && table.captureChangelogActivation(projection.jobId) == installed
-                    && env.isReady() && env.isMaster() && env.getEpoch() == epoch) {
+                    && env.isReady() && env.isMaster() && env.getEpoch() == epoch;
+        }
+
+        private boolean current() {
+            if (!stale && sameCatalog()) {
                 return true;
             }
             stale = true;
@@ -288,13 +375,62 @@ final class ChangelogPublish {
             return root == null ? null : new Endpoint(replica.backendId, host, port, process, path, root);
         }
 
+        // Invoked by a background retry owner, never a commit or journal replay thread.
+        Progress attemptBackend() {
+            return attemptBackend(ClientPool.backendPool);
+        }
+
+        Progress attemptBackend(GenericPool<BackendService.Client> pool) {
+            if (pool == null) {
+                return current() ? Progress.PENDING : Progress.STALE;
+            }
+            return attemptRpc((target, wire) -> {
+                Replica replica = projection.baseReplicas.get(wire.getBaseReplicaId());
+                return ChangelogPreparation.publish(env, pool, target, wire,
+                        () -> sameCatalog() && target.equals(endpoint(replica)));
+            });
+        }
+
+        // The BE must call the FE back before acknowledging publication. A bare OK from
+        // an old handler, a dispatch timeout or a lost callback response cannot confirm a pair.
+        Progress attemptRpc(RpcPublisher sender) {
+            if (sender == null) {
+                return current() ? Progress.PENDING : Progress.STALE;
+            }
+            return attempt(null, sender);
+        }
+
+        private Reply dispatch(RpcPublisher sender, Endpoint target, TChangelogPairRequest request)
+                throws TException {
+            UUID id = UUID.randomUUID();
+            Dispatch pending = new Dispatch(this, target, request.getBaseReplicaId(), new AtomicBoolean());
+            TChangelogPairRequest wire = request.deepCopy().setLeaderEpoch(epoch)
+                    .setDispatchDbId(projection.dbId)
+                    .setDispatchId(new TUniqueId(id.getMostSignificantBits(), id.getLeastSignificantBits()));
+            if (DISPATCHES.putIfAbsent(id, pending) != null) {
+                return null;
+            }
+            try {
+                TChangelogPairRequest sent = wire.deepCopy();
+                TStatus status = sender.publish(target, wire);
+                return pending.answered().get() && sent.equals(wire)
+                        ? new Reply(target, epoch, request, status) : null;
+            } finally {
+                DISPATCHES.remove(id, pending);
+            }
+        }
+
         // At most one attempt per outstanding replica. Neither lookup nor publish
         // runs inside captureChangelogActivation's short, nonblocking read lock.
         Progress attempt(VerifiedTransport transport) {
+            return attempt(transport, null);
+        }
+
+        private Progress attempt(VerifiedTransport transport, RpcPublisher sender) {
             if (!current()) {
                 return Progress.STALE;
             }
-            if (transport == null) {
+            if (transport == null && sender == null) {
                 return Progress.PENDING;
             }
             for (var entry : projection.baseReplicas.entrySet()) {
@@ -312,11 +448,13 @@ final class ChangelogPublish {
                     continue;
                 }
                 try {
-                    Authorization proof = transport.lookup(target, epoch, projection.dbId,
-                            projection.tableId, projection.jobId);
-                    if (proof == null || proof.epoch() != epoch || !target.equals(proof.endpoint())
-                            || proof.record() == null || !installed.sameActivation(proof.record().getDecision())) {
-                        continue;
+                    if (transport != null) {
+                        Authorization proof = transport.lookup(target, epoch, projection.dbId,
+                                projection.tableId, projection.jobId);
+                        if (proof == null || proof.epoch() != epoch || !target.equals(proof.endpoint())
+                                || proof.record() == null || !installed.sameActivation(proof.record().getDecision())) {
+                            continue;
+                        }
                     }
                     TChangelogPairRequest expected = replica.prepared().setAction(TChangelogPairAction.PUBLISH);
                     TChangelogPairRequest outgoing = expected.deepCopy();
@@ -326,7 +464,8 @@ final class ChangelogPublish {
                     if (!current()) {
                         return Progress.STALE;
                     }
-                    Reply reply = transport.publish(target, epoch, outgoing);
+                    Reply reply = sender == null ? transport.publish(target, epoch, outgoing)
+                            : dispatch(sender, target, outgoing);
                     if (reply != null && reply.epoch() == epoch && target.equals(reply.endpoint())
                             && expected.equals(reply.pair()) && reply.status() != null
                             && reply.status().getStatusCode() == TStatusCode.OK

@@ -428,6 +428,10 @@ struct TChangelogPairRequest {
     // Only for CATCH_UP. Last base version committed before publication.
     // Never change the original identity or the version in companion.
     7: optional i64 catch_up_version
+    // Ephemeral correlation, never part of the durable pair or a PREPARE.
+    8: optional Types.TUniqueId dispatch_id
+    9: optional i64 leader_epoch
+    10: optional i64 dispatch_db_id
 }
 
 // Read-only. Keep this separate from all actions that mutate a tablet or its ownership.

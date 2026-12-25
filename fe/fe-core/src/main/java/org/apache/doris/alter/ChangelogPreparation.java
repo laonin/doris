@@ -295,7 +295,8 @@ final class ChangelogPreparation {
 
             @Override
             public BooleanSupplier cancel(long backendId, TChangelogPairRequest request) throws TException {
-                if (request.getAction() != TChangelogPairAction.CANCEL || !request.isSetPathHash()) {
+                if (request.getAction() != TChangelogPairAction.CANCEL || !request.isSetPathHash()
+                        || request.isSetDispatchId() || request.isSetLeaderEpoch() || request.isSetDispatchDbId()) {
                     throw new TException("Missing frozen changelog cancellation destination");
                 }
                 return withClient(env, pool, backendId, request.getPathHash(), (client, current) -> {
@@ -331,6 +332,9 @@ final class ChangelogPreparation {
 
     static TStatus send(Env env, GenericPool<BackendService.Client> pool, long backendId,
             TChangelogPairRequest request) throws TException {
+        if (request.isSetDispatchId() || request.isSetLeaderEpoch() || request.isSetDispatchDbId()) {
+            throw new TException("Unexpected changelog publication fields");
+        }
         if (request.getAction() != TChangelogPairAction.PREPARE
                 && request.getAction() != TChangelogPairAction.CANCEL
                 && request.getAction() != TChangelogPairAction.CATCH_UP) {
@@ -341,6 +345,25 @@ final class ChangelogPreparation {
             throw new TException("Missing frozen changelog cancellation path");
         }
         return withClient(env, pool, backendId, cancelPath, (client, current) -> client.switchChangelogPair(request));
+    }
+
+    // Called only by the retry owner for its currently dispatched replica. The BE
+    // independently resolves the installed decision through the active FE.
+    static TStatus publish(Env env, GenericPool<BackendService.Client> pool, ChangelogPublish.Endpoint target,
+            TChangelogPairRequest request, BooleanSupplier currentJob) throws TException {
+        if (request.getAction() != TChangelogPairAction.PUBLISH || !request.isSetDispatchId()
+                || !request.isSetDispatchDbId() || request.getDispatchDbId() <= 0
+                || !request.isSetLeaderEpoch() || request.getLeaderEpoch() != env.getEpoch()
+                || !request.isSetPathHash() || request.getPathHash() != target.pathHash()
+                || request.isSetCatchUpVersion() || !currentJob.getAsBoolean()) {
+            throw new TException("Missing or outdated changelog publication");
+        }
+        return withClient(env, pool, target.backendId(), target.pathHash(), (client, current) -> {
+            if (!currentJob.getAsBoolean() || !current.getAsBoolean()) {
+                throw new TException("Changelog destination changed while borrowing client");
+            }
+            return client.switchChangelogPair(request);
+        });
     }
 
     // Disk reports are a veto, never a substitute for the BE's durable pair checks.

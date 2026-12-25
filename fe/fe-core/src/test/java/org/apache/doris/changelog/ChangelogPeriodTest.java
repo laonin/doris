@@ -19,9 +19,15 @@ package org.apache.doris.changelog;
 
 import org.apache.doris.alter.ChangelogStagedSchema;
 import org.apache.doris.analysis.TableScanParams;
+import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.DiskInfo;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.LocalReplica;
 import org.apache.doris.catalog.LocalTablet;
+import org.apache.doris.catalog.LocalTabletInvertedIndex;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
@@ -31,6 +37,7 @@ import org.apache.doris.catalog.RecyclePartitionParam;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
@@ -41,8 +48,18 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.planner.OlapScanNode;
+import org.apache.doris.planner.PlanNodeId;
+import org.apache.doris.planner.ScanContext;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QueryState;
+import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.system.Backend;
+import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.tso.TSOTimestamp;
 
+import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -230,7 +247,10 @@ class ChangelogPeriodTest {
     }
 
     private static Pair<Long, Long> scan(OlapTable table, Map<String, String> params, long reference) {
-        var args = new TableScanParams("incr", params, List.of());
+        return bind(table, new TableScanParams("incr", params, List.of()), reference).getPartitionOffset(5);
+    }
+
+    private static OlapChangelogTableWrapper bind(OlapTable table, TableScanParams args, long reference) {
         var relation = new UnboundRelation(new RelationId(1), List.of("t"), List.of(), false,
                 List.of(), List.of(), Optional.empty(), Optional.empty(), args, Optional.empty());
         var context = Mockito.mock(CascadesContext.class);
@@ -241,7 +261,7 @@ class ChangelogPeriodTest {
         try {
             LogicalOlapScan scan = Deencapsulation.invoke(new BindRelation(), "makeOlapScan",
                     table, relation, List.of("internal", "db"), context);
-            return ((OlapChangelogTableWrapper) scan.getTable()).getPartitionOffset(5);
+            return (OlapChangelogTableWrapper) scan.getTable();
         } finally {
             table.readUnlock();
         }
@@ -291,6 +311,103 @@ class ChangelogPeriodTest {
             Assertions.assertFalse(oldIds.contains(bases.get(i).getChangelogTabletId()));
             Assertions.assertEquals(companions.get(i).getId(), bases.get(i).getChangelogTabletId());
             Assertions.assertEquals(bases.get(i).getId(), companions.get(i).getChangelogBaseTabletId());
+        }
+    }
+
+    @Test
+    void retiredReplicaCannotServeAnAlreadyPlannedRangeAfterReopen() throws Exception {
+        OlapTable table = recorded();
+        table.setQualifiedDbName("db");
+        var registry = new LocalTabletInvertedIndex();
+        var previous = table.getPartition(4).getIndex(20).getTablets().get(1);
+        Replica retired = previous.getReplicaByBackendId(9);
+        register(table, registry);
+        Assertions.assertTrue(disable(table));
+        for (var base : table.getPartition(4).getBaseIndex().getTablets()) {
+            base.getReplicaByBackendId(9).setPathHash(309);
+            base.getReplicaByBackendId(9).setSchemaHash(42);
+        }
+        activate(table, Map.of(4L, 40L), Map.of(204L, 40L, 205L, 40L));
+        register(table, registry);
+        var current = table.getPartition(4).getIndex(21).getTablets().get(1);
+        Replica live = current.getReplicaByBackendId(9);
+        Assertions.assertNotEquals(retired.getId(), live.getId());
+        var args = new TableScanParams("incr", exact(103, REOPEN, FOLLOWING), List.of());
+        var wrapper = bind(table, args, FOLLOWING);
+        var tuple = new TupleDescriptor(new TupleId(1));
+        tuple.setTable(wrapper);
+        var node = new OlapScanNode(new PlanNodeId(1), tuple, "reopened", ScanContext.EMPTY);
+        node.setSelectedPartitionIds(List.of(4L));
+        node.setSelectedIndexInfo(21, false, "DETAIL");
+        node.setScanParams(args);
+
+        Database db = Mockito.mock(Database.class);
+        Mockito.when(db.getId()).thenReturn(1L);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table);
+        Mockito.when(db.getTableNullable("t")).thenReturn(table);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(catalog.getDbNullable("db")).thenReturn(db);
+        Backend be = new Backend(9, "127.0.0.1", 9050);
+        be.setAlive(true);
+        be.setBePort(9060);
+        DiskInfo disk = new DiskInfo("/test");
+        disk.setPathHash(309);
+        be.setDisks(ImmutableMap.of(disk.getRootPath(), disk));
+        SystemInfoService info = Mockito.mock(SystemInfoService.class);
+        Mockito.when(info.getAllBackendsByAllCluster()).thenReturn(ImmutableMap.of(9L, be));
+        ConnectContext session = Mockito.mock(ConnectContext.class);
+        Mockito.when(session.getStatementContext()).thenReturn(Mockito.mock(StatementContext.class));
+        Mockito.when(session.getState()).thenReturn(new QueryState());
+        Mockito.when(session.getSessionVariable()).thenReturn(new SessionVariable());
+        try (var env = Mockito.mockStatic(Env.class); var context = Mockito.mockStatic(ConnectContext.class)) {
+            env.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            env.when(Env::getCurrentSystemInfo).thenReturn(info);
+            env.when(Env::getCurrentInvertedIndex).thenReturn(registry);
+            context.when(ConnectContext::get).thenReturn(session);
+            node.init();
+            node.finalizeForNereids();
+            TPlanNode plan = new TPlanNode();
+            Deencapsulation.invoke(node, "toThrift", plan);
+            Assertions.assertTrue(plan.getOlapScanNode().isReadChangelog());
+            var ranges = node.getScanRangeLocations(0);
+            Assertions.assertEquals(2, ranges.size());
+            var range = ranges.get(1).getScanRange().getPaloScanRange();
+            Assertions.assertEquals(current.getId(), range.getTabletId());
+            Assertions.assertEquals(REOPEN, range.getStartTso());
+            Assertions.assertEquals(FOLLOWING, range.getEndTso());
+            Assertions.assertSame(retired, registry.getReplica(previous.getId(), 9));
+
+            // Simulate a late, misdirected report after the two physical ranges were selected.
+            registry.addReplica(current.getId(), retired);
+            Assertions.assertSame(retired, registry.getReplica(current.getId(), 9));
+            Assertions.assertAll(
+                    () -> assertStale(() -> node.getScanRangeLocations(0)),
+                    () -> assertStale(() -> Deencapsulation.invoke(node, "toThrift", new TPlanNode())));
+            registry.addReplica(current.getId(), live);
+            Assertions.assertEquals(2, node.getScanRangeLocations(0).size());
+
+            // Even the right replica must not be dispatched under the retired index.
+            registry.deleteTablet(current.getId());
+            assertStale(() -> node.getScanRangeLocations(0));
+            registry.addTablet(current.getId(), registry.getTabletMeta(previous.getId()));
+            registry.addReplica(current.getId(), live);
+            Assertions.assertSame(live, registry.getReplica(current.getId(), 9));
+            assertStale(() -> node.getScanRangeLocations(0));
+        }
+    }
+
+    private static void assertStale(org.junit.jupiter.api.function.Executable read) {
+        var error = Assertions.assertThrows(AnalysisException.class, read);
+        Assertions.assertTrue(error.getMessage().contains("Stale changelog scan"));
+        Assertions.assertTrue(error.getMessage().contains("period_id=103"));
+    }
+
+    private static void register(OlapTable table, LocalTabletInvertedIndex registry) throws Exception {
+        table.writeLock();
+        try {
+            registry.registerReplayedChangelog(1, table);
+        } finally {
+            table.writeUnlock();
         }
     }
 

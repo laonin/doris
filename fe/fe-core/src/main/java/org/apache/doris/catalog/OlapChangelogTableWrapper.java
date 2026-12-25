@@ -47,6 +47,10 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
     private final boolean streamScan;
     private final ScanBinding binding;
 
+    /** Selected by the physical scan, never shared across plans using the same wrapper. */
+    public record ScanReplica(long partitionId, Tablet tablet, long backendId, Replica replica) {
+    }
+
     /** Shared by changelog scans and the base-table branch of a time-travel or stream snapshot. */
     public static final class ScanBinding {
         private final OlapTable origin;
@@ -94,8 +98,50 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             }
         }
 
-        // Precomputed ranges can outlive planning. Never wait for DDL or hold a lock over RPC.
+        public boolean hasRecordingPeriod() {
+            return period != 0;
+        }
+
         public void validateForDispatch() {
+            validateForDispatch(List.of());
+        }
+
+        public void validateForDispatch(List<ScanReplica> selected) {
+            long dbId = validateTableForDispatch();
+            if (selected.isEmpty()) {
+                return;
+            }
+            // The registration can change without changing the table, period or companion index.
+            // Do not hold the table lock while walking the local inverted index.
+            TabletInvertedIndex registry = Env.getCurrentInvertedIndex();
+            if (registry == null) {
+                throw staleScan();
+            }
+            for (ScanReplica route : selected) {
+                long id = route.tablet().getId();
+                TabletMeta meta = registry.getTabletMeta(id);
+                if (meta == null || !meta.isChangelog() || meta.getDbId() != dbId || meta.getTableId() != tableId
+                        || meta.getPartitionId() != route.partitionId() || meta.getIndexId() != companionId
+                        || route.tablet().getReplicaByBackendId(route.backendId()) != route.replica()) {
+                    throw staleScan();
+                }
+                try {
+                    if (registry.getReplica(id, route.backendId()) != route.replica()
+                            || registry.getTabletMeta(id) != meta) {
+                        throw staleScan();
+                    }
+                } catch (IllegalStateException removed) {
+                    // deleteTablet may have run between the two index lookups.
+                    throw staleScan();
+                }
+            }
+            if (validateTableForDispatch() != dbId) {
+                throw staleScan();
+            }
+        }
+
+        // Precomputed ranges can outlive planning. Never wait for DDL or hold a lock over RPC.
+        private long validateTableForDispatch() {
             if (!origin.tryReadLock(0, TimeUnit.MILLISECONDS)) {
                 throw new AnalysisException("Cannot verify changelog scan during table change. Retry the query.");
             }
@@ -107,6 +153,7 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
                         || db.getTableNullable(name) != origin) {
                     throw staleScan();
                 }
+                return db.getId();
             } finally {
                 origin.readUnlock();
             }

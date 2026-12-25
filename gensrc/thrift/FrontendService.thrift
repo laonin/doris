@@ -2073,7 +2073,21 @@ struct TChangelogReplicaActivation {
     25: optional i64 start_version
 }
 
+// This is a callback during one outstanding PUBLISH. The FE derives the
+// catalog coordinates from its pending dispatch, never from caller input.
+struct TChangelogReplicaLookup {
+    1: optional Types.TUniqueId dispatch_id
+    2: optional i64 leader_epoch
+    3: optional i64 backend_id
+    4: optional i64 process_epoch
+    5: optional i64 base_replica_id
+    6: optional i64 path_hash
+}
+
 service FrontendService {
+    // Empty on failure. A BE must independently validate all fields.
+    TChangelogReplicaActivation lookupChangelogReplica(1: TChangelogReplicaLookup request)
+
     TGetDbsResult getDbNames(1: TGetDbsParams params)
     TGetTablesResult getTableNames(1: TGetTablesParams params)
     TDescribeTablesResult describeTables(1: TDescribeTablesParams params)

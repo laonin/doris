@@ -57,6 +57,7 @@
 #include "storage/compaction/cumulative_compaction_time_series_policy.h"
 #include "service/backend_options.h"
 #include "service/backend_service.h"
+#include "service/changelog_activation.h"
 #include "storage/data_dir.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
@@ -969,6 +970,49 @@ TEST_F(ChangelogPairManagerTest, DecodeInstalledReplicaOnlyForCurrentProcessAndR
     wire.__set_base_schema_hash(3333);
     wire.__set_companion_schema_hash(4444);
     wire.__set_start_version(5);
+    {
+        ClusterInfo cluster;
+        TNetworkAddress leader;
+        leader.__set_hostname("localhost");
+        leader.__set_port(9020);
+        TUniqueId dispatch;
+        dispatch.__set_hi(41);
+        dispatch.__set_lo(42);
+        auto rpc = request;
+        rpc.__set_dispatch_id(dispatch);
+        rpc.__set_dispatch_db_id(7);
+        rpc.__set_leader_epoch(31);
+        int calls = 0;
+        auto fetch = [&](const auto& dest, const auto& ask, auto& answer) {
+            ++calls;
+            EXPECT_EQ(leader, dest);
+            EXPECT_EQ(dispatch, ask.dispatch_id);
+            EXPECT_EQ(31, ask.leader_epoch);
+            EXPECT_EQ(91, ask.backend_id);
+            EXPECT_EQ(5001, ask.process_epoch);
+            EXPECT_EQ(201, ask.base_replica_id);
+            EXPECT_EQ(rpc.path_hash, ask.path_hash);
+            answer = wire;
+            return Status::OK();
+        };
+        EXPECT_FALSE(changelog_pair::lookup_dispatched(cluster, rpc, fetch));
+        cluster.update_changelog_route(leader, 31, 91, 5001);
+        EXPECT_FALSE(changelog_pair::lookup_dispatched(cluster, request, fetch));
+        EXPECT_EQ(0, calls);
+        ASSERT_TRUE(changelog_pair::lookup_dispatched(cluster, rpc, fetch));
+        auto wrong_db = rpc;
+        wrong_db.__set_dispatch_db_id(8);
+        EXPECT_FALSE(changelog_pair::lookup_dispatched(cluster, wrong_db, fetch));
+        EXPECT_FALSE(changelog_pair::lookup_dispatched(cluster, rpc, [&](auto& dest, auto& ask,
+                                                                        auto& answer) {
+            auto status = fetch(dest, ask, answer);
+            cluster.update_changelog_route(leader, 32, 91, 5001);
+            return status;
+        }));
+        cluster.update_changelog_route(leader, 31, 91, 5001);
+        EXPECT_FALSE(changelog_pair::lookup_dispatched(cluster, rpc, fetch));
+        EXPECT_EQ(3, calls);
+    }
     auto decoded = TabletManager::decode_changelog_activation(wire, 31, 5001, 7, request);
     ASSERT_NE(nullptr, decoded);
     ASSERT_TRUE(verify_activation(*decoded).ok());

@@ -27,6 +27,9 @@ import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.GenericPool;
+import org.apache.doris.common.ThriftServerContext;
+import org.apache.doris.common.ThriftServerEventProcessor;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.ChangelogSwitchInfo;
@@ -34,17 +37,22 @@ import org.apache.doris.persist.ChangelogSwitchInfo.ActivationRecord;
 import org.apache.doris.persist.ChangelogSwitchInfo.Placement;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.BackendService;
+import org.apache.doris.thrift.FrontendService;
 import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TChangelogReplicaActivation;
+import org.apache.doris.thrift.TChangelogReplicaLookup;
 import org.apache.doris.thrift.TChangelogWriteColumnMapping;
 import org.apache.doris.thrift.TChangelogWriteColumnMappings;
 import org.apache.doris.thrift.TColumn;
 import org.apache.doris.thrift.TColumnType;
 import org.apache.doris.thrift.TCreateTabletReq;
 import org.apache.doris.thrift.TKeysType;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
@@ -58,7 +66,9 @@ import com.google.gson.JsonObject;
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TException;
 import org.apache.thrift.TSerializer;
+import org.apache.thrift.protocol.TBinaryProtocol;
 import org.apache.thrift.protocol.TCompactProtocol;
+import org.apache.thrift.transport.TMemoryBuffer;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -653,5 +663,232 @@ class ChangelogPublishTest {
         Assertions.assertThrows(AnalysisException.class,
                 () -> ChangelogPublish.lookupReplica(f.env, peer, 31, 7, 123, 11, 201));
         Assertions.assertEquals(0, f.calls);
+    }
+
+    private Fixture colocated() throws Exception {
+        Fixture fixture = new Fixture();
+        Mockito.when(fixture.first.getHost()).thenReturn("127.0.0.1");
+        Mockito.when(fixture.second.getHost()).thenReturn("127.0.0.1");
+        Mockito.when(fixture.second.getBePort()).thenReturn(9061);
+        return fixture;
+    }
+
+    private static TChangelogReplicaLookup callback(Endpoint target, TChangelogPairRequest op) {
+        return new TChangelogReplicaLookup().setDispatchId(op.getDispatchId().deepCopy())
+                .setLeaderEpoch(op.getLeaderEpoch()).setBackendId(target.backendId())
+                .setProcessEpoch(target.processEpoch()).setBaseReplicaId(op.getBaseReplicaId())
+                .setPathHash(target.pathHash());
+    }
+
+    private static TChangelogReplicaActivation call(FrontendServiceImpl api, String host,
+            TChangelogReplicaLookup request) throws TException {
+        ThriftServerContext saved = ThriftServerEventProcessor.getConnectionContext();
+        try {
+            if (host == null) {
+                ThriftServerEventProcessor.clearConnectionContext();
+            } else {
+                ThriftServerEventProcessor.setConnectionContext(new ThriftServerContext(
+                        new TNetworkAddress(host, 40001)));
+            }
+            TBinaryProtocol ask = new TBinaryProtocol(new TMemoryBuffer(512));
+            TBinaryProtocol answer = new TBinaryProtocol(new TMemoryBuffer(512));
+            FrontendService.Client client = new FrontendService.Client(answer, ask);
+            client.sendLookupChangelogReplica(request);
+            new FrontendService.Processor<FrontendService.Iface>(api).process(ask, answer);
+            return client.recvLookupChangelogReplica();
+        } finally {
+            if (saved == null) {
+                ThriftServerEventProcessor.clearConnectionContext();
+            } else {
+                ThriftServerEventProcessor.setConnectionContext(saved);
+            }
+        }
+    }
+
+    @Test
+    void thriftCallbackRequiresMatchingDispatchAndCurrentReplica() throws Exception {
+        FrontendServiceImpl api = new FrontendServiceImpl(null);
+        Fixture f = colocated();
+        Set<Long> seen = new java.util.HashSet<>();
+        Assertions.assertEquals(Progress.COMPLETE, f.begin().attemptRpc((target, op) -> {
+            TChangelogReplicaLookup ask = callback(target, op);
+            Assertions.assertFalse(call(api, null, ask).isSetActivationVersion());
+            Assertions.assertFalse(call(api, "127.0.0.2", ask).isSetActivationVersion());
+            for (TChangelogReplicaLookup._Fields field : TChangelogReplicaLookup._Fields.values()) {
+                TChangelogReplicaLookup partial = ask.deepCopy();
+                partial.setFieldValue(field, null);
+                Assertions.assertFalse(call(api, target.host(), partial).isSetActivationVersion());
+            }
+            for (TChangelogReplicaLookup wrong : List.of(
+                    ask.deepCopy().setLeaderEpoch(30), ask.deepCopy().setBackendId(183 - target.backendId()),
+                    ask.deepCopy().setProcessEpoch(5000), ask.deepCopy().setPathHash(target.pathHash() + 1),
+                    ask.deepCopy().setBaseReplicaId(op.getBaseReplicaId() == 201 ? 205 : 201))) {
+                Assertions.assertFalse(call(api, target.host(), wrong).isSetActivationVersion());
+            }
+            TChangelogReplicaActivation reply = call(api, target.host(), ask);
+            Assertions.assertTrue(reply.isSetActivationVersion());
+            Assertions.assertEquals(11, reply.getJobId());
+            Assertions.assertEquals(op.getBaseReplicaId(), reply.getBaseReplicaId());
+            Assertions.assertEquals(target.backendId(), reply.getBackendId());
+            Assertions.assertTrue(seen.add(reply.getBaseReplicaId()));
+            Assertions.assertFalse(call(api, target.host(), ask).isSetActivationVersion());
+            return new TStatus(TStatusCode.OK);
+        }));
+        Assertions.assertEquals(3, seen.size());
+    }
+
+    @Test
+    void bareOkLostReplyAndChangedRequestDoNotConfirmPublication() throws Exception {
+        FrontendServiceImpl api = new FrontendServiceImpl(null);
+        Fixture f = colocated();
+        ChangelogPublish.Retry retry = f.begin();
+        Map<Long, TChangelogReplicaLookup> lost = new HashMap<>();
+        Assertions.assertEquals(Progress.PENDING, retry.attemptRpc((target, op) -> {
+            lost.put(op.getBaseReplicaId(), callback(target, op));
+            return new TStatus(TStatusCode.OK);
+        }));
+        for (var old : lost.values()) {
+            Assertions.assertFalse(call(api, "127.0.0.1", old).isSetActivationVersion());
+        }
+        Assertions.assertEquals(Progress.PENDING, retry.attemptRpc((target, op) -> {
+            TChangelogReplicaLookup ask = callback(target, op);
+            var old = lost.put(op.getBaseReplicaId(), ask);
+            Assertions.assertNotEquals(old.getDispatchId(), ask.getDispatchId());
+            Assertions.assertFalse(call(api, target.host(), old).isSetActivationVersion());
+            Assertions.assertTrue(call(api, target.host(), ask).isSetActivationVersion());
+            if (op.getBaseReplicaId() == 201) {
+                throw new TException("reply lost");
+            }
+            op.getCompanion().setVersion(99);
+            return new TStatus(TStatusCode.OK);
+        }));
+        Assertions.assertEquals(Progress.COMPLETE, retry.attemptRpc((target, op) -> {
+            Assertions.assertNotNull(lost.remove(op.getBaseReplicaId()));
+            Assertions.assertTrue(call(api, target.host(), callback(target, op)).isSetActivationVersion());
+            return new TStatus(TStatusCode.OK);
+        }));
+        Assertions.assertTrue(lost.isEmpty());
+    }
+
+    @Test
+    void leadershipChangeDuringCallbackInvalidatesRetry() throws Exception {
+        FrontendServiceImpl api = new FrontendServiceImpl(null);
+        Fixture f = colocated();
+        Assertions.assertEquals(Progress.STALE, f.begin().attemptRpc((target, op) -> {
+            Mockito.when(f.env.getEpoch()).thenReturn(31L, 32L);
+            Assertions.assertFalse(call(api, target.host(), callback(target, op)).isSetActivationVersion());
+            return new TStatus(TStatusCode.OK);
+        }));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void pooledDispatchRoundTripsThroughBothThriftProcessors() throws Exception {
+        Fixture f = colocated();
+        FrontendServiceImpl fe = new FrontendServiceImpl(null);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        Map<Long, Integer> received = new HashMap<>();
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenAnswer(borrow -> {
+            TNetworkAddress address = borrow.getArgument(0);
+            Assertions.assertEquals("127.0.0.1", address.getHostname());
+            TBinaryProtocol send = new TBinaryProtocol(new TMemoryBuffer(1024));
+            TBinaryProtocol receive = new TBinaryProtocol(new TMemoryBuffer(1024));
+            BackendService.Iface be = Mockito.mock(BackendService.Iface.class);
+            Mockito.when(be.switchChangelogPair(Mockito.any())).thenAnswer(rpc -> {
+                TChangelogPairRequest op = rpc.getArgument(0);
+                boolean second = op.getBaseReplicaId() == 203;
+                Assertions.assertEquals(second ? 9061 : 9060, address.getPort());
+                Assertions.assertEquals(TChangelogPairAction.PUBLISH, op.getAction());
+                Assertions.assertFalse(op.isSetCatchUpVersion());
+                Endpoint target = new Endpoint(second ? 92 : 91, address.getHostname(), address.getPort(),
+                        5001, second ? 988 : 987, "/store");
+                Assertions.assertEquals(7, op.getDispatchDbId());
+                var proof = call(fe, target.host(), callback(target, op));
+                Assertions.assertEquals(op.getDispatchDbId(), proof.getDbId());
+                Assertions.assertEquals(op.getJobId(), proof.getJobId());
+                Assertions.assertEquals(op.getBaseReplicaId(), proof.getBaseReplicaId());
+                Assertions.assertEquals(op.getCompanion().getTabletId(), proof.getCompanionTabletId());
+                int attempts = received.merge(op.getBaseReplicaId(), 1, Integer::sum);
+                return new TStatus(second && attempts == 1 ? TStatusCode.INTERNAL_ERROR : TStatusCode.OK);
+            });
+            return new BackendService.Client(receive, send) {
+                @Override
+                public TStatus switchChangelogPair(TChangelogPairRequest op) throws TException {
+                    sendSwitchChangelogPair(op);
+                    new BackendService.Processor<BackendService.Iface>(be).process(send, receive);
+                    return recvSwitchChangelogPair();
+                }
+            };
+        });
+        var retry = f.begin();
+        Assertions.assertEquals(Progress.PENDING, retry.attemptBackend(pool));
+        Assertions.assertEquals(Progress.COMPLETE, retry.attemptBackend(pool));
+        Assertions.assertEquals(Progress.COMPLETE, retry.attemptBackend(pool));
+        Assertions.assertEquals(Map.of(201L, 1, 203L, 2, 205L, 1), received);
+        Mockito.verify(pool, Mockito.times(4)).returnObject(Mockito.any(), Mockito.any());
+        Mockito.verify(pool, Mockito.never()).invalidateObject(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void backendRestartDuringBorrowDiscardsStaleClient() throws Exception {
+        Fixture f = colocated();
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenAnswer(borrow -> {
+            TNetworkAddress dest = borrow.getArgument(0);
+            if (dest.getPort() != 9061) {
+                throw new TException("endpoint not connected");
+            }
+            Mockito.when(f.second.getProcessEpoch()).thenReturn(5002L);
+            return client;
+        });
+        Assertions.assertEquals(Progress.PENDING, f.begin().attemptBackend(pool));
+        Mockito.verifyNoInteractions(client);
+        Mockito.verify(pool).invalidateObject(new TNetworkAddress("127.0.0.1", 9061), client);
+        Mockito.verify(pool, Mockito.never()).returnObject(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void leadershipChangeAfterLookupDiscardsPooledAck() throws Exception {
+        Fixture f = colocated();
+        FrontendServiceImpl fe = new FrontendServiceImpl(null);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(rpc -> {
+            TChangelogPairRequest op = rpc.getArgument(0);
+            boolean second = op.getBaseReplicaId() == 203;
+            Endpoint target = new Endpoint(second ? 92 : 91, "127.0.0.1", second ? 9061 : 9060,
+                    5001, op.getPathHash(), "/store");
+            Assertions.assertTrue(call(fe, target.host(), callback(target, op)).isSetActivationVersion());
+            Mockito.when(f.env.getEpoch()).thenReturn(32L);
+            return new TStatus(TStatusCode.OK);
+        });
+        var retry = f.begin();
+        Assertions.assertEquals(Progress.STALE, retry.attemptBackend(pool));
+        Assertions.assertEquals(Progress.STALE, retry.attemptBackend(pool));
+        Mockito.verify(pool).invalidateObject(Mockito.any(), Mockito.eq(client));
+        Mockito.verify(pool, Mockito.never()).returnObject(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void dispatchFieldsCannotReachPreparationOrCancellation() throws Exception {
+        Fixture f = colocated();
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        var sender = ChangelogPreparation.client(f.env, pool);
+        for (var action : List.of(TChangelogPairAction.PREPARE, TChangelogPairAction.CANCEL,
+                TChangelogPairAction.CATCH_UP, TChangelogPairAction.PUBLISH)) {
+            var req = new TChangelogPairRequest().setAction(action).setPathHash(987).setLeaderEpoch(31);
+            Assertions.assertThrows(TException.class, () -> sender.send(91, req));
+            Assertions.assertThrows(TException.class, () -> sender.cancel(91, req));
+            req.unsetLeaderEpoch();
+            req.setDispatchDbId(7);
+            Assertions.assertThrows(TException.class, () -> sender.send(91, req));
+            Assertions.assertThrows(TException.class, () -> sender.cancel(91, req));
+        }
+        Mockito.verifyNoInteractions(pool);
     }
 }

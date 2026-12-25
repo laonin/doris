@@ -4090,6 +4090,49 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void replayCannotReleaseCancellationWithAnEntirePartitionMissingFromPairs() throws Exception {
+        OlapTable original = existingTable();
+        Env first = journalLeader(original, new ArrayList<>());
+        startCleanupJob(first, original);
+        AtomicLong prepares = new AtomicLong();
+        ChangelogPreparation.resume(first, original, (be, op) -> {
+            if (op.getAction() == TChangelogPairAction.PREPARE) {
+                return new TStatus(prepares.incrementAndGet() == 4 ? TStatusCode.INTERNAL_ERROR : TStatusCode.OK);
+            }
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            throw new TException("offline during cancellation");
+        });
+        Assertions.assertEquals(4, prepares.get());
+        JsonObject image = GsonUtils.GSON.toJsonTree(original).getAsJsonObject();
+        // Fault injection: keep both frozen versions and templates, lose only partition 5's destinations.
+        JsonObject pairs = image.getAsJsonObject("changelogSwitchIntent").getAsJsonObject("placement")
+                .getAsJsonObject("pairs");
+        Assertions.assertNotNull(pairs.remove("509"));
+        Assertions.assertNotNull(pairs.remove("510"));
+        OlapTable table = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        var cancelled = table.getChangelogSwitchIntent();
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, cancelled.getState());
+        List<Long> sent = new ArrayList<>();
+        ChangelogStagedSchema.PairSender sender = (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(4, op.getCompanion().getPartitionId());
+            sent.add(op.getBaseReplicaId());
+            return new TStatus(TStatusCode.OK);
+        };
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogPreparation.resume(env, table, sender));
+        Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(sent));
+        sent.clear();
+        new ChangelogPreparation.Recovery().schedule(env, Runnable::run, sender);
+        Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(sent));
+        Assertions.assertSame(cancelled, table.getChangelogSwitchIntent());
+        Assertions.assertFalse(cancelled.isReleased());
+        Assertions.assertTrue(journal.isEmpty());
+        Mockito.verify(env, Mockito.never()).recordChangelogCleanup(Mockito.any());
+    }
+
+    @Test
     void unreadableTemplateDoesNotBlockOtherCancellationsAfterReplay() throws Exception {
         // Exercise both partitions so the failure cannot hide at the end of the map.
         for (long bad : new long[] {4, 5}) {

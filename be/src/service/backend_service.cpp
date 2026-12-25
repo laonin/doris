@@ -74,7 +74,12 @@
 #include "storage/txn/txn_manager.h"
 #include "udf/python/python_env.h"
 #if defined(BE_TEST) && !defined(BE_BENCHMARK)
+#include <gen_cpp/FrontendService.h>
+
 #include "service/backend_options.h"
+#include "service/changelog_activation.h"
+#include "util/client_cache.h"
+#include "util/thrift_rpc_helper.h"
 #include "storage/changelog.h"
 #include "storage/tablet/staged_changelog_write.h"
 #include "util/debug_points.h"
@@ -850,8 +855,8 @@ void BackendService::inspect_changelog_write(TChangelogInspectResult& result,
 }
 
 void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPairRequest& request) {
-    // Scope the opt-in to one test job and period. Never route PUBLISH or a future
-    // action to the manager, even when the storage implementation supports it.
+    // Scope the opt-in to one test job and period. Publication additionally
+    // requires an in-flight lookup against the heartbeat-selected master.
     if (config::is_cloud_mode() || !request.__isset.job_id || !request.__isset.period_id ||
         !DebugPoints::instance()->is_enable(fmt::format("BackendService.changelog_pair.{}.{}",
                                                         request.job_id, request.period_id))) {
@@ -860,6 +865,32 @@ void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPair
     }
     if (!request.__isset.action) {
         Status::InvalidArgument("Missing changelog pair action").to_thrift(&result);
+        return;
+    }
+    if (request.action == TChangelogPairAction::PUBLISH) {
+        if (!_exec_env || !_exec_env->cluster_info() || !request.__isset.dispatch_id ||
+            !request.__isset.leader_epoch || !request.__isset.dispatch_db_id) {
+            BaseBackendService::switch_changelog_pair(result, request);
+            return;
+        }
+        auto lookup = [&](int64_t, int64_t) {
+            return changelog_pair::lookup_dispatched(
+                    *_exec_env->cluster_info(), request,
+                    [](const TNetworkAddress& master, const TChangelogReplicaLookup& ask,
+                       TChangelogReplicaActivation& answer) {
+                        return ThriftRpcHelper::rpc<FrontendServiceClient>(
+                                master.hostname, master.port, [&](FrontendServiceConnection& client) {
+                                    answer = TChangelogReplicaActivation();
+                                    client->lookupChangelogReplica(answer, ask);
+                                });
+                    });
+        };
+        _engine.tablet_manager()->switch_changelog_pair(request, lookup).to_thrift(&result);
+        return;
+    }
+    if (request.__isset.dispatch_id || request.__isset.leader_epoch ||
+        request.__isset.dispatch_db_id) {
+        Status::InvalidArgument("Unexpected changelog dispatch fields").to_thrift(&result);
         return;
     }
     switch (request.action) {

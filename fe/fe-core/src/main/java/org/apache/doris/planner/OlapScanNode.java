@@ -193,6 +193,7 @@ public class OlapScanNode extends ScanNode {
     // Fragment serialization may follow a DDL. Capture physical columns and final slot mappings together.
     private ScanSchema plannedChangelogSchema;
     private final OlapChangelogTableWrapper.ScanBinding changelogBinding;
+    private final List<OlapChangelogTableWrapper.ScanReplica> changelogReplicas = new ArrayList<>();
     private Collection<Long> selectedPartitionIds = Lists.newArrayList();
 
     private final Map<Long, Long> sqlCachePartitionVersions = Maps.newHashMap();
@@ -794,6 +795,10 @@ public class OlapScanNode extends ScanNode {
                     errs.add(err);
                     continue;
                 }
+                if (olapTable instanceof OlapChangelogTableWrapper && changelogBinding.hasRecordingPeriod()) {
+                    changelogReplicas.add(new OlapChangelogTableWrapper.ScanReplica(
+                            partition.getId(), tablet, backendId, replica));
+                }
                 scanReplicaIds.add(replica.getId());
                 String ip = backend.getHost();
                 int port = backend.getBePort();
@@ -912,6 +917,7 @@ public class OlapScanNode extends ScanNode {
     @Override
     protected void createScanRangeLocations() throws UserException {
         scanRangeLocations = Lists.newArrayList();
+        changelogReplicas.clear();
         querySelectionPreferredHitTablets = 0;
         querySelectionFallbackTablets = 0;
         if (selectedPartitionIds.isEmpty()) {
@@ -1164,7 +1170,7 @@ public class OlapScanNode extends ScanNode {
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
         if (changelogBinding != null) {
-            changelogBinding.validateForDispatch();
+            changelogBinding.validateForDispatch(changelogReplicas);
         }
         return scanRangeLocations;
     }
@@ -1190,7 +1196,7 @@ public class OlapScanNode extends ScanNode {
         } catch (AnalysisException e) {
             throw new UserException(e.getMessage());
         }
-        return scanRangeLocations;
+        return getScanRangeLocations(0);
     }
 
     public static boolean shouldFilterReplicaByResourceTag(boolean isInvalidComputeGroup,
@@ -1486,7 +1492,7 @@ public class OlapScanNode extends ScanNode {
     @Override
     protected void toThrift(TPlanNode msg) {
         if (changelogBinding != null) {
-            changelogBinding.validateForDispatch();
+            changelogBinding.validateForDispatch(changelogReplicas);
         }
         ScanSchema schema = olapTable instanceof OlapChangelogTableWrapper
                 ? plannedChangelogSchema : buildScanSchema();

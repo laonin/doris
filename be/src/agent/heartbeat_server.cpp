@@ -204,6 +204,11 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
         }
     }
 
+    // A term change fences old callbacks before publishing a replacement address.
+    // Only a successfully validated heartbeat below can install the new route.
+    if (master_info.epoch > _fe_epoch) {
+        _cluster_info->update_changelog_route({}, master_info.epoch, 0, 0);
+    }
     bool need_report = false;
     if (_cluster_info->master_fe_addr.hostname != master_info.network_address.hostname ||
         _cluster_info->master_fe_addr.port != master_info.network_address.port) {
@@ -343,6 +348,12 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
             _cluster_info->last_auth_token = _cluster_info->curr_auth_token;
             _cluster_info->curr_auth_token = master_info.auth_token;
         }
+    }
+
+    if (master_info.epoch == _fe_epoch) {
+        _cluster_info->update_changelog_route(master_info.network_address, _fe_epoch,
+                                              master_info.__isset.backend_id ? master_info.backend_id : 0,
+                                              _be_epoch);
     }
 
     // A delayed epoch from the same master address must not authorize cleanup.
