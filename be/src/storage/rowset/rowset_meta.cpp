@@ -43,6 +43,7 @@
 #include "storage/olap_common.h"
 #include "storage/storage_policy.h"
 #include "storage/tablet/base_tablet.h"
+#include "storage/tablet/staged_rowset.h"
 #include "storage/tablet/tablet_fwd.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_cache.h"
@@ -224,6 +225,11 @@ void RowsetMeta::set_remote_storage_resource(StorageResource resource) {
 
 bool RowsetMeta::has_variant_type_in_schema() const {
     return _schema && _schema->num_variant_columns() > 0;
+}
+
+bool RowsetMeta::bind_staged_changelog(const PStagedChangelogWrite& plan) {
+    return _schema && changelog_pair::bind_staged_rowset(plan, _schema->schema_version(),
+                                                         &_rowset_meta_pb);
 }
 
 void RowsetMeta::to_rowset_pb(RowsetMetaPB* rs_meta_pb, bool skip_schema) const {

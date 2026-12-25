@@ -295,6 +295,17 @@ Status BaseRowsetBuilder::build_rowset() {
     SCOPED_TIMER(_build_rowset_timer);
     // use rowset meta manager to save meta
     RETURN_NOT_OK_STATUS_WITH_WARN(_rowset_writer->build(_rowset), "fail to build rowset");
+    // Keep the original write independent of preparation. An absent or stale
+    // candidate postpones activation only. No companion lock, RPC or extra save.
+    if (is_data_builder() && _req.table_schema_param) {
+        const auto* plan = _req.table_schema_param->staged_changelog_write(_req.txn_id, _req.index_id);
+        if (plan && _attach_rowset_ids.empty() && !_changelog_column_mappings &&
+            !_attach_changelog.rowset && _partial_update_info &&
+            !_partial_update_info->is_partial_update() &&
+            !_req.table_schema_param->is_partial_update() && !config::is_cloud_mode()) {
+            _rowset->rowset_meta()->bind_staged_changelog(*plan);
+        }
+    }
     return Status::OK();
 }
 

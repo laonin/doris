@@ -1108,6 +1108,39 @@ TabletSharedPtr TabletManager::_create_tablet_meta_and_dir_unlocked(
     return nullptr;
 }
 
+struct StagedCompanionIdentity {
+    ChangelogPairPB pair;
+    int64_t table_id;
+    int64_t partition_id;
+};
+
+// Caller holds the companion header. Untagged companions follow normal orphan handling.
+static bool read_staged_companion(Tablet* tablet, StagedCompanionIdentity* id) {
+    const auto& tag = tablet->tablet_meta()->changelog_pair();
+    if (!tag || tag->phase() != ChangelogPairPB::PREPARED || !changelog_pair::valid(*tag) ||
+        tag->companion_tablet_id() != tablet->tablet_id() ||
+        tag->companion_replica_id() != tablet->replica_id() ||
+        tag->schema_hash() != tablet->schema_hash() ||
+        static_cast<size_t>(tag->path_hash()) != tablet->data_dir()->path_hash()) {
+        return false;
+    }
+    id->pair = *tag;
+    id->table_id = tablet->table_id();
+    id->partition_id = tablet->partition_id();
+    return true;
+}
+
+// Caller holds only the base header. The pair identity includes both replicas.
+static bool owns_staged_companion(Tablet* base, const StagedCompanionIdentity& id) {
+    const auto& meta = base->tablet_meta();
+    const auto& owner = meta->changelog_pair();
+    return owner && (owner->phase() == ChangelogPairPB::PREPARED ||
+                     owner->phase() == ChangelogPairPB::CANCELLED) &&
+           meta->changelog_tablet_id() == 0 && !meta->is_changelog_tablet() &&
+           base->replica_id() == id.pair.base_replica_id() && base->table_id() == id.table_id &&
+           base->partition_id() == id.partition_id && changelog_pair::matches(*owner, id.pair);
+}
+
 Status TabletManager::drop_tablet(TTabletId tablet_id, TReplicaId replica_id,
                                   bool is_drop_table_or_partition) {
     return _drop_tablet(tablet_id, replica_id, false, is_drop_table_or_partition, false);
@@ -1144,6 +1177,32 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
         if (to_drop_tablet->replica_id() != replica_id && replica_id != 0) {
             return Status::Aborted("replica_id not match({} vs {})", to_drop_tablet->replica_id(),
                                    replica_id);
+        }
+
+        // FE drops may arrive after a report, including a legacy request with no
+        // replica ID. Keep the destination shard exclusively held through removal.
+        // Internal cancellation already holds the shards and checks pending writes.
+        if (!had_held_shard_lock && to_drop_tablet->is_changelog_tablet()) {
+            StagedCompanionIdentity id;
+            std::shared_lock tag_lock(to_drop_tablet->get_header_lock(), std::try_to_lock);
+            if (!tag_lock) {
+                return Status::Aborted("Changelog companion busy during drop");
+            }
+            if (read_staged_companion(to_drop_tablet.get(), &id)) {
+                tag_lock.unlock();
+                auto& shard = _get_tablets_shard_lock(id.pair.base_tablet_id());
+                std::shared_lock owner_shard(shard, std::defer_lock);
+                if (&shard != wlock.mutex() && !owner_shard.try_lock()) {
+                    return Status::Aborted("Changelog base shard busy during drop");
+                }
+                auto base = _get_tablet_unlocked(id.pair.base_tablet_id());
+                if (base && base->data_dir() == to_drop_tablet->data_dir()) {
+                    std::shared_lock owner(base->get_header_lock(), std::try_to_lock);
+                    if (!owner || owns_staged_companion(base.get(), id)) {
+                        return Status::Aborted("Changelog preparation may still own companion");
+                    }
+                }
+            }
         }
 
         _remove_tablet_from_partition(to_drop_tablet);
@@ -1681,42 +1740,22 @@ Status TabletManager::report_tablet_info(TTabletInfo* tablet_info) {
     return res;
 }
 
-// A report of a staged tablet absent from the FE index triggers a generic DROP.
-// That would bypass CANCEL's transaction checks, even after an interrupted cleanup.
-// Run in the handler, outside the map shard lock. Never nest the two header locks.
+// Full reports should not enqueue generic drops for an in-flight preparation.
+// The drop path independently rechecks ownership in case a task is already queued.
 static bool is_pending_changelog_companion(TabletManager& manager, Tablet* tablet) {
-    ChangelogPairPB pair;
-    int64_t table_id;
-    int64_t partition_id;
+    StagedCompanionIdentity id;
     {
         std::shared_lock lock(tablet->get_header_lock());
-        const auto& tag = tablet->tablet_meta()->changelog_pair();
-        // Legacy companions have no preparation tag and must still be reported.
-        if (!tag || tag->phase() != ChangelogPairPB::PREPARED || !changelog_pair::valid(*tag) ||
-            tag->companion_tablet_id() != tablet->tablet_id() ||
-            tag->companion_replica_id() != tablet->replica_id() ||
-            tag->schema_hash() != tablet->schema_hash() ||
-            static_cast<size_t>(tag->path_hash()) != tablet->data_dir()->path_hash()) {
+        if (!read_staged_companion(tablet, &id)) {
             return false;
         }
-        pair = *tag;
-        table_id = tablet->table_id();
-        partition_id = tablet->partition_id();
     }
-    auto base = manager.get_tablet(pair.base_tablet_id());
-    // A companion left behind after removal of its base needs normal orphan handling.
+    auto base = manager.get_tablet(id.pair.base_tablet_id());
     if (!base || base->data_dir() != tablet->data_dir()) {
         return false;
     }
     std::shared_lock lock(base->get_header_lock());
-    const auto& meta = base->tablet_meta();
-    const auto& owner = meta->changelog_pair();
-    // Publication changes only the base header. Never hide a published companion.
-    return owner && (owner->phase() == ChangelogPairPB::PREPARED ||
-                     owner->phase() == ChangelogPairPB::CANCELLED) &&
-           meta->changelog_tablet_id() == 0 && !meta->is_changelog_tablet() &&
-           base->replica_id() == pair.base_replica_id() && base->table_id() == table_id &&
-           base->partition_id() == partition_id && changelog_pair::matches(*owner, pair);
+    return owns_staged_companion(base.get(), id);
 }
 
 void TabletManager::build_all_report_tablets_info(std::map<TTabletId, TTablet>* tablets_info,

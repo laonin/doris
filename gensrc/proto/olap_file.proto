@@ -91,6 +91,33 @@ message PChangelogWriteColumnMappings {
     optional bool need_historical_value = 2;
 }
 
+// Unpublished write identity. Missing or invalid metadata only defers activation.
+// This never selects an active companion or acknowledges a persisted event.
+message PStagedChangelogWrite {
+    optional int64 db_id = 1;
+    optional int64 table_id = 2;
+    optional int64 schema_version = 3;
+    optional int64 write_txn_id = 4;
+    optional int64 job_id = 5;
+    optional int64 source_period_id = 6;
+    optional int64 target_period_id = 7;
+    optional int64 source_index_id = 8;
+    optional int64 companion_index_id = 9;
+    optional PChangelogWriteColumnMappings mapping = 10;
+};
+
+// The rowset identity is frozen once, at the original full-row write. Copying a
+// rowset to a different tablet or load must not establish ownership there.
+message PStagedRowsetBinding {
+    optional PStagedChangelogWrite plan = 1;
+    optional int64 partition_id = 2;
+    optional int64 tablet_id = 3;
+    optional PUniqueId tablet_uid = 4;
+    optional PUniqueId load_id = 5;
+    optional string rowset_id = 6;
+    optional int32 schema_hash = 7;
+}
+
 // ATTN: When adding or deleting fields, please update `message RowsetMetaCloudPB`
 // simultaneously and modify the conversion function in the be/src/cloud/pb_convert.{h,cpp}.
 message RowsetMetaPB {
@@ -206,6 +233,7 @@ message RowsetMetaPB {
     // Actual inverted-index format used by this rowset's files. It is independent
     // from the shared (index_id, schema_version) schema key.
     optional InvertedIndexStorageFormatPB inverted_index_storage_format = 1018;
+    optional PStagedRowsetBinding staged_changelog = 1019;
 
     // For cloud segment-list rowset layout.
     // Real segment ids in rowset position order. Empty means legacy continuous ids [0, num_segments).
@@ -339,6 +367,7 @@ message RowsetMetaCloudPB {
     // Actual inverted-index format used by this rowset's files. It is independent
     // from the shared (index_id, schema_version) schema key.
     optional InvertedIndexStorageFormatPB inverted_index_storage_format = 117;
+    optional PStagedRowsetBinding staged_changelog = 118;
     // For cloud segment-list rowset layout.
     // Real segment ids in rowset position order. Empty means legacy continuous ids [0, num_segments).
     repeated int64 segment_ids = 200;

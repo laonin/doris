@@ -539,6 +539,28 @@ Status TxnManager::commit_txn(OlapMeta* meta, TPartitionId partition_id,
 Status TxnManager::inspect_staged_write(
         const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
         std::shared_ptr<const changelog_pair::StagedWriteSource>* result) {
+    return _inspect_staged_write(plan, pair, partition_id, 0, 0, result, nullptr);
+}
+
+Status TxnManager::inspect_visible_staged_write(
+        const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
+        int64_t version, int64_t commit_tso,
+        std::shared_ptr<const changelog_pair::StagedWriteSource>* result, RowsetSharedPtr* pinned) {
+    result->reset();
+    if (!pinned) {
+        return Status::InvalidArgument("A visible changelog source must stay pinned");
+    }
+    pinned->reset();
+    if (version <= pair.start_version() || version <= 0 || commit_tso <= 0) {
+        return Status::Aborted("Missing staged changelog commit identity");
+    }
+    return _inspect_staged_write(plan, pair, partition_id, version, commit_tso, result, pinned);
+}
+
+Status TxnManager::_inspect_staged_write(
+        const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
+        int64_t version, int64_t commit_tso,
+        std::shared_ptr<const changelog_pair::StagedWriteSource>* result, RowsetSharedPtr* pinned) {
     result->reset();
     const auto txn_id = plan.write_txn_id();
     if (txn_id <= 0 || partition_id <= 0 || !changelog_pair::valid(pair) ||
@@ -563,7 +585,19 @@ Status TxnManager::inspect_staged_write(
     const auto schema_hash = base->schema_hash();
     PUniqueId load_id;
     RowsetId rowset_id;
-    {
+    RowsetSharedPtr visible;
+    if (pinned) {
+        std::shared_lock lock(base->get_header_lock(), std::try_to_lock);
+        if (!lock) {
+            return Status::Aborted("Busy base header for staged changelog");
+        }
+        visible = base->get_rowset_by_version(Version(version, version));
+        if (!visible) {
+            return Status::Aborted("No single active rowset for staged changelog version {}", version);
+        }
+        rowset_id = visible->rowset_id();
+        load_id = visible->load_id();
+    } else {
         std::shared_lock lock(_get_txn_map_lock(txn_id), std::try_to_lock);
         if (!lock) {
             return Status::Aborted("Busy transaction map for staged changelog");
@@ -599,12 +633,18 @@ Status TxnManager::inspect_staged_write(
     auto partial = fmt::format("{}{}_{}_{}", PARTIAL_UPDATE_INFO_PREFIX, pair.base_tablet_id(),
                                partition_id, txn_id);
     RETURN_IF_ERROR(meta->get_snapshot(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, keys, partial,
-                                       &values));
+                                       &values, pinned != nullptr));
     TabletMetaPB source;
     TabletMetaPB destination;
     RowsetMetaPB rows;
-    if (values.size() != 3 || !source.ParseFromString(values[0]) ||
-        !destination.ParseFromString(values[1]) || !rows.ParseFromString(values[2]) ||
+    if (values.size() < 2 || !source.ParseFromString(values[0]) ||
+        !destination.ParseFromString(values[1])) {
+        return Status::Aborted("Unreadable staged changelog headers");
+    }
+    const bool decoded = pinned ? changelog_pair::StagedWriteSource::visible_rows(
+                                         source, values, version, rowset_id.to_string(), &rows)
+                                : values.size() == 3 && rows.ParseFromString(values[2]);
+    if (!decoded ||
         !(uid == source.tablet_uid()) || !(companion_uid == destination.tablet_uid()) ||
         source.schema_hash() != schema_hash || rows.rowset_id_v2() != rowset_id.to_string() ||
         !load_id.IsInitialized() || rows.load_id().hi() != load_id.hi() ||
@@ -613,9 +653,11 @@ Status TxnManager::inspect_staged_write(
         rows.tablet_schema().schema_version() != plan.schema_version()) {
         return Status::Aborted("Staged changelog disk source changed for transaction {}", txn_id);
     }
-    auto observed = changelog_pair::StagedWriteSource::capture(
-            plan, pair, partition_id, static_cast<int64_t>(base->data_dir()->path_hash()), source,
-            destination, rows);
+    using Source = changelog_pair::StagedWriteSource;
+    const auto path = static_cast<int64_t>(base->data_dir()->path_hash());
+    auto observed = pinned ? Source::capture_visible(plan, pair, partition_id, path, source,
+                                                      destination, rows, version, commit_tso)
+                           : Source::capture(plan, pair, partition_id, path, source, destination, rows);
     if (!observed) {
         return Status::Aborted("Unverified staged changelog source for transaction {}", txn_id);
     }
@@ -625,6 +667,16 @@ Status TxnManager::inspect_staged_write(
     output->init_from_pb(destination.schema());
     std::shared_ptr<const changelog::ResolvedChangelogLayout> layout;
     RETURN_IF_ERROR(changelog::resolve_layout(input, output, plan.mapping(), &layout));
+    if (pinned) {
+        // The disk read can race with compaction. Do not hand a stale source to
+        // the derivation worker, even when the standalone metadata is still present.
+        std::shared_lock lock(base->get_header_lock(), std::try_to_lock);
+        if (!lock || !base->is_used() || !companion->is_used() ||
+            visible != base->get_rowset_by_version(Version(version, version))) {
+            return Status::Aborted("Staged changelog source changed during inspection");
+        }
+        *pinned = std::move(visible);
+    }
     *result = std::make_shared<const changelog_pair::StagedWriteSource>(std::move(*observed));
     return Status::OK();
 }

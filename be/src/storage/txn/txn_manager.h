@@ -266,6 +266,14 @@ public:
                                 TPartitionId partition_id,
                                 std::shared_ptr<const changelog_pair::StagedWriteSource>* result);
 
+    // Only the background preparation worker pins a visible source. Callers
+    // supply the FE commit version and TSO, never a physical rowset identity.
+    Status inspect_visible_staged_write(
+            const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
+            TPartitionId partition_id, int64_t version, int64_t commit_tso,
+            std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
+            RowsetSharedPtr* pinned);
+
     void get_all_commit_tablet_txn_info_by_tablet(
             const Tablet& tablet, CommitTabletTxnInfoVec* commit_tablet_txn_info_vec);
 
@@ -279,6 +287,12 @@ public:
                                 TTabletId tablet_id, TabletUid tablet_uid);
 
 private:
+    Status _inspect_staged_write(
+            const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
+            TPartitionId partition_id, int64_t version, int64_t commit_tso,
+            std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
+            RowsetSharedPtr* pinned);
+
     using TxnKey = std::pair<int64_t, int64_t>; // partition_id, transaction_id;
 
     // Implement TxnKey hash function to support TxnKey as a key for `unordered_map`.

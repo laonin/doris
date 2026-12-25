@@ -28,7 +28,8 @@ namespace doris::meta_snapshot {
 // Do not expose arbitrary values for missing keys or retain an earlier successful observation.
 inline rocksdb::Status read(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
                             const std::vector<std::string>& keys, const std::string& absent_key,
-                            std::vector<std::string>* values) {
+                            std::vector<std::string>* values,
+                            bool allow_checkpointed_rowset = false) {
     values->clear();
     if (!family || keys.empty() || absent_key.empty()) {
         return rocksdb::Status::InvalidArgument("Missing metadata family or keys");
@@ -41,7 +42,13 @@ inline rocksdb::Status read(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family
     if (statuses.size() != slices.size() || result.size() != slices.size()) {
         return rocksdb::Status::Corruption("Incomplete metadata snapshot");
     }
-    for (size_t i = 0; i < keys.size(); ++i) {
+    // A tablet checkpoint may remove only the standalone rowset key. Never
+    // relax either header or the partial-update veto. A stored empty value
+    // still counts as present and must be decoded by the caller.
+    const bool checkpointed = allow_checkpointed_rowset && keys.size() == 3 &&
+                              statuses[2].IsNotFound();
+    const size_t count = keys.size() - (checkpointed ? 1 : 0);
+    for (size_t i = 0; i < count; ++i) {
         if (!statuses[i].ok()) {
             return statuses[i];
         }
@@ -52,7 +59,7 @@ inline rocksdb::Status read(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family
     if (!statuses.back().IsNotFound()) {
         return statuses.back();
     }
-    result.pop_back();
+    result.resize(count);
     values->swap(result);
     return rocksdb::Status::OK();
 }

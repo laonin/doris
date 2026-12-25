@@ -20,11 +20,13 @@
 #include <gen_cpp/descriptors.pb.h>
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "storage/tablet/changelog_pair.h"
+#include "storage/tablet/staged_rowset.h"
 
 namespace doris::changelog_pair {
 
@@ -41,6 +43,75 @@ public:
                                                     const TabletMetaPB& base,
                                                     const TabletMetaPB& companion,
                                                     const RowsetMetaPB& rows) {
+        if (!rows.has_rowset_state() || rows.rowset_state() != COMMITTED) {
+            return std::nullopt;
+        }
+        return verify(plan, pair, partition_id, path_hash, base, companion, rows);
+    }
+
+    // After checkpoint the only copy may be in the tablet header. Never
+    // accept stale/compacted history or fall back from a malformed standalone key.
+    static bool visible_rows(const TabletMetaPB& base, const std::vector<std::string>& values,
+                             int64_t version, const std::string& rowset_id, RowsetMetaPB* rows) {
+        if (version <= 0 || rowset_id.empty() || (values.size() != 2 && values.size() != 3)) {
+            return false;
+        }
+        const RowsetMetaPB* checkpoint = nullptr;
+        for (const auto& entry : base.rs_metas()) {
+            if (!entry.has_start_version() || !entry.has_end_version() ||
+                entry.start_version() > entry.end_version()) {
+                return false;
+            }
+            if (entry.start_version() <= version && entry.end_version() >= version) {
+                if (checkpoint || entry.start_version() != version || entry.end_version() != version ||
+                    entry.rowset_id_v2() != rowset_id) {
+                    return false;
+                }
+                checkpoint = &entry;
+            } else if (entry.rowset_id_v2() == rowset_id) {
+                return false;
+            }
+        }
+        for (const auto& entry : base.stale_rs_metas()) {
+            if (entry.rowset_id_v2() == rowset_id) {
+                return false;
+            }
+        }
+        if (values.size() == 2) {
+            if (!checkpoint) {
+                return false;
+            }
+            *rows = *checkpoint;
+        } else if (!rows->ParseFromString(values[2]) ||
+                   (checkpoint && checkpoint->SerializeAsString() != rows->SerializeAsString())) {
+            return false;
+        }
+        return rows->rowset_id_v2() == rowset_id && rows->rowset_state() == VISIBLE &&
+               rows->start_version() == version && rows->end_version() == version;
+    }
+
+    // A base publish can outrun the preparation worker. Only a single original
+    // version at the independently recorded commit TSO can extend the same proof.
+    static std::optional<StagedWriteSource> capture_visible(
+            const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
+            int64_t partition_id, int64_t path_hash, const TabletMetaPB& base,
+            const TabletMetaPB& companion, const RowsetMetaPB& rows, int64_t version,
+            int64_t commit_tso) {
+        if (rows.rowset_state() != VISIBLE || !pair.has_start_version() ||
+            version <= pair.start_version() || version <= 0 || rows.start_version() != version ||
+            rows.end_version() != version || commit_tso <= 0 ||
+            commit_tso == std::numeric_limits<int64_t>::max() ||
+            rows.commit_tso().start_tso() != commit_tso || rows.commit_tso().end_tso() != commit_tso) {
+            return std::nullopt;
+        }
+        return verify(plan, pair, partition_id, path_hash, base, companion, rows);
+    }
+
+private:
+    static std::optional<StagedWriteSource> verify(
+            const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
+            int64_t partition_id, int64_t path_hash, const TabletMetaPB& base,
+            const TabletMetaPB& companion, const RowsetMetaPB& rows) {
         if (partition_id <= 0 || pair.phase() != ChangelogPairPB::PREPARED ||
             pair.path_hash() != path_hash || pair.job_id() != plan.job_id() ||
             pair.period_id() != plan.target_period_id() ||
@@ -64,7 +135,7 @@ public:
             return std::nullopt;
         }
 
-        if (!rows.has_rowset_id() || !rows.has_rowset_state() || rows.rowset_state() != COMMITTED ||
+        if (!rows.has_rowset_id() || !matches_staged_rowset(plan, rows) ||
             rows.txn_id() != plan.write_txn_id() || rows.partition_id() != partition_id ||
             rows.db_id() != plan.db_id() || rows.table_id() != plan.table_id() ||
             rows.index_id() != plan.source_index_id() || !rows.has_schema_version() ||
@@ -79,6 +150,7 @@ public:
         return StagedWriteSource(plan, pair, base, companion, rows);
     }
 
+public:
     // Compare a single physical snapshot with the earlier observation, including the load
     // retry and the companion UID. Never authorize a different incarnation at the same key.
     bool matches_snapshot(const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,

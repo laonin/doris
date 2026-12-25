@@ -148,13 +148,14 @@ Status OlapMeta::get(ColumnFamilyIndex column_family_index, const std::string& k
 
 Status OlapMeta::get_snapshot(ColumnFamilyIndex column_family_index,
                               const std::vector<std::string>& keys, const std::string& absent_key,
-                              std::vector<std::string>* values) {
+                              std::vector<std::string>* values,
+                              bool allow_checkpointed_rowset) {
     int64_t duration_ns = 0;
     rocksdb::Status status;
     {
         SCOPED_RAW_TIMER(&duration_ns);
         status = meta_snapshot::read(*_db, get_handle(column_family_index), keys, absent_key,
-                                     values);
+                                     values, allow_checkpointed_rowset);
     }
     g_meta_get_latency << (duration_ns / 1000);
     if (status.IsNotFound()) {

@@ -346,6 +346,8 @@ public:
 
     Result<size_t> position_of(int64_t seg_id) const;
 
+    bool bind_staged_changelog(const PStagedChangelogWrite& plan);
+
     // Convert to RowsetMetaPB, skip_schema is only used by cloud to separate schema from rowset meta.
     void to_rowset_pb(RowsetMetaPB* rs_meta_pb, bool skip_schema = false) const;
 

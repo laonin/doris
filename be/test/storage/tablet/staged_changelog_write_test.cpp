@@ -93,12 +93,77 @@ protected:
         *rows.mutable_tablet_uid() = base.tablet_uid();
         rows.mutable_load_id()->set_hi(41);
         rows.mutable_load_id()->set_lo(42);
+        ASSERT_TRUE(bind_staged_rowset(plan, 4, &rows));
     }
 
     auto capture() const {
         return StagedWriteSource::capture(plan, pair, 5, -70, base, companion, rows);
     }
 };
+
+TEST_F(StagedWriteSourceTest, RequestAloneCannotAuthorizeALegacyRowset) {
+    rows.clear_staged_changelog();
+    EXPECT_FALSE(capture());
+}
+
+TEST_F(StagedWriteSourceTest, OriginalPlanIsWriteOnceAndBoundToPhysicalIdentity) {
+    auto initial = rows;
+    plan.set_source_period_id(8);
+    EXPECT_FALSE(bind_staged_rowset(plan, 4, &rows));
+    EXPECT_FALSE(capture());
+    plan.set_source_period_id(7);
+    ASSERT_TRUE(capture());
+    rows.clear_staged_changelog();
+    EXPECT_FALSE(bind_staged_rowset(plan, 5, &rows));
+    EXPECT_FALSE(rows.has_staged_changelog());
+    rows.set_txn_id(21);
+    EXPECT_FALSE(bind_staged_rowset(plan, 4, &rows));
+    rows = initial;
+    rows.mutable_staged_changelog()->clear_schema_hash();
+    EXPECT_FALSE(capture());
+    rows = initial;
+    rows.mutable_load_id()->set_lo(77);
+    EXPECT_FALSE(capture());
+    rows = initial;
+    rows.set_rowset_id_v2("other");
+    EXPECT_FALSE(capture());
+    rows = initial;
+    rows.mutable_tablet_uid()->set_hi(81);
+    *base.mutable_tablet_uid() = rows.tablet_uid();
+    EXPECT_FALSE(capture());
+}
+
+TEST_F(StagedWriteSourceTest, VisibleBasePreservesEvidenceOnlyForTheOriginalPublishedVersion) {
+    auto pending = capture();
+    ASSERT_TRUE(pending);
+    auto read = [&](int64_t version, int64_t tso) {
+        return StagedWriteSource::capture_visible(plan, pair, 5, -70, base, companion, rows,
+                                                   version, tso);
+    };
+    EXPECT_FALSE(read(11, 500));
+    rows.set_rowset_state(VISIBLE);
+    rows.set_start_version(11);
+    rows.set_end_version(11);
+    EXPECT_FALSE(read(11, 500));
+    rows.mutable_commit_tso()->set_start_tso(500);
+    rows.mutable_commit_tso()->set_end_tso(500);
+    ASSERT_TRUE(rows.ParseFromString(rows.SerializeAsString()));
+    EXPECT_FALSE(capture());
+    EXPECT_EQ(pending, read(11, 500));
+    EXPECT_FALSE(read(11, 501));
+    EXPECT_FALSE(read(12, 500));
+    rows.set_start_version(10);
+    EXPECT_FALSE(read(11, 500));
+    rows.set_end_version(10);
+    EXPECT_FALSE(read(10, 500));
+    rows.set_start_version(11);
+    rows.set_end_version(11);
+    rows.mutable_commit_tso()->set_end_tso(501);
+    EXPECT_FALSE(read(11, 500));
+    rows.mutable_commit_tso()->set_end_tso(500);
+    plan.mutable_mapping()->mutable_entries(0)->set_current_column_unique_id(9);
+    EXPECT_FALSE(read(11, 500));
+}
 
 TEST_F(StagedWriteSourceTest, ReloadedMetadataPreservesIdentityOnly) {
     auto frozen = capture();
@@ -192,6 +257,40 @@ TEST_F(StagedWriteSourceTest, PublishedOrDetachedPairCannotSupplyCandidate) {
     base.clear_changelog_pair();
     EXPECT_FALSE(capture());
 }
+TEST_F(StagedWriteSourceTest, CheckpointRequiresUniqueActiveVersionAndConsistentStandaloneCopy) {
+    rows.set_rowset_state(VISIBLE);
+    rows.set_start_version(11);
+    rows.set_end_version(11);
+    std::vector<std::string> values(2);
+    RowsetMetaPB selected;
+    auto read = [&]() {
+        return StagedWriteSource::visible_rows(base, values, 11, rows.rowset_id_v2(), &selected);
+    };
+    EXPECT_FALSE(read());
+    values.push_back(rows.SerializeAsString());
+    EXPECT_TRUE(read());
+    *base.add_rs_metas() = rows;
+    EXPECT_TRUE(read());
+    values.back().clear();
+    EXPECT_FALSE(read());
+    auto conflicting = rows;
+    conflicting.mutable_load_id()->set_hi(81);
+    values.back() = conflicting.SerializeAsString();
+    EXPECT_FALSE(read());
+    values.pop_back();
+    ASSERT_TRUE(read());
+    EXPECT_EQ(rows.SerializeAsString(), selected.SerializeAsString());
+    *base.add_rs_metas() = rows;
+    EXPECT_FALSE(read());
+    base.mutable_rs_metas()->RemoveLast();
+    base.mutable_rs_metas(0)->set_end_version(12);
+    EXPECT_FALSE(read());
+    base.clear_rs_metas();
+    *base.add_stale_rs_metas() = rows;
+    values.push_back(rows.SerializeAsString());
+    EXPECT_FALSE(read());
+}
+
 TEST_F(StagedWriteSourceTest, DiskReopenAndConcurrentReplacementUseOneSnapshot) {
     auto expected = capture();
     ASSERT_TRUE(expected);
@@ -278,6 +377,44 @@ TEST_F(StagedWriteSourceTest, DiskReopenAndConcurrentReplacementUseOneSnapshot) 
     ASSERT_TRUE(db->Write(sync, &good).ok());
     ASSERT_TRUE(read().ok());
     EXPECT_TRUE(matches());
+
+    // Publish a full rowset directly into the checkpoint and retire its separate
+    // metadata. Reopen the store so no in-memory transaction can supply evidence.
+    rows.mutable_load_id()->set_lo(42);
+    rows.set_rowset_state(VISIBLE);
+    rows.set_start_version(11);
+    rows.set_end_version(11);
+    rows.mutable_commit_tso()->set_start_tso(500);
+    rows.mutable_commit_tso()->set_end_tso(500);
+    *base.add_rs_metas() = rows;
+    auto checkpoint = batch();
+    checkpoint.Delete(keys[2]);
+    ASSERT_TRUE(db->Write(sync, &checkpoint).ok());
+    db.reset();
+    raw = nullptr;
+    ASSERT_TRUE(rocksdb::DB::Open(options, path, &raw).ok());
+    db.reset(raw);
+    auto snapshot = [&]() {
+        return meta_snapshot::read(*db, db->DefaultColumnFamily(), keys, partial, &values, true);
+    };
+    EXPECT_TRUE(read().IsNotFound());
+    ASSERT_TRUE(snapshot().ok());
+    ASSERT_EQ(2, values.size());
+    TabletMetaPB reloaded;
+    TabletMetaPB target;
+    RowsetMetaPB selected;
+    ASSERT_TRUE(reloaded.ParseFromString(values[0]));
+    ASSERT_TRUE(target.ParseFromString(values[1]));
+    ASSERT_TRUE(StagedWriteSource::visible_rows(reloaded, values, 11, rows.rowset_id_v2(), &selected));
+    EXPECT_EQ(expected, StagedWriteSource::capture_visible(plan, pair, 5, -70, reloaded, target,
+                                                            selected, 11, 500));
+    ASSERT_TRUE(db->Put(sync, partial, "late").ok());
+    EXPECT_TRUE(snapshot().IsAborted());
+    EXPECT_TRUE(values.empty());
+    ASSERT_TRUE(db->Delete(sync, partial).ok());
+    ASSERT_TRUE(db->Delete(sync, keys[0]).ok());
+    EXPECT_TRUE(snapshot().IsNotFound());
+    EXPECT_TRUE(values.empty());
     db.reset();
     EXPECT_TRUE(rocksdb::DestroyDB(path, options).ok());
 }

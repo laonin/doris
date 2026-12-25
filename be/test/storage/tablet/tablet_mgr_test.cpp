@@ -48,6 +48,7 @@
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
+#include "storage/changelog.h"
 #include "storage/compaction/cumulative_compaction_policy.h"
 #include "storage/compaction/cumulative_compaction_time_series_policy.h"
 #include "service/backend_options.h"
@@ -60,6 +61,8 @@
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/rowset/rowset_meta_manager.h"
+#include "storage/tablet/staged_changelog_write.h"
+#include "storage/task/engine_publish_version_task.h"
 #include "storage/rowset/rowset_reader.h"
 #include "storage/rowset/rowset_reader_context.h"
 #include "storage/rowset/rowset_writer.h"
@@ -752,6 +755,7 @@ TEST_F(ChangelogPairManagerTest, InspectPendingFullWriteThroughService) {
     ASSERT_TRUE(prepare_writer(false).ok());
     EXPECT_NE(TStatusCode::OK, round_trip(request).status.status_code);
     RowsetSharedPtr rows;
+    PStagedChangelogWrite received;
     auto write = [&]() -> Status {
         RowsetWriterContext context;
         context.txn_id = 73;
@@ -772,6 +776,20 @@ TEST_F(ChangelogPairManagerTest, InspectPendingFullWriteThroughService) {
         RETURN_IF_ERROR(writer->add_block(&block));
         RETURN_IF_ERROR(writer->flush());
         RETURN_IF_ERROR(writer->build(rows));
+        // This fixture builds the original rowset directly, without RowsetBuilder.
+        received.set_db_id(plan.db_id);
+        received.set_table_id(plan.table_id);
+        received.set_schema_version(plan.schema_version);
+        received.set_write_txn_id(plan.write_txn_id);
+        received.set_job_id(plan.job_id);
+        received.set_source_period_id(plan.source_period_id);
+        received.set_target_period_id(plan.target_period_id);
+        received.set_source_index_id(plan.source_index_id);
+        received.set_companion_index_id(plan.companion_index_id);
+        RETURN_IF_ERROR(changelog::mapping_from_thrift(mapping, received.mutable_mapping()));
+        if (!rows->rowset_meta()->bind_staged_changelog(received)) {
+            return Status::InternalError("could not bind original rowset");
+        }
         auto guard = engine.pending_local_rowsets().add(rows->rowset_id());
         return engine.txn_manager()->commit_txn(456, *base, 73, context.load_id, rows,
                                                  std::move(guard), false);
@@ -795,10 +813,52 @@ TEST_F(ChangelogPairManagerTest, InspectPendingFullWriteThroughService) {
     wrong.plan.__set_write_txn_id(74);
     EXPECT_FALSE(round_trip(wrong).__isset.observed);
     wrong = request;
+    wrong.plan.__set_source_period_id(6);
+    EXPECT_FALSE(round_trip(wrong).__isset.observed);
+    wrong = request;
     wrong.plan.mapping.entries.front().__set_current_column_unique_id(999);
     EXPECT_FALSE(round_trip(wrong).__isset.observed);
+    const auto pair = *base->tablet_meta()->changelog_pair();
+    std::shared_ptr<const changelog_pair::StagedWriteSource> pending;
+    auto* txns = engine.txn_manager();
+    ASSERT_TRUE(txns->inspect_staged_write(received, pair, 456, &pending).ok());
+    ASSERT_TRUE(pending);
+    std::shared_ptr<const changelog_pair::StagedWriteSource> observed;
+    RowsetSharedPtr pinned;
+    auto inspect = [&](int64_t tso) {
+        return txns->inspect_visible_staged_write(received, pair, 456, 6, tso, &observed, &pinned);
+    };
+    EXPECT_FALSE(inspect(500).ok());
+    TabletPublishStatistics stats;
+    std::shared_ptr<TabletTxnInfo> lifetime;
+    auto published = txns->publish_txn(dir->get_meta(), 456, 73, 101, base->tablet_uid(),
+                                       Version(6, 6), &stats, lifetime, 500);
+    ASSERT_TRUE(published.ok()) << published;
+    ASSERT_TRUE(base->add_inc_rowset(rows).ok());
+    EXPECT_FALSE(round_trip(request).__isset.observed);
+    auto before_checkpoint = inspect(500);
+    ASSERT_TRUE(before_checkpoint.ok()) << before_checkpoint;
+    ASSERT_TRUE(observed);
+    EXPECT_EQ(*pending, *observed);
+    EXPECT_EQ(rows, pinned);
+    EXPECT_FALSE(inspect(501).ok());
+    EXPECT_FALSE(observed);
+    EXPECT_FALSE(pinned);
+    {
+        std::unique_lock lock(base->get_header_lock());
+        base->save_meta();
+    }
+    ASSERT_TRUE(RowsetMetaManager::remove(dir->get_meta(), base->tablet_uid(), rows->rowset_id()).ok());
+    auto checkpoint = inspect(500);
+    ASSERT_TRUE(checkpoint.ok()) << checkpoint;
+    ASSERT_TRUE(observed);
+    EXPECT_EQ(*pending, *observed);
+    EXPECT_EQ(rows, pinned);
     EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
     ASSERT_TRUE(cancel(op).ok());
+    EXPECT_FALSE(inspect(500).ok());
+    EXPECT_FALSE(pinned);
+    EXPECT_FALSE(observed);
     EXPECT_FALSE(round_trip(request).__isset.observed);
     EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
 }
@@ -1338,6 +1398,17 @@ TEST_F(ChangelogPairManagerTest, RecoverIntentAndLostPublishReply) {
     EXPECT_EQ(staged_uid, mgr->get_tablet(102)->tablet_uid());
 }
 
+TEST_F(ChangelogPairManagerTest, QueuedGenericDropCannotRetireOwnedCompanion) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto original = mgr->get_tablet(102);
+    ASSERT_NE(nullptr, original);
+    EXPECT_FALSE(mgr->drop_tablet(102, 202, false).ok());
+    EXPECT_FALSE(mgr->drop_tablet(102, 0, true).ok());
+    EXPECT_EQ(original, mgr->get_tablet(102));
+    ASSERT_TRUE(cancel(op).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+}
+
 TEST_F(ChangelogPairManagerTest, ReportRespectsInterruptedCancelAndReplacementAfterRestart) {
     ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
     const auto base_uid = mgr->get_tablet(101)->tablet_uid();
@@ -1347,6 +1418,8 @@ TEST_F(ChangelogPairManagerTest, ReportRespectsInterruptedCancelAndReplacementAf
     ASSERT_TRUE(save_intent(interrupted).ok());
     ASSERT_TRUE(open_store().ok());
     ASSERT_TRUE(dir->load().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    EXPECT_FALSE(mgr->drop_tablet(102, 202, false).ok());
     ASSERT_NE(nullptr, mgr->get_tablet(102));
     ASSERT_EQ(staged_uid, mgr->get_tablet(102)->tablet_uid());
     std::map<TTabletId, TTablet> report;
@@ -1408,6 +1481,8 @@ TEST_F(ChangelogPairManagerTest, ReportKeepsOrphanedCompanionVisible) {
     std::map<TTabletId, TTablet> report;
     mgr->build_all_report_tablets_info(&report);
     EXPECT_EQ(1, report.count(102));
+    EXPECT_TRUE(mgr->drop_tablet(102, 202, false).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
 }
 
 TEST_F(ChangelogPairManagerTest, FinishInterruptedCancelBeforeNewJob) {
