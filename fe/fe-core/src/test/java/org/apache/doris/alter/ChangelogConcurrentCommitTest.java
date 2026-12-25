@@ -40,6 +40,8 @@ import org.apache.doris.persist.ChangelogActivationDecisionTest;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.task.AgentBatchTask;
+import org.apache.doris.task.AgentTaskQueue;
 import org.apache.doris.task.PublishVersionTask;
 import org.apache.doris.thrift.TChangelogDeriveRequest;
 import org.apache.doris.thrift.TChangelogDeriveResult;
@@ -59,6 +61,7 @@ import org.apache.doris.transaction.ChangelogWriteMapping;
 import org.apache.doris.transaction.ChangelogWritePlan;
 import org.apache.doris.transaction.FakeTransactionIDGenerator;
 import org.apache.doris.transaction.GlobalTransactionMgr;
+import org.apache.doris.transaction.PublishVersionDaemon;
 import org.apache.doris.transaction.SubTransactionState;
 import org.apache.doris.transaction.TabletCommitInfo;
 import org.apache.doris.transaction.TransactionState;
@@ -719,6 +722,72 @@ class ChangelogConcurrentCommitTest {
         Assertions.assertEquals(Map.of(CatalogTestUtil.testPartitionId2, a, SECOND_PARTITION, b), visible);
     }
 
+    private void finishMapped(GlobalTransactionMgr global, Database db, OlapTable table, long id,
+            long a, long b, boolean loseCompanion) throws Exception {
+        TransactionState state = global.getTransactionState(db.getId(), id);
+        long be = CatalogTestUtil.testBackendId1;
+        // Exercise the daemon's task generation without starting its workers or submitting an RPC.
+        var daemon = Mockito.mock(PublishVersionDaemon.class, Mockito.CALLS_REAL_METHODS);
+        var batch = new AgentBatchTask();
+        try (var queue = Mockito.mockStatic(AgentTaskQueue.class)) {
+            Deencapsulation.invoke(daemon, "genPublishTask", List.of(be), state, System.currentTimeMillis(),
+                    new HashMap<>(), batch);
+        }
+        Assertions.assertEquals(1, batch.getAllTasks().size());
+        PublishVersionTask report = state.getPublishVersionTasks().get(be).get(0);
+        Assertions.assertTrue(batch.getAllTasks().contains(report));
+        var request = report.toThrift();
+        Assertions.assertEquals(ChangelogWriteMapping.toThrift(state.getChangelogWriteMappings(id)),
+                request.getChangelogColumnMappings());
+        Assertions.assertEquals(1, request.getChangelogColumnMappingsSize());
+        Map<Long, Long> requested = new HashMap<>();
+        for (var part : request.getPartitionVersionInfos()) {
+            Assertions.assertEquals(1000, part.getCommitTso());
+            Assertions.assertNull(requested.put(part.getPartitionId(), part.getVersion()));
+        }
+        Assertions.assertEquals(Map.of(CatalogTestUtil.testPartitionId2, a + 1, SECOND_PARTITION, b + 1), requested);
+        report.setFinished(true);
+        Map<Long, Long> successes = new HashMap<>();
+        for (Partition partition : table.getPartitions()) {
+            for (var base : partition.getBaseIndex().getTablets()) {
+                successes.put(base.getId(), 0L);
+                successes.put(base.getChangelogTabletId(), 0L);
+            }
+        }
+        Assertions.assertEquals(4, successes.size());
+        Map<Long, Long> visible = new HashMap<>();
+        Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
+        Partition second = table.getPartition(SECOND_PARTITION);
+        if (loseCompanion) {
+            var partial = new HashMap<>(successes);
+            long missing = second.getBaseIndex().getTablet(SECOND_TABLET).getChangelogTabletId();
+            Assertions.assertNotNull(partial.remove(missing));
+            report.setSuccTablets(partial);
+            global.finishTransaction(db.getId(), id, visible, new HashMap<>());
+            Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+            Assertions.assertTrue(visible.isEmpty());
+            Assertions.assertEquals(a, first.getVisibleVersion());
+            Assertions.assertEquals(b, second.getVisibleVersion());
+        }
+        // Only the publish receipt is retried. Do not register, submit or commit a second write.
+        report.setSuccTablets(successes);
+        global.finishTransaction(db.getId(), id, visible, new HashMap<>());
+        Assertions.assertEquals(TransactionStatus.VISIBLE, state.getTransactionStatus());
+        Assertions.assertEquals(Map.of(first.getId(), a + 1, second.getId(), b + 1), visible);
+        for (Partition partition : table.getPartitions()) {
+            Assertions.assertEquals(1000, partition.getTso());
+            Assertions.assertEquals(partition.getCommittedVersion(), partition.getVisibleVersion());
+            for (var base : partition.getBaseIndex().getTablets()) {
+                long companion = base.getChangelogTabletId();
+                Assertions.assertEquals(partition.getVisibleVersion(),
+                        base.getReplicaByBackendId(be).getVersion());
+                Assertions.assertEquals(partition.getVisibleVersion(),
+                        partition.getIndex(table.getBaseIndexMeta().getChangelogIndexId()).getTablet(companion)
+                                .getReplicaByBackendId(be).getVersion());
+            }
+        }
+    }
+
     private ChangelogPreparation.CatchUpPass movingPublication(Env leader, GlobalTransactionMgr global,
             Database db, OlapTable table, String mode) throws Exception {
         boolean loseReceipt = "journalPublishedLost".equals(mode);
@@ -1181,6 +1250,15 @@ class ChangelogConcurrentCommitTest {
                 env.replayChangelogActivation(record);
                 Assertions.assertEquals(a + 1, first.getCommittedVersion());
                 Assertions.assertEquals(b + 1, second.getCommittedVersion());
+                if ("delayed".equals(mode) || "confirmed".equals(mode)
+                        || "journalPublishedDelayedFinish".equals(mode)) {
+                    finishMapped(global, db, table, writer, a, b, !"confirmed".equals(mode));
+                    env.replayChangelogActivation(record);
+                    Assertions.assertEquals(a + 1, first.getVisibleVersion());
+                    Assertions.assertEquals(b + 1, second.getVisibleVersion());
+                    Assertions.assertTrue(pass.activation.sameActivation(
+                            table.captureChangelogActivation(job.getJobId())));
+                }
             }
         } finally {
             Config.enable_feature_changelog = enabled;
