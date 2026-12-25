@@ -55,7 +55,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.planner.OlapScanNode;
-import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -263,8 +262,8 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
             return offsetMap;
         }
         Long cutoffTso = table.hasChangelogTtl()
-                ? TSOTimestamp.calculateCutoff(cascadesContext.getStatementContext().getChangelogReferenceTso(),
-                        table.getChangelogConfig().getTtlSeconds())
+                ? ChangelogUtils.retentionCutoff(table,
+                        cascadesContext.getStatementContext().getChangelogReferenceTso())
                 : null;
         // An expired start is rejected for MIN_DELTA and clipped to the first retained TSO otherwise. An IVM read
         // rejects it whatever its scan type: a duplicate-key base table is read APPEND_ONLY, and a clipped start

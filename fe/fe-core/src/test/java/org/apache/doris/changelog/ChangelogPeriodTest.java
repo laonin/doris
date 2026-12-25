@@ -35,6 +35,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.RecyclePartitionParam;
 import org.apache.doris.catalog.Replica;
+import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
@@ -49,6 +50,9 @@ import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
+import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.ModifyTablePropertyOperationLog;
+import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.PlanNodeId;
@@ -59,11 +63,13 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TPlanNode;
+import org.apache.doris.tso.TSOService;
 import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import java.util.List;
@@ -436,6 +442,92 @@ class ChangelogPeriodTest {
             Assertions.assertEquals(companions.get(i).getId(), bases.get(i).getChangelogTabletId());
             Assertions.assertEquals(bases.get(i).getId(), companions.get(i).getChangelogBaseTabletId());
         }
+    }
+
+    @Test
+    void longerRetentionDoesNotReviveExpiredCheckpointsAfterReplay() throws Exception {
+        OlapTable table = closed();
+        for (var base : table.getPartition(4).getBaseIndex().getTablets()) {
+            base.getReplicaByBackendId(9).setPathHash(309);
+            base.getReplicaByBackendId(9).setSchemaHash(42);
+        }
+        activate(table, Map.of(4L, 40L), Map.of(204L, 40L, 205L, 40L));
+        Env env = Mockito.mock(Env.class);
+        Database db = Mockito.mock(Database.class);
+        Mockito.when(db.getId()).thenReturn(1L);
+        TSOService clock = Mockito.mock(TSOService.class);
+        Mockito.when(clock.getTSO()).thenReturn(FOLLOWING);
+        Mockito.when(env.getTSOService()).thenReturn(clock);
+        EditLog log = Mockito.mock(EditLog.class);
+        Mockito.doCallRealMethod().when(env).setEditLog(log);
+        env.setEditLog(log);
+        Mockito.doCallRealMethod().when(env).updateChangelogConfig(
+                Mockito.same(db), Mockito.same(table), Mockito.any(ChangelogConfig.class));
+
+        // Reproduce both journal writes of a retention extension. The first keeps
+        // the shorter policy until every tablet has acknowledged the longer one.
+        ChangelogConfig staged = new ChangelogConfig(table.getChangelogConfig());
+        staged.setTtlSeconds(4);
+        staged.setConfigVersion(staged.getConfigVersion() + 1);
+        table.writeLock();
+        try {
+            table.setChangelogConfig(staged);
+            staged = new ChangelogConfig(staged);
+            staged.setConfigVersion(staged.getConfigVersion() + 1);
+            env.updateChangelogConfig(db, table, staged);
+        } finally {
+            table.writeUnlock();
+        }
+        rejected(table, exact(103, REOPEN, FOLLOWING), FOLLOWING, ChangelogUtils.CHANGELOG_OFFSET_EXPIRED);
+        OlapTable replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+        ChangelogConfig extended = new ChangelogConfig(staged);
+        extended.setTtlSeconds(10);
+        table.writeLock();
+        try {
+            env.updateChangelogConfig(db, table, extended);
+        } finally {
+            table.writeUnlock();
+        }
+
+        var records = ArgumentCaptor.forClass(ModifyTablePropertyOperationLog.class);
+        Mockito.verify(log, Mockito.times(2)).logUpdateBinlogConfig(records.capture());
+        var entry = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(records.getValue()),
+                ModifyTablePropertyOperationLog.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getDbOrMetaException(1L)).thenReturn(db);
+        Mockito.when(db.getTableOrMetaException(table.getId(), TableType.OLAP)).thenReturn(replay);
+        Mockito.doCallRealMethod().when(env).replayModifyTableProperty(OperationType.OP_UPDATE_BINLOG_CONFIG, entry);
+        env.replayModifyTableProperty(OperationType.OP_UPDATE_BINLOG_CONFIG, entry);
+        long cutoff = TSOTimestamp.calculateCutoff(FOLLOWING, 4);
+        long first = TSOTimestamp.nextTso(cutoff);
+        for (var restored : List.of(table, replay, GsonUtils.GSON.fromJson(
+                GsonUtils.GSON.toJson(replay), OlapTable.class))) {
+            Assertions.assertEquals(10, restored.getChangelogConfig().getTtlSeconds());
+            rejected(restored, exact(103, REOPEN, FOLLOWING), FOLLOWING, ChangelogUtils.CHANGELOG_OFFSET_EXPIRED);
+            rejected(restored, exact(103, cutoff, FOLLOWING), FOLLOWING, ChangelogUtils.CHANGELOG_OFFSET_EXPIRED);
+            var args = new TableScanParams("incr", exact(103, first, FOLLOWING), List.of());
+            Assertions.assertEquals(Pair.of(first, FOLLOWING), bind(restored, args, FOLLOWING).getPartitionOffset(4));
+        }
+        // A second extension sees a less restrictive computed cutoff. The durable
+        // high-water mark must not move backwards even though the clock has advanced.
+        Mockito.when(clock.getTSO()).thenReturn(TSOTimestamp.nextTso(FOLLOWING));
+        ChangelogConfig again = new ChangelogConfig(extended);
+        again.setConfigVersion(again.getConfigVersion() + 1);
+        table.writeLock();
+        try {
+            env.updateChangelogConfig(db, table, again);
+            again = new ChangelogConfig(again);
+            again.setTtlSeconds(20);
+            env.updateChangelogConfig(db, table, again);
+        } finally {
+            table.writeUnlock();
+        }
+        Mockito.verify(clock, Mockito.times(2)).getTSO();
+        OlapTable latest = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+        rejected(latest, exact(103, cutoff, FOLLOWING), FOLLOWING, ChangelogUtils.CHANGELOG_OFFSET_EXPIRED);
+        var retained = new TableScanParams("incr", exact(103, first, FOLLOWING), List.of());
+        Assertions.assertEquals(Pair.of(first, FOLLOWING), bind(latest, retained, FOLLOWING).getPartitionOffset(4));
     }
 
     @Test

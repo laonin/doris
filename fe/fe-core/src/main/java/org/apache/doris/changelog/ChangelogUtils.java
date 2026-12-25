@@ -18,6 +18,7 @@
 package org.apache.doris.changelog;
 
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.tso.TSOTimestamp;
@@ -37,6 +38,23 @@ public class ChangelogUtils {
 
     public static String wrapChangelogIndexName(String originTableName) {
         return CHANGELOG_INDEX_NAME + "(" + originTableName + ")";
+    }
+
+    /** Include any irreversible expiration under an earlier retention policy. */
+    public static long retentionCutoff(OlapTable table, long referenceTso) {
+        long cutoff = TSOTimestamp.calculateCutoff(referenceTso, table.getChangelogConfig().getTtlSeconds());
+        if (table.getChangelogPeriodId() == 0 || table.getTableProperty() == null) {
+            return cutoff;
+        }
+        String stored = table.getTableProperty().getProperties().get(TableProperty.CHANGELOG_EXPIRED_THROUGH);
+        if (stored == null) {
+            return cutoff;
+        }
+        long expired = Long.parseLong(stored);
+        if (expired < 0 || expired > TSOTimestamp.MAX_REAL_TSO) {
+            throw new AnalysisException("Invalid changelog expiration boundary");
+        }
+        return Math.max(cutoff, expired);
     }
 
     /** A matching checkpoint alone cannot make a retired period readable again. */

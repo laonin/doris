@@ -56,6 +56,8 @@ import java.util.Map;
  */
 public class TableProperty implements GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(TableProperty.class);
+    // Internal replay metadata. Extending retention cannot recover changes already eligible for deletion.
+    public static final String CHANGELOG_EXPIRED_THROUGH = "__changelog_expired_through_tso";
     private static final String DEFAULT_REPLICATION_NUM =
             "default." + PropertyAnalyzer.PROPERTIES_REPLICATION_NUM;
     private static final String DEFAULT_REPLICATION_ALLOCATION =

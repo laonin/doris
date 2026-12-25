@@ -936,8 +936,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
             boolean rejectExpiredStart, StatementContext statementContext) {
         Long cutoffTso = null;
         if (table.hasChangelogTtl()) {
-            cutoffTso = TSOTimestamp.calculateCutoff(statementContext.getChangelogReferenceTso(),
-                    table.getChangelogConfig().getTtlSeconds());
+            cutoffTso = ChangelogUtils.retentionCutoff(table, statementContext.getChangelogReferenceTso());
         }
         return ChangelogUtils.resolveScanRange(range, table.getChangelogPeriodId(), table.getChangelogPeriodStartTso(),
                 cutoffTso, rejectExpiredStart);

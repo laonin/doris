@@ -1800,7 +1800,8 @@ public class MetadataGenerator {
 
                 Map<String, String> propertiesMap = property.getProperties();
                 propertiesMap.forEach((key, value) -> {
-                    if (ChangelogConfig.CONFIG_VERSION.equals(key)) {
+                    if (ChangelogConfig.CONFIG_VERSION.equals(key)
+                            || TableProperty.CHANGELOG_EXPIRED_THROUGH.equals(key)) {
                         // internal persistence property, not a table property
                         return;
                     }

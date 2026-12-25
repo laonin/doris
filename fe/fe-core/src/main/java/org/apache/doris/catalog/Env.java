@@ -53,6 +53,7 @@ import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.changelog.ChangelogMonitor;
 import org.apache.doris.changelog.ChangelogTtlDiscovery;
+import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.clone.ColocateTableCheckerAndBalancer;
 import org.apache.doris.clone.DynamicPartitionScheduler;
 import org.apache.doris.clone.TabletChecker;
@@ -317,6 +318,7 @@ import org.apache.doris.transaction.GlobalExternalTransactionInfoMgr;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
 import org.apache.doris.transaction.PublishVersionDaemon;
 import org.apache.doris.tso.TSOService;
+import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
@@ -6745,11 +6747,25 @@ public class Env {
     // the table properties.
     public void updateChangelogConfig(Database db, OlapTable table, ChangelogConfig newChangelogConfig) {
         Preconditions.checkArgument(table.isWriteLockHeldByCurrentThread());
+        Map<String, String> properties = newChangelogConfig.toProperties();
+        ChangelogConfig old = table.getChangelogConfig();
+        if (table.getChangelogPeriodId() > 0 && old.isTtlEnabled()
+                && newChangelogConfig.getTtlSeconds() > old.getTtlSeconds()) {
+            // This is the final publication, after all tablets accepted the longer TTL.
+            // Persist the inclusive old cutoff in the same record. Replay must not sample a new clock.
+            long now = getTSOService().getTSO();
+            Preconditions.checkState(now > 0 && now <= TSOTimestamp.MAX_REAL_TSO, "Invalid retention timestamp");
+            long cutoff = ChangelogUtils.retentionCutoff(table, now);
+            properties.put(TableProperty.CHANGELOG_EXPIRED_THROUGH, Long.toString(cutoff));
+        }
         table.setChangelogConfig(newChangelogConfig);
+        if (properties.containsKey(TableProperty.CHANGELOG_EXPIRED_THROUGH)) {
+            table.getTableProperty().modifyTableProperties(TableProperty.CHANGELOG_EXPIRED_THROUGH,
+                    properties.get(TableProperty.CHANGELOG_EXPIRED_THROUGH));
+        }
         onTableChanged(table);
         ModifyTablePropertyOperationLog info =
-                new ModifyTablePropertyOperationLog(db.getId(), table.getId(), table.getName(),
-                        newChangelogConfig.toProperties());
+                new ModifyTablePropertyOperationLog(db.getId(), table.getId(), table.getName(), properties);
         editLog.logUpdateBinlogConfig(info);
     }
 
