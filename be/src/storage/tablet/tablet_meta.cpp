@@ -18,6 +18,7 @@
 #include "storage/tablet/tablet_meta.h"
 
 #include <bvar/bvar.h>
+#include <fmt/format.h>
 #include <gen_cpp/Descriptors_types.h>
 #include <gen_cpp/FrontendService_types.h>
 #include <gen_cpp/Types_types.h>
@@ -48,6 +49,7 @@
 #include "storage/file_header.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
+#include "storage/olap_meta.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_meta_manager.h"
 #include "storage/tablet/tablet_fwd.h"
@@ -752,6 +754,42 @@ Status TabletMeta::save(const string& file_path, const TabletMetaPB& tablet_meta
     return Status::OK();
 }
 
+// Pair acknowledgements must survive a power loss even with sync_tablet_meta disabled.
+// Use the ordinary tablet header key and WAL, without changing unrelated writes.
+static Status save_changelog_header(DataDir* dir, TabletMeta* meta, bool shutdown) {
+    const auto uid = meta->tablet_uid();
+    if (uid.hi == 0 && uid.lo == 0) {
+        return Status::Aborted("Invalid changelog tablet UID");
+    }
+    std::string encoded;
+    if (shutdown) {
+        TabletMetaPB snapshot;
+        meta->to_meta_pb(&snapshot, false);
+        snapshot.set_tablet_state(PB_SHUTDOWN);
+        if (!snapshot.SerializeToString(&encoded)) {
+            return Status::InternalError("Cannot serialize changelog companion shutdown");
+        }
+    } else {
+        meta->serialize(&encoded);
+    }
+    auto key = fmt::format("{}{}_{}", HEADER_PREFIX, meta->tablet_id(), meta->schema_hash());
+    return dir->get_meta()->put(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, key, encoded, true);
+}
+
+Status TabletMeta::save_changelog_companion(DataDir* data_dir, bool shutdown) {
+    std::lock_guard lock(_meta_lock);
+    if (!is_changelog_tablet() || !_changelog_pair ||
+        _changelog_pair->phase() != ChangelogPairPB::PREPARED ||
+        _tablet_state != TabletState::TABLET_RUNNING || _changelog_tablet_id != 0) {
+        return Status::Aborted("Unexpected changelog companion state");
+    }
+    RETURN_IF_ERROR(save_changelog_header(data_dir, this, shutdown));
+    if (shutdown) {
+        _tablet_state = TabletState::TABLET_SHUTDOWN;
+    }
+    return Status::OK();
+}
+
 Status TabletMeta::save_changelog_pair(DataDir* data_dir, const ChangelogPairPB& pair) {
     std::lock_guard lock(_meta_lock);
     auto previous = _changelog_pair;
@@ -760,9 +798,7 @@ Status TabletMeta::save_changelog_pair(DataDir* data_dir, const ChangelogPairPB&
     if (pair.phase() == ChangelogPairPB::PUBLISHED) {
         _changelog_tablet_id = pair.companion_tablet_id();
     }
-    std::string encoded;
-    serialize(&encoded);
-    auto status = TabletMetaManager::save(data_dir, tablet_id(), schema_hash(), encoded);
+    auto status = save_changelog_header(data_dir, this, false);
     if (!status.ok()) {
         _changelog_pair = std::move(previous);
         _changelog_tablet_id = active;

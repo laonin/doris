@@ -2860,6 +2860,9 @@ public class Env {
 
     // A preparation record alone never changes the published schema, recording period or retention.
     public void recordChangelogSwitchIntent(ChangelogSwitchInfo info) throws UserException {
+        if (info.getState() == ChangelogSwitchInfo.State.DISABLED) {
+            throw new DdlException("Preparation cannot publish a changelog disable decision");
+        }
         if (!isMaster() || !isReady()) {
             throw new DdlException("Only a ready leader may record changelog work");
         }
@@ -2904,11 +2907,15 @@ public class Env {
 
     public void replayChangelogSwitchIntent(ChangelogSwitchInfo info) throws MetaNotFoundException {
         OlapTable table = changelogTable(info);
+        boolean applied;
         table.writeLock();
         try {
-            table.applyChangelogSwitchIntent(info);
+            applied = table.applyChangelogSwitchIntent(info);
         } finally {
             table.writeUnlock();
+        }
+        if (applied && info.getState() == ChangelogSwitchInfo.State.DISABLED) {
+            onTableChanged(table);
         }
     }
 

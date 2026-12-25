@@ -35,6 +35,8 @@ import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.persist.ChangelogSwitchInfo.State;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.BackendService;
+import org.apache.doris.thrift.TChangelogDeriveRequest;
+import org.apache.doris.thrift.TChangelogDeriveResult;
 import org.apache.doris.thrift.TChangelogInspectRequest;
 import org.apache.doris.thrift.TChangelogInspectResult;
 import org.apache.doris.thrift.TChangelogPairAction;
@@ -98,6 +100,7 @@ final class ChangelogPreparation {
                             + ", partitions awaiting prefix " + pass.cut.prefixDebt.size()
                             + ", partitions advanced after sample " + pass.cut.advancedThrough.size()
                             + ", ordered source transactions " + pass.cut.ordered.size()
+                            + ", privately derived transactions " + pass.derivedTransactions
                             + ", partitions missing source versions " + pass.cut.missing.size());
         }
 
@@ -268,6 +271,18 @@ final class ChangelogPreparation {
                 return withClient(env, pool, request.getBackendId(), null,
                         (client, current) -> client.inspectChangelogWrite(request));
             }
+
+            @Override
+            public TChangelogDeriveResult derive(TChangelogDeriveRequest request) throws TException {
+                TChangelogInspectRequest source = request.getSource().getObserved();
+                return withClient(env, pool, source.getBackendId(), source.getPathHash(),
+                        (client, current) -> client.deriveChangelogEvents(request));
+            }
+
+            @Override
+            public BooleanSupplier pin(long backendId, long pathHash) throws TException {
+                return endpoint(env, backendId, pathHash, new TNetworkAddress());
+            }
         };
     }
 
@@ -308,25 +323,32 @@ final class ChangelogPreparation {
         return match;
     }
 
-    private static <T> T withClient(Env env, GenericPool<BackendService.Client> pool, long backendId,
-            Long cancelPath, Call<T> call) throws TException {
+    private static BooleanSupplier endpoint(Env env, long backendId, Long pathHash, TNetworkAddress address)
+            throws TException {
         long epoch = env.getEpoch();
         Backend backend = env.getClusterInfo().getBackend(backendId);
         if (!env.isMaster() || !env.isReady() || backend == null || !backend.supportsOnlineChangelog()) {
             throw new TException("Changelog endpoint unavailable for backend " + backendId);
         }
-        TNetworkAddress address = new TNetworkAddress(backend.getHost(), backend.getBePort());
+        address.setHostname(backend.getHost());
+        address.setPort(backend.getBePort());
         long process = backend.getProcessEpoch();
-        DiskInfo disk = cancelPath == null ? null : onlineDisk(backend, cancelPath);
-        if (cancelPath != null && (backend.getId() != backendId || process <= 0
-                || cancelPath == -1 || disk == null)) {
-            throw new TException("Unverified changelog cancellation destination " + backendId);
+        DiskInfo disk = pathHash == null ? null : onlineDisk(backend, pathHash);
+        if (pathHash != null && (backend.getId() != backendId || process <= 0
+                || pathHash == -1 || disk == null)) {
+            throw new TException("Unverified changelog destination " + backendId);
         }
-        BooleanSupplier current = () -> env.isMaster() && env.isReady() && env.getEpoch() == epoch
+        return () -> env.isMaster() && env.isReady() && env.getEpoch() == epoch
                 && env.getClusterInfo().getBackend(backendId) == backend && backend.supportsOnlineChangelog()
                 && address.getHostname().equals(backend.getHost()) && address.getPort() == backend.getBePort()
                 && backend.getProcessEpoch() == process
-                && (cancelPath == null || onlineDisk(backend, cancelPath) == disk);
+                && (pathHash == null || onlineDisk(backend, pathHash) == disk);
+    }
+
+    private static <T> T withClient(Env env, GenericPool<BackendService.Client> pool, long backendId,
+            Long pathHash, Call<T> call) throws TException {
+        TNetworkAddress address = new TNetworkAddress();
+        BooleanSupplier current = endpoint(env, backendId, pathHash, address);
         BackendService.Client client;
         try {
             client = pool.borrowObject(address);
@@ -508,6 +530,7 @@ final class ChangelogPreparation {
         final Map<Long, Long> prefixDebt;
         final Map<Long, Long> advancedThrough;
 
+        final boolean completeOrder;
         final Map<Long, Published> ordered;
         final Map<Long, Long> missing;
 
@@ -573,6 +596,8 @@ final class ChangelogPreparation {
                 }
             });
             missing = Map.copyOf(holes);
+            // A second transaction for an already covered version must not look like a complete suffix.
+            completeOrder = !conflict && sources.size() == byTime.size() && missing.isEmpty();
         }
 
         // The original prefix stays fixed even if publication advances during an
@@ -624,11 +649,12 @@ final class ChangelogPreparation {
         final int unverifiedTransactions;
         final int observedSources;
         final int publishedSources;
+        final int derivedTransactions;
         final CommitCut cut;
 
         CatchUpPass(ChangelogSwitchInfo job, int requested, int acknowledged, Map<Long, Long> confirmedVersions,
                 CommitStatus commitStatus, boolean prefixAdvanced, int unverifiedTransactions,
-                int observedSources, int publishedSources, CommitCut cut) {
+                int observedSources, int publishedSources, int derivedTransactions, CommitCut cut) {
             this.job = job;
             this.requested = requested;
             this.acknowledged = acknowledged;
@@ -638,6 +664,7 @@ final class ChangelogPreparation {
             this.unverifiedTransactions = unverifiedTransactions;
             this.observedSources = observedSources;
             this.publishedSources = publishedSources;
+            this.derivedTransactions = derivedTransactions;
             this.cut = cut;
         }
     }
@@ -657,6 +684,9 @@ final class ChangelogPreparation {
         Map<Long, CatchUpTarget> targets = previous == null ? sample : previous.prefix(sample);
         int requested = 0;
         int acknowledged = 0;
+        // Only a later pass can observe committed sources beyond the original cut.
+        boolean candidate = previous != null && !check.getPublished().isEmpty();
+        Map<Long, BooleanSupplier> endpoints = new HashMap<>();
         Map<Long, Long> confirmed = new HashMap<>();
         for (Map.Entry<Long, CatchUpTarget> entry : targets.entrySet()) {
             if (entry.getValue().visible > entry.getValue().start) {
@@ -666,6 +696,14 @@ final class ChangelogPreparation {
         for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
             ReplicaPair pair = entry.getValue();
             CatchUpTarget target = targets.get(pair.getPartitionId());
+            if (candidate) {
+                try {
+                    endpoints.put(entry.getKey(), sender.pin(pair.getBackendId(), pair.getPathHash()));
+                } catch (TException e) {
+                    candidate = false;
+                    LOG.debug("Cannot verify changelog endpoint for replica {}", entry.getKey(), e);
+                }
+            }
             if (target.visible == target.start) {
                 continue;
             }
@@ -725,9 +763,44 @@ final class ChangelogPreparation {
         }
         CommitCut cut = lowerBound > 0
                 ? new CommitCut(epoch, lowerBound, targets, confirmed, current, check) : null;
+        int derived = 0;
+        if (candidate && cut != null && cut.completeOrder && !cut.ordered.isEmpty() && cut.prefixDebt.isEmpty()
+                && requested == acknowledged && status == CommitStatus.BE_UNVERIFIED
+                && check.getPendingWrites().isEmpty() && staged.checkRollingPlacement(table, job)) {
+            boolean complete = ChangelogInspection.derive(job, cut, sender, endpoints,
+                    () -> currentSample(env, table, job, epoch, check));
+            if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+                return null;
+            }
+            // Private materialization is diagnostic only. Never promote the commit check or publish a pair.
+            if (complete && staged.checkRollingPlacement(table, job)
+                    && endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
+                    && currentSample(env, table, job, epoch, check)) {
+                derived = cut.ordered.size();
+            }
+        }
         return new CatchUpPass(job, requested, acknowledged, confirmed, status, advanced,
                 status == CommitStatus.PENDING_WRITES ? check.getProbes().size() : 0,
-                status == CommitStatus.PENDING_WRITES ? sources : 0, published, cut);
+                status == CommitStatus.PENDING_WRITES ? sources : 0, published, derived, cut);
+    }
+
+    private static boolean currentSample(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
+            CommitCheck check) {
+        if (env.getEpoch() != epoch || job.expiredAt(System.currentTimeMillis())
+                || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+            return false;
+        }
+        table.readLock();
+        try {
+            return table.getChangelogSwitchIntent() == job && env.getEpoch() == epoch
+                    && env.getGlobalTransactionMgr().recheckChangelogCommits(table, check)
+                            == CommitStatus.BE_UNVERIFIED;
+        } catch (AnalysisException e) {
+            LOG.debug("Cannot revalidate private event sources for job {}", job.getJobId(), e);
+            return false;
+        } finally {
+            table.readUnlock();
+        }
     }
 
     // Each pass starts from the durable catalog, never from a client-side list of receipts.

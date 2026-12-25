@@ -28,6 +28,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.transaction.ChangelogWritePlan.ActivityCheck;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.transaction.TransactionState.LoadJobSourceType;
@@ -44,7 +45,7 @@ import java.util.concurrent.TimeUnit;
  * Only a publisher ordered with both transactions and dependency changes can
  * consume a fresh check. Never hold the source table lock across catalog scans.
  */
-final class ChangelogDisableCheck {
+public final class ChangelogDisableCheck {
     enum ExternalConsumers {
         UNKNOWN, ACTIVE, DETACHED
     }
@@ -150,6 +151,27 @@ final class ChangelogDisableCheck {
         }
         if (versions.isEmpty()) {
             throw new AnalysisException("No partition versions available to verify changelog retention");
+        }
+    }
+
+    // Replay checks only deterministic source metadata at the journaled TSO. It cannot
+    // grant permission for a live disable or infer detachment from a follower's catalog.
+    public static boolean matchesReplay(OlapTable table, ChangelogSwitchInfo info) {
+        ChangelogSwitchInfo.ClosedPeriod closed = info.getClosedPeriod();
+        if (!table.isWriteLockHeldByCurrentThread() || closed == null || table.getId() != info.getTableId()
+                || table.getBaseIndexId() != closed.getBaseIndexId() || !table.hasChangelog()
+                || table.getChangelogPeriodStartTso() != closed.getStartTso()
+                || !info.matchesSource(table.getChangelogPeriodId(), table.getBaseSchemaVersion(),
+                        table.getChangelogConfig())) {
+            return false;
+        }
+        try {
+            ChangelogDisableCheck snapshot = new ChangelogDisableCheck(info.getDbId(), table, closed.getEndTso(), null);
+            return snapshot.companionId == closed.getIndexId()
+                    && snapshot.versions.equals(info.getPartitionVersions())
+                    && snapshot.lastCommits.equals(closed.getLastCommits());
+        } catch (AnalysisException inconsistent) {
+            return false;
         }
     }
 

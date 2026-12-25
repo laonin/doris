@@ -26,6 +26,8 @@
 #include <filesystem>
 #include <iterator>
 #include <list>
+#include <limits>
+#include <map>
 #include <new>
 #include <optional>
 #include <ostream>
@@ -37,6 +39,7 @@
 #include "common/config.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "cpp/sync_point.h"
 #include "load/delta_writer/delta_writer.h"
 #include "core/block/block.h"
 #include "storage/changelog.h"
@@ -63,6 +66,7 @@
 #include "storage/tablet/tablet_meta_manager.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/time.h"
 
 namespace doris {
@@ -776,6 +780,201 @@ Status TxnManager::build_staged_changelog_events(
     draft->commit_tso = commit_tso;
     *result = std::move(draft);
     return Status::OK();
+}
+
+// Only the unpublished destination header is locked here. Read back the exact
+// persisted header, including on retry after a lost reply or process restart.
+static Status staged_event_header(Tablet* tablet, const ChangelogPairPB& pair,
+                                  TabletMetaPB* disk) {
+    const auto& tag = tablet->tablet_meta()->changelog_pair();
+    if (!tablet->is_used() || !tag || tag->phase() != ChangelogPairPB::PREPARED ||
+        !changelog_pair::matches(*tag, pair) || !tablet->is_changelog_tablet() ||
+        tablet->tablet_meta()->changelog_tablet_id() != 0 ||
+        tablet->tablet_state() != TabletState::TABLET_RUNNING) {
+        return Status::Aborted("Staged event destination is no longer private");
+    }
+    std::string data;
+    auto key = fmt::format("{}{}_{}", HEADER_PREFIX, tablet->tablet_id(), tablet->schema_hash());
+    RETURN_IF_ERROR(tablet->data_dir()->get_meta()->get(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX,
+                                                       key, &data));
+    if (!disk->ParseFromString(data) || !disk->has_changelog_pair() ||
+        disk->changelog_pair().phase() != ChangelogPairPB::PREPARED ||
+        !changelog_pair::matches(disk->changelog_pair(), pair) ||
+        !(tablet->tablet_uid() == disk->tablet_uid()) || disk->tablet_id() != tablet->tablet_id() ||
+        disk->tablet_state() != PB_RUNNING || disk->changelog_tablet_id() != 0 ||
+        disk->table_id() != tablet->table_id() || disk->partition_id() != tablet->partition_id() ||
+        disk->tablet_role() != TABLET_ROLE_CHANGELOG || disk->in_restore_mode() ||
+        static_cast<size_t>(disk->rs_metas_size()) != tablet->rowset_map().size()) {
+        return Status::Aborted("Private event header changed");
+    }
+    return Status::OK();
+}
+
+// A prefix covers [0, B_version]. Suffix entries must be individual versions
+// ordered by increasing event TSO. Compare every persisted rowset to its live ID.
+static Status verify_event_prefix(Tablet* tablet, const TabletMetaPB& disk,
+                                  const ChangelogPairPB& pair,
+                                  const TxnManager::StagedCommitOrder& order,
+                                  const PStagedEventReceipt& wanted,
+                                  PStagedEventReceipt* existing) {
+    std::map<int64_t, const RowsetMetaPB*> by_version;
+    for (const auto& row : disk.rs_metas()) {
+        auto active = tablet->get_rowset_by_version({row.start_version(), row.end_version()});
+        if (!active || active->rowset_id().to_string() != row.rowset_id_v2() ||
+            !row.has_start_version() || !row.has_end_version() || row.end_version() < row.start_version() ||
+            row.end_version() == std::numeric_limits<int64_t>::max() ||
+            !by_version.emplace(row.start_version(), &row).second) {
+            return Status::Aborted("Divergent event rowset");
+        }
+    }
+    int64_t next = 0;
+    int64_t last = order.lower_bound - 1;
+    for (const auto& [start, row] : by_version) {
+        if (start != next || row->rowset_state() != VISIBLE || row->has_delete_predicate()) {
+            return Status::Aborted("Private event version gap");
+        }
+        next = row->end_version() + 1;
+        if (row->end_version() <= order.prefix) {
+            if (!row->empty() || row->num_rows() || row->num_segments() || row->has_staged_event() ||
+                (start > pair.start_version() && row->has_commit_tso() &&
+                 (row->commit_tso().start_tso() != -1 || row->commit_tso().end_tso() != -1))) {
+                return Status::Aborted("Unexpected rowset in empty changelog prefix");
+            }
+            continue;
+        }
+        const auto& proof = row->staged_event();
+        if (!changelog_pair::owns_private_event(*row, pair, disk.tablet_uid(), disk.table_id(),
+                                                disk.partition_id()) ||
+            proof.prefix_version() != order.prefix || proof.lower_bound() != order.lower_bound ||
+            proof.event_tso() <= last ||
+            (start != order.version &&
+             proof.source().plan().write_txn_id() == order.txn_id)) {
+            return Status::Aborted("Unverified staged event history");
+        }
+        last = proof.event_tso();
+        if (start == order.version) {
+            PStagedEventReceipt expected = wanted;
+            expected.set_event_rowset_id(proof.event_rowset_id());
+            auto active = tablet->get_rowset_by_version({start, start});
+            const auto* live = active ? active->rowset_meta()->staged_event() : nullptr;
+            if (!live || live->SerializeAsString() != expected.SerializeAsString() ||
+                proof.SerializeAsString() != expected.SerializeAsString() ||
+                !active->check_rowset_segment()) {
+                return Status::Aborted("Conflicting event at requested version");
+            }
+            *existing = proof;
+        }
+    }
+    if (!existing->has_event_rowset_id() && (next != order.version || order.event_tso <= last)) {
+        return Status::Aborted("Staged event must follow its complete prefix");
+    }
+    return Status::OK();
+}
+
+Status TxnManager::install_staged_changelog_events(
+        const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
+        const StagedCommitOrder& order, const changelog_pair::StagedWriteSource& observed,
+        PStagedEventReceipt* receipt) {
+    if (!receipt || order.txn_id != plan.write_txn_id() || order.version <= order.prefix ||
+        order.prefix < pair.start_version() || order.lower_bound <= 0 ||
+        order.event_tso < order.lower_bound || order.version == std::numeric_limits<int64_t>::max() ||
+        order.event_tso == std::numeric_limits<int64_t>::max() || !changelog_pair::valid(pair)) {
+        return Status::InvalidArgument("Invalid staged event order");
+    }
+    receipt->Clear();
+    auto* manager = _engine.tablet_manager();
+    RETURN_IF_ERROR(manager->register_transition_tablet(pair.base_tablet_id(), "derive changelog"));
+    Defer release_base([&] {
+        manager->unregister_transition_tablet(pair.base_tablet_id(), "derive changelog");
+    });
+    RETURN_IF_ERROR(manager->register_transition_tablet(pair.companion_tablet_id(), "derive changelog"));
+    Defer release_dest([&] {
+        manager->unregister_transition_tablet(pair.companion_tablet_id(), "derive changelog");
+    });
+    auto tablet = manager->get_tablet(pair.companion_tablet_id());
+    if (!tablet) {
+        return Status::Aborted("Missing staged event destination");
+    }
+    std::shared_ptr<const changelog_pair::StagedWriteSource> current;
+    RowsetSharedPtr source;
+    RETURN_IF_ERROR(_inspect_staged_write(plan, pair, order.partition_id, order.version,
+                                         order.event_tso, &current, &source, nullptr, &order));
+    if (!current || *current != observed || !source) {
+        return Status::Aborted("Staged event source replaced");
+    }
+    PStagedEventReceipt wanted;
+    wanted.mutable_source()->CopyFrom(source->rowset_meta()->get_rowset_pb().staged_changelog());
+    wanted.mutable_pair()->CopyFrom(pair);
+    wanted.mutable_companion_uid()->set_hi(tablet->tablet_uid().hi);
+    wanted.mutable_companion_uid()->set_lo(tablet->tablet_uid().lo);
+    wanted.set_prefix_version(order.prefix);
+    wanted.set_lower_bound(order.lower_bound);
+    wanted.set_event_tso(order.event_tso);
+    wanted.set_version(order.version);
+    wanted.set_event_rows(source->num_rows());
+    std::unique_ptr<PendingChangelogEvents> draft;
+    for (;;) {
+        {
+            std::unique_lock migration(tablet->get_migration_lock(), std::try_to_lock);
+            if (!migration) {
+                return Status::Aborted("Private destination migration busy");
+            }
+            std::unique_lock header(tablet->get_header_lock(), std::try_to_lock);
+            if (!header) {
+                return Status::Aborted("Private destination busy");
+            }
+            TabletMetaPB disk;
+            RETURN_IF_ERROR(staged_event_header(tablet.get(), pair, &disk));
+            PStagedEventReceipt found;
+            RETURN_IF_ERROR(verify_event_prefix(tablet.get(), disk, pair, order, wanted, &found));
+            if (found.has_event_rowset_id()) {
+                *receipt = std::move(found);
+                return Status::OK();
+            }
+            if (draft) {
+                auto rows = draft->events;
+                wanted.set_event_rowset_id(rows->rowset_id().to_string());
+                rows->make_visible({order.version, order.version}, order.event_tso);
+                rows->rowset_meta()->set_staged_event(wanted);
+                auto* stored = disk.add_rs_metas();
+                rows->rowset_meta()->to_rowset_pb(stored);
+                if (!changelog_pair::owns_private_event(*stored, pair, disk.tablet_uid(),
+                                                        disk.table_id(), disk.partition_id()) ||
+                    !rows->check_rowset_segment()) {
+                    return Status::Aborted("Derived event lost binding or files");
+                }
+                std::string bytes;
+                if (!disk.SerializeToString(&bytes)) {
+                    return Status::InternalError("Cannot serialize private event");
+                }
+                TEST_SYNC_POINT_RETURN_WITH_VALUE("TxnManager::derive:before_save", Status::OK());
+                const auto key = fmt::format("{}{}_{}", HEADER_PREFIX, tablet->tablet_id(),
+                                             tablet->schema_hash());
+                RETURN_IF_ERROR(tablet->data_dir()->get_meta()->put(
+                        ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, key, bytes, true));
+                // The header now owns the files, even if the acknowledgement is lost.
+                draft->events.reset();
+                std::vector<RowsetSharedPtr> additions {rows};
+                std::vector<RowsetSharedPtr> removals;
+                RETURN_IF_ERROR(tablet->modify_rowsets(additions, removals));
+                TEST_SYNC_POINT_RETURN_WITH_VALUE("TxnManager::derive:after_save", Status::OK());
+                TabletMetaPB readback;
+                RETURN_IF_ERROR(staged_event_header(tablet.get(), pair, &readback));
+                RETURN_IF_ERROR(verify_event_prefix(tablet.get(), readback, pair, order, wanted,
+                                                    &found));
+                if (!found.has_event_rowset_id()) {
+                    return Status::Aborted("Private event did not survive readback");
+                }
+                *receipt = std::move(found);
+                return Status::OK();
+            }
+        }
+        RETURN_IF_ERROR(build_staged_changelog_events(plan, pair, order.partition_id, order.version,
+                                                      order.event_tso, &draft, &order));
+        if (!draft->identity || *draft->identity != observed || draft->source != source) {
+            return Status::Aborted("Private event input changed during build");
+        }
+    }
 }
 
 Status TxnManager::_inspect_staged_write(

@@ -17,6 +17,7 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.alter.ChangelogDisableCheck;
 import org.apache.doris.alter.MaterializedViewHandler;
 import org.apache.doris.analysis.ColumnDef;
 import org.apache.doris.analysis.DataSortInfo;
@@ -269,6 +270,43 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     // Inclusive lower bound of the current recording period. Legacy images lack both fields.
     @SerializedName("changelogPeriodStartTso")
     private long changelogPeriodStartTso;
+    // Not part of the active index namespace. A later PREPARING or CANCELLED intent
+    // must not erase the closed interval or transfer its tablets to another period.
+    private static final class RetiredChangelog {
+        @SerializedName("decision")
+        private final ChangelogSwitchInfo decision;
+        @SerializedName("companions")
+        private final Map<Long, List<Long>> companions = new HashMap<>();
+        // Tablet -> replica -> backend. Never retain mutable index objects as a second read path.
+        @SerializedName("replicas")
+        private final Map<Long, Map<Long, Long>> replicas = new HashMap<>();
+
+        private RetiredChangelog(ChangelogSwitchInfo decision) {
+            this.decision = decision;
+        }
+
+        private boolean capture(long partitionId, MaterializedIndex index) {
+            List<Long> ids = new ArrayList<>();
+            companions.put(partitionId, ids);
+            for (Tablet tablet : index.getTablets()) {
+                ids.add(tablet.getId());
+                Map<Long, Long> backends = new HashMap<>();
+                if (tablet.getId() <= 0 || replicas.put(tablet.getId(), backends) != null) {
+                    return false;
+                }
+                for (Replica replica : tablet.getReplicas()) {
+                    if (!(replica instanceof LocalReplica local) || local.getId() <= 0 || local.getBackendId() <= 0
+                            || backends.put(local.getId(), local.getBackendId()) != null) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+
+    @SerializedName("retiredChangelogs")
+    private TreeMap<Long, RetiredChangelog> retiredChangelogs;
     @SerializedName("changelogSwitchIntent")
     private volatile ChangelogSwitchInfo changelogSwitchIntent;
     // Leader-only reservation. Never checkpoint or dispatch a request before
@@ -415,10 +453,45 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 : changelogBaseOnlyThrough.getOrDefault(partitionId, partition.getCommittedVersion());
     }
 
+    // Under the table lock. Zero identifies only the legacy recording, never a new activation.
+    public ChangelogSwitchInfo getRetiredChangelogPeriod(long periodId) {
+        RetiredChangelog retired = retiredChangelogs == null ? null : retiredChangelogs.get(periodId);
+        return retired == null ? null : retired.decision;
+    }
+
+    public List<Long> getRetiredChangelogTabletIds(long periodId, long partitionId) {
+        RetiredChangelog retired = retiredChangelogs == null ? null : retiredChangelogs.get(periodId);
+        return retired == null ? List.of() : List.copyOf(retired.companions.getOrDefault(partitionId, List.of()));
+    }
+
+    public Map<Long, Long> getRetiredChangelogReplicas(long periodId, long tabletId) {
+        RetiredChangelog retired = retiredChangelogs == null ? null : retiredChangelogs.get(periodId);
+        return retired == null ? Map.of() : Map.copyOf(retired.replicas.getOrDefault(tabletId, Map.of()));
+    }
+
+    private boolean acceptsChangelogIntent(ChangelogSwitchInfo info) {
+        if (info.getSourcePeriodId() != changelogPeriodId || !info.follows(changelogSwitchIntent)) {
+            return false;
+        }
+        if (retiredChangelogs != null && !retiredChangelogs.isEmpty()) {
+            ChangelogSwitchInfo last = retiredChangelogs.lastEntry().getValue().decision;
+            long lastClose = last.getJobId();
+            // This fence survives replacement of the last intent, even for a legacy source (period 0).
+            if (info.getJobId() <= lastClose
+                    || (changelogPeriodId == 0 ? hasChangelog() : changelogPeriodId <= lastClose)
+                    || (changelogPeriodId > 0 && changelogPeriodStartTso < last.getClosedPeriod().getEndTso())
+                    || (info.getState() == ChangelogSwitchInfo.State.PREPARING
+                            && !info.matchesSource(changelogPeriodId, getBaseSchemaVersion(), getChangelogConfig()))) {
+                return false;
+            }
+        }
+        return info.getTargetPeriodId() == 0 || info.getTargetPeriodId() > changelogPeriodId;
+    }
+
     void reserveChangelogIntent(ChangelogSwitchInfo info) throws DdlException {
         Preconditions.checkState(isWriteLockHeldByCurrentThread());
         if (pendingChangelogIntent != null || info.getTableId() != getId()
-                || info.getSourcePeriodId() != changelogPeriodId || !info.follows(changelogSwitchIntent)) {
+                || info.getState() == ChangelogSwitchInfo.State.DISABLED || !acceptsChangelogIntent(info)) {
             throw new DdlException("Conflicting or stale changelog switch intent");
         }
         startBaseOnlyHistory(info);
@@ -440,7 +513,12 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         Preconditions.checkArgument(info.getTableId() == getId());
         // An image may already describe a later recording period even when
         // it has no pending job. Job ordering alone cannot fence stale replay.
-        if (info.getSourcePeriodId() != changelogPeriodId || !info.follows(changelogSwitchIntent)) {
+        if (!acceptsChangelogIntent(info)) {
+            return false;
+        }
+        if (info.getState() == ChangelogSwitchInfo.State.DISABLED && !retireChangelog(info)) {
+            LOG.warn("Changelog disable replay mismatch for table {}, period {}, job {}",
+                    getId(), changelogPeriodId, info.getJobId());
             return false;
         }
         if (pendingChangelogIntent == null) {
@@ -456,6 +534,55 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         }
         changelogSwitchIntent = info;
         changelogPlanEpoch++;
+        return true;
+    }
+
+    // Only replay of a durable decision reaches here. Validate every partition before
+    // detaching the first companion. No journal, clock, catalog lookup or BE call under this lock.
+    private boolean retireChangelog(ChangelogSwitchInfo info) {
+        if (isDropped || pendingChangelogIntent != null
+                || (retiredChangelogs != null && retiredChangelogs.containsKey(changelogPeriodId))
+                || getBaseIndexMeta() == null) {
+            return false;
+        }
+        // A cloud partition may refresh its visible version remotely.
+        for (Partition partition : getPartitions()) {
+            if (partition instanceof CloudPartition || partition.getBaseIndex() == null
+                    || partition.getBaseIndex().getId() != baseIndexId) {
+                return false;
+            }
+        }
+        if (!ChangelogDisableCheck.matchesReplay(this, info)) {
+            return false;
+        }
+        long indexId = info.getClosedPeriod().getIndexId();
+        String indexName = getIndexNameById(indexId);
+        if (indexName == null || (autoIncrementGenerator != null
+                && (autoIncrementGenerator.getColumnId() != Column.CHANGELOG_LSN_AUTO_INC_ID
+                        || stagedChangelogLsns != null))) {
+            return false;
+        }
+        RetiredChangelog retired = new RetiredChangelog(info);
+        for (Partition partition : getPartitions()) {
+            if (!retired.capture(partition.getId(), partition.getIndex(indexId))) {
+                return false;
+            }
+        }
+        if (retiredChangelogs == null) {
+            retiredChangelogs = new TreeMap<>();
+        }
+        retiredChangelogs.put(changelogPeriodId, retired);
+        for (Partition partition : getPartitions()) {
+            partition.deleteRollupIndex(indexId);
+        }
+        setChangelogIndexMeta(null, indexName);
+        if (autoIncrementGenerator != null) {
+            stagedChangelogLsns = autoIncrementGenerator;
+            autoIncrementGenerator = null;
+        }
+        tableProperty.replayChangelogDisable(info.getTarget());
+        changelogPeriodId = 0;
+        changelogPeriodStartTso = 0;
         return true;
     }
 

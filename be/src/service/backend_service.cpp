@@ -691,6 +691,14 @@ BaseBackendService::~BaseBackendService() = default;
 
 // Cloud and production backends cannot verify a preparation grant for this job.
 // A master heartbeat alone does not establish who sent this request.
+void BaseBackendService::derive_changelog_events(TChangelogDeriveResult& result,
+                                                const TChangelogDeriveRequest&) {
+    result = TChangelogDeriveResult();
+    TStatus status;
+    Status::NotSupported("Private changelog derivation is unavailable").to_thrift(&status);
+    result.__set_status(status);
+}
+
 void BaseBackendService::inspect_changelog_write(TChangelogInspectResult& result,
                                                 const TChangelogInspectRequest&) {
     result = TChangelogInspectResult();
@@ -714,7 +722,9 @@ BaseBackendService::BaseBackendService() = default;
 BackendService::BackendService(StorageEngine& engine) : _engine(engine) {}
 
 static Status inspect_changelog_source(TxnManager& manager, const TChangelogInspectRequest& req,
-                                       TChangelogInspectResult* result) {
+                                       TChangelogInspectResult* result,
+                                       const TChangelogDeriveRequest* derive = nullptr,
+                                       TChangelogDeriveResult* installed = nullptr) {
     const auto& f = req.__isset;
     const auto& wire = req.plan;
     const auto& fields = wire.__isset;
@@ -784,7 +794,43 @@ static Status inspect_changelog_source(TxnManager& manager, const TChangelogInsp
     result->__set_companion_uid(to_id(companion));
     result->__set_load_id(to_id(load));
     result->__set_rowset_id(rowset);
+    if (derive) {
+        TStatus ok;
+        Status::OK().to_thrift(&ok);
+        result->__set_status(ok);
+        if (!installed || !f.visible_version || !f.base_only || !req.base_only || f.commit_tso ||
+            !derive->__isset.prefix_version || !derive->__isset.lower_bound ||
+            !derive->__isset.event_tso || !(*result == derive->source)) {
+            return Status::Aborted("Staged source or commit order changed");
+        }
+        TxnManager::StagedCommitOrder order {plan.write_txn_id(), req.partition_id,
+                                             req.visible_version, derive->prefix_version,
+                                             derive->lower_bound, derive->event_tso};
+        PStagedEventReceipt receipt;
+        RETURN_IF_ERROR(manager.install_staged_changelog_events(plan, pair, order, *source, &receipt));
+        installed->__set_observed(*derive);
+        installed->__set_event_rowset_id(receipt.event_rowset_id());
+        installed->__set_event_rows(receipt.event_rows());
+    }
     return Status::OK();
+}
+
+void BackendService::derive_changelog_events(TChangelogDeriveResult& result,
+                                             const TChangelogDeriveRequest& request) {
+    const auto& req = request.source.observed;
+    if (config::is_cloud_mode() || !request.__isset.source || !request.source.__isset.observed ||
+        !req.__isset.plan || !req.plan.__isset.job_id || !req.plan.__isset.target_period_id ||
+        !DebugPoints::instance()->is_enable(fmt::format("BackendService.changelog_pair.{}.{}",
+                                                        req.plan.job_id, req.plan.target_period_id))) {
+        BaseBackendService::derive_changelog_events(result, request);
+        return;
+    }
+    result = TChangelogDeriveResult();
+    TChangelogInspectResult observed;
+    TStatus status;
+    inspect_changelog_source(*_engine.txn_manager(), req, &observed, &request, &result)
+            .to_thrift(&status);
+    result.__set_status(status);
 }
 
 void BackendService::inspect_changelog_write(TChangelogInspectResult& result,

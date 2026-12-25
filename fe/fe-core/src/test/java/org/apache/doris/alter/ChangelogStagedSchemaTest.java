@@ -51,6 +51,8 @@ import org.apache.doris.system.Backend;
 import org.apache.doris.system.BackendHbResponse;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.BackendService;
+import org.apache.doris.thrift.TChangelogDeriveRequest;
+import org.apache.doris.thrift.TChangelogDeriveResult;
 import org.apache.doris.thrift.TChangelogInspectRequest;
 import org.apache.doris.thrift.TChangelogInspectResult;
 import org.apache.doris.thrift.TChangelogPairAction;
@@ -85,12 +87,14 @@ import java.io.DataOutputStream;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 class ChangelogStagedSchemaTest {
@@ -1199,6 +1203,259 @@ class ChangelogStagedSchemaTest {
         return new TChangelogInspectResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(request.deepCopy())
                 .setBaseUid(new TUniqueId(1, 2)).setCompanionUid(new TUniqueId(3, 4))
                 .setLoadId(new TUniqueId(5, 6)).setRowsetId("rowset-1");
+    }
+
+    private final class EventPass implements ChangelogStagedSchema.PairSender {
+        final OlapTable table = existingTable();
+        final List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        final Env env = journalLeader(table, journal);
+        final ChangelogPreparation.Recovery recovery = new ChangelogPreparation.Recovery();
+        final ChangelogSwitchInfo job;
+        final ChangelogWritePlan.CommitCheck check;
+        final ChangelogWritePlan.Published first;
+        final ChangelogWritePlan.Published second;
+        final List<TChangelogDeriveRequest> calls = new ArrayList<>();
+        boolean rejectPrefix;
+        boolean corruptRead;
+        int reads;
+        int prefixes;
+        Consumer<TChangelogDeriveResult> change = reply -> {};
+
+        EventPass() throws Exception {
+            Database db = env.getInternalCatalog().getDbNullable(1L);
+            ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                    Map.of("changelog.enable", "true"));
+            ChangelogPreparation.begin(env, db, table, plan);
+            ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+            job = table.getChangelogSwitchIntent();
+            check = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
+            TSOService clock = Mockito.mock(TSOService.class);
+            Mockito.when(env.getTSOService()).thenReturn(clock);
+            Mockito.when(clock.tryChangelogLowerBound(env)).thenReturn(500L);
+            Mockito.when(env.getEpoch()).thenReturn(3L);
+            commitBase(table, 4, 41);
+            table.getPartition(4).setVisibleVersionAndTime(41, 123457);
+            recovery.schedule(env, Runnable::run, this);
+            Assertions.assertTrue(recovery.lastPass(job).contains("sampled lower bound 500"));
+
+            commitBase(table, 4, 43);
+            commitBase(table, 5, 51);
+            table.getPartition(4).setVisibleVersionAndTime(43, 123458);
+            table.getPartition(5).setVisibleVersionAndTime(51, 123459);
+            first = published(73, Map.of(4L, 42L, 5L, 51L), 500);
+            second = published(12, Map.of(4L, 43L), 501);
+            Mockito.when(check.getPublished()).thenReturn(Map.of(12L, second, 73L, first));
+        }
+
+        private ChangelogWritePlan.Published published(long txn, Map<Long, Long> versions, long tso) {
+            var placement = job.getPlacement();
+            var plan = new TStagedChangelogWrite().setWriteTxnId(txn).setDbId(job.getDbId())
+                    .setTableId(job.getTableId()).setSchemaVersion(job.getSchemaVersion()).setJobId(job.getJobId())
+                    .setSourcePeriodId(job.getSourcePeriodId()).setTargetPeriodId(job.getTargetPeriodId())
+                    .setSourceIndexId(placement.getSourceIndexId()).setCompanionIndexId(placement.getIndexId())
+                    .setMapping(placement.getMapping().toThrift());
+            var targets = new HashMap<>(placement.getPairs());
+            targets.values().removeIf(pair -> !versions.containsKey(pair.getPartitionId()));
+            var probe = Mockito.mock(ChangelogWritePlan.Probe.class);
+            Mockito.when(probe.toThrift()).thenReturn(plan);
+            Mockito.when(probe.getTargets()).thenReturn(targets);
+            var result = source(versions, tso);
+            Mockito.when(result.getProbe()).thenReturn(probe);
+            Mockito.when(result.isBaseOnly()).thenReturn(true);
+            Mockito.when(result.getCommitTso()).thenReturn(-1L);
+            versions.forEach((id, version) -> Mockito.when(result.getVersion(id)).thenReturn(version));
+            return result;
+        }
+
+        @Override
+        public TStatus send(long backend, TChangelogPairRequest request) {
+            Assertions.assertEquals(TChangelogPairAction.CATCH_UP, request.getAction());
+            Assertions.assertEquals(41, request.getCatchUpVersion());
+            prefixes++;
+            return new TStatus(rejectPrefix && backend == 9 ? TStatusCode.INTERNAL_ERROR : TStatusCode.OK);
+        }
+
+        @Override
+        public TChangelogInspectResult inspect(TChangelogInspectRequest request) {
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            table.writeUnlock();
+            if (prefixes == 2) {
+                Assertions.assertTrue(request.isBaseOnly());
+                Assertions.assertFalse(request.isSetCommitTso());
+            }
+            long id = request.getBaseReplicaId();
+            if (prefixes == 2 && corruptRead) {
+                request.getPlan().setJobId(-1);
+            }
+            return sourceReply(request).setBaseUid(new TUniqueId(1, id)).setCompanionUid(new TUniqueId(2, id))
+                    .setRowsetId("source-" + (++reads));
+        }
+
+        @Override
+        public TChangelogDeriveResult derive(TChangelogDeriveRequest request) throws TException {
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            table.writeUnlock();
+            Assertions.assertEquals(2, prefixes);
+            calls.add(request.deepCopy());
+            TChangelogDeriveResult reply = new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.OK))
+                    .setObserved(request).setEventRowsetId("event-" + calls.size()).setEventRows(3);
+            change.accept(reply);
+            return reply;
+        }
+
+        void run(int expected) {
+            calls.clear();
+            prefixes = 0;
+            reads = 0;
+            recovery.schedule(env, Runnable::run, this);
+            String result = recovery.lastPass(job);
+            Assertions.assertTrue(result.contains("privately derived transactions " + expected + ","), result);
+            Assertions.assertTrue(result.contains("BE_UNVERIFIED"), result);
+            Assertions.assertEquals(2, journal.size());
+            Assertions.assertSame(job, table.getChangelogSwitchIntent());
+            Assertions.assertFalse(table.hasChangelog());
+        }
+    }
+
+    @Test
+    void derivesInCommitOrderOnlyAfterAllPrefixReceiptsAndFreshSourceReads() throws Exception {
+        EventPass pass = new EventPass();
+        pass.rejectPrefix = true;
+        pass.run(0);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        pass.rejectPrefix = false;
+        pass.run(2);
+        Assertions.assertEquals(12, pass.reads);
+        Assertions.assertEquals(6, pass.calls.size());
+        Set<Long> firstReplicas = new HashSet<>();
+        Set<Long> secondReplicas = new HashSet<>();
+        for (int i = 0; i < pass.calls.size(); ++i) {
+            var request = pass.calls.get(i);
+            var read = request.getSource().getObserved();
+            Assertions.assertEquals(i < 4 ? 73 : 12, read.getPlan().getWriteTxnId());
+            Assertions.assertEquals(i < 4 ? 500 : 501, request.getEventTso());
+            Assertions.assertEquals(500, request.getLowerBound());
+            Assertions.assertEquals(read.getPartitionId() == 4 ? 41 : 50, request.getPrefixVersion());
+            Assertions.assertEquals(read.getPartitionId() == 5 ? 51 : (i < 4 ? 42 : 43), read.getVisibleVersion());
+            Assertions.assertEquals("source-" + (7 + i), request.getSource().getRowsetId());
+            (i < 4 ? firstReplicas : secondReplicas).add(read.getBaseReplicaId());
+        }
+        Assertions.assertEquals(Set.of(409L, 410L, 509L, 510L), firstReplicas);
+        Assertions.assertEquals(Set.of(409L, 410L), secondReplicas);
+    }
+
+    @Test
+    void missingReplicaGapOrMutatedSourceCannotStartDerivation() throws Exception {
+        EventPass pass = new EventPass();
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.of(12L, pass.second));
+        pass.run(0);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.of(12L, pass.second, 73L, pass.first));
+        var targets = pass.second.getProbe().getTargets();
+        var removed = targets.remove(410L);
+        pass.run(0);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        targets.put(410L, removed);
+        pass.corruptRead = true;
+        pass.run(0);
+        Assertions.assertEquals(7, pass.reads);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        pass.corruptRead = false;
+        Mockito.when(pass.second.isBaseOnly()).thenReturn(false);
+        pass.run(0);
+        Assertions.assertTrue(pass.calls.isEmpty());
+    }
+
+    @Test
+    void rejectsMutatedNestedEchoAndNeverCombinesPartialEventReceipts() throws Exception {
+        EventPass pass = new EventPass();
+        pass.change = reply -> reply.getObserved().getSource().getObserved().getPlan().setWriteTxnId(99);
+        pass.run(0);
+        Assertions.assertEquals(1, pass.calls.size());
+        pass.change = reply -> reply.getObserved().setPrefixVersion(999);
+        pass.run(0);
+        Assertions.assertEquals(1, pass.calls.size());
+        pass.change = reply -> reply.setStatus(new TStatus(TStatusCode.INTERNAL_ERROR));
+        pass.run(0);
+        Assertions.assertEquals(1, pass.calls.size());
+        pass.change = reply -> reply.setEventRows(-1);
+        pass.run(0);
+        Assertions.assertEquals(1, pass.calls.size());
+        pass.change = reply -> reply.setEventRowsetId("reused");
+        pass.run(0);
+        Assertions.assertEquals(2, pass.calls.size());
+        pass.change = reply -> reply.unsetEventRows();
+        pass.run(0);
+        Assertions.assertEquals(1, pass.calls.size());
+        pass.change = reply -> {
+            if (pass.calls.size() == 2) {
+                reply.setObserved(pass.calls.get(0));
+            }
+        };
+        pass.run(0);
+        Assertions.assertEquals(2, pass.calls.size());
+        pass.change = reply -> {
+            if (pass.calls.size() == 6) {
+                reply.setEventRowsetId(" ");
+            }
+        };
+        pass.run(0);
+        Assertions.assertEquals(6, pass.calls.size());
+        pass.change = reply -> reply.setEventRows(pass.calls.size());
+        pass.run(0);
+        Assertions.assertTrue(pass.calls.size() >= 2 && pass.calls.size() <= 3);
+        pass.change = reply -> reply.setEventRows(0);
+        pass.run(2);
+        Assertions.assertEquals(6, pass.calls.size());
+        Assertions.assertEquals(12, pass.reads);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void deriveClientCannotCombineReceiptsAcrossBackendRestarts() throws Exception {
+        EventPass pass = new EventPass();
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(pass.env.getClusterInfo()).thenReturn(cluster);
+        Backend nine = cleanupBackend(9L, 11L);
+        Backend ten = cleanupBackend(10L, 11L);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(nine);
+        Mockito.when(cluster.getBackend(10L)).thenReturn(ten);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
+            TChangelogPairRequest request = call.getArgument(0);
+            return pass.send(0, request);
+        });
+        Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> pass.inspect(call.getArgument(0)));
+        Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> pass.derive(call.getArgument(0)));
+        pass.change = reply -> {
+            if (pass.calls.size() == 6) {
+                long last = reply.getObserved().getSource().getObserved().getBackendId();
+                (last == 9 ? ten : nine).setLastStartTime(12L);
+            }
+        };
+        pass.prefixes = 0;
+        pass.recovery.schedule(pass.env, Runnable::run, ChangelogPreparation.client(pass.env, pool));
+        Assertions.assertEquals(6, pass.calls.size());
+        Assertions.assertTrue(pass.recovery.lastPass(pass.job).contains("privately derived transactions 0,"));
+        Assertions.assertFalse(pass.table.hasChangelog());
+    }
+
+    @Test
+    void epochChangeDuringDerivationDropsEvenTheLastReceipt() throws Exception {
+        EventPass pass = new EventPass();
+        pass.prefixes = 0;
+        pass.change = reply -> {
+            if (pass.calls.size() == 6) {
+                Mockito.when(pass.env.getEpoch()).thenReturn(4L);
+            }
+        };
+        pass.recovery.schedule(pass.env, Runnable::run, pass);
+        Assertions.assertEquals(6, pass.calls.size());
+        Assertions.assertEquals("", pass.recovery.lastPass(pass.job));
+        Assertions.assertSame(pass.job, pass.table.getChangelogSwitchIntent());
+        Assertions.assertFalse(pass.table.hasChangelog());
     }
 
     @Test

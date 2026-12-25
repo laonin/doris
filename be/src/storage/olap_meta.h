@@ -62,6 +62,8 @@ public:
 
     Status put(ColumnFamilyIndex column_family_index, const std::string& key,
                const std::string& value);
+    Status put(ColumnFamilyIndex column_family_index, const std::string& key,
+               const std::string& value, bool force_sync);
     Status put(ColumnFamilyIndex column_family_index, const std::vector<BatchEntry>& entries);
     Status put(rocksdb::WriteBatch* batch);
 

@@ -1384,6 +1384,15 @@ std::vector<RowsetSharedPtr> Tablet::pick_candidate_rowsets_to_changelog_compact
     int64_t max_version = 0;
     {
         std::shared_lock rlock(_meta_lock);
+        // Keep one receipt per version until the FE completes the switch.
+        // A prepared tag can survive publication, so inspect the link as well.
+        if (_tablet_meta->changelog_pair() && _tablet_meta->changelog_tablet_id() == 0 &&
+            !_rs_version_map.empty() &&
+            std::any_of(_rs_version_map.begin(), _rs_version_map.end(), [](const auto& item) {
+                return item.second->rowset_meta()->staged_event() != nullptr;
+            })) {
+            return {};
+        }
         bool filter_new_rowset =
                 _rs_version_map.size() <= config::changelog_compaction_file_count_threshold;
         for (const auto& [version, rs] : _rs_version_map) {

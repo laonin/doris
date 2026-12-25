@@ -38,6 +38,8 @@ import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.Placement;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
+import org.apache.doris.thrift.TChangelogDeriveRequest;
+import org.apache.doris.thrift.TChangelogDeriveResult;
 import org.apache.doris.thrift.TChangelogInspectRequest;
 import org.apache.doris.thrift.TChangelogInspectResult;
 import org.apache.doris.thrift.TChangelogPairAction;
@@ -511,6 +513,15 @@ final class ChangelogStagedSchema {
 
         default TChangelogInspectResult inspect(TChangelogInspectRequest request) throws TException {
             throw new TException("No staged source inspection endpoint");
+        }
+
+        default TChangelogDeriveResult derive(TChangelogDeriveRequest request) throws TException {
+            throw new TException("No private changelog derivation endpoint");
+        }
+
+        // Local senders have no remote process. The RPC sender pins the process and disk for this pass.
+        default BooleanSupplier pin(long backendId, long pathHash) throws TException {
+            return () -> true;
         }
     }
 

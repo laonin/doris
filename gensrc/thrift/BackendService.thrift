@@ -460,7 +460,25 @@ struct TChangelogInspectResult {
     6: optional string rowset_id
 }
 
+// Private derivation only. Echo a complete, previously observed local
+// source and the independently journaled FE commit-order decision.
+// An empty-history request alone can never authorize event creation.
+struct TChangelogDeriveRequest {
+    1: optional TChangelogInspectResult source
+    2: optional i64 prefix_version
+    3: optional i64 lower_bound
+    4: optional i64 event_tso
+}
+
+struct TChangelogDeriveResult {
+    1: optional Status.TStatus status
+    2: optional TChangelogDeriveRequest observed
+    3: optional string event_rowset_id
+    4: optional i64 event_rows
+}
+
 service BackendService {
+    TChangelogDeriveResult derive_changelog_events(1:TChangelogDeriveRequest request);
     TChangelogInspectResult inspect_changelog_write(1:TChangelogInspectRequest request);
     Status.TStatus switch_changelog_pair(1:TChangelogPairRequest request);
 

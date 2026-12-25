@@ -62,6 +62,7 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/changelog_pair.h"
+#include "storage/tablet/staged_changelog_write.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_meta_manager.h"
@@ -261,8 +262,12 @@ bool TabletManager::_check_tablet_id_exist_unlocked(TTabletId tablet_id) {
 
 // Startup can load the base before its companion. A missing map entry alone
 // cannot authorize overwriting the persisted header or acknowledging cleanup.
-static Status check_changelog_companion_absent(DataDir* dir, const ChangelogPairPB& pair,
+static Status check_changelog_companion_absent(Tablet* base, const ChangelogPairPB& pair,
                                                bool allow_shutdown) {
+    auto* dir = base->data_dir();
+    if (dir->path_hash() != static_cast<size_t>(pair.path_hash())) {
+        return Status::Aborted("Changelog companion path changed");
+    }
     auto stored = std::make_shared<TabletMeta>();
     auto st = TabletMetaManager::get_meta(dir, pair.companion_tablet_id(), pair.schema_hash(),
                                           stored);
@@ -274,7 +279,8 @@ static Status check_changelog_companion_absent(DataDir* dir, const ChangelogPair
     if (allow_shutdown && stored->tablet_state() == TabletState::TABLET_SHUTDOWN &&
         stored->is_changelog_tablet() && stored->tablet_id() == pair.companion_tablet_id() &&
         stored->replica_id() == pair.companion_replica_id() &&
-        stored->schema_hash() == pair.schema_hash() && tag &&
+        stored->table_id() == base->table_id() && stored->partition_id() == base->partition_id() &&
+        stored->changelog_tablet_id() == 0 && stored->schema_hash() == pair.schema_hash() && tag &&
         tag->phase() == ChangelogPairPB::PREPARED && changelog_pair::matches(*tag, pair)) {
         return Status::OK();
     }
@@ -389,19 +395,52 @@ static bool conflicts_with_empty_history(const Version& version, const RowsetSha
     return tso.start_tso() != -1 || tso.end_tso() != -1;
 }
 
-// Only the empty preparation protocol is currently supported. Even a zero-row write
-// with a commit timestamp is not proof of an empty prefix. Call with the companion
-// header locked, before taking the base header or attempting destructive cleanup.
-static Status check_empty_changelog_history(Tablet* companion, int64_t start_version,
-                                            Versions* versions = nullptr) {
+// The empty prefix can be followed only by receipts from this unpublished job.
+// CATCH_UP may acknowledge that prefix again but must never fill over events.
+// PUBLISH still requires a separate completeness proof and refuses this suffix.
+static Status check_prepared_history(Tablet* companion, const ChangelogPairPB& pair,
+                                     bool allow_events, Versions* versions = nullptr,
+                                     int64_t* frozen_prefix = nullptr) {
+    PUniqueId uid;
+    uid.set_hi(companion->tablet_uid().hi);
+    uid.set_lo(companion->tablet_uid().lo);
+    std::map<int64_t, const PStagedEventReceipt*> events;
+    int64_t prefix_end = -1;
     for (const auto& [version, rowset] : companion->rowset_map()) {
-        if (rowset->rowset_meta_state() != VISIBLE || !rowset->empty() || rowset->num_rows() != 0 ||
-            rowset->num_segments() != 0 || rowset->rowset_meta()->has_delete_predicate() ||
-            conflicts_with_empty_history(version, rowset, start_version)) {
-            return Status::Aborted("Changelog companion has unverified event history");
+        if (const auto* proof = rowset->rowset_meta()->staged_event()) {
+            if (!allow_events || version.first != proof->version() || version.second != version.first ||
+                !changelog_pair::owns_private_event(rowset->rowset_meta()->get_rowset_pb(true),
+                                                    pair, uid, companion->table_id(),
+                                                    companion->partition_id()) ||
+                !events.emplace(version.first, proof).second) {
+                return Status::Aborted("Foreign private changelog event");
+            }
+        } else {
+            if (rowset->rowset_meta_state() != VISIBLE || !rowset->empty() || rowset->num_rows() != 0 ||
+                rowset->num_segments() != 0 || rowset->rowset_meta()->has_delete_predicate() ||
+                conflicts_with_empty_history(version, rowset, pair.start_version())) {
+                return Status::Aborted("Changelog companion has unverified event history");
+            }
+            prefix_end = std::max(prefix_end, version.second);
         }
-        if (versions != nullptr) {
+        if (versions) {
             versions->push_back(version);
+        }
+    }
+    if (!events.empty()) {
+        int64_t last = prefix_end;
+        int64_t tso = 0;
+        const auto lower = events.begin()->second->lower_bound();
+        for (const auto& [version, proof] : events) {
+            if (last >= version || version - 1 != last || proof->prefix_version() != prefix_end ||
+                proof->lower_bound() != lower || proof->event_tso() <= tso) {
+                return Status::Aborted("Non-contiguous private changelog events");
+            }
+            last = version;
+            tso = proof->event_tso();
+        }
+        if (frozen_prefix) {
+            *frozen_prefix = prefix_end;
         }
     }
     return Status::OK();
@@ -423,7 +462,8 @@ static Status record_changelog_decision(const TChangelogPairRequest& op,
             return Status::Aborted("Changelog companion busy");
         }
         RETURN_IF_ERROR(check_changelog_companion(req, identity, dir, companion));
-        empty_history = check_empty_changelog_history(companion, identity.start_version());
+        empty_history = check_prepared_history(companion, identity,
+                                               op.action != TChangelogPairAction::PUBLISH);
     }
     std::unique_lock base_lock(base->get_header_lock(), std::try_to_lock);
     if (!base_lock) {
@@ -554,8 +594,10 @@ static Status append_empty_changelog_range(Tablet* companion, const Version& ver
         return Status::InternalError("Failed to serialize changelog catch-up header");
     }
     TEST_SYNC_POINT_RETURN_WITH_VALUE("TabletManager::catch_up:before_save", Status::OK());
-    RETURN_IF_ERROR(TabletMetaManager::save(companion->data_dir(), companion->tablet_id(),
-                                            companion->schema_hash(), bytes));
+    const auto key = fmt::format("{}{}_{}", HEADER_PREFIX, companion->tablet_id(),
+                                 companion->schema_hash());
+    RETURN_IF_ERROR(companion->data_dir()->get_meta()->put(
+            ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, key, bytes, true));
     std::vector<RowsetSharedPtr> additions {empty};
     std::vector<RowsetSharedPtr> removals;
     return companion->modify_rowsets(additions, removals);
@@ -571,13 +613,17 @@ static Status catch_up_changelog_pair(const TChangelogPairRequest& op,
     RETURN_IF_ERROR(check_changelog_companion(op.companion, identity, base->data_dir(), companion));
     const auto current = companion->max_version_unlocked();
     Versions versions;
-    RETURN_IF_ERROR(check_empty_changelog_history(companion, identity.start_version(), &versions));
+    int64_t frozen = -1;
+    RETURN_IF_ERROR(check_prepared_history(companion, identity, true, &versions, &frozen));
+    if (frozen >= 0 && op.catch_up_version > frozen) {
+        return Status::Aborted("Cannot extend an empty prefix through private events");
+    }
     if (current < identity.start_version() || !covers_changelog_prefix(versions, current)) {
         return Status::Aborted("Incomplete prepared changelog history");
     }
     // Even an old retry must prove ownership and continuity before acknowledging it.
-    RETURN_IF_ERROR(
-            check_changelog_source(op, identity, base, std::max(current, op.catch_up_version)));
+    const auto target = frozen >= 0 ? frozen : std::max(current, op.catch_up_version);
+    RETURN_IF_ERROR(check_changelog_source(op, identity, base, target));
     if (current >= op.catch_up_version) {
         return Status::OK();
     }
@@ -741,7 +787,7 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
     auto* dir = base->data_dir();
     const bool cancel = op.action == TChangelogPairAction::CANCEL;
     if (!companion) {
-        RETURN_IF_ERROR(check_changelog_companion_absent(dir, identity, cancel));
+        RETURN_IF_ERROR(check_changelog_companion_absent(base.get(), identity, cancel));
     }
 
     // Keep the old cleanup identity until replay finishes the interrupted drop.
@@ -760,7 +806,7 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
         if (_get_tablet_unlocked(old_id)) {
             return Status::Aborted("Previous changelog cancellation still pending");
         }
-        RETURN_IF_ERROR(check_changelog_companion_absent(dir, *previous, true));
+        RETURN_IF_ERROR(check_changelog_companion_absent(base.get(), *previous, true));
     }
 
     if (inspect_writes && (observed != companion || observed_base != base)) {
@@ -774,18 +820,19 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
         TEST_SYNC_POINT_RETURN_WITH_VALUE("TabletManager::cancel:before_drop", Status::OK());
         // A previous holder of the companion pointer may have installed a rowset
         // after the cancellation was recorded. Recheck under the exclusive header,
-        // then retire the tablet before releasing it. The regular drop clears caches
-        // and persists shutdown; it takes the header internally.
+        // then persist SHUTDOWN before removing the map entry. An I/O error leaves
+        // the same RUNNING companion available for a retry of the durable CANCELLED.
         {
             std::unique_lock retire(companion->get_header_lock(), std::try_to_lock);
             if (!retire) {
                 return Status::Aborted("Changelog companion busy during cancellation");
             }
             RETURN_IF_ERROR(check_changelog_companion(req, identity, dir, companion.get()));
-            RETURN_IF_ERROR(check_empty_changelog_history(companion.get(), identity.start_version()));
-            RETURN_IF_ERROR(companion->set_tablet_state(TabletState::TABLET_SHUTDOWN));
+            RETURN_IF_ERROR(check_prepared_history(companion.get(), identity, true));
+            RETURN_IF_ERROR(companion->tablet_meta()->save_changelog_companion(dir, true));
         }
-        return _drop_tablet(req.tablet_id, req.replica_id, false, false, true);
+        return _drop_tablet(req.tablet_id, req.replica_id, false, false, true,
+                            /*shutdown_saved=*/true);
     }
     if (op.action == TChangelogPairAction::PREPARE && !companion) {
         RuntimeProfile profile("PrepareChangelog");
@@ -1035,7 +1082,17 @@ TabletSharedPtr TabletManager::_internal_create_tablet_unlocked(
         // Add tablet to StorageEngine will make it visible to user
         // Will persist tablet meta
         auto add_tablet_timer = ADD_CHILD_TIMER(profile, "AddTablet", parent_timer_name);
-        res = _add_tablet_unlocked(new_tablet_id, tablet, /*update_meta*/ true, false, profile);
+        if (pair) {
+            // A failed Put can have an indeterminate outcome. Do not run the generic
+            // failed-create deletion over a header which recovery might still load.
+            res = tablet->tablet_meta()->save_changelog_companion(data_dir, false);
+            if (!res.ok()) {
+                LOG(WARNING) << "failed to persist changelog companion " << new_tablet_id << ": " << res;
+                return nullptr;
+            }
+        }
+        res = _add_tablet_unlocked(new_tablet_id, tablet, /*update_meta=*/pair == nullptr, false,
+                                    profile);
         COUNTER_UPDATE(add_tablet_timer, static_cast<int64_t>(watch.reset()));
         if (!res.ok()) {
             LOG(WARNING) << "fail to add tablet to StorageEngine. res=" << res;
@@ -1186,7 +1243,8 @@ Status TabletManager::drop_tablet(TTabletId tablet_id, TReplicaId replica_id,
 
 // Drop specified tablet.
 Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, bool keep_files,
-                                   bool is_drop_table_or_partition, bool had_held_shard_lock) {
+                                   bool is_drop_table_or_partition, bool had_held_shard_lock,
+                                   bool shutdown_saved) {
     LOG(INFO) << "begin drop tablet. tablet_id=" << tablet_id << ", replica_id=" << replica_id
               << ", is_drop_table_or_partition=" << is_drop_table_or_partition
               << ", keep_files=" << keep_files;
@@ -1292,6 +1350,22 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
                 if (!published && !(retired && owns_staged_companion(base.get(), id))) {
                     return Status::Aborted("Changelog preparation may still own companion");
                 }
+                // Report-driven orphan cleanup can also run out of space. Leave the
+                // map and the original shutdown owner intact on failure. Explicit
+                // remote rowset deletion must retain its existing ordering below.
+                if (!published && !is_drop_table_or_partition && !keep_files) {
+                    owner.unlock();
+                    std::unique_lock retire(to_drop_tablet->get_header_lock(), std::try_to_lock);
+                    StagedCompanionIdentity current;
+                    if (!retire || !read_staged_companion(to_drop_tablet.get(), &current) ||
+                        !changelog_pair::matches(current.pair, id.pair) ||
+                        current.table_id != id.table_id || current.partition_id != id.partition_id) {
+                        return Status::Aborted("Changelog orphan changed before shutdown");
+                    }
+                    RETURN_IF_ERROR(to_drop_tablet->tablet_meta()->save_changelog_companion(
+                            to_drop_tablet->data_dir(), true));
+                    shutdown_saved = true;
+                }
             }
         }
 
@@ -1323,7 +1397,9 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
             if (is_drop_table_or_partition) {
                 RETURN_IF_ERROR(to_drop_tablet->remove_all_remote_rowsets());
             }
-            to_drop_tablet->save_meta();
+            if (!shutdown_saved) {
+                to_drop_tablet->save_meta();
+            }
             {
                 std::lock_guard<std::shared_mutex> wrdlock(_shutdown_tablets_lock);
                 _shutdown_tablets.push_back(to_drop_tablet);
@@ -2012,11 +2088,53 @@ Status TabletManager::start_trash_sweep() {
     return Status::OK();
 }
 
+// The shutdown list is the last ownership proof used by generic DROP. Keep the
+// base through recovery even when only the companion's RocksDB header is visible.
+// Called on a detached sweep candidate, outside the shutdown list and tablet locks.
+static bool can_sweep_changelog_header(TabletManager& manager, Tablet* tablet,
+                                       const TabletMeta& stored) {
+    const auto& tag = tablet->tablet_meta()->changelog_pair();
+    const auto& disk = stored.changelog_pair();
+    if (!tag && !disk) {
+        return true;
+    }
+    if (!tag || !disk || !changelog_pair::matches(*tag, *disk) || tag->phase() != disk->phase() ||
+        !tablet->is_used() || tablet->data_dir()->path_hash() != static_cast<size_t>(tag->path_hash()) ||
+        stored.tablet_id() != tablet->tablet_id() || stored.replica_id() != tablet->replica_id() ||
+        stored.table_id() != tablet->table_id() || stored.partition_id() != tablet->partition_id() ||
+        stored.schema_hash() != tablet->schema_hash() ||
+        stored.shard_id() != tablet->tablet_meta()->shard_id() ||
+        stored.changelog_tablet_id() != tablet->tablet_meta()->changelog_tablet_id() ||
+        stored.is_changelog_tablet() != tablet->is_changelog_tablet()) {
+        return false;
+    }
+    if (stored.is_changelog_tablet()) {
+        // A crash can leave a committed attachment only in RocksDB.
+        std::unique_lock pin(tablet->get_migration_lock(), std::try_to_lock);
+        return pin && check_companion_rowsets(tablet, true).ok() &&
+               tag->phase() == ChangelogPairPB::PREPARED && stored.changelog_tablet_id() == 0 &&
+               stored.tablet_id() == tag->companion_tablet_id() &&
+               stored.replica_id() == tag->companion_replica_id() &&
+               stored.schema_hash() == tag->schema_hash();
+    }
+    if (stored.tablet_id() != tag->base_tablet_id() || stored.replica_id() != tag->base_replica_id() ||
+        manager.check_tablet_id_exist(tag->companion_tablet_id())) {
+        return false;
+    }
+    // SHUTDOWN alone is not a completed sweep. A failed move or an unresolved
+    // durable rowset can still defer the companion, so wait for header removal.
+    return check_changelog_companion_absent(tablet, *tag, false).ok();
+}
+
 bool TabletManager::_move_tablet_to_trash(const TabletSharedPtr& tablet) {
     RETURN_IF_ERROR(register_transition_tablet(tablet->tablet_id(), "move to trash"));
     Defer defer {[&]() { unregister_transition_tablet(tablet->tablet_id(), "move to trash"); }};
 
-    TabletSharedPtr tablet_in_not_shutdown = get_tablet(tablet->tablet_id());
+    const bool tagged = tablet->tablet_meta()->changelog_pair().has_value();
+    if (tagged && check_tablet_id_exist(tablet->tablet_id())) {
+        return false;
+    }
+    TabletSharedPtr tablet_in_not_shutdown = tagged ? nullptr : get_tablet(tablet->tablet_id());
     if (tablet_in_not_shutdown) {
         TSchemaHash schema_hash_not_shutdown = tablet_in_not_shutdown->schema_hash();
         size_t path_hash_not_shutdown = tablet_in_not_shutdown->data_dir()->path_hash();
@@ -2044,6 +2162,10 @@ bool TabletManager::_move_tablet_to_trash(const TabletSharedPtr& tablet) {
     int64_t get_meta_ts = MonotonicMicros();
     Status check_st = TabletMetaManager::get_meta(tablet->data_dir(), tablet->tablet_id(),
                                                   tablet->schema_hash(), tablet_meta);
+    if (tagged && !check_st.ok()) {
+        // A missing header cannot authorize deleting a tagged directory.
+        return false;
+    }
     if (check_st.ok()) {
         if (tablet_meta->tablet_state() != TabletState::TABLET_SHUTDOWN ||
             tablet_meta->tablet_uid() != tablet->tablet_uid()) {
@@ -2052,7 +2174,10 @@ bool TabletManager::_move_tablet_to_trash(const TabletSharedPtr& tablet) {
                          << " schema hash = " << tablet_meta->schema_hash()
                          << " old tablet_uid=" << tablet->tablet_uid()
                          << " cur tablet_uid=" << tablet_meta->tablet_uid();
-            return true;
+            return !tagged;
+        }
+        if (!can_sweep_changelog_header(*this, tablet.get(), *tablet_meta)) {
+            return false;
         }
 
         tablet->clear_cache();
@@ -2200,7 +2325,11 @@ void TabletManager::try_delete_unused_tablet_path(DataDir* data_dir, TTabletId t
     // check if meta already exists
     TabletMetaSharedPtr tablet_meta(new TabletMeta());
     Status check_st = TabletMetaManager::get_meta(data_dir, tablet_id, schema_hash, tablet_meta);
-    if (check_st.ok() && tablet_meta->shard_id() == shard_id) {
+    if (check_st.ok() && (tablet_meta->shard_id() == shard_id || tablet_meta->changelog_pair())) {
+        return;
+    }
+    if (!check_st.ok() && !check_st.is<META_KEY_NOT_FOUND>()) {
+        // I/O and decode errors cannot establish that the tablet has no owner.
         return;
     }
 
@@ -2212,6 +2341,24 @@ void TabletManager::try_delete_unused_tablet_path(DataDir* data_dir, TTabletId t
     }
     Defer defer {[&]() { unregister_transition_tablet(tablet_id, "path gc"); }};
 
+    // A sweep temporarily detaches candidates from the shutdown list. Never
+    // wait for the sweep while holding the shard, or mistake that gap for GC proof.
+    {
+        std::unique_lock sweep(_gc_tablets_lock, std::try_to_lock);
+        if (!sweep) {
+            return;
+        }
+        std::shared_lock shutdown(_shutdown_tablets_lock, std::try_to_lock);
+        if (!shutdown) {
+            return;
+        }
+        for (const auto& old : _shutdown_tablets) {
+            if (old->tablet_id() == tablet_id && old->tablet_path() == schema_hash_path &&
+                old->tablet_meta()->changelog_pair()) {
+                return;
+            }
+        }
+    }
     TabletSharedPtr tablet = _get_tablet_unlocked(tablet_id);
     if (tablet != nullptr && tablet->tablet_path() == schema_hash_path) {
         LOG(INFO) << "tablet exists, skip delete the path " << schema_hash_path;

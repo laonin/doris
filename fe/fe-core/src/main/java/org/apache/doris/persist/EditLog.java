@@ -2398,6 +2398,9 @@ public class EditLog {
     // intent before taking the table lock. Never use the synchronous fallback
     // or wait for queue capacity in the critical section.
     public ChangelogSubmission prepareChangelogSwitchIntent(ChangelogSwitchInfo info) throws DdlException {
+        if (info.getState() == ChangelogSwitchInfo.State.DISABLED) {
+            throw new DdlException("Cannot enqueue a disable decision as a preparation intent");
+        }
         if (!Config.enable_batch_editlog || getNumEditStreams() == 0 || !flushThread.isAlive()) {
             throw new DdlException("Online changelog preparation requires an asynchronous edit log");
         }

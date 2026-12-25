@@ -23,6 +23,7 @@ import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.transaction.ChangelogWriteMapping;
+import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.base.Preconditions;
 import com.google.gson.annotations.SerializedName;
@@ -38,14 +39,49 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Durable preparation intent, never an instruction to publish a new schema or to stop recording.
+ * Preparation and cancellation never change recording. Only a distinct durable DISABLED
+ * decision can retire a period on replay. The preparation writer cannot submit that decision.
  * Job ids are allocated by the FE id generator, independently of retention generations.
  * A cancelled intent remains as a fence against late replies, including after a checkpoint.
  */
 public final class ChangelogSwitchInfo implements Writable {
     public enum State {
-        PREPARING, PREPARED, CANCELLED, CLEANED
+        PREPARING, PREPARED, CANCELLED, CLEANED, DISABLED
     }
+
+    /** Exact bounds of the retired period. An absent commit denotes a proven empty partition. */
+    public static final class ClosedPeriod {
+        @Getter
+        @SerializedName("start")
+        private final long startTso;
+        @Getter
+        @SerializedName("end")
+        private final long endTso;
+        @Getter
+        @SerializedName("baseIndex")
+        private final long baseIndexId;
+        @Getter
+        @SerializedName("index")
+        private final long indexId;
+        @SerializedName("commits")
+        private final Map<Long, Long> lastCommits;
+
+        ClosedPeriod(long startTso, long endTso, long baseIndexId, long indexId, Map<Long, Long> lastCommits) {
+            this.startTso = startTso;
+            this.endTso = endTso;
+            this.baseIndexId = baseIndexId;
+            this.indexId = indexId;
+            this.lastCommits = Map.copyOf(lastCommits);
+        }
+
+        public Map<Long, Long> getLastCommits() {
+            return Collections.unmodifiableMap(lastCommits);
+        }
+    }
+
+    @Getter
+    @SerializedName("closedPeriod")
+    private final ClosedPeriod closedPeriod;
 
     public enum CancelReason {
         PREPARATION_FAILED, TIMEOUT
@@ -159,6 +195,15 @@ public final class ChangelogSwitchInfo implements Writable {
     private ChangelogSwitchInfo(long dbId, long tableId, long jobId, long sourcePeriodId, int schemaVersion,
             Map<Long, Long> partitionVersions, ChangelogConfig source, ChangelogConfig target, State state,
             Placement placement, long createTimeMs, long finishTimeMs, int timeoutSeconds, CancelReason cancelReason) {
+        this(dbId, tableId, jobId, sourcePeriodId, schemaVersion, partitionVersions, source, target, state,
+                placement, createTimeMs, finishTimeMs, timeoutSeconds, cancelReason, null);
+    }
+
+    private ChangelogSwitchInfo(long dbId, long tableId, long jobId, long sourcePeriodId, int schemaVersion,
+            Map<Long, Long> partitionVersions, ChangelogConfig source, ChangelogConfig target, State state,
+            Placement placement, long createTimeMs, long finishTimeMs, int timeoutSeconds, CancelReason cancelReason,
+            ClosedPeriod closedPeriod) {
+        this.closedPeriod = closedPeriod;
         Preconditions.checkArgument(dbId > 0 && tableId > 0 && jobId > 0 && sourcePeriodId >= 0);
         Preconditions.checkArgument(source.isEnable() != target.isEnable());
         Preconditions.checkArgument(!target.isEnable() || target.getTtlSeconds() > 0);
@@ -198,7 +243,7 @@ public final class ChangelogSwitchInfo implements Writable {
     }
 
     public boolean isReleased() {
-        return state == State.CLEANED || (state == State.CANCELLED && placement == null);
+        return state == State.DISABLED || state == State.CLEANED || (state == State.CANCELLED && placement == null);
     }
 
     public ChangelogSwitchInfo prepared() {
@@ -261,8 +306,37 @@ public final class ChangelogSwitchInfo implements Writable {
         return periodId == sourcePeriodId && schemaVersion == version && source.equals(config);
     }
 
+    // Journal representation only. Never turn a preflight result into a live disable operation.
+    ChangelogSwitchInfo disabled(ClosedPeriod period) {
+        Preconditions.checkState(state == State.PREPARING && !target.isEnable() && placement == null);
+        ChangelogSwitchInfo decision = new ChangelogSwitchInfo(dbId, tableId, jobId, sourcePeriodId,
+                schemaVersion, partitionVersions, source, target, State.DISABLED, null, createTimeMs,
+                TSOTimestamp.extractPhysicalTime(period.endTso), timeoutSeconds, null, period);
+        Preconditions.checkArgument(decision.follows(this));
+        return decision;
+    }
+
+    // Gson can restore records without invoking constructors. Check the persisted target as well.
+    private boolean validDisable() {
+        return closedPeriod != null && closedPeriod.lastCommits != null && placement == null && cancelReason == null
+                && sourcePeriodId >= 0 && jobId > sourcePeriodId && source != null && source.isTtlEnabled()
+                && target != null && !target.isEnable() && target.getTtlSeconds() == source.getTtlSeconds()
+                && target.getConfigVersion() == source.getConfigVersion()
+                && target.getNeedHistoricalValue() == source.getNeedHistoricalValue()
+                && closedPeriod.baseIndexId > 0 && closedPeriod.indexId > 0
+                && closedPeriod.indexId != closedPeriod.baseIndexId
+                && closedPeriod.startTso >= 0 && (sourcePeriodId == 0) == (closedPeriod.startTso == 0)
+                && closedPeriod.endTso > closedPeriod.startTso && closedPeriod.endTso <= TSOTimestamp.MAX_REAL_TSO
+                && finishTimeMs == TSOTimestamp.extractPhysicalTime(closedPeriod.endTso)
+                && partitionVersions != null && !partitionVersions.isEmpty()
+                && partitionVersions.keySet().containsAll(closedPeriod.lastCommits.keySet());
+    }
+
     /** Idempotent replay must not replace a newer intent or revive a cancelled job. */
     public boolean follows(ChangelogSwitchInfo previous) {
+        if (jobId <= 0 || state == null || (state == State.DISABLED ? !validDisable() : closedPeriod != null)) {
+            return false;
+        }
         if (previous == null) {
             return state == State.PREPARING;
         }
@@ -271,7 +345,9 @@ public final class ChangelogSwitchInfo implements Writable {
             return previous.isReleased() && jobId > previous.jobId && state == State.PREPARING
                     && dbId == previous.dbId && tableId == previous.tableId;
         }
-        boolean advancing = (previous.isPreparing() && state == State.CANCELLED)
+        boolean advancing = (state == State.DISABLED && previous.state == State.PREPARING
+                && createTimeMs == previous.createTimeMs)
+                || (previous.isPreparing() && state == State.CANCELLED)
                 || (previous.state == State.PREPARING && state == State.PREPARED && placement != null)
                 || (previous.state == State.CANCELLED && state == State.CLEANED && placement != null);
         return advancing && timeoutSeconds == previous.timeoutSeconds

@@ -34,6 +34,7 @@
 #include "common/config.h"
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
+#include "cpp/sync_point.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
 #include "rocksdb/options.h"
@@ -187,6 +188,11 @@ bool OlapMeta::key_may_exist(ColumnFamilyIndex column_family_index, const std::s
 
 Status OlapMeta::put(ColumnFamilyIndex column_family_index, const std::string& key,
                      const std::string& value) {
+    return put(column_family_index, key, value, false);
+}
+
+Status OlapMeta::put(ColumnFamilyIndex column_family_index, const std::string& key,
+                     const std::string& value, bool force_sync) {
     // log all params
     VLOG_DEBUG << "column_family_index: " << static_cast<int>(column_family_index)
                << ", key: " << key << ", value: " << value;
@@ -199,7 +205,10 @@ Status OlapMeta::put(ColumnFamilyIndex column_family_index, const std::string& k
         SCOPED_RAW_TIMER(&duration_ns);
 
         WriteOptions write_options;
-        write_options.sync = config::sync_tablet_meta;
+        write_options.sync = force_sync || config::sync_tablet_meta;
+        if (force_sync) {
+            TEST_SYNC_POINT_RETURN_WITH_VALUE("OlapMeta::put:before_sync_header", Status::OK());
+        }
         s = _db->Put(write_options, handle.get(), rocksdb::Slice(key), rocksdb::Slice(value));
     }
 

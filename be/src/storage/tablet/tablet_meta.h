@@ -153,6 +153,8 @@ public:
     // Caller holds the tablet header exclusively. A failed prepare must not
     // terminate the process or expose a partially published pair in memory.
     Status save_changelog_pair(DataDir* data_dir, const ChangelogPairPB& pair);
+    // The companion is either private during creation or exclusively locked for cancellation.
+    Status save_changelog_companion(DataDir* data_dir, bool shutdown);
 
     void serialize(std::string* meta_binary);
     Status deserialize(std::string_view meta_binary);

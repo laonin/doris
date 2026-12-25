@@ -21,6 +21,8 @@ import org.apache.doris.thrift.BackendService;
 import org.apache.doris.thrift.TAgentPublishRequest;
 import org.apache.doris.thrift.TAgentResult;
 import org.apache.doris.thrift.TAgentTaskRequest;
+import org.apache.doris.thrift.TChangelogDeriveRequest;
+import org.apache.doris.thrift.TChangelogDeriveResult;
 import org.apache.doris.thrift.TChangelogInspectRequest;
 import org.apache.doris.thrift.TChangelogInspectResult;
 import org.apache.doris.thrift.TChangelogPairRequest;
@@ -113,6 +115,11 @@ public class GenericPoolTest {
     }
 
     private static class InternalProcessor implements BackendService.Iface {
+        @Override
+        public TChangelogDeriveResult deriveChangelogEvents(TChangelogDeriveRequest request) {
+            throw new UnsupportedOperationException("Private changelog derivation unavailable");
+        }
+
         @Override
         public TChangelogInspectResult inspectChangelogWrite(TChangelogInspectRequest request) {
             throw new UnsupportedOperationException("Changelog inspection is not supported by this test backend");

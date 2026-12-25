@@ -2368,7 +2368,8 @@ public class SchemaChangeHandler extends AlterHandler {
             info.add(baseIndexId);
             info.add(Integer.toString(job.getSchemaVersion()));
             info.add(-1L);
-            info.add(job.isReleased() ? "CANCELLED" : "RUNNING");
+            info.add(job.getState() == ChangelogSwitchInfo.State.DISABLED ? "FINISHED"
+                    : (job.isReleased() ? "CANCELLED" : "RUNNING"));
             info.add(job.getState().name() + " target period " + job.getTargetPeriodId()
                     + (prepared ? " awaiting catch-up, not recording. " + targets : "")
                     + (job.getCancelReason() == null ? "" : " reason " + job.getCancelReason())

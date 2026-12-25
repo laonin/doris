@@ -348,6 +348,14 @@ public:
 
     bool bind_staged_changelog(const PStagedChangelogWrite& plan);
 
+    void set_staged_event(const PStagedEventReceipt& receipt) {
+        _rowset_meta_pb.mutable_staged_event()->CopyFrom(receipt);
+    }
+
+    const PStagedEventReceipt* staged_event() const {
+        return _rowset_meta_pb.has_staged_event() ? &_rowset_meta_pb.staged_event() : nullptr;
+    }
+
     // Convert to RowsetMetaPB, skip_schema is only used by cloud to separate schema from rowset meta.
     void to_rowset_pb(RowsetMetaPB* rs_meta_pb, bool skip_schema = false) const;
 

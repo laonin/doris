@@ -30,6 +30,41 @@
 
 namespace doris::changelog_pair {
 
+// The receipt is part of the rowset header, not a second independently
+// committed key. A foreign, compacted or unstamped rowset is never disposable
+// as the result of this job.
+inline bool owns_private_event(const RowsetMetaPB& row, const ChangelogPairPB& pair,
+                               const PUniqueId& uid, int64_t table, int64_t partition) {
+    if (!row.has_staged_event() || !row.has_rowset_state() || row.rowset_state() != VISIBLE ||
+        !row.is_changelog() || row.has_delete_predicate() || row.is_recycled() ||
+        row.tablet_id() != pair.companion_tablet_id() || row.partition_id() != partition ||
+        !row.has_tablet_uid() || !uid.IsInitialized() || row.tablet_uid().hi() != uid.hi() ||
+        row.tablet_uid().lo() != uid.lo()) {
+        return false;
+    }
+    const auto& proof = row.staged_event();
+    const auto& source = proof.source();
+    const auto& plan = source.plan();
+    return proof.has_pair() && proof.pair().phase() == ChangelogPairPB::PREPARED &&
+           matches(proof.pair(), pair) && proof.has_companion_uid() &&
+           proof.companion_uid().hi() == uid.hi() && proof.companion_uid().lo() == uid.lo() &&
+           proof.prefix_version() >= pair.start_version() && proof.version() > proof.prefix_version() &&
+           proof.version() == row.start_version() && proof.version() == row.end_version() &&
+           proof.lower_bound() > 0 && proof.event_tso() >= proof.lower_bound() &&
+           proof.event_tso() < std::numeric_limits<int64_t>::max() &&
+           row.commit_tso().start_tso() == proof.event_tso() &&
+           row.commit_tso().end_tso() == proof.event_tso() && proof.has_event_rows() &&
+           proof.event_rows() == row.num_rows() && !proof.event_rowset_id().empty() &&
+           proof.event_rowset_id() == row.rowset_id_v2() && !source.rowset_id().empty() &&
+           source.has_tablet_uid() && source.has_load_id() && row.has_load_id() &&
+           source.load_id().hi() == row.load_id().hi() && source.load_id().lo() == row.load_id().lo() &&
+           source.tablet_id() == pair.base_tablet_id() && source.partition_id() == partition &&
+           plan.write_txn_id() > 0 && plan.write_txn_id() == row.txn_id() &&
+           plan.table_id() == table && plan.job_id() == pair.job_id() &&
+           plan.target_period_id() == pair.period_id();
+}
+
+
 // A background reader can lose the base rowset to publication, or either tablet to
 // migration, between reads. Bind the exact incarnations and retry identity. This is
 // evidence for reading a source only, never an event receipt or a publication decision.

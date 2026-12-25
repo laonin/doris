@@ -22,9 +22,14 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.LocalReplica;
+import org.apache.doris.catalog.LocalTablet;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RandomDistributionInfo;
+import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.common.DdlException;
@@ -39,6 +44,7 @@ import org.apache.doris.thrift.TChangelogWriteColumnMappings;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.transaction.ChangelogWriteMapping;
+import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Assertions;
@@ -60,6 +66,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 class ChangelogSwitchInfoTest {
+    private static final long START = TSOTimestamp.composeRealTso(10000, 1);
+    private static final long LAST = TSOTimestamp.composeRealTso(20000, 1);
+    private static final long END = TSOTimestamp.composeRealTso(30000, 1);
     private final Env env = Mockito.mock(Env.class);
     private final Database db = Mockito.mock(Database.class);
     private final EditLog log = Mockito.mock(EditLog.class);
@@ -249,6 +258,177 @@ class ChangelogSwitchInfoTest {
         read.readFields(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
         Assertions.assertEquals(OperationType.OP_CHANGELOG_SWITCH_INTENT, read.getOpCode());
         return read;
+    }
+
+    private OlapTable recording(OlapTable previous, long periodId, long start, long indexId) throws Exception {
+        JsonObject image = GsonUtils.GSON.toJsonTree(previous).getAsJsonObject();
+        image.addProperty("changelogPeriodId", periodId);
+        image.addProperty("changelogPeriodStartTso", start);
+        image.remove("changelogSwitchIntent");
+        OlapTable active = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        ChangelogConfig enabled = new ChangelogConfig(true, 10, false);
+        enabled.setConfigVersion(8);
+        active.setChangelogConfig(enabled);
+        active.setIndexMeta(indexId, "changes", List.of(new Column("k", PrimitiveType.INT)), 7, 43, (short) 1,
+                TStorageType.COLUMN, KeysType.DUP_KEYS);
+        active.setChangelogIndexMeta(active.getIndexMetaByIndexId(indexId), "changes");
+        for (long id : List.of(4L, 5L)) {
+            Partition partition = active.getPartition(id);
+            if (partition == null) {
+                partition = new Partition(id, "p" + id, new MaterializedIndex(3, MaterializedIndex.IndexState.NORMAL),
+                        new RandomDistributionInfo(1));
+                active.addPartition(partition);
+            }
+            MaterializedIndex companion = new MaterializedIndex(indexId, MaterializedIndex.IndexState.NORMAL);
+            companion.setIsChangelog(true);
+            LocalTablet tablet = new LocalTablet(indexId * 10 + id);
+            tablet.addReplica(new LocalReplica(1000 + tablet.getId(), 9, Replica.ReplicaState.NORMAL, 2, 43), true);
+            companion.addTablet(tablet, null, true);
+            partition.createRollupIndex(companion);
+            if (id == 4 && start <= LAST) {
+                partition.setVisibleVersionAndTime(2, 20000, LAST);
+                partition.setNextVersion(3);
+            } else {
+                partition.recordEmptyChangelogPeriod(periodId, partition.getVisibleVersion());
+            }
+        }
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(active);
+        return active;
+    }
+
+    private ChangelogSwitchInfo stopping(OlapTable active, long jobId) {
+        ChangelogConfig off = new ChangelogConfig(false, 10, false);
+        off.setConfigVersion(8);
+        return new ChangelogSwitchInfo(1, 2, jobId, active.getChangelogPeriodId(), 7,
+                Map.of(4L, 2L, 5L, 1L), active.getChangelogConfig(), off);
+    }
+
+    @Test
+    void disableJournalRetiresOnceAndPreservesHistoryAcrossImages() throws Exception {
+        OlapTable active = recording(table, 41, START, 16);
+        Mockito.when(env.getEditLog()).thenReturn(log);
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            active.initAutoIncrementGenerator(1);
+            active.replayAutoIncrementRange(Column.CHANGELOG_LSN_AUTO_INC_ID, 101);
+        }
+        ChangelogSwitchInfo job = stopping(active, 50);
+        ChangelogSwitchInfo closed = job.disabled(new ChangelogSwitchInfo.ClosedPeriod(
+                START, END, 3, 16, Map.of(4L, LAST)));
+        Assertions.assertThrows(DdlException.class, () -> env.recordChangelogSwitchIntent(closed));
+        EditLog.loadJournal(env, 1L, roundTrip(closed));
+        Assertions.assertTrue(active.hasChangelog());
+        EditLog.loadJournal(env, 2L, roundTrip(job));
+        Assertions.assertTrue(active.hasChangelog());
+        EditLog.loadJournal(env, 3L, roundTrip(closed));
+        long epoch = active.getChangelogPlanEpoch();
+        EditLog.loadJournal(env, 4L, roundTrip(closed));
+        EditLog.loadJournal(env, 5L, roundTrip(job.cancelled()));
+        Assertions.assertEquals(epoch, active.getChangelogPlanEpoch());
+        Mockito.verify(env).onTableChanged(active);
+        Mockito.verifyNoInteractions(log);
+        Assertions.assertFalse(active.hasChangelog());
+        Assertions.assertNull(active.getAutoIncrementGenerator());
+        Assertions.assertNull(active.getIndexMetaByIndexId(16));
+        Assertions.assertNull(active.getPartition(4L).getIndex(16));
+        Assertions.assertFalse(active.getPartition(5L).hasEmptyChangelogPeriod(41));
+        Assertions.assertNotNull(active.getPartition(4L).getIndex(3));
+
+        OlapTable restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(active), OlapTable.class);
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(restored);
+        EditLog.loadJournal(env, 6L, roundTrip(closed));
+        Assertions.assertEquals(0, restored.getChangelogPlanEpoch());
+        Assertions.assertEquals(0, restored.getChangelogPeriodId());
+        Assertions.assertEquals(0, restored.getChangelogPeriodStartTso());
+        Assertions.assertEquals(closed.getTarget(), restored.getChangelogConfig());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.DISABLED, restored.getChangelogSwitchIntent().getState());
+        env.replayChangelogSwitchIntent(new ChangelogSwitchInfo(1, 2, 41, 0, 7, job.getPartitionVersions(),
+                restored.getChangelogConfig(), target));
+        Assertions.assertEquals(50, restored.getChangelogSwitchIntent().getJobId());
+        ChangelogSwitchInfo next = new ChangelogSwitchInfo(1, 2, 51, 0, 7, job.getPartitionVersions(),
+                restored.getChangelogConfig(), target);
+        EditLog.loadJournal(env, 7L, roundTrip(next));
+        Assertions.assertEquals(51, restored.getChangelogSwitchIntent().getTargetPeriodId());
+        EditLog.loadJournal(env, 8L, roundTrip(next.cancelled()));
+        ChangelogSwitchInfo retired = restored.getRetiredChangelogPeriod(41);
+        Assertions.assertEquals(START, retired.getClosedPeriod().getStartTso());
+        Assertions.assertEquals(END, retired.getClosedPeriod().getEndTso());
+        Assertions.assertEquals(Map.of(4L, LAST), retired.getClosedPeriod().getLastCommits());
+        Assertions.assertEquals(job.getPartitionVersions(), retired.getPartitionVersions());
+        Assertions.assertEquals(List.of(164L), restored.getRetiredChangelogTabletIds(41, 4));
+        Assertions.assertEquals(Map.of(1164L, 9L), restored.getRetiredChangelogReplicas(41, 164));
+        verifyReopened(restored, job, closed);
+    }
+
+    private void verifyReopened(OlapTable restored, ChangelogSwitchInfo job, ChangelogSwitchInfo closed)
+            throws Exception {
+        OlapTable reopened = recording(restored, 60, END + 1, 61);
+        EditLog.loadJournal(env, 9L, roundTrip(job));
+        EditLog.loadJournal(env, 10L, roundTrip(closed));
+        Assertions.assertEquals(60, reopened.getChangelogPeriodId());
+        Assertions.assertEquals(61, reopened.getChangelogIndexMeta().getIndexId());
+        Assertions.assertTrue(reopened.getPartition(4L).hasEmptyChangelogPeriod(60));
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            reopened.initAutoIncrementGenerator(1);
+            Assertions.assertEquals(101L, reopened.getAutoIncrementGenerator()
+                    .getAutoIncrementRange(Column.CHANGELOG_LSN_AUTO_INC_ID, 1, 0).first);
+        }
+        ChangelogSwitchInfo second = stopping(reopened, 70);
+        EditLog.loadJournal(env, 11L, roundTrip(second));
+        EditLog.loadJournal(env, 12L, roundTrip(second.disabled(
+                new ChangelogSwitchInfo.ClosedPeriod(END + 1, END + 2, 3, 61, Map.of()))));
+        OlapTable twice = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(reopened), OlapTable.class);
+        Assertions.assertEquals(END, twice.getRetiredChangelogPeriod(41).getClosedPeriod().getEndTso());
+        Assertions.assertEquals(END + 1, twice.getRetiredChangelogPeriod(60).getClosedPeriod().getStartTso());
+        Assertions.assertEquals(List.of(614L), twice.getRetiredChangelogTabletIds(60, 4));
+    }
+
+    @Test
+    void retiredLegacyPeriodFencesReuseEvenWithoutLastIntent() throws Exception {
+        OlapTable active = recording(table, 0, 0, 16);
+        ChangelogSwitchInfo job = stopping(active, 50);
+        ChangelogSwitchInfo closed = job.disabled(new ChangelogSwitchInfo.ClosedPeriod(
+                0, END, 3, 16, Map.of(4L, LAST)));
+        EditLog.loadJournal(env, 1L, roundTrip(job));
+        OlapTable prepared = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(active), OlapTable.class);
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(prepared);
+        EditLog.loadJournal(env, 2L, roundTrip(closed));
+        JsonObject image = GsonUtils.GSON.toJsonTree(prepared).getAsJsonObject();
+        image.remove("changelogSwitchIntent");
+        OlapTable restored = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(restored);
+        EditLog.loadJournal(env, 3L, roundTrip(job));
+        EditLog.loadJournal(env, 4L, roundTrip(closed));
+        EditLog.loadJournal(env, 5L, roundTrip(new ChangelogSwitchInfo(1, 2, 49, 0, 7,
+                job.getPartitionVersions(), closed.getTarget(), target)));
+        Assertions.assertNull(restored.getChangelogSwitchIntent());
+        Assertions.assertEquals(END, restored.getRetiredChangelogPeriod(0).getClosedPeriod().getEndTso());
+        Assertions.assertFalse(restored.hasChangelog());
+    }
+
+    @Test
+    void divergentPartitionOrCancellationCannotPartiallyRetire() throws Exception {
+        OlapTable active = recording(table, 41, START, 16);
+        ChangelogSwitchInfo job = stopping(active, 50);
+        ChangelogSwitchInfo closed = job.disabled(new ChangelogSwitchInfo.ClosedPeriod(
+                START, END, 3, 16, Map.of(4L, LAST)));
+        EditLog.loadJournal(env, 1L, roundTrip(job));
+        EditLog.loadJournal(env, 2L, roundTrip(job.disabled(
+                new ChangelogSwitchInfo.ClosedPeriod(START, END, 3, 16, Map.of(4L, LAST - 1)))));
+        Assertions.assertTrue(active.hasChangelog());
+        active.getPartition(5L).setNextVersion(3);
+        EditLog.loadJournal(env, 3L, roundTrip(closed));
+        Assertions.assertNull(active.getRetiredChangelogPeriod(41));
+        Assertions.assertNotNull(active.getPartition(4L).getIndex(16));
+        Assertions.assertTrue(active.getPartition(5L).hasEmptyChangelogPeriod(41));
+        active.getPartition(5L).setNextVersion(2);
+        EditLog.loadJournal(env, 4L, roundTrip(job.cancelled()));
+        EditLog.loadJournal(env, 5L, roundTrip(closed));
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, active.getChangelogSwitchIntent().getState());
+        Assertions.assertTrue(active.hasChangelog());
+        Assertions.assertEquals(41, active.getChangelogPeriodId());
+        Mockito.verify(env, Mockito.never()).onTableChanged(active);
     }
 
     @Test

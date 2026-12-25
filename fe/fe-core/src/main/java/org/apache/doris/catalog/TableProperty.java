@@ -667,6 +667,14 @@ public class TableProperty implements GsonPostProcessable {
         this.changelogConfig = newChangelogConfig;
     }
 
+    // A retired table keeps its retention generation and before-image mode for recovery.
+    // The ordinary property publisher remains enable-only.
+    void replayChangelogDisable(ChangelogConfig target) {
+        Preconditions.checkArgument(!target.isEnable());
+        properties.putAll(target.toProperties());
+        changelogConfig = target;
+    }
+
     public boolean isLegacyChangelog() {
         if (binlogConfig == null) {
             buildBinlogConfig();

@@ -35,6 +35,8 @@ import org.apache.doris.thrift.TAgentResult;
 import org.apache.doris.thrift.TAgentTaskRequest;
 import org.apache.doris.thrift.TBackend;
 import org.apache.doris.thrift.TBackendInfo;
+import org.apache.doris.thrift.TChangelogDeriveRequest;
+import org.apache.doris.thrift.TChangelogDeriveResult;
 import org.apache.doris.thrift.TChangelogInspectRequest;
 import org.apache.doris.thrift.TChangelogInspectResult;
 import org.apache.doris.thrift.TChangelogPairRequest;
@@ -149,6 +151,11 @@ public class MockedBackendFactory {
     public abstract static class BeThriftService implements BackendService.Iface {
         protected MockedBackend backend;
         protected Backend backendInFe;
+
+        @Override
+        public TChangelogDeriveResult deriveChangelogEvents(TChangelogDeriveRequest request) {
+            throw new UnsupportedOperationException("Private changelog derivation unavailable");
+        }
 
         @Override
         public TChangelogInspectResult inspectChangelogWrite(TChangelogInspectRequest request) {

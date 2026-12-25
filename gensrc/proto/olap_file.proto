@@ -118,6 +118,21 @@ message PStagedRowsetBinding {
     optional int32 schema_hash = 7;
 }
 
+// Present only on a private event rowset installed during online preparation.
+// Persist the exact source, frozen boundary and destination in the same tablet
+// header update as the rowset itself. Never infer a receipt from a version alone.
+message PStagedEventReceipt {
+    optional PStagedRowsetBinding source = 1;
+    optional ChangelogPairPB pair = 2;
+    optional PUniqueId companion_uid = 3;
+    optional int64 prefix_version = 4;
+    optional int64 lower_bound = 5;
+    optional int64 event_tso = 6;
+    optional int64 version = 7;
+    optional string event_rowset_id = 8;
+    optional int64 event_rows = 9;
+}
+
 // ATTN: When adding or deleting fields, please update `message RowsetMetaCloudPB`
 // simultaneously and modify the conversion function in the be/src/cloud/pb_convert.{h,cpp}.
 message RowsetMetaPB {
@@ -234,6 +249,7 @@ message RowsetMetaPB {
     // from the shared (index_id, schema_version) schema key.
     optional InvertedIndexStorageFormatPB inverted_index_storage_format = 1018;
     optional PStagedRowsetBinding staged_changelog = 1019;
+    optional PStagedEventReceipt staged_event = 1020;
 
     // For cloud segment-list rowset layout.
     // Real segment ids in rowset position order. Empty means legacy continuous ids [0, num_segments).
@@ -368,6 +384,7 @@ message RowsetMetaCloudPB {
     // from the shared (index_id, schema_version) schema key.
     optional InvertedIndexStorageFormatPB inverted_index_storage_format = 117;
     optional PStagedRowsetBinding staged_changelog = 118;
+    optional PStagedEventReceipt staged_event = 119;
     // For cloud segment-list rowset layout.
     // Real segment ids in rowset position order. Empty means legacy continuous ids [0, num_segments).
     repeated int64 segment_ids = 200;

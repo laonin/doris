@@ -588,6 +588,32 @@ protected:
         return mgr->switch_changelog_pair(request);
     }
 
+    Status fail_pair_put(TChangelogPairRequest request, int ordinal) {
+        auto* sync = SyncPoint::get_instance();
+        const bool enabled = sync->get_enable();
+        int writes = 0;
+        SyncPoint::CallbackGuard guard;
+        sync->set_call_back(
+                "OlapMeta::put:before_sync_header",
+                [&](auto&& args) {
+                    if (++writes == ordinal) {
+                        *try_any_cast_ret<Status>(args) = {
+                                Status::IOError("injected no space for pair header"), true};
+                    }
+                },
+                &guard);
+        sync->enable_processing();
+        Defer restore([&] {
+            sync->clear_call_back("OlapMeta::put:before_sync_header");
+            if (!enabled) {
+                sync->disable_processing();
+            }
+        });
+        auto status = mgr->switch_changelog_pair(request);
+        EXPECT_EQ(ordinal, writes);
+        return status;
+    }
+
     Status relocate_second_dir(const std::string& from, const std::string& to) {
         RETURN_IF_ERROR(open_store());
         RETURN_IF_ERROR(
@@ -675,7 +701,7 @@ protected:
     }
 
     void check_published_source(bool history, bool incomplete = false, bool overlap = false,
-                                bool derive = false);
+                                bool derive = false, bool install = false);
 
     static void verify_private_events(const TxnManager::PendingChangelogEvents& pending,
                                       const TabletSharedPtr& staged) {
@@ -753,8 +779,12 @@ TEST_F(ChangelogPairManagerTest, RecoverOrderedEventsFromUnstampedBase) {
     check_published_source(true, false, false, true);
 }
 
+TEST_F(ChangelogPairManagerTest, PrivateEventSaveAndLostReplyReplayThroughService) {
+    check_published_source(true, false, false, true, true);
+}
+
 void ChangelogPairManagerTest::check_published_source(bool history, bool incomplete, bool overlap,
-                                                      bool derive) {
+                                                      bool derive, bool install) {
     auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
     auto service = std::make_shared<BackendService>(engine);
     BackendServiceProcessor processor(service);
@@ -768,6 +798,19 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         processor.process(input, output, nullptr);
         TChangelogInspectResult result;
         client.recv_inspect_changelog_write(result);
+        return result;
+    };
+
+    auto install_rpc = [&](const TChangelogDeriveRequest& request) {
+        using apache::thrift::protocol::TBinaryProtocol;
+        using apache::thrift::transport::TMemoryBuffer;
+        auto input = std::make_shared<TBinaryProtocol>(std::make_shared<TMemoryBuffer>());
+        auto output = std::make_shared<TBinaryProtocol>(std::make_shared<TMemoryBuffer>());
+        BackendServiceClient client(output, input);
+        client.send_derive_changelog_events(request);
+        processor.process(input, output, nullptr);
+        TChangelogDeriveResult result;
+        client.recv_derive_changelog_events(result);
         return result;
     };
 
@@ -1042,6 +1085,88 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     EXPECT_EQ(*pending, *observed);
     EXPECT_EQ(history ? RowsetSharedPtr {} : rows, pinned);
     EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
+    if (install) {
+        TChangelogDeriveRequest command;
+        command.__set_source(published_reply);
+        command.__set_prefix_version(5);
+        command.__set_lower_bound(500);
+        command.__set_event_tso(500);
+        auto stale = command;
+        ++stale.source.base_uid.lo;
+        EXPECT_FALSE(install_rpc(stale).__isset.observed);
+        stale = command;
+        stale.__set_prefix_version(6);
+        EXPECT_FALSE(install_rpc(stale).__isset.observed);
+        auto* sync = SyncPoint::get_instance();
+        const bool enabled = sync->get_enable();
+        Defer restore([&] {
+            if (!enabled) {
+                sync->disable_processing();
+            }
+        });
+        sync->enable_processing();
+        auto fail = [&](const std::string& point) {
+            SyncPoint::CallbackGuard guard;
+            bool hit = false;
+            sync->set_call_back(point, [&](auto&& args) {
+                hit = true;
+                *try_any_cast_ret<Status>(args) = {Status::IOError("private save"), true};
+            }, &guard);
+            auto response = install_rpc(command);
+            EXPECT_TRUE(hit);
+            EXPECT_NE(TStatusCode::OK, response.status.status_code);
+            EXPECT_FALSE(response.__isset.observed);
+            EXPECT_FALSE(response.__isset.event_rowset_id);
+        };
+        auto disk_receipt = [&](PStagedEventReceipt* receipt, int count) {
+            auto meta = std::make_shared<TabletMeta>();
+            ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 102, 4444, meta).ok());
+            TabletMetaPB disk;
+            meta->to_meta_pb(&disk, false);
+            ASSERT_EQ(1 + count, disk.rs_metas_size());
+            int found = 0;
+            for (const auto& stored : disk.rs_metas()) {
+                if (stored.has_staged_event()) {
+                    ++found;
+                    EXPECT_TRUE(changelog_pair::owns_private_event(stored, pair, disk.tablet_uid(),
+                                                                  disk.table_id(), disk.partition_id()));
+                    *receipt = stored.staged_event();
+                }
+            }
+            ASSERT_EQ(count, found);
+        };
+        PStagedEventReceipt receipt;
+        ASSERT_NO_FATAL_FAILURE(fail("TxnManager::derive:before_save"));
+        ASSERT_NO_FATAL_FAILURE(disk_receipt(&receipt, 0));
+        EXPECT_EQ(Version(0, 5), staged->max_version());
+        ASSERT_NO_FATAL_FAILURE(fail("OlapMeta::put:before_sync_header"));
+        ASSERT_NO_FATAL_FAILURE(disk_receipt(&receipt, 0));
+        EXPECT_EQ(Version(0, 5), staged->max_version());
+        ASSERT_NO_FATAL_FAILURE(fail("TxnManager::derive:after_save"));
+        ASSERT_NO_FATAL_FAILURE(disk_receipt(&receipt, 1));
+        EXPECT_EQ(Version(6, 6), staged->max_version());
+        EXPECT_EQ(500, receipt.event_tso());
+        EXPECT_EQ(2, receipt.event_rows());
+        EXPECT_EQ(published_reply.rowset_id, receipt.source().rowset_id());
+        auto replay = install_rpc(command);
+        ASSERT_EQ(TStatusCode::OK, replay.status.status_code);
+        EXPECT_EQ(command, replay.observed);
+        EXPECT_EQ(receipt.event_rowset_id(), replay.event_rowset_id);
+        EXPECT_EQ(2, replay.event_rows);
+        stale = command;
+        stale.__set_event_tso(501);
+        EXPECT_FALSE(install_rpc(stale).__isset.observed);
+        EXPECT_TRUE(mgr->switch_changelog_pair(catch_up(5)).ok());
+        EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(6)).ok());
+        auto publish = op;
+        publish.__set_action(TChangelogPairAction::PUBLISH);
+        EXPECT_FALSE(mgr->switch_changelog_pair(publish).ok());
+        EXPECT_EQ(replay, install_rpc(command));
+        ASSERT_NO_FATAL_FAILURE(disk_receipt(&receipt, 1));
+        EXPECT_EQ(replay.event_rowset_id, receipt.event_rowset_id());
+        EXPECT_EQ(-1, rows->rowset_meta()->commit_tso().start_tso());
+        EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
+    }
     ASSERT_TRUE(cancel(op).ok());
     if (derive) {
         EXPECT_FALSE(build_events(500).ok());
@@ -1572,6 +1697,81 @@ TEST_F(ChangelogPairManagerTest, CatchUpSaveFailureDoesNotHoldBaseOrAdvanceMemor
     EXPECT_EQ(Version(6, 6), mgr->get_tablet(105)->max_version());
 }
 
+TEST_F(ChangelogPairManagerTest, PreparePutFailureLeavesOnlyDurableBaseIntent) {
+    const auto uid = mgr->get_tablet(101)->tablet_uid();
+    ASSERT_FALSE(fail_pair_put(op, 1).ok());
+    EXPECT_FALSE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102));
+    ASSERT_FALSE(fail_pair_put(op, 2).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(101));
+    EXPECT_EQ(uid, mgr->get_tablet(101)->tablet_uid());
+    const auto& intent = mgr->get_tablet(101)->tablet_meta()->changelog_pair();
+    ASSERT_TRUE(intent);
+    EXPECT_EQ(ChangelogPairPB::PREPARED, intent->phase());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102, true));
+    dir->set_capacity_for_test(100, 0);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(cancel(op).ok());
+    EXPECT_EQ(uid, mgr->get_tablet(101)->tablet_uid());
+}
+
+TEST_F(ChangelogPairManagerTest, FailedCancelAndShutdownPutsRetrySameCompanionAfterReload) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    const auto uid = mgr->get_tablet(102)->tablet_uid();
+    auto request = op;
+    request.__set_action(Action::CANCEL);
+    dir->set_capacity_for_test(100, 0);
+    ASSERT_TRUE(fail_pair_put(request, 1).is<ErrorCode::IO_ERROR>());
+    ASSERT_EQ(ChangelogPairPB::PREPARED, mgr->get_tablet(101)->tablet_meta()->changelog_pair()->phase());
+    ASSERT_TRUE(fail_pair_put(request, 2).is<ErrorCode::IO_ERROR>());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    EXPECT_EQ(TabletState::TABLET_RUNNING, mgr->get_tablet(102)->tablet_state());
+    ASSERT_EQ(ChangelogPairPB::CANCELLED, mgr->get_tablet(101)->tablet_meta()->changelog_pair()->phase());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(load(101, 3333).ok());
+    EXPECT_FALSE(cancel(op).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(next_job()).ok());
+    ASSERT_TRUE(load(102, 4444).ok());
+    EXPECT_EQ(uid, mgr->get_tablet(102)->tablet_uid());
+    ASSERT_TRUE(fail_pair_put(request, 1).is<ErrorCode::IO_ERROR>());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    EXPECT_EQ(uid, mgr->get_tablet(102)->tablet_uid());
+    dir->set_capacity_for_test(100, 0);
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102, true));
+    ASSERT_TRUE(cancel(op).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(next_job()).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, CompanionTagAloneCannotRebuildBaseOwnership) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    const auto uid = mgr->get_tablet(102)->tablet_uid();
+    auto incomplete = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 101, 3333, incomplete).ok());
+    incomplete->set_changelog_pair(std::nullopt);
+    ASSERT_TRUE(TabletMetaManager::save(dir.get(), 101, 3333, incomplete).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_FALSE(cancel(op).ok());
+    EXPECT_FALSE(mgr->drop_tablet(102, 202, false).ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    EXPECT_EQ(uid, mgr->get_tablet(102)->tablet_uid());
+    EXPECT_FALSE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+}
+
 TEST_F(ChangelogPairManagerTest, RecoverIntentAndLostPublishReply) {
     // Crash after saving the intent but before the empty companion is registered.
     ChangelogPairPB intent;
@@ -1773,6 +1973,107 @@ TEST_F(ChangelogPairManagerTest, GenericDropDefersOrphanUntilAttachedWriterRolls
     ASSERT_TRUE(txns->rollback_txn(456, *base, 73).ok());
     ASSERT_TRUE(mgr->drop_tablet(102, 202, false).ok());
     EXPECT_EQ(nullptr, mgr->get_tablet(102));
+}
+
+TEST_F(ChangelogPairManagerTest, SweepKeepsShutdownOwnerUntilOrphanCanRetire) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    const auto uid = mgr->get_tablet(101)->tablet_uid();
+    ASSERT_TRUE(mgr->drop_tablet(101, 201, true).ok());
+    ASSERT_TRUE(open_store().ok());
+    // A shutdown header joins the sweep list, not the live tablet map.
+    ASSERT_FALSE(load(101, 3333).ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(101, true));
+    ASSERT_EQ(nullptr, mgr->get_tablet(102, true));
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(101, true));
+    EXPECT_EQ(uid, mgr->get_tablet(101, true)->tablet_uid());
+    ASSERT_TRUE(load(102, 4444).ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(101, true));
+    ASSERT_TRUE(mgr->drop_tablet(102, 202, false).ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    // If the owner was visited first, it must await the next sweep.
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(101, true));
+    EXPECT_EQ(nullptr, mgr->get_tablet(102, true));
+}
+
+TEST_F(ChangelogPairManagerTest, LostRetiredOwnerReceiptDoesNotAuthorizeCompanionGc) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    const auto uid = mgr->get_tablet(102)->tablet_uid();
+    ASSERT_TRUE(mgr->drop_tablet(101, 201, true).ok());
+    // Simulate a previous version already sweeping the shutdown owner.
+    ASSERT_TRUE(TabletMetaManager::remove(dir.get(), 101, 3333).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(101, true));
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    EXPECT_FALSE(cancel(op).ok());
+    EXPECT_FALSE(mgr->drop_tablet(102, 202, false).ok());
+    EXPECT_FALSE(mgr->drop_tablet(102, 0, true).ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    EXPECT_EQ(uid, mgr->get_tablet(102)->tablet_uid());
+}
+
+TEST_F(ChangelogPairManagerTest, ShutdownSweepRetainsUnresolvedCommitAndOwnerAfterRestart) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(persist_unlinked_rowset().ok());
+    ASSERT_TRUE(mgr->drop_tablet(101, 201, true).ok());
+    auto stored = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 102, 4444, stored).ok());
+    stored->set_tablet_state(TabletState::TABLET_SHUTDOWN);
+    ASSERT_TRUE(TabletMetaManager::save(dir.get(), 102, 4444, stored).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_FALSE(load(102, 4444).ok());
+    ASSERT_FALSE(load(101, 3333).ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(102, true));
+    ASSERT_NE(nullptr, mgr->get_tablet(101, true));
+    EXPECT_EQ(stored->tablet_uid(), mgr->get_tablet(102, true)->tablet_uid());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    EXPECT_NE(nullptr, mgr->get_tablet(102, true));
+    EXPECT_NE(nullptr, mgr->get_tablet(101, true));
+}
+
+TEST_F(ChangelogPairManagerTest, DeferredShutdownCannotBeBypassedByPathGc) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(cancel(op).ok());
+    auto saved = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 102, 4444, saved).ok());
+    ASSERT_EQ(TabletState::TABLET_SHUTDOWN, saved->tablet_state());
+    const auto path = mgr->get_tablet(102, true)->tablet_path();
+    ASSERT_TRUE(TabletMetaManager::remove(dir.get(), 102, 4444).ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    mgr->try_delete_unused_tablet_path(dir.get(), 102, 4444, path,
+                                       static_cast<int16_t>(saved->shard_id()));
+    bool exists = false;
+    ASSERT_TRUE(io::global_local_filesystem()->exists(path, &exists).ok());
+    ASSERT_TRUE(exists);
+    ASSERT_NE(nullptr, mgr->get_tablet(102, true));
+    ASSERT_TRUE(TabletMetaManager::save(dir.get(), 102, 4444, saved).ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102, true));
+    EXPECT_TRUE(cancel(op).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, PathGcDefersUnreadableUnloadedCompanion) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    const auto path = mgr->get_tablet(102)->tablet_path();
+    auto saved = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 102, 4444, saved).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(load(101, 3333).ok());
+    ASSERT_TRUE(TabletMetaManager::save(dir.get(), 102, 4444, std::string(1, '\xff')).ok());
+    mgr->try_delete_unused_tablet_path(dir.get(), 102, 4444, path,
+                                       static_cast<int16_t>(saved->shard_id()));
+    bool exists = false;
+    ASSERT_TRUE(io::global_local_filesystem()->exists(path, &exists).ok());
+    ASSERT_TRUE(exists);
+    EXPECT_FALSE(cancel(op).ok());
+    ASSERT_TRUE(TabletMetaManager::save(dir.get(), 102, 4444, saved).ok());
+    ASSERT_TRUE(load(102, 4444).ok());
+    EXPECT_TRUE(cancel(op).ok());
 }
 
 TEST_F(ChangelogPairManagerTest, ReportKeepsOrphanedCompanionVisible) {

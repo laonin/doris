@@ -316,6 +316,12 @@ public:
                                          std::unique_ptr<PendingChangelogEvents>* result,
                                          const StagedCommitOrder* order = nullptr);
 
+    Status install_staged_changelog_events(const PStagedChangelogWrite& plan,
+                                           const ChangelogPairPB& pair,
+                                           const StagedCommitOrder& order,
+                                           const changelog_pair::StagedWriteSource& observed,
+                                           PStagedEventReceipt* receipt);
+
     void get_all_commit_tablet_txn_info_by_tablet(
             const Tablet& tablet, CommitTabletTxnInfoVec* commit_tablet_txn_info_vec);
 
