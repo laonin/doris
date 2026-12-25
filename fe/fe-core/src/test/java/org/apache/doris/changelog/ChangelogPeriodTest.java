@@ -217,6 +217,11 @@ class ChangelogPeriodTest {
 
     private static void activate(OlapTable table, Map<Long, Long> versions, Map<Long, Long> replicas)
             throws Exception {
+        Assertions.assertTrue(activateAt(table, versions, replicas, REOPEN));
+    }
+
+    private static boolean activateAt(OlapTable table, Map<Long, Long> versions, Map<Long, Long> replicas,
+            long startTso) throws Exception {
         Object plan = Deencapsulation.invoke(Class.forName("org.apache.doris.alter.ChangelogAlterPlan"),
                 "analyze", table.getName(), table.getChangelogConfig(),
                 Map.of("changelog.enable", "true", "changelog.ttl_seconds", "10"));
@@ -232,7 +237,7 @@ class ChangelogPeriodTest {
         LongSupplier ids = new AtomicLong(500)::incrementAndGet;
         ChangelogSwitchInfo intent = Deencapsulation.invoke(schema, "freezePlacement", table, job, ids);
         var prepared = intent.prepared();
-        var frozen = prepared.withFrozenCut(REOPEN, versions);
+        var frozen = prepared.withFrozenCut(startTso, versions);
         var decision = Deencapsulation.newInstance(ActivationDecision.class, frozen, 3L, 21L, versions,
                 replicas, Map.of());
         table.writeLock();
@@ -240,7 +245,7 @@ class ChangelogPeriodTest {
             for (var record : List.of(intent, prepared, frozen)) {
                 apply(table, record);
             }
-            Assertions.assertTrue((boolean) Deencapsulation.invoke(table, "replayChangelogActivation", decision));
+            return Deencapsulation.invoke(table, "replayChangelogActivation", decision);
         } finally {
             table.writeUnlock();
         }
@@ -275,6 +280,46 @@ class ChangelogPeriodTest {
     private static void rejected(OlapTable table, Map<String, String> params, long reference, String reason) {
         AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> scan(table, params, reference));
         Assertions.assertTrue(error.getMessage().contains(reason), error.getMessage());
+    }
+
+    @Test
+    void reopenMustAdvanceOneLogicalTickBeyondClosedPeriod() throws Exception {
+        String image = GsonUtils.GSON.toJson(closed());
+        long end = GAP - 1;
+        long next = TSOTimestamp.nextTso(end);
+        Assertions.assertEquals(TSOTimestamp.extractPhysicalTime(end), TSOTimestamp.extractPhysicalTime(next));
+
+        // Independent restores: a rejected frozen cut must never be moved to make it pass.
+        for (long start : List.of(end, next)) {
+            OlapTable table = GsonUtils.GSON.fromJson(image, OlapTable.class);
+            var retired = table.getRetiredChangelogPeriod(101);
+            Assertions.assertEquals(end, retired.getClosedPeriod().getEndTso());
+            var bases = table.getPartition(4).getBaseIndex().getTablets();
+            for (var base : bases) {
+                var replica = base.getReplicaByBackendId(9);
+                replica.setPathHash(309);
+                replica.setSchemaHash(42);
+            }
+            boolean installed = activateAt(table, Map.of(4L, 40L), Map.of(204L, 40L, 205L, 40L), start);
+            Assertions.assertSame(retired, table.getRetiredChangelogPeriod(101));
+            if (start == end) {
+                Assertions.assertFalse(installed);
+                Assertions.assertFalse(table.hasChangelog());
+                Assertions.assertTrue(table.getChangelogSwitchIntent().hasValidFrozenCut());
+                Assertions.assertNull(table.captureChangelogActivation(103));
+                Assertions.assertNull(table.getPartition(4).getIndex(21));
+                for (var base : bases) {
+                    Assertions.assertFalse(base.hasChangelogTabletId());
+                }
+            } else {
+                Assertions.assertTrue(installed);
+                Assertions.assertEquals(next, table.captureChangelogActivation(103).getStartTso());
+                rejected(table, exact(101, next, REOPEN), FOLLOWING, "period mismatch");
+                rejected(table, exact(103, end, REOPEN), FOLLOWING, "outside the current recording period");
+                var range = new TableScanParams("incr", exact(103, next, REOPEN), List.of());
+                Assertions.assertEquals(Pair.of(next, REOPEN), bind(table, range, FOLLOWING).getPartitionOffset(4));
+            }
+        }
     }
 
     @Test

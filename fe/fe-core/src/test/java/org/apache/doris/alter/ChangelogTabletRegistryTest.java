@@ -20,6 +20,8 @@ package org.apache.doris.alter;
 import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.LocalReplica;
@@ -38,20 +40,32 @@ import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.system.Backend;
+import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.TChangelogReplicaLookup;
 import org.apache.doris.thrift.TCompressionType;
+import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TStatus;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TStorageType;
 
+import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 class ChangelogTabletRegistryTest {
@@ -229,10 +243,16 @@ class ChangelogTabletRegistryTest {
     }
 
     private void reopenOriginalBuckets() throws Exception {
+        reopenOriginalBuckets(true);
+    }
+
+    private void reopenOriginalBuckets(boolean reload) throws Exception {
         Class<?> periods = Class.forName("org.apache.doris.changelog.ChangelogPeriodTest");
         Assertions.assertTrue((boolean) Deencapsulation.invoke(periods, "disable", restored));
         Assertions.assertFalse(restored.hasChangelog());
-        restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(restored), OlapTable.class);
+        if (reload) {
+            restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(restored), OlapTable.class);
+        }
         for (Tablet base : restored.getPartition(4).getBaseIndex().getTablets()) {
             Assertions.assertFalse(base.hasChangelogTabletId());
             Replica replica = base.getReplicaByBackendId(9);
@@ -241,6 +261,80 @@ class ChangelogTabletRegistryTest {
         }
         Deencapsulation.invoke(periods, "activate", restored, Map.of(4L, 40L), Map.of(204L, 40L, 205L, 40L));
         Assertions.assertEquals(103, restored.getChangelogPeriodId());
+    }
+
+    private Env publicationEnv() {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database db = Mockito.mock(Database.class);
+        SystemInfoService nodes = Mockito.mock(SystemInfoService.class);
+        Backend backend = Mockito.mock(Backend.class);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getDbNullable(1L)).thenReturn(db);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(restored);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.getEpoch()).thenReturn(31L);
+        Mockito.when(env.getClusterInfo()).thenReturn(nodes);
+        Mockito.when(nodes.getBackend(9L)).thenReturn(backend);
+        Mockito.when(backend.getId()).thenReturn(9L);
+        Mockito.when(backend.getHost()).thenReturn("127.0.0.1");
+        Mockito.when(backend.getBePort()).thenReturn(9060);
+        Mockito.when(backend.getProcessEpoch()).thenReturn(5001L);
+        Mockito.when(backend.isScheduleAvailable()).thenReturn(true);
+        Mockito.when(backend.supportsOnlineChangelog()).thenReturn(true);
+        DiskInfo disk = new DiskInfo("/store");
+        disk.setPathHash(309);
+        Mockito.when(backend.getDisks()).thenReturn(ImmutableMap.of("/store", disk));
+        return env;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void reopenFencesLastPublishBeforeCallbackOrBeforeAck(boolean beforeCallback) throws Exception {
+        Env env = publicationEnv();
+        var old = ChangelogPublish.retryFromCatalog(env, 1, 2, 101);
+        var retiredIds = List.of(companion(0).getId(), companion(1).getId());
+        Set<Long> first = new HashSet<>();
+        Set<Long> second = new HashSet<>();
+        ChangelogPublish.RpcPublisher sender = (target, op) -> {
+            long job = restored.getChangelogPeriodId();
+            Set<Long> sent = job == 101 ? first : second;
+            Assertions.assertTrue(sent.add(op.getBaseReplicaId()));
+            boolean last = job == 101 && sent.size() == 2;
+            var ask = new TChangelogReplicaLookup().setDispatchId(op.getDispatchId().deepCopy())
+                    .setLeaderEpoch(op.getLeaderEpoch()).setBackendId(target.backendId())
+                    .setProcessEpoch(target.processEpoch()).setPathHash(target.pathHash())
+                    .setBaseReplicaId(op.getBaseReplicaId());
+            // Keep the table object, FE term, BE process, disk and both base replicas unchanged.
+            if (last && beforeCallback) {
+                Assertions.assertDoesNotThrow(() -> reopenOriginalBuckets(false));
+            }
+            var reply = ChangelogPublish.lookupDispatched(new TNetworkAddress(target.host(), 40001), ask);
+            if (last && beforeCallback) {
+                Assertions.assertFalse(reply.isSetActivationVersion());
+            } else {
+                Assertions.assertTrue(reply.isSetActivationVersion());
+                Assertions.assertEquals(job, reply.getJobId());
+                Assertions.assertEquals(op.getBaseReplicaId(), reply.getBaseReplicaId());
+                Assertions.assertEquals(job == 101, retiredIds.contains(reply.getCompanionTabletId()));
+            }
+            if (last && !beforeCallback) {
+                Assertions.assertDoesNotThrow(() -> reopenOriginalBuckets(false));
+            }
+            return new TStatus(TStatusCode.OK);
+        };
+        Assertions.assertEquals(ChangelogPublish.Progress.STALE, old.attemptRpc(sender));
+        Assertions.assertEquals(Set.of(204L, 205L), first);
+        Assertions.assertEquals(ChangelogPublish.Progress.STALE, old.attemptRpc(sender));
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogPublish.retryFromCatalog(env, 1, 2, 101));
+        Assertions.assertTrue(second.isEmpty());
+
+        var current = ChangelogPublish.retryFromCatalog(env, 1, 2, 103);
+        Assertions.assertEquals(ChangelogPublish.Progress.COMPLETE, current.attemptRpc(sender));
+        Assertions.assertEquals(Set.of(204L, 205L), second);
+        Assertions.assertEquals(ChangelogPublish.Progress.COMPLETE, current.attemptRpc(sender));
+        Assertions.assertEquals(retiredIds, restored.getRetiredChangelogTabletIds(101, 4));
     }
 
     @Test
