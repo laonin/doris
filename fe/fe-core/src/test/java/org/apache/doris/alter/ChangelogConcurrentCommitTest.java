@@ -1365,7 +1365,9 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(a + 1, first.getCommittedVersion());
                 Assertions.assertEquals(b + 1, second.getCommittedVersion());
                 if ("delayed".equals(mode) || "confirmed".equals(mode)
-                        || "journalPublishedDelayedFinish".equals(mode)) {
+                        || mode.startsWith("journalPublished")) {
+                    // After a moving cut, require the first mapped transaction to become visible
+                    // on both partitions even if one companion acknowledgement arrives late.
                     finishMapped(global, db, table, writer, a, b, !"confirmed".equals(mode));
                     env.replayChangelogActivation(record);
                     Assertions.assertEquals(a + 1, first.getVisibleVersion());
