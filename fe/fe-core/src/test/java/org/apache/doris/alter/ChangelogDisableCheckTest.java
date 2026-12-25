@@ -343,9 +343,9 @@ class ChangelogDisableCheckTest {
         return scanQuery(scan);
     }
 
-    private static QeProcessorImpl.QueryInfo scanQuery(OlapScanNode scan) {
+    private static QeProcessorImpl.QueryInfo scanQuery(OlapScanNode... scans) {
         CoordinatorContext context = Mockito.mock(CoordinatorContext.class);
-        Deencapsulation.setField(context, "scanNodes", List.of(scan));
+        Deencapsulation.setField(context, "scanNodes", List.of(scans));
         Coordinator coordinator = Mockito.mock(Coordinator.class);
         Mockito.when(coordinator.getCoordinatorContext()).thenReturn(context);
         Mockito.when(coordinator.getQueryOptions()).thenReturn(new TQueryOptions());
@@ -537,6 +537,38 @@ class ChangelogDisableCheckTest {
                 QeProcessorImpl.INSTANCE.unregisterQuery(query);
             }
         }
+    }
+
+    @Test
+    void preflightBetweenUnregisterScansCannotMissFirstReader() throws Exception {
+        TUniqueId query = new TUniqueId(9301L, 1L);
+        var last = Mockito.mock(OlapScanNode.class);
+        var inspectingLast = new CompletableFuture<Void>();
+        var resume = new CompletableFuture<Void>();
+        Mockito.when(last.getOlapTable()).thenReturn(table).thenAnswer(call -> {
+            inspectingLast.complete(null);
+            resume.get(5, TimeUnit.SECONDS);
+            return table;
+        });
+        QeProcessorImpl.INSTANCE.registerQuery(query, scanQuery(indexScan(16), last));
+        var removal = CompletableFuture.runAsync(() -> QeProcessorImpl.INSTANCE.unregisterQuery(query));
+        try {
+            inspectingLast.get(5, TimeUnit.SECONDS);
+            // The clock is read after sampling the reader version but before scanning the query map.
+            Mockito.when(clock.getTSO()).thenAnswer(call -> {
+                resume.complete(null);
+                removal.get(5, TimeUnit.SECONDS);
+                Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(query));
+                return NOW;
+            }).thenReturn(NOW);
+            AnalysisException stale = Assertions.assertThrows(AnalysisException.class, this::check);
+            Assertions.assertTrue(stale.getMessage().contains("Changelog reader activity"), stale.getMessage());
+        } finally {
+            resume.complete(null);
+            removal.get(5, TimeUnit.SECONDS);
+        }
+        Assertions.assertEquals(ExternalConsumers.UNKNOWN, ChangelogDisableCheck.externalConsumers(env, db, table));
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
     }
 
     @Test

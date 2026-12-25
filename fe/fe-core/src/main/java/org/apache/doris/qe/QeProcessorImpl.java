@@ -48,6 +48,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -63,7 +64,8 @@ public final class QeProcessorImpl implements QeProcessor {
     // FE-local reader activity survives unregister. Slot zero covers unclassifiable plans.
     // Bound memory independently of table churn. A hash collision only forces a disable retry.
     private static final int READER_SLOTS = 256;
-    private static final AtomicLongArray CHANGELOG_READERS = new AtomicLongArray(READER_SLOTS + 1);
+    private static final AtomicLongArray READER_STARTED = new AtomicLongArray(READER_SLOTS + 1);
+    private static final AtomicLongArray READER_FINISHED = new AtomicLongArray(READER_SLOTS + 1);
 
     private Map<TUniqueId, QueryInfo> coordinatorMap;
 
@@ -144,37 +146,59 @@ public final class QeProcessorImpl implements QeProcessor {
         return 1 + Math.floorMod(Long.hashCode(tableId), READER_SLOTS);
     }
 
+    // Sample completed changes first and compare with started changes last. A query can
+    // vanish between the preflight snapshot and its first map scan, even on a multi-scan plan.
+    // Never hold a catalog or query map lock while inspecting the plan.
     public static long getChangelogReaderVersion(long tableId) {
-        return CHANGELOG_READERS.get(readerSlot(tableId)) + CHANGELOG_READERS.get(0);
+        return READER_FINISHED.get(readerSlot(tableId)) + READER_FINISHED.get(0);
     }
 
-    private static void observeChangelogReaders(QueryInfo info) {
+    public static boolean unchangedChangelogReaders(long tableId, long version) {
+        return READER_STARTED.get(readerSlot(tableId)) + READER_STARTED.get(0) == version;
+    }
+
+    private static BitSet readerSlots(QueryInfo info) {
+        BitSet slots = null;
         try {
             var context = info.getCoord().getCoordinatorContext();
             if (context == null || context.scanNodes == null) {
-                CHANGELOG_READERS.incrementAndGet(0);
-                return;
+                return unknownReader();
             }
             for (var node : context.scanNodes) {
                 if (node == null) {
-                    CHANGELOG_READERS.incrementAndGet(0);
-                    return;
+                    return unknownReader();
                 }
                 if (node instanceof OlapScanNode scan) {
                     OlapTable source = scan.getOlapTable();
                     if (source == null) {
-                        CHANGELOG_READERS.incrementAndGet(0);
-                        return;
+                        return unknownReader();
                     }
-                    // Direct index and INCR queries can finish entirely between disable checks.
                     if (source instanceof OlapChangelogTableWrapper || scan.isReadChangelog()) {
-                        CHANGELOG_READERS.incrementAndGet(readerSlot(source.getId()));
+                        if (slots == null) {
+                            slots = new BitSet(READER_SLOTS + 1);
+                        }
+                        slots.set(readerSlot(source.getId()));
                     }
                 }
             }
+            return slots;
         } catch (RuntimeException unavailable) {
             // A failed observation must invalidate disable, never fail the query.
-            CHANGELOG_READERS.incrementAndGet(0);
+            return unknownReader();
+        }
+    }
+
+    private static BitSet unknownReader() {
+        BitSet slots = new BitSet(1);
+        slots.set(0);
+        return slots;
+    }
+
+    private static void advanceReaders(AtomicLongArray versions, BitSet slots) {
+        if (slots != null) {
+            for (int slot = slots.nextSetBit(0); slot >= 0; slot = slots.nextSetBit(slot + 1)) {
+                versions.incrementAndGet(slot);
+            }
         }
     }
 
@@ -187,7 +211,9 @@ public final class QeProcessorImpl implements QeProcessor {
         if (result != null) {
             throw new UserException("queryId " + queryId + " already exists");
         }
-        observeChangelogReaders(info);
+        BitSet slots = readerSlots(info);
+        advanceReaders(READER_STARTED, slots);
+        advanceReaders(READER_FINISHED, slots);
         // Should add the execution profile to profile manager, BE will report the profile to FE and FE
         // will update it in ProfileManager
         if (info.coord.getQueryOptions().enable_profile) {
@@ -232,13 +258,20 @@ public final class QeProcessorImpl implements QeProcessor {
     @Override
     public void unregisterQuery(TUniqueId queryId) {
         QueryInfo queryInfo = coordinatorMap.get(queryId);
-        if (queryInfo != null) {
-            // A query can predate the disable snapshot and finish before its first
-            // reader scan. Advance the generation before the entry can disappear.
-            // Inspect outside the map lock and never remove a replacement query.
-            observeChangelogReaders(queryInfo);
+        if (queryInfo == null) {
+            return;
         }
-        if (queryInfo != null && coordinatorMap.remove(queryId, queryInfo)) {
+        // Publish completion only after conditional removal. The same slots bracket the
+        // operation even if the coordinator changes or another query takes over this ID.
+        BitSet slots = readerSlots(queryInfo);
+        advanceReaders(READER_STARTED, slots);
+        boolean removed;
+        try {
+            removed = coordinatorMap.remove(queryId, queryInfo);
+        } finally {
+            advanceReaders(READER_FINISHED, slots);
+        }
+        if (removed) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("Deregister query id {}", DebugUtil.printId(queryId));
             }

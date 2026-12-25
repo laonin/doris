@@ -528,7 +528,7 @@ public final class ChangelogDisableCheck {
     // Compare with the original preflight even after encoding. A completed reader is
     // absent from both query snapshots and cannot establish checkpoint retirement.
     private void verifyReaderActivity() throws AnalysisException {
-        if (catalogCheck.readerVersion != QeProcessorImpl.getChangelogReaderVersion(tableId)) {
+        if (!QeProcessorImpl.unchangedChangelogReaders(tableId, catalogCheck.readerVersion)) {
             throw new AnalysisException("Changelog reader activity changed during disable for table " + tableId);
         }
     }
