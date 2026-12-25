@@ -2881,8 +2881,12 @@ public class Env {
         if (!isMaster() || !isReady()) {
             throw new DdlException("Only a ready leader may record changelog work");
         }
+        // Preparing an edit runs outside the table lock. A new leader may already
+        // be ready again by the time we reserve the transition.
+        long term = getEpoch();
+        EditLog journal = editLog;
         OlapTable table = changelogTable(info);
-        EditLog.ChangelogSubmission submission = editLog.prepareChangelogSwitchIntent(info);
+        EditLog.ChangelogSubmission submission = journal.prepareChangelogSwitchIntent(info);
         OlapTable.ChangelogTransition checked = table.checkChangelogTransition(info);
         EditLog.EditLogItem item;
         // An already committed entry must be installed, but before enqueue a busy
@@ -2912,6 +2916,9 @@ public class Env {
                 if (cleanup != null && !cleanup.stillCurrent(this)) {
                     table.releaseChangelogIntent(info);
                     return false;
+                }
+                if (!isMaster() || !isReady() || getEpoch() != term || editLog != journal) {
+                    throw new DdlException("Changelog leadership or journal changed before submission");
                 }
                 item = submission.enqueue();
             } catch (DdlException | RuntimeException e) {

@@ -577,6 +577,44 @@ class ChangelogSwitchInfoTest {
     }
 
     @Test
+    void newLeaderTermDuringPreparationRequiresFreshSubmission() throws Exception {
+        changeOwnerDuringPreparation(false);
+    }
+
+    @Test
+    void replacingTheJournalDuringPreparationRequiresFreshSubmission() throws Exception {
+        changeOwnerDuringPreparation(true);
+    }
+
+    private void changeOwnerDuringPreparation(boolean replaceJournal) throws Exception {
+        ChangelogSwitchInfo first = prepare(30);
+        EditLog current = replaceJournal ? Mockito.mock(EditLog.class) : log;
+        EditLog.ChangelogSubmission stale = Mockito.mock(EditLog.ChangelogSubmission.class);
+        EditLog.EditLogItem item = Mockito.mock(EditLog.EditLogItem.class);
+        Mockito.when(stale.enqueue()).thenReturn(item);
+        Mockito.when(env.getEpoch()).thenReturn(4L);
+        Mockito.doCallRealMethod().when(env).setEditLog(Mockito.any());
+        Mockito.when(log.prepareChangelogSwitchIntent(first)).thenAnswer(call -> {
+            Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+            if (replaceJournal) {
+                env.setEditLog(current);
+            } else {
+                Mockito.when(env.getEpoch()).thenReturn(5L);
+            }
+            return stale;
+        });
+
+        Assertions.assertThrows(DdlException.class, () -> env.recordChangelogSwitchIntent(first));
+        Mockito.verify(stale, Mockito.never()).enqueue();
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+        Assertions.assertNull(table.getChangelogSwitchIntent());
+        Mockito.doReturn((EditLog.ChangelogSubmission) () -> item).when(current).prepareChangelogSwitchIntent(first);
+        env.recordChangelogSwitchIntent(first);
+        Mockito.verify(item).await();
+        Assertions.assertSame(first, table.getChangelogSwitchIntent());
+    }
+
+    @Test
     void leaderChecksGenerationAndWaitsOutsideTableLock() throws Exception {
         EditLog.EditLogItem item = Mockito.mock(EditLog.EditLogItem.class);
         Mockito.when(log.prepareChangelogSwitchIntent(Mockito.any())).thenAnswer(invocation -> {
