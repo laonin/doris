@@ -1070,11 +1070,11 @@ public final class ChangelogPreparation {
 
     // A final comparison needs no snapshot. Give up the observation, not the preparation,
     // if a writer queues while a partition is being checked.
-    private static boolean matchesVisibleCut(OlapTable table, ChangelogSwitchInfo job, Map<Long, Long> committed)
-            throws AnalysisException {
+    private static boolean matchesVisibleCut(OlapTable table, ChangelogSwitchInfo job, Map<Long, Long> committed,
+            BooleanSupplier pending) throws AnalysisException {
         checkTargetSource(table, job);
         for (var entry : job.getPartitionVersions().entrySet()) {
-            if (table.hasChangelogLockWaiters()) {
+            if (!pending.getAsBoolean() || table.hasChangelogLockWaiters()) {
                 return false;
             }
             CatchUpTarget target = catchUpTarget(table, job, entry);
@@ -1322,13 +1322,13 @@ public final class ChangelogPreparation {
                 return false;
             }
             try {
-                return matchesLocked();
+                return matchesLocked(() -> true);
             } finally {
                 proof.table.readUnlock();
             }
         }
 
-        private boolean matchesLocked() throws AnalysisException {
+        private boolean matchesLocked(BooleanSupplier pending) throws AnalysisException {
             OlapTable table = proof.table;
             Env env = proof.env;
             if (table.getChangelogSwitchIntent() != job || table.getChangelogPlanEpoch() != proof.planEpoch
@@ -1340,17 +1340,18 @@ public final class ChangelogPreparation {
             if (db == null || db.isDropped() || table.isDropped || db.getTableNullable(job.getTableId()) != table) {
                 return false;
             }
-            if (!matchesVisibleCut(table, job, activation.getCommitted())) {
+            if (!matchesVisibleCut(table, job, activation.getCommitted(), pending)) {
                 return false;
             }
             // A writer can queue during a backend identity check under either lock.
             // Discard this observation before visiting another replica or checking the writer generation.
             for (BooleanSupplier pin : pinned.values()) {
-                if (table.hasChangelogLockWaiters() || !pin.getAsBoolean()) {
+                if (!pending.getAsBoolean() || table.hasChangelogLockWaiters() || !pin.getAsBoolean()) {
                     return false;
                 }
             }
-            return !table.hasChangelogLockWaiters() && !job.expiredAt(System.currentTimeMillis())
+            return pending.getAsBoolean() && !table.hasChangelogLockWaiters()
+                    && !job.expiredAt(System.currentTimeMillis())
                     && env.isMaster() && env.isReady()
                     && env.getEpoch() == cut.epoch
                     && env.getGlobalTransactionMgr().recheckChangelogCommits(table, proof.check)
@@ -1392,13 +1393,13 @@ public final class ChangelogPreparation {
 
         JournalBatch.Entity takeForReplay() throws AnalysisException {
             return pass.proof.table.isWriteLockHeldByCurrentThread() && taken.compareAndSet(false, true)
-                    && matchesUnderLock() ? entity : null;
+                    && matchesUnderLock(() -> true) ? entity : null;
         }
 
-        private boolean matchesUnderLock() throws AnalysisException {
-            return pass.proof.staged.matchesActivationPlacement(pass.proof.table, pass.job, unverified)
-                    && !pass.proof.table.hasChangelogLockWaiters() && pass.matchesLocked()
-                    && !pass.proof.table.hasChangelogLockWaiters();
+        private boolean matchesUnderLock(BooleanSupplier pending) throws AnalysisException {
+            return pass.proof.staged.matchesActivationPlacement(pass.proof.table, pass.job, unverified, pending)
+                    && !pass.proof.table.hasChangelogLockWaiters() && pass.matchesLocked(pending)
+                    && pending.getAsBoolean() && !pass.proof.table.hasChangelogLockWaiters();
         }
 
         // Ordering-only rehearsal. Does not install a writer schema.
@@ -1455,11 +1456,11 @@ public final class ChangelogPreparation {
                         return null;
                     }
                 }
-                if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+                if (!slot.isPending() || !table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
                     return null;
                 }
                 try {
-                    if (!matchesUnderLock()) {
+                    if (!matchesUnderLock(slot::isPending)) {
                         return null;
                     }
                     return draft == null ? slot.accept()
@@ -2197,7 +2198,7 @@ public final class ChangelogPreparation {
                                 != CommitStatus.BE_UNVERIFIED) {
                     return null;
                 }
-                if (!matchesVisibleCut(table, job, committed)) {
+                if (!matchesVisibleCut(table, job, committed, () -> true)) {
                     return null;
                 }
             } finally {

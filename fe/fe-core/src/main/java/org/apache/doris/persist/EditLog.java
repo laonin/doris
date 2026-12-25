@@ -226,6 +226,12 @@ public class EditLog {
             return queue.offer(slot.entry) ? slot : null;
         }
 
+        // A negative answer lets validation yield immediately. Only accept() can
+        // establish journal order, since the flusher may discard a pending entry.
+        public boolean isPending() {
+            return entry.state.get() == PENDING;
+        }
+
         public ActivationReceipt receipt() {
             return entry.receipt;
         }

@@ -520,6 +520,11 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void flusherDiscardsSlotDuringFirstPinWithoutScanningNextReplica() throws Exception {
+        handoff("journalDrainPin");
+    }
+
+    @Test
     void flusherWinsLiveOfferWithoutHoldingUpNextCommit() throws Exception {
         handoff("journalDrained");
     }
@@ -1052,6 +1057,7 @@ class ChangelogConcurrentCommitTest {
             };
             boolean queueOnRead = "queuedReadPin".equals(mode);
             boolean queueOnWrite = "queuedWritePin".equals(mode);
+            var drain = new java.util.concurrent.atomic.AtomicReference<Runnable>();
             var armed = new java.util.concurrent.atomic.AtomicBoolean();
             ChangelogPreparation.CatchUpPass pass;
             if (mode.startsWith("journalPublished")) {
@@ -1076,6 +1082,10 @@ class ChangelogConcurrentCommitTest {
                     @Override
                     public java.util.function.BooleanSupplier pin(long backendId, long pathHash) {
                         return () -> {
+                            if (drain.get() != null && table.isWriteLockHeldByCurrentThread()
+                                    && examined.incrementAndGet() == 1) {
+                                drain.get().run();
+                            }
                             if (armed.get() && table.isWriteLockHeldByCurrentThread() == queueOnWrite
                                     && examined.incrementAndGet() == 1) {
                                 enqueue.run();
@@ -1115,6 +1125,9 @@ class ChangelogConcurrentCommitTest {
                     return added;
                 }
             };
+            if ("journalDrainPin".equals(mode) || "journalDrained".equals(mode)) {
+                drain.set(() -> ChangelogActivationDecisionTest.drain(queue, null));
+            }
             var pairs = job.getPlacement().getPairs();
             if ("collision".equals(mode) || "alias".equals(mode) || "removed".equals(mode)) {
                 long alienId = pairs.values().iterator().next().getReplicaId();
@@ -1175,6 +1188,11 @@ class ChangelogConcurrentCommitTest {
                 if (stamp != 0) {
                     indexLock.unlockRead(stamp);
                 }
+            }
+            if (drain.get() != null) {
+                Assertions.assertEquals("journalDrainPin".equals(mode) ? 1 : 0, examined.get(),
+                        "continued checking a discarded activation under the writer lock");
+                Assertions.assertTrue(queue.isEmpty());
             }
             if ("queued".equals(mode) || queueOnRead || queueOnWrite || queueOnDraft) {
                 Assertions.assertNotNull(waiter.get());

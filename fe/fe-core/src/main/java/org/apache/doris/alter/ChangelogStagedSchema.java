@@ -384,6 +384,11 @@ public final class ChangelogStagedSchema {
     // templates in the commit section. Abandon the observation if another writer arrives.
     boolean matchesActivationPlacement(OlapTable table, ChangelogSwitchInfo job,
             Map<Long, ReplicaPair> unverified) throws AnalysisException {
+        return matchesActivationPlacement(table, job, unverified, () -> true);
+    }
+
+    boolean matchesActivationPlacement(OlapTable table, ChangelogSwitchInfo job,
+            Map<Long, ReplicaPair> unverified, BooleanSupplier pending) throws AnalysisException {
         if (!table.isWriteLockHeldByCurrentThread() || table.hasChangelogLockWaiters()
                 || table.getState() != OlapTable.OlapTableState.NORMAL || !table.getAllTempPartitions().isEmpty()
                 || table.getChangelogSwitchIntent() != job || table.getBaseIndexId() != sourceIndexId
@@ -399,7 +404,8 @@ public final class ChangelogStagedSchema {
         // arrive even while checking the first version of a large table.
         for (var part : partitionVersions.entrySet()) {
             long id = part.getKey();
-            if (table.hasChangelogLockWaiters() || !part.getValue().equals(starts.get(id))
+            if (!pending.getAsBoolean() || table.hasChangelogLockWaiters()
+                    || !part.getValue().equals(starts.get(id))
                     || table.hasChangelogLockWaiters()) {
                 return false;
             }
@@ -417,8 +423,9 @@ public final class ChangelogStagedSchema {
             }
             for (Tablet tablet : tablets) {
                 List<Replica> replicas = tablet.getReplicas();
-                if (table.hasChangelogLockWaiters() || tablet.hasChangelogTabletId()
-                        || tablet.hasChangelogBaseTabletId() || replicas.size() != expected) {
+                if (!pending.getAsBoolean() || table.hasChangelogLockWaiters()
+                        || tablet.hasChangelogTabletId() || tablet.hasChangelogBaseTabletId()
+                        || replicas.size() != expected) {
                     return false;
                 }
                 for (Replica replica : replicas) {
@@ -433,7 +440,7 @@ public final class ChangelogStagedSchema {
                 }
             }
         }
-        return unverified.isEmpty() && !table.hasChangelogLockWaiters();
+        return unverified.isEmpty() && pending.getAsBoolean() && !table.hasChangelogLockWaiters();
     }
 
     // The supplied ids must be reserved before acquiring the table lock.
