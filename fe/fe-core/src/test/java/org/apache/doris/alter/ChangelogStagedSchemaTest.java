@@ -2966,6 +2966,49 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void collectingFirstWriterMayFinishDuringFrozenPrefixConfirmation() throws Exception {
+        EventPass pass = firstArrival(true, true);
+        collectingWriter(pass);
+        var result = pass.observe();
+        Assertions.assertEquals(2, pass.quietReplies.size());
+        Assertions.assertEquals(4, pass.calls.size());
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 42L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 502L, 5L, 502L), result.activation.getLastCommits());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void collectingFirstWriterNeverCertifiesTheEmptyCutOrAnIncompleteFirstCommit() throws Exception {
+        EventPass running = firstArrival(true, true);
+        collectingWriter(running);
+        running.duringQuietCheck = () -> {};
+        var pending = running.observe();
+        Assertions.assertEquals(2, running.quietReplies.size());
+        Assertions.assertEquals(ChangelogWritePlan.CommitStatus.PENDING_WRITES, pending.commitStatus);
+        Assertions.assertNull(pending.activation);
+        Assertions.assertNull(pending.prepareActivation());
+        Assertions.assertTrue(running.calls.isEmpty());
+
+        EventPass partial = firstArrival(true, false);
+        collectingWriter(partial);
+        Assertions.assertNull(partial.observe().activation);
+        Assertions.assertEquals(51, partial.table.getPartition(5).getCommittedVersion());
+
+        EventPass lost = firstArrival(true, true);
+        collectingWriter(lost);
+        lost.loseReplyAt = 4;
+        Assertions.assertNull(lost.observe().activation);
+        Assertions.assertEquals(4, lost.calls.size());
+
+        EventPass unknown = firstArrival(true, true);
+        collectingWriter(unknown);
+        Mockito.when(unknown.check.getPendingWrites()).thenReturn(Map.of(1172L, ChangelogWritePlan.Status.UNKNOWN));
+        Assertions.assertNull(unknown.observe().activation);
+        Assertions.assertTrue(unknown.quietReplies.isEmpty());
+    }
+
+    @Test
     void collectingWriterFinishingDuringDerivationNeedsIndependentTailReceipts() throws Exception {
         EventPass pass = singlePageWithConcurrentCommit(true);
         collectingWriter(pass);

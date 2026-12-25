@@ -1407,12 +1407,12 @@ public final class ChangelogPreparation {
         } else if (verification == null && cursor.isComplete() && !cursor.getAfter().equals(upper)) {
             cursor = cursor.extend(upper);
         }
-        // A completed suffix is not a quiet table. Only the original, fully visible cut
-        // can be certified without events, and every replica must answer again this pass.
+        // A first writer may already be collecting at the frozen cut. Confirm every
+        // replica now, but require a new observation and complete event receipts if
+        // that writer commits. A pending writer can never certify an empty history.
         boolean quiet = cursor.isComplete() && cursor.getAfter().equals(upper)
                 && upper.equals(job.getFrozenCut().getCommitted()) && visibleThrough(cursor, sample)
-                && check.getPendingWrites().isEmpty() && check.getProbes().isEmpty()
-                && unchangedEmptyWindow(cursor, readWindow(env, job, cursor));
+                && canVerifyPrefix && unchangedEmptyWindow(cursor, readWindow(env, job, cursor));
         boolean candidate = !cursor.isComplete() || quiet || verification != null;
         Map<Long, BooleanSupplier> endpoints = new HashMap<>();
         Map<Long, Long> confirmed = new HashMap<>();
