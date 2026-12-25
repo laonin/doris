@@ -98,6 +98,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -2053,6 +2054,20 @@ class ChangelogStagedSchemaTest {
             }
             Assertions.assertFalse(quiet.table.hasChangelog());
         }
+    }
+
+    @Test
+    void quietActivationReservesExactlyOneDetachedPositionWithoutInstalling() throws Exception {
+        EventPass events = new EventPass();
+        var prepared = events.observe().prepareActivation();
+        var queue = new ArrayBlockingQueue<EditLog.EditLogItem>(2);
+        var accepted = prepared.tryOrder(queue);
+        Assertions.assertNotNull(accepted);
+        Assertions.assertSame(accepted, queue.remove());
+        Assertions.assertNull(prepared.tryOrder(queue));
+        Assertions.assertTrue(queue.isEmpty());
+        Assertions.assertFalse(events.table.hasChangelog());
+        Assertions.assertFalse(events.table.isWriteLockHeldByCurrentThread());
     }
 
     @Test

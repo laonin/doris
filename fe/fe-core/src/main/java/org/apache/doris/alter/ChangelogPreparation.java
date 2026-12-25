@@ -36,6 +36,7 @@ import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
 import org.apache.doris.persist.ChangelogSwitchInfo.CancelReason;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.persist.ChangelogSwitchInfo.State;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.BackendService;
 import org.apache.doris.thrift.TChangelogDeriveRequest;
@@ -66,6 +67,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.PrimitiveIterator;
 import java.util.TreeMap;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -945,7 +947,7 @@ final class ChangelogPreparation {
         }
     }
 
-    // Detached replay rehearsal only. A successful check does not reserve commit order or
+    // Detached replay and ordering rehearsals only. A successful check does not complete writer handoff or
     // prove publication safety. No live enqueue or schema change is permitted here.
     static final class PreparedActivation {
         private final CatchUpPass pass;
@@ -962,8 +964,32 @@ final class ChangelogPreparation {
 
         JournalBatch.Entity takeForReplay() throws AnalysisException {
             return pass.proof.table.isWriteLockHeldByCurrentThread() && taken.compareAndSet(false, true)
-                    && pass.proof.staged.matchesActivationPlacement(pass.proof.table, pass.job, unverified)
-                    && pass.matchesLocked() && !pass.proof.table.hasChangelogLockWaiters() ? entity : null;
+                    && matchesUnderLock() ? entity : null;
+        }
+
+        private boolean matchesUnderLock() throws AnalysisException {
+            return pass.proof.staged.matchesActivationPlacement(pass.proof.table, pass.job, unverified)
+                    && !pass.proof.table.hasChangelogLockWaiters() && pass.matchesLocked()
+                    && !pass.proof.table.hasChangelogLockWaiters();
+        }
+
+        EditLog.EditLogItem tryOrder(BlockingQueue<EditLog.EditLogItem> queue) throws AnalysisException {
+            OlapTable table = pass.proof.table;
+            if (table.isWriteLockHeldByCurrentThread() || !taken.compareAndSet(false, true)) {
+                return null;
+            }
+            // Reserve FIFO position before checking the transaction generation. Never offer or
+            // await a journal entry under the table lock. A failed check consumes the proof.
+            try (var slot = EditLog.ActivationSlot.offer(queue, entity)) {
+                if (slot == null || !table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+                    return null;
+                }
+                try {
+                    return matchesUnderLock() ? slot.accept() : null;
+                } finally {
+                    table.writeUnlock();
+                }
+            }
         }
     }
 

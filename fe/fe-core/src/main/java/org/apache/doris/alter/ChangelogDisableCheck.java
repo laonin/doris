@@ -372,8 +372,7 @@ public final class ChangelogDisableCheck {
             catalogCheck.verify(env);
             // Reuse the encoded cutoff. Elapsed time must never make a stale decision admissible.
             verifySourceAt(sourceTable, job, endTso);
-            registrations.verify(catalogCheck.catalog.getDbs());
-            verifyActivity(env, sourceTable, job, intentEpoch, activity);
+            verifyFinalState(env, job, intentEpoch, activity, registrations);
         }
     }
 
@@ -430,20 +429,34 @@ public final class ChangelogDisableCheck {
         verifySourceAt(table, job, endTso);
         // A later database read can race a registration in an already sampled database.
         // Bracket the final source read too, without holding its lock across the catalog.
-        registrations.verify(catalogCheck.catalog.getDbs());
-        verifyActivity(env, table, job, intentEpoch, activity);
+        verifyFinalState(env, job, intentEpoch, activity, registrations);
         return job == null ? null : new Boundary(env, job, endTso, intentEpoch, activity, registrations);
     }
 
-    private static void verifyActivity(Env env, OlapTable table, ChangelogSwitchInfo job,
-            long intentEpoch, ActivityCheck activity) throws AnalysisException {
-        // A writer can join after the last transaction scan, even without a visible version.
-        // Close the observation interval only after all table and catalog reads.
-        if (job != null && table.getChangelogPlanEpoch() != intentEpoch) {
-            throw new AnalysisException("Changelog preparation changed during disable");
+    private void verifyFinalState(Env env, ChangelogSwitchInfo job, long intentEpoch, ActivityCheck activity,
+            ChangelogDependencies.Registrations registrations) throws AnalysisException {
+        // Extend the registration observation through the local policy and activity checks.
+        // Never walk the catalog while holding the source lock.
+        long changes = Database.getConsumerChangeSequence();
+        registrations.verify(catalogCheck.catalog.getDbs());
+        if (!sourceTable.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            throw new AnalysisException("Cannot verify final changelog retention for table " + tableId);
         }
-        if (!activity.unchanged(env.getGlobalTransactionMgr())) {
-            throw new AnalysisException("Cannot verify stable transaction activity during changelog disable");
+        try {
+            // A staged TTL extension can finish during the registration walk without
+            // advancing the config generation, plan epoch or transaction activity.
+            verifyRetention(sourceTable);
+            if (job != null && sourceTable.getChangelogPlanEpoch() != intentEpoch) {
+                throw new AnalysisException("Changelog preparation changed during disable");
+            }
+            if (!activity.unchanged(env.getGlobalTransactionMgr())) {
+                throw new AnalysisException("Cannot verify stable transaction activity during changelog disable");
+            }
+            if (changes != Database.getConsumerChangeSequence()) {
+                throw new AnalysisException("Consumer registration changed or IVM relation updated during disable");
+            }
+        } finally {
+            sourceTable.readUnlock();
         }
     }
 

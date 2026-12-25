@@ -21,6 +21,7 @@ import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
+import org.apache.doris.journal.JournalBatch;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision.Replay;
 import org.apache.doris.persist.ChangelogSwitchInfo.Placement;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
@@ -39,11 +40,42 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 
 class ChangelogActivationDecisionTest {
+    @Test
+    void flusherCancelsOnlyUnconfirmedEntriesAndPreservesWriterOrder() throws Exception {
+        var queue = new ArrayBlockingQueue<EditLog.EditLogItem>(5);
+        var activation = JournalBatch.serialize(OperationType.OP_CHANGELOG_ACTIVATION, out -> out.writeLong(1));
+        var ordinary = JournalBatch.serialize(OperationType.OP_CHANGELOG_SWITCH_INTENT, out -> out.writeLong(2));
+        var first = new EditLog.EditLogItem(ordinary.getOpCode(), ordinary);
+        var last = new EditLog.EditLogItem(ordinary.getOpCode(), ordinary);
+        Assertions.assertThrows(IllegalArgumentException.class, () -> EditLog.ActivationSlot.offer(queue, ordinary));
+        queue.add(first);
+        try (var pending = EditLog.ActivationSlot.offer(queue, activation);
+                var accepted = EditLog.ActivationSlot.offer(queue, activation)) {
+            var item = accepted.accept();
+            Assertions.assertNotNull(item);
+            Assertions.assertNull(accepted.accept());
+            var cancelled = EditLog.ActivationSlot.offer(queue, activation);
+            cancelled.close();
+            queue.add(last);
+            Assertions.assertNull(EditLog.ActivationSlot.offer(queue, activation));
+            var batch = new ArrayList<EditLog.EditLogItem>();
+            queue.drainTo(batch);
+            var unconfirmed = batch.get(1);
+            EditLog.ActivationSlot.filter(batch);
+            Assertions.assertEquals(List.of(first, item, last), batch);
+            Assertions.assertNull(pending.accept());
+            Assertions.assertNull(cancelled.accept());
+            Assertions.assertThrows(IllegalStateException.class, unconfirmed::await);
+        }
+    }
+
     private static final long START = TSOTimestamp.composeRealTso(10000, 1);
     private static final Map<Long, Long> CUT = Map.of(4L, 12L, 5L, 81L);
     private static final Map<Long, Long> COMMITTED = Map.of(4L, 15L, 5L, 81L);

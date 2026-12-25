@@ -125,6 +125,7 @@ import java.util.Random;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -172,6 +173,59 @@ public class EditLog {
                 }
             }
             return logId;
+        }
+    }
+
+    // The flusher must never wait for a metadata check. Losing the race discards only
+    // this provisional entry, before journal ids or batch sizes have been assigned.
+    public static final class ActivationSlot implements AutoCloseable {
+        private static final int PENDING = 0;
+        private static final int ACCEPTED = 1;
+        private static final int DISCARDED = 2;
+
+        private static final class Entry extends EditLogItem {
+            private final AtomicInteger state = new AtomicInteger(PENDING);
+
+            private Entry(JournalBatch.Entity entity) {
+                super(OperationType.OP_CHANGELOG_ACTIVATION, entity);
+            }
+
+            @Override
+            public long await() {
+                if (state.get() != ACCEPTED) {
+                    throw new IllegalStateException("Unconfirmed activation has no journal id");
+                }
+                return super.await();
+            }
+        }
+
+        private final Entry entry;
+
+        private ActivationSlot(JournalBatch.Entity entity) {
+            entry = new Entry(entity);
+        }
+
+        // A detached queue only. The live queue remains private until writer handoff is supported.
+        public static ActivationSlot offer(BlockingQueue<EditLogItem> queue, JournalBatch.Entity entity) {
+            if (entity.getOpCode() != OperationType.OP_CHANGELOG_ACTIVATION) {
+                throw new IllegalArgumentException("Expected an activation journal entry");
+            }
+            ActivationSlot slot = new ActivationSlot(entity);
+            return queue.offer(slot.entry) ? slot : null;
+        }
+
+        public EditLogItem accept() {
+            return entry.state.compareAndSet(PENDING, ACCEPTED) ? entry : null;
+        }
+
+        @Override
+        public void close() {
+            entry.state.compareAndSet(PENDING, DISCARDED);
+        }
+
+        static void filter(List<EditLogItem> batch) {
+            batch.removeIf(item -> item instanceof Entry
+                    && ((Entry) item).state.compareAndExchange(PENDING, DISCARDED) != ACCEPTED);
         }
     }
 
@@ -235,6 +289,10 @@ public class EditLog {
             }
             batch.add(first);
             logEditQueue.drainTo(batch, Config.batch_edit_log_max_item_num - 1);
+            ActivationSlot.filter(batch);
+            if (batch.isEmpty()) {
+                return;
+            }
 
             int itemNum = Math.max(1, Math.min(Config.batch_edit_log_max_item_num, batch.size()));
             JournalBatch journalBatch = new JournalBatch(itemNum);

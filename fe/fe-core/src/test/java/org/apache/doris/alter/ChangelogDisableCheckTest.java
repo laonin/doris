@@ -1239,13 +1239,7 @@ class ChangelogDisableCheckTest {
         }
     }
 
-    @Test
-    void sameGenerationTtlExtensionDuringFinalRegistrationCheckInvalidatesExpiry() throws Exception {
-        commit(4, 2, EXPIRED);
-        Mockito.when(clock.getTSO()).thenReturn(NOW, TSOTimestamp.nextTso(NOW),
-                TSOTimestamp.composeTimestamp(90500L, 1), TSOTimestamp.composeTimestamp(91000L, 1),
-                TSOTimestamp.composeTimestamp(91000L, 2));
-        EditLog log = Mockito.mock(EditLog.class);
+    private ChangelogConfig stageRetentionExtension(EditLog log) {
         Mockito.doCallRealMethod().when(env).setEditLog(log);
         env.setEditLog(log);
         Mockito.doCallRealMethod().when(env).updateChangelogConfig(
@@ -1255,6 +1249,65 @@ class ChangelogDisableCheckTest {
         ChangelogConfig staged = new ChangelogConfig(table.getChangelogConfig());
         staged.setConfigVersion(staged.getConfigVersion() + 1);
         publishRetention(staged);
+        return staged;
+    }
+
+    @Test
+    void retentionExtensionWhileFinishingEncodedDependencyCheckInvalidatesExpiry() throws Exception {
+        commit(4, 2, EXPIRED);
+        EditLog log = Mockito.mock(EditLog.class);
+        ChangelogConfig staged = stageRetentionExtension(log);
+        ChangelogConfig extended = new ChangelogConfig(staged);
+        extended.setTtlSeconds(11);
+
+        rejectDuringEncoding(() -> {
+            // The first two checks after encoding precede the final source snapshot.
+            // Complete the same generation while the last database is being sampled.
+            Mockito.when(db.getConsumerRegistrationVersion()).thenReturn(0L, 0L).thenAnswer(call -> {
+                CompletableFuture.runAsync(() -> publishRetention(extended)).get(5, TimeUnit.SECONDS);
+                return 0L;
+            }).thenReturn(0L);
+        }, ExternalConsumers.DETACHED, "retention changed");
+        Mockito.verify(log, Mockito.times(2)).logUpdateBinlogConfig(Mockito.any());
+        Assertions.assertEquals(staged.getConfigVersion(), table.getChangelogConfig().getConfigVersion());
+        Assertions.assertEquals(11, table.getChangelogConfig().getTtlSeconds());
+        AnalysisException live = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(live.getMessage().contains("still retained for partition 4"), live.getMessage());
+
+        // At the extended cutoff the real preflight still lacks external retirement proof.
+        Mockito.when(clock.getTSO()).thenReturn(TSOTimestamp.composeTimestamp(91000L, 1));
+        AnalysisException unknown = Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogDisableCheck.preflight(env, db, table));
+        Assertions.assertTrue(unknown.getMessage().contains("external changelog consumers"), unknown.getMessage());
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void streamJoiningDuringLastActivityCheckInvalidatesEncodedDecision() throws Exception {
+        commit(4, 2, EXPIRED);
+        Database other = new Database(8, "consumers");
+        Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(db, other));
+        OlapTableStream stream = sourceStream();
+        rejectDuringEncoding(() -> {
+            // Two transaction scans after serialization, then ActivityCheck.unchanged.
+            Mockito.when(env.getGlobalTransactionMgr()).thenReturn(transactions, transactions).thenAnswer(call -> {
+                Assertions.assertTrue(other.registerTable(stream));
+                return transactions;
+            }).thenReturn(transactions);
+        }, ExternalConsumers.DETACHED, "Consumer registration changed");
+        Assertions.assertSame(stream, other.getTableNullable(stream.getId()));
+        AnalysisException active = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(active.getMessage().contains("consumers.late"), active.getMessage());
+    }
+
+    @Test
+    void sameGenerationTtlExtensionDuringFinalRegistrationCheckInvalidatesExpiry() throws Exception {
+        commit(4, 2, EXPIRED);
+        Mockito.when(clock.getTSO()).thenReturn(NOW, TSOTimestamp.nextTso(NOW),
+                TSOTimestamp.composeTimestamp(90500L, 1), TSOTimestamp.composeTimestamp(91000L, 1),
+                TSOTimestamp.composeTimestamp(91000L, 2));
+        EditLog log = Mockito.mock(EditLog.class);
+        ChangelogConfig staged = stageRetentionExtension(log);
         ChangelogDisableCheck before = check();
         ChangelogConfig extended = new ChangelogConfig(staged);
         extended.setTtlSeconds(11);
