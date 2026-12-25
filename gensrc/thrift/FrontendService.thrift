@@ -2041,6 +2041,38 @@ struct TAcquireTimeBasedChangeReadFenceResult {
     5: optional TIncrWindowNotReady window_not_ready
 }
 
+// One installed replica only. The publishing BE obtains this independently of
+// the incoming pair request. Missing identity or range fields mean no decision.
+struct TChangelogReplicaActivation {
+    1: optional i32 activation_version
+    2: optional i64 leader_epoch
+    3: optional i64 backend_id
+    4: optional i64 process_epoch
+    5: optional i64 path_hash
+    6: optional i64 db_id
+    7: optional i64 table_id
+    8: optional i64 job_id
+    9: optional i64 source_period_id
+    10: optional i64 start_tso
+    11: optional i64 base_index_id
+    12: optional i64 companion_index_id
+    13: optional i64 base_replica_id
+    14: optional i64 base_tablet_id
+    15: optional Descriptors.TChangelogWriteColumnMappings mapping
+    16: optional i64 frozen
+    17: optional i64 committed
+    18: optional i64 continuous_through
+    // Absent exactly when committed == frozen.
+    19: optional i64 last_event_tso
+    // Identity only. No tablet creation options or implicit cross-language defaults.
+    20: optional i64 partition_id
+    21: optional i64 companion_tablet_id
+    22: optional i64 companion_replica_id
+    23: optional i32 base_schema_hash
+    24: optional i32 companion_schema_hash
+    25: optional i64 start_version
+}
+
 service FrontendService {
     TGetDbsResult getDbNames(1: TGetDbsParams params)
     TGetTablesResult getTableNames(1: TGetTablesParams params)

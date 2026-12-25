@@ -18,6 +18,7 @@
 #include <gen_cpp/AgentService_types.h>
 #include <gen_cpp/BackendService_types.h>
 #include <gen_cpp/Descriptors_types.h>
+#include <gen_cpp/FrontendService_types.h>
 #include <gen_cpp/MasterService_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gmock/gmock-actions.h>
@@ -925,6 +926,70 @@ DORIS_TEST_SUITE_CONFIG(ChangelogPairManagerTest) {
     config::tablet_map_shard_size = 4;
     config::txn_map_shard_size = 1;
     config::txn_shard_size = 1;
+}
+
+TEST_F(ChangelogPairManagerTest, DecodeInstalledReplicaOnlyForCurrentProcessAndRequest) {
+    Activation d;
+    ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    auto request = op;
+    request.__set_action(Action::PUBLISH);
+    const auto& entry = d.mapping.entries(0);
+    TChangelogWriteColumnMapping column;
+    column.__set_source_column_unique_id(entry.source_column_unique_id());
+    column.__set_current_column_unique_id(entry.current_column_unique_id());
+    TChangelogWriteColumnMappings mapping;
+    mapping.__set_entries({column});
+    mapping.__set_need_historical_value(false);
+    TChangelogReplicaActivation wire;
+    wire.__set_activation_version(2);
+    wire.__set_leader_epoch(31);
+    wire.__set_backend_id(91);
+    wire.__set_process_epoch(5001);
+    wire.__set_path_hash(d.base_replicas.at(201).prepared.path_hash());
+    wire.__set_db_id(7);
+    wire.__set_table_id(123);
+    wire.__set_job_id(11);
+    wire.__set_source_period_id(0);
+    wire.__set_start_tso(500);
+    wire.__set_base_index_id(81);
+    wire.__set_companion_index_id(82);
+    wire.__set_base_replica_id(201);
+    wire.__set_base_tablet_id(101);
+    wire.__set_mapping(mapping);
+    wire.__set_frozen(5);
+    wire.__set_committed(6);
+    wire.__set_continuous_through(6);
+    wire.__set_last_event_tso(500);
+    wire.__set_partition_id(456);
+    wire.__set_companion_tablet_id(102);
+    wire.__set_companion_replica_id(202);
+    wire.__set_base_schema_hash(3333);
+    wire.__set_companion_schema_hash(4444);
+    wire.__set_start_version(5);
+    auto decoded = TabletManager::decode_changelog_activation(wire, 31, 5001, 7, request);
+    ASSERT_NE(nullptr, decoded);
+    ASSERT_TRUE(verify_activation(*decoded).ok());
+    auto reject = [&](auto change) {
+        auto wrong = wire;
+        change(wrong);
+        EXPECT_EQ(nullptr, TabletManager::decode_changelog_activation(wrong, 31, 5001, 7, request));
+    };
+    reject([](auto& x) { ++x.leader_epoch; });
+    reject([](auto& x) { ++x.process_epoch; });
+    reject([](auto& x) { ++x.db_id; });
+    reject([](auto& x) { ++x.backend_id; });
+    reject([](auto& x) { ++x.path_hash; });
+    reject([](auto& x) { x.__isset.source_period_id = false; });
+    reject([](auto& x) { x.__isset.last_event_tso = false; });
+    reject([](auto& x) { x.__isset.base_schema_hash = false; });
+    reject([](auto& x) { ++x.companion_replica_id; });
+    reject([](auto& x) { ++x.continuous_through; });
+    reject([](auto& x) { x.mapping.entries.clear(); });
+    request.__set_action(Action::PREPARE);
+    EXPECT_EQ(nullptr, TabletManager::decode_changelog_activation(wire, 31, 5001, 7, request));
 }
 
 TEST_F(ChangelogPairManagerTest, CommitPublishNeedsDecisionAndRejectsUnsealedReplay) {

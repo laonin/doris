@@ -38,6 +38,7 @@ import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogPairRequest;
+import org.apache.doris.thrift.TChangelogReplicaActivation;
 import org.apache.doris.thrift.TChangelogWriteColumnMapping;
 import org.apache.doris.thrift.TChangelogWriteColumnMappings;
 import org.apache.doris.thrift.TColumn;
@@ -54,6 +55,7 @@ import org.apache.doris.transaction.ChangelogWriteMapping;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.gson.JsonObject;
+import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TException;
 import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TCompactProtocol;
@@ -575,6 +577,81 @@ class ChangelogPublishTest {
                 f.installed.getDecision(), f.installed.getDecision(), f.proof.getDecision());
         Assertions.assertThrows(AnalysisException.class,
                 () -> ChangelogPublish.lookupInstalled(f.env, peer, 31, 7, 123, 11));
+        Assertions.assertEquals(0, f.calls);
+    }
+
+    @Test
+    void installedReplicaWireCarriesOnlyItsOwnDurableScope() throws Exception {
+        Fixture f = new Fixture();
+        Endpoint peer = new Endpoint(91, "be-91", 9060, 5001, 987, "/store");
+        var response = ChangelogPublish.lookupReplica(f.env, peer, 31, 7, 123, 11, 201);
+        byte[] wire = new TSerializer(new TCompactProtocol.Factory()).serialize(response);
+        response.setBaseTabletId(777);
+        response.getMapping().clear();
+        var value = new TChangelogReplicaActivation();
+        new TDeserializer(new TCompactProtocol.Factory()).deserialize(value, wire);
+        Assertions.assertEquals(ChangelogPublish.lookupReplica(f.env, peer, 31, 7, 123, 11, 201), value);
+        Assertions.assertEquals(2, value.getActivationVersion());
+        Assertions.assertEquals(31, value.getLeaderEpoch());
+        Assertions.assertEquals(91, value.getBackendId());
+        Assertions.assertEquals(5001, value.getProcessEpoch());
+        Assertions.assertEquals(987, value.getPathHash());
+        Assertions.assertEquals(7, value.getDbId());
+        Assertions.assertEquals(123, value.getTableId());
+        Assertions.assertEquals(11, value.getJobId());
+        Assertions.assertTrue(value.isSetSourcePeriodId());
+        Assertions.assertEquals(0, value.getSourcePeriodId());
+        Assertions.assertEquals(500, value.getStartTso());
+        Assertions.assertEquals(81, value.getBaseIndexId());
+        Assertions.assertEquals(82, value.getCompanionIndexId());
+        Assertions.assertEquals(201, value.getBaseReplicaId());
+        Assertions.assertEquals(101, value.getBaseTabletId());
+        Assertions.assertEquals(102, value.getCompanionTabletId());
+        Assertions.assertEquals(202, value.getCompanionReplicaId());
+        Assertions.assertEquals(456, value.getPartitionId());
+        Assertions.assertTrue(value.isSetBaseSchemaHash());
+        Assertions.assertEquals(0, value.getBaseSchemaHash());
+        Assertions.assertEquals(4444, value.getCompanionSchemaHash());
+        Assertions.assertEquals(5, value.getStartVersion());
+        Assertions.assertEquals(1, value.getMapping().getEntriesSize());
+        Assertions.assertEquals(6, value.getFrozen());
+        Assertions.assertEquals(7, value.getCommitted());
+        Assertions.assertEquals(7, value.getContinuousThrough());
+        Assertions.assertEquals(510, value.getLastEventTso());
+        var idle = ChangelogPublish.lookupReplica(f.env, peer, 31, 7, 123, 11, 205);
+        Assertions.assertEquals(457, idle.getPartitionId());
+        Assertions.assertEquals(9, idle.getCommitted());
+        Assertions.assertEquals(9, idle.getFrozen());
+        Assertions.assertFalse(idle.isSetLastEventTso());
+        Assertions.assertEquals(0, f.calls);
+    }
+
+    @Test
+    void replicaLookupCannotSubstituteAnotherBackendOrAnotherJob() throws Exception {
+        Fixture f = new Fixture();
+        Endpoint peer = new Endpoint(91, "be-91", 9060, 5001, 987, "/store");
+        for (long id : List.of(0L, 203L, 999L)) {
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogPublish.lookupReplica(f.env, peer, 31, 7, 123, 11, id));
+        }
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogPublish.lookupReplica(f.env, peer, 30, 7, 123, 11, 201));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogPublish.lookupReplica(f.env, peer, 31, 7, 123, 12, 201));
+        Endpoint other = new Endpoint(91, "be-91", 9060, 5002, 987, "/store");
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogPublish.lookupReplica(f.env, other, 31, 7, 123, 11, 201));
+        Assertions.assertEquals(0, f.calls);
+    }
+
+    @Test
+    void replicaLookupRevalidatesInstalledIdentityAfterProjection() throws Exception {
+        Fixture f = new Fixture();
+        Endpoint peer = new Endpoint(91, "be-91", 9060, 5001, 987, "/store");
+        Mockito.when(f.table.captureChangelogActivation(11))
+                .thenReturn(f.installed.getDecision(), f.installed.getDecision(), null);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogPublish.lookupReplica(f.env, peer, 31, 7, 123, 11, 201));
         Assertions.assertEquals(0, f.calls);
     }
 }

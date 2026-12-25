@@ -21,6 +21,7 @@
 #include <gen_cpp/AgentService_types.h>
 #include <gen_cpp/BackendService_types.h>
 #include <gen_cpp/Descriptors_types.h>
+#include <gen_cpp/FrontendService_types.h>
 #include <gen_cpp/MasterService_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gen_cpp/olap_file.pb.h>
@@ -1108,6 +1109,67 @@ static Status check_activation_scope(const TabletManager::ChangelogActivation& d
         return Status::Aborted("Wrong changelog activation replica or range");
     }
     return changelog::validate_mapping(decision.mapping);
+}
+
+// Decode an independent FE lookup only. The incoming PUBLISH cannot supply this reply.
+// An incomplete response, or a response from a different term or BE incarnation, is unusable.
+std::shared_ptr<const TabletManager::ChangelogActivation> TabletManager::decode_changelog_activation(
+        const TChangelogReplicaActivation& wire, int64_t leader_epoch, int64_t process_epoch,
+        int64_t db_id, const TChangelogPairRequest& request) {
+    const auto& f = wire.__isset;
+    if (!f.activation_version || !f.leader_epoch || !f.backend_id || !f.process_epoch ||
+        !f.path_hash || !f.db_id || !f.table_id || !f.job_id || !f.source_period_id ||
+        !f.start_tso || !f.base_index_id || !f.companion_index_id || !f.base_replica_id ||
+        !f.base_tablet_id || !f.mapping || !f.frozen || !f.committed || !f.continuous_through ||
+        !f.partition_id || !f.companion_tablet_id || !f.companion_replica_id ||
+        !f.base_schema_hash || !f.companion_schema_hash || !f.start_version ||
+        leader_epoch <= 0 || wire.leader_epoch != leader_epoch || process_epoch <= 0 ||
+        wire.process_epoch != process_epoch || wire.db_id != db_id ||
+        request.action != TChangelogPairAction::PUBLISH) {
+        return {};
+    }
+    ChangelogPairPB requested;
+    if (!parse_changelog_pair(request, &requested).ok()) {
+        return {};
+    }
+    auto decision = std::make_shared<ChangelogActivation>();
+    decision->version = wire.activation_version;
+    decision->db_id = wire.db_id;
+    decision->table_id = wire.table_id;
+    decision->job_id = wire.job_id;
+    decision->source_period_id = wire.source_period_id;
+    decision->start_tso = wire.start_tso;
+    decision->base_index_id = wire.base_index_id;
+    decision->companion_index_id = wire.companion_index_id;
+    if (!changelog::mapping_from_thrift(wire.mapping, &decision->mapping).ok()) {
+        return {};
+    }
+    auto& range = decision->partitions[wire.partition_id];
+    range.frozen = wire.frozen;
+    range.committed = wire.committed;
+    if (f.last_event_tso) {
+        range.last_event_tso = wire.last_event_tso;
+    }
+    auto& placement = decision->base_replicas[wire.base_replica_id];
+    placement.partition_id = wire.partition_id;
+    placement.backend_id = wire.backend_id;
+    placement.base_schema_hash = wire.base_schema_hash;
+    placement.continuous_through = wire.continuous_through;
+    auto& pair = placement.prepared;
+    pair.set_job_id(wire.job_id);
+    pair.set_period_id(wire.job_id);
+    pair.set_base_tablet_id(wire.base_tablet_id);
+    pair.set_base_replica_id(wire.base_replica_id);
+    pair.set_companion_tablet_id(wire.companion_tablet_id);
+    pair.set_companion_replica_id(wire.companion_replica_id);
+    pair.set_path_hash(wire.path_hash);
+    pair.set_schema_hash(wire.companion_schema_hash);
+    pair.set_start_version(wire.start_version);
+    pair.set_phase(ChangelogPairPB::PREPARED);
+    if (!check_activation_scope(*decision, request, requested).ok()) {
+        return {};
+    }
+    return decision;
 }
 
 // Before checkpoint a visible base version may only have a standalone key.

@@ -50,6 +50,7 @@ class ActiveTabletCollector;
 class MemTracker;
 class ChangelogPairPB;
 class TChangelogPairRequest;
+class TChangelogReplicaActivation;
 class TCreateTabletReq;
 class TTablet;
 class TTabletInfo;
@@ -106,6 +107,10 @@ public:
         std::map<int64_t, Range> partitions;
         std::map<int64_t, Replica> base_replicas;
     };
+
+    static std::shared_ptr<const ChangelogActivation> decode_changelog_activation(
+            const TChangelogReplicaActivation& wire, int64_t leader_epoch, int64_t process_epoch,
+            int64_t db_id, const TChangelogPairRequest& request);
 
     // Trusted lookup by table and job. Absence or an undecided intent must return
     // null. Verification neither changes the link nor authorizes a later blind save.

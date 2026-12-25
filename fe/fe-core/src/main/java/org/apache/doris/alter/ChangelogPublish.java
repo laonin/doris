@@ -30,6 +30,7 @@ import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogPairRequest;
+import org.apache.doris.thrift.TChangelogReplicaActivation;
 import org.apache.doris.thrift.TChangelogWriteColumnMappings;
 import org.apache.doris.thrift.TCreateTabletReq;
 import org.apache.doris.thrift.TStatus;
@@ -176,6 +177,40 @@ final class ChangelogPublish {
             throw new AnalysisException("Changelog activation changed during verification");
         }
         return new Authorization(current, snapshot.epoch, record);
+    }
+
+    // Project only the requested replica from the installed catalog. Never use the
+    // caller's PUBLISH request as evidence, or return templates for sibling replicas.
+    static TChangelogReplicaActivation lookupReplica(Env env, Endpoint requester, long epoch,
+            long dbId, long tableId, long jobId, long baseReplicaId) throws AnalysisException {
+        if (requester == null || epoch != env.getEpoch() || baseReplicaId <= 0) {
+            throw new AnalysisException("Invalid changelog replica lookup");
+        }
+        Retry snapshot = retryFromCatalog(env, dbId, tableId, jobId);
+        ChangelogPublish applied = snapshot.projection;
+        Replica replica = applied.baseReplicas.get(baseReplicaId);
+        if (replica == null || epoch != snapshot.epoch || !requester.equals(snapshot.endpoint(replica))) {
+            throw new AnalysisException("Changelog replica does not belong to this requester");
+        }
+        Range range = applied.partitions.get(replica.partitionId);
+        TChangelogReplicaActivation result = new TChangelogReplicaActivation()
+                .setActivationVersion(applied.version).setLeaderEpoch(epoch).setBackendId(replica.backendId)
+                .setProcessEpoch(requester.processEpoch()).setPathHash(replica.pair.getPathHash())
+                .setDbId(applied.dbId).setTableId(applied.tableId).setJobId(applied.jobId)
+                .setSourcePeriodId(applied.sourcePeriodId).setStartTso(applied.startTso)
+                .setBaseIndexId(applied.baseIndexId).setCompanionIndexId(applied.companionIndexId)
+                .setBaseReplicaId(baseReplicaId).setBaseTabletId(replica.pair.getBaseTabletId())
+                .setPartitionId(replica.partitionId).setCompanionTabletId(replica.pair.getCompanionId())
+                .setCompanionReplicaId(replica.pair.getReplicaId()).setBaseSchemaHash(replica.baseSchemaHash)
+                .setCompanionSchemaHash(replica.template.getTabletSchema().getSchemaHash())
+                .setStartVersion(replica.template.getVersion())
+                .setMapping(applied.mapping()).setFrozen(range.frozen()).setCommitted(range.committed())
+                .setContinuousThrough(replica.continuousThrough);
+        range.lastEventTso().ifPresent(result::setLastEventTso);
+        if (!requester.equals(snapshot.endpoint(replica)) || !snapshot.current()) {
+            throw new AnalysisException("Changelog activation changed during replica lookup");
+        }
+        return result;
     }
 
     record Reply(Endpoint endpoint, long epoch, TChangelogPairRequest pair, TStatus status) {
