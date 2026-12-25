@@ -4004,6 +4004,33 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void refreshCannotSplitAnAlreadyScheduledTransactionAcrossPartitions() throws Exception {
+        EventPass pass = completedTwoPages();
+        // The old cursor already includes 1171 on partition 4. A new report now
+        // attributes the next version of partition 5 to the very same transaction.
+        pass.manifests.put(1171L, pass.published(1171L, Map.of(4L, 171L, 5L, 52L), 629L));
+        commitBase(pass.table, 5, 52);
+        pass.table.getPartition(5).setVisibleVersionAndTime(52, 123472);
+        pass.run(0);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void refreshCannotInsertAnArrivalBeforeTheLastScheduledTransaction() throws Exception {
+        EventPass pass = completedTwoPages();
+        // Both per-partition sequences are contiguous, but their merged order
+        // puts the new version of partition 5 before the scheduled end of 4.
+        pass.manifests.put(1171L, pass.published(1171L, Map.of(4L, 171L), 630L));
+        pass.manifests.put(2001L, pass.published(2001L, Map.of(5L, 52L), 629L));
+        commitBase(pass.table, 5, 52);
+        pass.table.getPartition(5).setVisibleVersionAndTime(52, 123472);
+        pass.run(0);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void refreshCountsCrossPartitionTransactionsOnlyOnce() throws Exception {
         EventPass pass = appendDuringVerification(128, true);
         pass.run(0);
