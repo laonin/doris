@@ -382,6 +382,11 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void activationPreservesThePreCutSchemaSnapshot() throws Exception {
+        handoff("schemaSnapshot");
+    }
+
+    @Test
     void writesSeeOrderedActivationBeforeJournalConfirmation() throws Exception {
         handoff("delayed");
     }
@@ -1002,6 +1007,16 @@ class ChangelogConcurrentCommitTest {
             Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
             OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
             setupTable(db, table);
+            OlapTable snapshot = null;
+            if ("schemaSnapshot".equals(mode)) {
+                table.readLock();
+                try {
+                    snapshot = table.copyTableMeta();
+                } finally {
+                    table.readUnlock();
+                }
+            }
+            List<Column> previousColumns = table.getFullSchema();
             boolean queueOnDraft = "queuedDraft".equals(mode);
             if (queueOnDraft) {
                 // Keep the transaction assertions and the catalog on the same partitions.
@@ -1166,7 +1181,23 @@ class ChangelogConcurrentCommitTest {
                 waiter.get().get(5, TimeUnit.SECONDS);
                 Assertions.assertEquals(1, examined.get());
             }
-            boolean successful = mode.startsWith("journalPublished") || "delayed".equals(mode)
+            if (snapshot != null) {
+                Assertions.assertNotNull(accepted);
+                Assertions.assertEquals(previousColumns, snapshot.getFullSchema(), "pre-cut schema was overwritten");
+                List<Column> installed = table.getFullSchema();
+                Assertions.assertTrue(installed.size() > previousColumns.size());
+                for (Column column : installed) {
+                    Assertions.assertSame(column, table.getColumn(column.getName().toUpperCase(java.util.Locale.ROOT)));
+                }
+                table.writeLock();
+                try {
+                    table.rebuildFullSchema();
+                    Assertions.assertEquals(installed, table.getFullSchema());
+                } finally {
+                    table.writeUnlock();
+                }
+            }
+            boolean successful = snapshot != null || mode.startsWith("journalPublished") || "delayed".equals(mode)
                     || "confirmed".equals(mode) || "removed".equals(mode) || "replayCommitted".equals(mode)
                     || "journalReady".equals(mode) || "journalSchedule".equals(mode)
                     || "journalScheduleAbort".equals(mode);

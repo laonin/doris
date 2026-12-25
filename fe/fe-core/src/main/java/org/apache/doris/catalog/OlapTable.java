@@ -695,7 +695,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             return false;
         }
         String snapshot = GsonUtils.GSON.toJson(getBaseIndexMeta());
-        installChangelog(decision, schema, indexes, newActivationBase(schema, snapshot));
+        MaterializedIndexMeta base = newActivationBase(schema, snapshot);
+        installChangelog(decision, schema, indexes, base, new ActivationColumns(base));
         return true;
     }
 
@@ -753,8 +754,20 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getPartitions().size() == committed.size();
     }
 
+    // Online activation admits only the base index. Its companion is excluded from the
+    // writer layout. Build the replacement before journal order, without mutating a
+    // column list still referenced by copyTableMeta() from the previous period.
+    private static final class ActivationColumns {
+        private final List<Column> columns = new ArrayList<>();
+        private final Map<String, Column> byName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+
+        ActivationColumns(MaterializedIndexMeta base) {
+            populateFullSchema(base, List.of(base), columns, byName);
+        }
+    }
+
     private void installChangelog(ActivationDecision decision, ChangelogStagedSchema schema,
-            Map<Long, MaterializedIndex> indexes, MaterializedIndexMeta base) {
+            Map<Long, MaterializedIndex> indexes, MaterializedIndexMeta base, ActivationColumns layout) {
         String indexName = ChangelogUtils.wrapChangelogIndexName(getName());
         for (Partition partition : getPartitions()) {
             long id = partition.getId();
@@ -785,7 +798,12 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         changelogBaseOnlyThrough = null;
         changelogPlanEpoch++;
         setChangelogConfig(decision.getPrepared().getTarget());
-        rebuildFullSchema();
+        fullSchema = layout.columns;
+        nameToColumn = layout.byName;
+        // Retain the general rebuild for replay of a catalog with extra indexes.
+        if (indexIdToMeta.size() != 2) {
+            rebuildFullSchema();
+        }
     }
 
     // Prepared before entering journal order. A single table owns the draft and the source
@@ -796,6 +814,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         private final Map<Long, MaterializedIndex> indexes;
         private final MaterializedIndexMeta original;
         private final MaterializedIndexMeta base;
+        private final ActivationColumns layout;
         private final TabletInvertedIndex.Registration registration = new TabletInvertedIndex.Registration();
 
         private ActivationDraft(ActivationDecision decision, ChangelogStagedSchema schema,
@@ -806,11 +825,13 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             this.indexes = indexes;
             this.original = original;
             this.base = newActivationBase(schema, snapshot);
+            this.layout = new ActivationColumns(base);
         }
 
         private boolean current() {
             if (!isWriteLockHeldByCurrentThread() || isDropped || hasPendingChangelogIntent()
-                    || installedChangelogActivation != null || original != getBaseIndexMeta()
+                    || installedChangelogActivation != null || indexIdToMeta.size() != 1
+                    || original != getBaseIndexMeta()
                     || changelogSwitchIntent != decision.getPrepared() || !canInstallChangelog(decision)
                     || hasChangelogLockWaiters()) {
                 return false;
@@ -860,7 +881,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                     decision.getCompanionIndexId());
             if (accepted != null) {
                 activationReceipt = order.receipt();
-                installChangelog(decision, schema, indexes, base);
+                installChangelog(decision, schema, indexes, base, layout);
             }
             return accepted;
         }
@@ -1279,13 +1300,22 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     public void rebuildFullSchema() {
         fullSchema.clear();
         nameToColumn.clear();
-        for (Column baseColumn : indexIdToMeta.get(baseIndexId).getSchema()) {
+        populateFullSchema(indexIdToMeta.get(baseIndexId), new TreeMap<>(getIndexIdToMeta()).values(),
+                fullSchema, nameToColumn);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("after rebuild full schema. table {}, schema size: {}", id, fullSchema.size());
+        }
+    }
+
+    private static void populateFullSchema(MaterializedIndexMeta base, Collection<MaterializedIndexMeta> orderedIndexes,
+            List<Column> fullSchema, Map<String, Column> nameToColumn) {
+        for (Column baseColumn : base.getSchema()) {
             fullSchema.add(baseColumn);
             nameToColumn.put(baseColumn.getName(), baseColumn);
         }
         // Fresh and Gson-restored metadata can have different map iteration orders.
         // Group commit producers and consumers planned on different FEs need the same layout.
-        for (MaterializedIndexMeta indexMeta : new TreeMap<>(getIndexIdToMeta()).values()) {
+        for (MaterializedIndexMeta indexMeta : orderedIndexes) {
             for (Column column : indexMeta.getSchema()) {
                 if (!nameToColumn.containsKey(column.getDefineName())) {
                     fullSchema.add(column);
@@ -1294,9 +1324,6 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             }
             // Column maybe renamed, rebuild the column name map
             indexMeta.initColumnNameMap();
-        }
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("after rebuild full schema. table {}, schema size: {}", id, fullSchema.size());
         }
     }
 
