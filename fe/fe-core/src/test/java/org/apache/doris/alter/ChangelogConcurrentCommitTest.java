@@ -37,6 +37,7 @@ import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.persist.ChangelogActivationDecisionTest;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
@@ -390,6 +391,21 @@ class ChangelogConcurrentCommitTest {
     @Test
     void writesSeeOrderedActivationBeforeJournalConfirmation() throws Exception {
         handoff("delayed");
+    }
+
+    @Test
+    void noDurableActivationLeavesTheNextWriterOnTheBaseTable() throws Exception {
+        handoff("journalCrashBefore");
+    }
+
+    @Test
+    void activationAloneRecoversBeforeTheNextMappedWriter() throws Exception {
+        handoff("journalCrashBetween");
+    }
+
+    @Test
+    void lostConfirmationReplaysBothEntriesWithoutResubmittingTheWriter() throws Exception {
+        handoff("journalCrashAfter");
     }
 
     @Test
@@ -1093,6 +1109,82 @@ class ChangelogConcurrentCommitTest {
         }
     }
 
+    private void commitMapped(GlobalTransactionMgr global, Database db, OlapTable table, long writer)
+            throws Exception {
+        var registry = Env.getCurrentEnv().getTabletInvertedIndex();
+        var reports = new java.util.ArrayList<TabletCommitInfo>();
+        for (var part : table.getPartitions()) {
+            for (var bucket : part.getBaseIndex().getTablets()) {
+                for (var replica : bucket.getReplicas()) {
+                    long be = replica.getBackendIdWithoutException();
+                    reports.add(new TabletCommitInfo(bucket.getId(), be));
+                    long companion = bucket.getChangelogTabletId();
+                    Assertions.assertNotNull(registry.getReplica(companion, be));
+                    reports.add(new TabletCommitInfo(companion, be));
+                }
+            }
+        }
+        global.commitTransaction(db, List.of(table), writer, reports, 1000, null);
+    }
+
+    private void recoverInterruptedFlush(List<byte[]> durable, ChangelogSwitchInfo initial, ChangelogSwitchInfo prepared,
+            TransactionState original, long a, long b) throws Exception {
+        Env successor = CatalogTestUtil.createTestCatalog();
+        Database db = successor.getInternalCatalog().getDbOrMetaException(initial.getDbId());
+        OlapTable table = (OlapTable) db.getTableOrMetaException(initial.getTableId());
+        setupTable(db, table);
+        GlobalTransactionMgr global = (GlobalTransactionMgr) successor.getGlobalTransactionMgr();
+        global.setEditLog(successor.getEditLog());
+        for (var intent : List.of(initial, initial.prepared(), prepared)) {
+            successor.replayChangelogSwitchIntent(GsonUtils.GSON.fromJson(
+                    GsonUtils.GSON.toJson(intent), ChangelogSwitchInfo.class));
+        }
+        long logId = 101;
+        for (byte[] bytes : durable) {
+            var entry = new JournalEntity();
+            entry.readFields(new java.io.DataInputStream(new java.io.ByteArrayInputStream(bytes)));
+            EditLog.loadJournal(successor, logId++, entry);
+        }
+        var first = table.getPartition(CatalogTestUtil.testPartitionId2);
+        var second = table.getPartition(SECOND_PARTITION);
+        Assertions.assertEquals(a, first.getVisibleVersion());
+        Assertions.assertEquals(b, second.getVisibleVersion());
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+        long writer = original.getTransactionId();
+        if (durable.size() < 2) {
+            Assertions.assertNull(global.getTransactionState(db.getId(), writer));
+            Assertions.assertEquals(a, first.getCommittedVersion());
+            Assertions.assertEquals(b, second.getCommittedVersion());
+        }
+        if (durable.isEmpty()) {
+            Assertions.assertFalse(table.hasChangelog());
+            Assertions.assertEquals(prepared.getFrozenCut(), table.getChangelogSwitchIntent().getFrozenCut());
+            long next = commitBase(global, db, table, "next_base");
+            finishBase(global, db, table, next);
+        } else {
+            var activation = table.captureChangelogActivation(initial.getJobId());
+            Assertions.assertNotNull(activation);
+            Assertions.assertEquals(prepared.getFrozenCut(), activation.getPrepared().getFrozenCut());
+            if (durable.size() == 1) {
+                var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
+                Mockito.when(clock.getTSO()).thenReturn(1000L);
+                Deencapsulation.setField(successor, "tsoService", clock);
+                writer = beginStream(global, db, table, "next_mapped");
+                global.registerWriteSchema(db.getId(), writer, plan(db, table, writer));
+                commitMapped(global, db, table, writer);
+            }
+            var pending = global.getTransactionState(db.getId(), writer);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, pending.getTransactionStatus());
+            Assertions.assertEquals(original.getChangelogWriteMappings(original.getTransactionId()),
+                    pending.getChangelogWriteMappings(writer));
+            finishMapped(global, db, table, writer, a, b, true);
+        }
+        Assertions.assertEquals(a + 1, first.getCommittedVersion());
+        Assertions.assertEquals(b + 1, second.getCommittedVersion());
+        Assertions.assertEquals(a + 1, first.getVisibleVersion());
+        Assertions.assertEquals(b + 1, second.getVisibleVersion());
+    }
+
     private void handoff(String mode) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
@@ -1338,7 +1430,8 @@ class ChangelogConcurrentCommitTest {
                     table.writeUnlock();
                 }
             }
-            boolean successful = snapshot != null || mode.startsWith("journalPublished") || "delayed".equals(mode)
+            boolean successful = snapshot != null || mode.startsWith("journalPublished")
+                    || mode.startsWith("journalCrash") || "delayed".equals(mode)
                     || "confirmed".equals(mode) || "removed".equals(mode) || "replayCommitted".equals(mode)
                     || "journalReady".equals(mode) || "journalSchedule".equals(mode)
                     || "journalScheduleAbort".equals(mode) || reopen;
@@ -1383,19 +1476,7 @@ class ChangelogConcurrentCommitTest {
             global.registerWriteSchema(db.getId(), writer, schema);
             // Only report tablets the schema actually planned. No replay, retry or forced mapping.
             if (!schema.getChangelogMappings().isEmpty()) {
-                var reports = new java.util.ArrayList<TabletCommitInfo>();
-                for (var part : table.getPartitions()) {
-                    for (var bucket : part.getBaseIndex().getTablets()) {
-                        for (var replica : bucket.getReplicas()) {
-                            long be = replica.getBackendIdWithoutException();
-                            reports.add(new TabletCommitInfo(bucket.getId(), be));
-                            long companion = bucket.getChangelogTabletId();
-                            Assertions.assertNotNull(registry.getReplica(companion, be));
-                            reports.add(new TabletCommitInfo(companion, be));
-                        }
-                    }
-                }
-                global.commitTransaction(db, List.of(table), writer, reports, 1000, null);
+                commitMapped(global, db, table, writer);
             } else {
                 commit(global, db, table, writer);
             }
@@ -1407,6 +1488,14 @@ class ChangelogConcurrentCommitTest {
             if (successful) {
                 Assertions.assertEquals(1000, txn.getCommitTSO());
                 Assertions.assertEquals(schema.getChangelogMappings(), txn.getChangelogWriteMappings(writer));
+                if (mode.startsWith("journalCrash")) {
+                    int count = "journalCrashBefore".equals(mode) ? 0 : "journalCrashBetween".equals(mode) ? 1 : 2;
+                    var durable = ChangelogActivationDecisionTest.interruptFlush(accepted, txn, count);
+                    Assertions.assertNull(table.captureChangelogActivation(job.getJobId()));
+                    Assertions.assertTrue(table.hasPendingChangelogIntent());
+                    recoverInterruptedFlush(durable, initial, pass.job, txn, a, b);
+                    return;
+                }
                 if (!"confirmed".equals(mode)) {
                     Assertions.assertNull(table.captureChangelogActivation(job.getJobId()));
                     ChangelogActivationDecisionTest.confirm(accepted);

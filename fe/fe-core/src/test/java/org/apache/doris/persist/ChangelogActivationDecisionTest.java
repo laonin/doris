@@ -18,6 +18,7 @@
 package org.apache.doris.persist;
 
 import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
@@ -30,6 +31,7 @@ import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TChangelogWriteColumnMapping;
 import org.apache.doris.thrift.TChangelogWriteColumnMappings;
 import org.apache.doris.transaction.ChangelogWriteMapping;
+import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.gson.JsonObject;
@@ -68,6 +70,43 @@ public class ChangelogActivationDecisionTest {
         EditLog.persistEditBatch(journal, List.of(item));
         Assertions.assertTrue(item.finished);
         Assertions.assertEquals(101L, item.await());
+    }
+
+    // Force two physical writes. The exception can precede either write or follow
+    // the last durable write, before the flusher acknowledges either producer.
+    public static List<byte[]> interruptFlush(EditLog.EditLogItem activation, TransactionState txn,
+            int durableEntries) throws Exception {
+        var entity = JournalBatch.serialize(OperationType.OP_UPSERT_TRANSACTION_STATE, txn);
+        var commit = new EditLog.EditLogItem(entity.getOpCode(), entity);
+        List<byte[]> durable = new ArrayList<>();
+        Journal journal = Mockito.mock(Journal.class);
+        Mockito.when(journal.write(Mockito.any(JournalBatch.class))).thenAnswer(call -> {
+            JournalBatch batch = call.getArgument(0);
+            Assertions.assertEquals(1, batch.getJournalEntities().size());
+            var expected = durable.isEmpty() ? activation : commit;
+            Assertions.assertSame(expected.entity, batch.getJournalEntities().get(0));
+            if (durable.size() < durableEntries) {
+                durable.add(expected.entity.getBinaryData().clone());
+            }
+            if (expected == commit || durableEntries == 0) {
+                throw new IOException("interrupted journal confirmation");
+            }
+            return 101L;
+        });
+        int limit = Config.batch_edit_log_max_item_num;
+        try {
+            Config.batch_edit_log_max_item_num = 1;
+            Assertions.assertThrows(IOException.class,
+                    () -> EditLog.persistEditBatch(journal, List.of(activation, commit)));
+        } finally {
+            Config.batch_edit_log_max_item_num = limit;
+        }
+        Assertions.assertEquals(durableEntries, durable.size());
+        for (var item : List.of(activation, commit)) {
+            Assertions.assertFalse(item.finished);
+            Assertions.assertEquals(-1, item.logId);
+        }
+        return durable;
     }
 
     @Test
