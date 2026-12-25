@@ -1507,7 +1507,8 @@ public final class ChangelogPreparation {
             throws AnalysisException, VerificationLimitExceeded {
         sender = sender.bind(table, job);
         CommitCut previous = prior == null ? null : prior.cut;
-        Map<Long, CatchUpTarget> targets = CommitCut.prefix(sample, job.getFrozenCut().getCommitted(),
+        Map<Long, Long> frozenVersions = job.getFrozenCut().getCommitted();
+        Map<Long, CatchUpTarget> targets = CommitCut.prefix(sample, frozenVersions,
                 previous == null ? Map.of() : previous.advancedThrough);
         if (env.getEpoch() != epoch || !staged.checkRollingPlacement(table, job)
                 || !ChangelogStagedSchema.isCurrent(env, table, job)) {
@@ -1527,12 +1528,13 @@ public final class ChangelogPreparation {
             long id = part.getKey();
             long committed = part.getValue().committed;
             upper.put(id, committed);
-            largestDelta = Math.max(largestDelta, committed - job.getFrozenCut().getCommitted().get(id));
+            largestDelta = Math.max(largestDelta, committed - frozenVersions.get(id));
         }
         // Unlike a per-visit paging limit, the minimum final verification cost
         // cannot shrink: the cut and placement are durable and commits only advance.
         // Check outside the source lock, before any further private work.
-        if (largestDelta > Verification.MAX_REPLICA_LEGS / job.getPlacement().getPairs().size()
+        int replicas = job.getPlacement().getPairs().size();
+        if (replicas > 0 && largestDelta > Verification.MAX_REPLICA_LEGS / replicas
                 && Verification.requiredLegs(job, upper) > Verification.MAX_REPLICA_LEGS) {
             throw new VerificationLimitExceeded();
         }
@@ -1964,13 +1966,14 @@ public final class ChangelogPreparation {
         static Verification collect(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
                 CommitCheck check, Map<Long, Long> scheduledThrough, Map<Long, Long> upper) throws AnalysisException {
             var frozen = job.getFrozenCut();
+            Map<Long, Long> frozenVersions = frozen.getCommitted();
             int required = requiredLegs(job, upper);
             if (required <= 0 || required > MAX_REPLICA_LEGS) {
                 return null;
             }
             long changes = 0;
             for (var entry : upper.entrySet()) {
-                long delta = entry.getValue() - frozen.getCommitted().get(entry.getKey());
+                long delta = entry.getValue() - frozenVersions.get(entry.getKey());
                 // Each transaction advances a given partition at most once. One partition
                 // alone can rule out a refresh, but summing deltas can count a cross-partition write twice.
                 long extra = entry.getValue() - scheduledThrough.get(entry.getKey());
@@ -1980,8 +1983,8 @@ public final class ChangelogPreparation {
                 changes += delta;
             }
             Verification result = new Verification();
-            result.end = ChangelogSourceWindow.freeze(job, frozen.getCommitted(), upper, frozen.getLowerBound());
-            Map<Long, Long> through = new HashMap<>(frozen.getCommitted());
+            result.end = ChangelogSourceWindow.freeze(job, frozenVersions, upper, frozen.getLowerBound());
+            Map<Long, Long> through = new HashMap<>(frozenVersions);
             long last = frozen.getLowerBound() - 1;
             int arrivals = 0;
             while (!result.end.isComplete()) {

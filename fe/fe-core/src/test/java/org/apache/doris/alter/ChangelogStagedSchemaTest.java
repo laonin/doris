@@ -5395,13 +5395,20 @@ class ChangelogStagedSchemaTest {
 
     @Test
     void irreversibleVerificationOverflowCancelsOnlyTheSwitchAndRetriesCleanup() throws Exception {
+        verifyOverflowCleanup(4137, 4146);
+        // The busiest partition alone would overestimate the cost. Count both
+        // partitions exactly before cancelling a switch with a skewed history.
+        verifyOverflowCleanup(4138, 4145);
+    }
+
+    private void verifyOverflowCleanup(long first, long second) throws Exception {
         EventPass pass = new EventPass();
         // The durable prefix ends at 41 and 50. Both partitions have two replicas.
         // Exactly 16384 mandatory observations must still allow ordinary paging.
-        commitBase(pass.table, 4, 4137);
-        commitBase(pass.table, 5, 4146);
-        pass.table.getPartition(4).setVisibleVersionAndTime(4137, 123471);
-        pass.table.getPartition(5).setVisibleVersionAndTime(4146, 123472);
+        commitBase(pass.table, 4, first);
+        commitBase(pass.table, 5, second);
+        pass.table.getPartition(4).setVisibleVersionAndTime(first, 123471);
+        pass.table.getPartition(5).setVisibleVersionAndTime(second, 123472);
         pass.run(0);
         Assertions.assertEquals(2, pass.prefixes);
         Assertions.assertSame(pass.job, pass.table.getChangelogSwitchIntent());
@@ -5409,7 +5416,7 @@ class ChangelogStagedSchemaTest {
 
         // The next commit already makes the minimum full verification too large.
         // Its publication need not wait for the cancellation or its missing reply.
-        commitBase(pass.table, 5, 4147);
+        commitBase(pass.table, 5, second + 1);
         Map<Long, TChangelogPairRequest> sent = new HashMap<>();
         pass.recovery.schedule(pass.env, Runnable::run, (backend, request) -> {
             Assertions.assertEquals(TChangelogPairAction.CANCEL, request.getAction());
@@ -5420,9 +5427,9 @@ class ChangelogStagedSchemaTest {
                 Assertions.assertFalse(pass.table.isWriteLockHeldByCurrentThread());
                 Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
                 try {
-                    pass.table.getPartition(5).setVisibleVersionAndTime(4147, 123473);
-                    commitBase(pass.table, 4, 4138);
-                    pass.table.getPartition(4).setVisibleVersionAndTime(4138, 123474);
+                    pass.table.getPartition(5).setVisibleVersionAndTime(second + 1, 123473);
+                    commitBase(pass.table, 4, first + 1);
+                    pass.table.getPartition(4).setVisibleVersionAndTime(first + 1, 123474);
                 } finally {
                     pass.table.writeUnlock();
                 }
@@ -5435,8 +5442,8 @@ class ChangelogStagedSchemaTest {
         Assertions.assertFalse(pass.table.getChangelogSwitchIntent().isReleased());
         Assertions.assertNull(pass.recovery.lastObservation(pass.job));
         Assertions.assertFalse(pass.table.hasChangelog());
-        Assertions.assertEquals(4138, pass.table.getPartition(4).getVisibleVersion());
-        Assertions.assertEquals(4147, pass.table.getPartition(5).getVisibleVersion());
+        Assertions.assertEquals(first + 1, pass.table.getPartition(4).getVisibleVersion());
+        Assertions.assertEquals(second + 1, pass.table.getPartition(5).getVisibleVersion());
 
         OlapTable restored = existingTable();
         Env leader = journalLeader(restored, pass.journal);
