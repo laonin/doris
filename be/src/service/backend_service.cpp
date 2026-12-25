@@ -730,7 +730,8 @@ BackendService::BackendService(StorageEngine& engine) : _engine(engine) {}
 static Status inspect_changelog_source(TxnManager& manager, const TChangelogInspectRequest& req,
                                        TChangelogInspectResult* result,
                                        const TChangelogDeriveRequest* derive = nullptr,
-                                       TChangelogDeriveResult* installed = nullptr) {
+                                       TChangelogDeriveResult* installed = nullptr,
+                                       TabletManager* recovery = nullptr) {
     const auto& f = req.__isset;
     const auto& wire = req.plan;
     const auto& fields = wire.__isset;
@@ -770,11 +771,18 @@ static Status inspect_changelog_source(TxnManager& manager, const TChangelogInsp
 
     std::shared_ptr<const changelog_pair::StagedWriteSource> source;
     RowsetSharedPtr pinned;
+    PStagedEventReceipt recovered;
     if (!f.visible_version && !f.commit_tso && !f.base_only) {
         RETURN_IF_ERROR(manager.inspect_staged_write(plan, pair, req.partition_id, &source));
     } else if (f.visible_version && f.base_only && req.base_only && !f.commit_tso) {
-        RETURN_IF_ERROR(manager.inspect_base_only_write(plan, pair, req.partition_id,
-                                                        req.visible_version, &source));
+        auto status = manager.inspect_base_only_write(plan, pair, req.partition_id,
+                                                       req.visible_version, &source);
+        if (!status.ok()) {
+            // Only a confirmed FE request can reach recovery. Never retry a failed install here.
+            if (!recovery || !recovery->read_compacted_event(req, derive, &recovered).ok()) {
+                return status;
+            }
+        }
     } else if (f.visible_version && f.commit_tso && !f.base_only && req.commit_tso > 0) {
         RETURN_IF_ERROR(manager.inspect_visible_staged_write(plan, pair, req.partition_id,
                                                             req.visible_version, req.commit_tso,
@@ -786,7 +794,12 @@ static Status inspect_changelog_source(TxnManager& manager, const TChangelogInsp
     PUniqueId companion;
     PUniqueId load;
     std::string rowset;
-    if (!source || !source->describe(req.base_schema_hash, &base, &companion, &load, &rowset)) {
+    if (recovered.has_event_rowset_id()) {
+        base = recovered.source().tablet_uid();
+        companion = recovered.companion_uid();
+        load = recovered.source().load_id();
+        rowset = recovered.source().rowset_id();
+    } else if (!source || !source->describe(req.base_schema_hash, &base, &companion, &load, &rowset)) {
         return Status::Aborted("Changed changelog source schema or identity");
     }
     auto to_id = [](const PUniqueId& uid) {
@@ -813,7 +826,11 @@ static Status inspect_changelog_source(TxnManager& manager, const TChangelogInsp
                                              req.visible_version, derive->prefix_version,
                                              derive->lower_bound, derive->event_tso};
         PStagedEventReceipt receipt;
-        RETURN_IF_ERROR(manager.install_staged_changelog_events(plan, pair, order, *source, &receipt));
+        if (recovered.has_event_rowset_id()) {
+            receipt = std::move(recovered);
+        } else {
+            RETURN_IF_ERROR(manager.install_staged_changelog_events(plan, pair, order, *source, &receipt));
+        }
         installed->__set_observed(*derive);
         installed->__set_event_rowset_id(receipt.event_rowset_id());
         installed->__set_event_rows(receipt.event_rows());
@@ -857,7 +874,7 @@ static Status confirm_evidence(const ClusterInfo* cluster, const TChangelogInspe
 }
 
 TChangelogInspectResult changelog_pair::inspect_evidence(
-        TxnManager& manager, const ClusterInfo* cluster, const TChangelogInspectRequest& wire,
+        StorageEngine& engine, const ClusterInfo* cluster, const TChangelogInspectRequest& wire,
         const EvidenceLookup& lookup) {
     TChangelogInspectResult result;
     auto status = confirm_evidence(cluster, wire, nullptr, lookup);
@@ -865,14 +882,15 @@ TChangelogInspectResult changelog_pair::inspect_evidence(
         auto local = wire;
         local.dispatch = TChangelogReplicaLookup();
         local.__isset.dispatch = false;
-        status = inspect_changelog_source(manager, local, &result);
+        status = inspect_changelog_source(*engine.txn_manager(), local, &result, nullptr, nullptr,
+                                          engine.tablet_manager());
     }
     result.__set_status(status.to_thrift());
     return result;
 }
 
 TChangelogDeriveResult changelog_pair::derive_evidence(
-        TxnManager& manager, const ClusterInfo* cluster, const TChangelogDeriveRequest& wire,
+        StorageEngine& engine, const ClusterInfo* cluster, const TChangelogDeriveRequest& wire,
         const EvidenceLookup& lookup) {
     TChangelogDeriveResult result;
     auto status = confirm_evidence(cluster, wire.source.observed, &wire, lookup);
@@ -881,7 +899,8 @@ TChangelogDeriveResult changelog_pair::derive_evidence(
         local.dispatch = TChangelogReplicaLookup();
         local.__isset.dispatch = false;
         TChangelogInspectResult observed;
-        status = inspect_changelog_source(manager, local.source.observed, &observed, &local, &result);
+        status = inspect_changelog_source(*engine.txn_manager(), local.source.observed, &observed,
+                                          &local, &result, engine.tablet_manager());
     }
     result.__set_status(status.to_thrift());
     return result;
@@ -944,7 +963,7 @@ void BackendService::derive_changelog_events(TChangelogDeriveResult& result,
         return;
     }
     result = changelog_pair::derive_evidence(
-            *_engine.txn_manager(), _exec_env ? _exec_env->cluster_info() : nullptr, request,
+            _engine, _exec_env ? _exec_env->cluster_info() : nullptr, request,
             evidence_lookup(_exec_env));
 #endif
 }
@@ -971,7 +990,7 @@ void BackendService::inspect_changelog_write(TChangelogInspectResult& result,
         return;
     }
     result = changelog_pair::inspect_evidence(
-            *_engine.txn_manager(), _exec_env ? _exec_env->cluster_info() : nullptr, request,
+            _engine, _exec_env ? _exec_env->cluster_info() : nullptr, request,
             evidence_lookup(_exec_env));
 #endif
 }

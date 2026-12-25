@@ -105,11 +105,6 @@ using std::string;
 
 namespace doris {
 
-namespace changelog_pair {
-Status read_installed_event(TabletManager& manager, const TChangelogDeriveRequest& request,
-                            PStagedEventReceipt* receipt);
-} // namespace changelog_pair
-
 class TabletMgrTest : public testing::Test {
 public:
     virtual void SetUp() {
@@ -2032,7 +2027,7 @@ TEST_F(ChangelogPairManagerTest, ReadInstalledReceiptAfterBaseCompactionThenFini
     }
     PStagedEventReceipt receipt;
     for (int attempt = 0; attempt < 2; ++attempt) {
-        auto st = changelog_pair::read_installed_event(*mgr, lost.observed, &receipt);
+        auto st = mgr->read_compacted_event(lost.observed.source.observed, &lost.observed, &receipt);
         ASSERT_TRUE(st.ok()) << st;
         EXPECT_EQ(lost.event_rowset_id, receipt.event_rowset_id());
         EXPECT_EQ(lost.event_rows, receipt.event_rows());
@@ -2053,7 +2048,7 @@ TEST_F(ChangelogPairManagerTest, ReadInstalledReceiptAfterBaseCompactionThenFini
     ASSERT_TRUE(open_store().ok());
     ASSERT_TRUE(dir->load().ok());
     ASSERT_NE(nullptr, mgr->get_tablet(102));
-    EXPECT_FALSE(changelog_pair::read_installed_event(*mgr, lost.observed, &receipt).ok());
+    EXPECT_FALSE(mgr->read_compacted_event(lost.observed.source.observed, &lost.observed, &receipt).ok());
     EXPECT_FALSE(receipt.has_event_rowset_id());
     ASSERT_TRUE(cancel(op).ok());
     ASSERT_TRUE(open_store().ok());
@@ -2077,7 +2072,7 @@ TEST_F(ChangelogPairManagerTest, CompactedReceiptRejectsDifferentObservationAndO
         auto bad = lost.observed;
         change(bad);
         receipt.set_event_rowset_id("old reply");
-        EXPECT_FALSE(changelog_pair::read_installed_event(*mgr, bad, &receipt).ok());
+        EXPECT_FALSE(mgr->read_compacted_event(bad.source.observed, &bad, &receipt).ok());
         EXPECT_FALSE(receipt.has_event_rowset_id());
     };
     reject([](auto& r) { ++r.source.observed.plan.job_id; });
@@ -2103,7 +2098,7 @@ TEST_F(ChangelogPairManagerTest, CompactedReceiptRejectsDifferentObservationAndO
     other.set_job_id(original.job_id() + 1);
     owner->set_changelog_pair(other);
     ASSERT_TRUE(TabletMetaManager::save(dir.get(), 101, 3333, owner).ok());
-    EXPECT_FALSE(changelog_pair::read_installed_event(*mgr, lost.observed, &receipt).ok());
+    EXPECT_FALSE(mgr->read_compacted_event(lost.observed.source.observed, &lost.observed, &receipt).ok());
     EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(5)).ok());
     EXPECT_FALSE(cancel(op).ok());
     ASSERT_NE(nullptr, mgr->get_tablet(102));
@@ -2113,7 +2108,7 @@ TEST_F(ChangelogPairManagerTest, CompactedReceiptRejectsDifferentObservationAndO
     EXPECT_EQ(other.job_id(), preserved->changelog_pair()->job_id());
     owner->set_changelog_pair(original);
     ASSERT_TRUE(TabletMetaManager::save(dir.get(), 101, 3333, owner).ok());
-    EXPECT_TRUE(changelog_pair::read_installed_event(*mgr, lost.observed, &receipt).ok());
+    EXPECT_TRUE(mgr->read_compacted_event(lost.observed.source.observed, &lost.observed, &receipt).ok());
     EXPECT_TRUE(cancel(op).ok());
 }
 
@@ -2611,7 +2606,7 @@ TEST_F(ChangelogPairManagerTest, EvidenceDispatchRejectsWrongWireActionAndRouteB
     TChangelogInspectResult source;
     ASSERT_NO_FATAL_FAILURE(check_published_source(true, false, false, true, false, false, nullptr,
                                                    &source));
-    auto* txns = ExecEnv::GetInstance()->storage_engine().to_local().txn_manager();
+    auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
     const auto old = BackendOptions::get_backend_id();
     Defer restore([&] { BackendOptions::set_backend_id(old); });
     BackendOptions::set_backend_id(91);
@@ -2630,7 +2625,7 @@ TEST_F(ChangelogPairManagerTest, EvidenceDispatchRejectsWrongWireActionAndRouteB
     auto reject = [&](const TChangelogDeriveRequest& request, TChangelogEvidenceGrant grant,
                       bool change_route = false, bool lost = false) {
         auto result = changelog_pair::derive_evidence(
-                *txns, &cluster, request, [&](const auto& dest, const auto& ask, auto& answer) {
+                engine, &cluster, request, [&](const auto& dest, const auto& ask, auto& answer) {
                     ++calls;
                     EXPECT_EQ(master, dest);
                     EXPECT_EQ(request.dispatch, ask);
@@ -2692,7 +2687,7 @@ TEST_F(ChangelogPairManagerTest, EvidenceDispatchReturnsOriginalObservationAndPr
     TChangelogInspectResult source;
     ASSERT_NO_FATAL_FAILURE(check_published_source(true, false, false, true, false, false, nullptr,
                                                    &source));
-    auto* txns = ExecEnv::GetInstance()->storage_engine().to_local().txn_manager();
+    auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
     const auto old = BackendOptions::get_backend_id();
     Defer restore([&] { BackendOptions::set_backend_id(old); });
     BackendOptions::set_backend_id(91);
@@ -2713,12 +2708,12 @@ TEST_F(ChangelogPairManagerTest, EvidenceDispatchReturnsOriginalObservationAndPr
     };
     grant.__set_inspection(read);
     grant.inspection.plan.mapping.entries.front().current_column_unique_id++;
-    auto denied = changelog_pair::inspect_evidence(*txns, &cluster, read, fetch);
+    auto denied = changelog_pair::inspect_evidence(engine, &cluster, read, fetch);
     EXPECT_EQ(TStatusCode::THRIFT_RPC_ERROR, denied.status.status_code);
     EXPECT_FALSE(denied.__isset.observed);
     read.__set_dispatch(evidence_dispatch(read, 2));
     grant.__set_inspection(read);
-    auto observed = changelog_pair::inspect_evidence(*txns, &cluster, read, fetch);
+    auto observed = changelog_pair::inspect_evidence(engine, &cluster, read, fetch);
     ASSERT_EQ(source, observed);
     EXPECT_FALSE(observed.observed.__isset.dispatch);
     EXPECT_TRUE(read.__isset.dispatch);
@@ -2732,7 +2727,7 @@ TEST_F(ChangelogPairManagerTest, EvidenceDispatchReturnsOriginalObservationAndPr
     write.__set_dispatch(evidence_dispatch(read, 3));
     grant = TChangelogEvidenceGrant();
     grant.__set_derivation(write);
-    auto result = changelog_pair::derive_evidence(*txns, &cluster, write, fetch);
+    auto result = changelog_pair::derive_evidence(engine, &cluster, write, fetch);
     ASSERT_EQ(TStatusCode::OK, result.status.status_code) << result.status;
     ASSERT_TRUE(result.__isset.observed);
     EXPECT_EQ(command, result.observed);
@@ -2743,6 +2738,87 @@ TEST_F(ChangelogPairManagerTest, EvidenceDispatchReturnsOriginalObservationAndPr
     EXPECT_FALSE(result.event_rowset_id.empty());
     EXPECT_EQ(Version(6, 6), mgr->get_tablet(102)->max_version());
     EXPECT_EQ(3, calls);
+}
+
+TEST_F(ChangelogPairManagerTest, ReinspectAndRetryLostEventAfterCompactionAndRestart) {
+    TChangelogDeriveResult lost;
+    ASSERT_NO_FATAL_FAILURE(reopen_compacted_install(&lost));
+    auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    TNetworkAddress master;
+    master.__set_hostname("leader");
+    master.__set_port(9020);
+    ClusterInfo cluster;
+    cluster.update_changelog_route(master, 31, 91, 5001);
+    int calls = 0;
+    TChangelogEvidenceGrant grant;
+    auto fetch = [&](const auto& dest, const auto& ask, auto& answer) {
+        EXPECT_EQ(master, dest);
+        EXPECT_EQ(++calls, ask.dispatch_id.lo);
+        answer = grant;
+        return Status::OK();
+    };
+    auto inspect = [&](TChangelogInspectRequest read) {
+        read.__set_dispatch(evidence_dispatch(read, calls + 1));
+        grant = TChangelogEvidenceGrant();
+        grant.__set_inspection(read);
+        return changelog_pair::inspect_evidence(engine, &cluster, read, fetch);
+    };
+    auto retry = [&](TChangelogDeriveRequest write) {
+        write.__set_dispatch(evidence_dispatch(write.source.observed, calls + 1));
+        grant = TChangelogEvidenceGrant();
+        grant.__set_derivation(write);
+        return changelog_pair::derive_evidence(engine, &cluster, write, fetch);
+    };
+    auto read = lost.observed.source.observed;
+    auto owner = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 101, 3333, owner).ok());
+    TabletMetaPB checkpoint;
+    owner->to_meta_pb(&checkpoint, false);
+    ASSERT_EQ(1, checkpoint.rs_metas_size());
+    auto stale = checkpoint;
+    stale.mutable_rs_metas(0)->set_rowset_id_v2(lost.observed.source.rowset_id);
+    ASSERT_TRUE(TabletMetaManager::save(dir.get(), 101, 3333, stale.SerializeAsString()).ok());
+    EXPECT_FALSE(inspect(read).__isset.observed);
+    EXPECT_FALSE(retry(lost.observed).__isset.event_rowset_id);
+    auto overlap = checkpoint;
+    *overlap.add_rs_metas() = checkpoint.rs_metas(0);
+    ASSERT_TRUE(TabletMetaManager::save(dir.get(), 101, 3333, overlap.SerializeAsString()).ok());
+    EXPECT_FALSE(inspect(read).__isset.observed);
+    ASSERT_TRUE(TabletMetaManager::save(dir.get(), 101, 3333, owner).ok());
+    auto different = read;
+    ++different.plan.write_txn_id;
+    EXPECT_FALSE(inspect(different).__isset.observed);
+    different = read;
+    ++different.visible_version;
+    EXPECT_FALSE(inspect(different).__isset.observed);
+    auto bad = lost.observed;
+    ++bad.event_tso;
+    EXPECT_FALSE(retry(bad).__isset.event_rowset_id);
+    bad = lost.observed;
+    ++bad.source.load_id.lo;
+    EXPECT_FALSE(retry(bad).__isset.event_rowset_id);
+
+    for (int i = 0; i < 2; ++i) {
+        auto observed = inspect(read);
+        ASSERT_EQ(lost.observed.source, observed);
+        auto command = lost.observed;
+        command.__set_source(observed);
+        auto result = retry(command);
+        ASSERT_EQ(TStatusCode::OK, result.status.status_code) << result.status;
+        EXPECT_EQ(lost.observed, result.observed);
+        EXPECT_EQ(lost.event_rowset_id, result.event_rowset_id);
+        EXPECT_EQ(lost.event_rows, result.event_rows);
+        EXPECT_EQ(Version(0, 6), mgr->get_tablet(101)->max_version());
+        EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+        EXPECT_EQ(2, mgr->get_tablet(102)->rowset_map().size());
+    }
+    ASSERT_TRUE(cancel(op).ok());
+    EXPECT_FALSE(inspect(read).__isset.observed);
+    EXPECT_FALSE(retry(lost.observed).__isset.event_rowset_id);
+    EXPECT_EQ(13, calls);
 }
 
 TEST_F(ChangelogPairManagerTest, RejectUnavailableDiskBeforeRecordingIntent) {

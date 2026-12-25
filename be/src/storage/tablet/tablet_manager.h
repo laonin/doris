@@ -50,6 +50,9 @@ class ActiveTabletCollector;
 class MemTracker;
 class ChangelogPairPB;
 class PChangelogWriteColumnMappings;
+class PStagedEventReceipt;
+class TChangelogDeriveRequest;
+class TChangelogInspectRequest;
 class TChangelogPairRequest;
 class TChangelogReplicaActivation;
 class TCreateTabletReq;
@@ -80,6 +83,10 @@ public:
                          RuntimeProfile* profile);
 
     Status switch_changelog_pair(const TChangelogPairRequest& request);
+
+    // Read a durable private receipt only when compaction replaced the original singleton.
+    Status read_compacted_event(const TChangelogInspectRequest& req,
+                                const TChangelogDeriveRequest* command, PStagedEventReceipt* receipt);
 
     // Read-only projection of the journaled FE activation (v2). Never construct it
     // from the pair RPC, a PREPARED header, or a caller-supplied "committed" flag.

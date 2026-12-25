@@ -1073,14 +1073,39 @@ static Status verify_live_private_history(Tablet* tablet, const ChangelogPairPB&
     return check_prepared_history(tablet, pair, true);
 }
 
+// A lost singleton is insufficient. Require exactly one checkpointed range covering
+// the requested version. Do this scan outside both headers, including on large bases.
+static const RowsetMetaPB* compacted_source(const TabletMetaPB& owner, int64_t version) {
+    const RowsetMetaPB* found = nullptr;
+    for (const auto& row : owner.rs_metas()) {
+        if (!row.has_start_version() || !row.has_end_version() || row.start_version() < 0 ||
+            row.start_version() > row.end_version()) {
+            return nullptr;
+        }
+        if (row.start_version() <= version && version <= row.end_version()) {
+            if (found || row.start_version() == row.end_version() || row.rowset_id_v2().empty() ||
+                !row.has_rowset_state() || row.rowset_state() != VISIBLE || row.is_recycled() ||
+                row.has_staged_event() || row.has_changelog_group()) {
+                return nullptr;
+            }
+            found = &row;
+        }
+    }
+    return found;
+}
+
 // A completed install survives base compaction. The source rowset can be stale
 // or gone, but the two tablet incarnations and their durable decisions must agree.
 // Call under the transition registrations and companion migration pin. No shard
 // or tablet header lock is held across the owner lookup.
 static Status verify_live_event_owner(Tablet* base, Tablet* companion, const TabletMetaPB& disk,
-                                      bool cancelling) {
+                                      bool cancelling, int64_t compacted_version = 0) {
     TabletMetaPB owner;
     RETURN_IF_ERROR(read_cleanup_owner(companion, disk, &owner));
+    const auto* range = compacted_version ? compacted_source(owner, compacted_version) : nullptr;
+    if (compacted_version && !range) {
+        return Status::Aborted("Missing or ambiguous compacted source");
+    }
     const auto& pair = disk.changelog_pair();
     const auto& saved = owner.changelog_pair();
     std::shared_lock lock(base->get_header_lock(), std::try_to_lock);
@@ -1101,6 +1126,16 @@ static Status verify_live_event_owner(Tablet* base, Tablet* companion, const Tab
         owner.schema_hash() != base->schema_hash() || owner.shard_id() != meta->shard_id() ||
         !(base->tablet_uid() == owner.tablet_uid())) {
         return Status::Aborted("Changed private event owner");
+    }
+    if (range) {
+        Version span(range->start_version(), range->end_version());
+        auto rows = base->get_rowset_by_version(span);
+        if (!rows || rows->rowset_meta_state() != VISIBLE ||
+            rows->rowset_id().to_string() != range->rowset_id_v2() ||
+            base->get_rowset_by_version({compacted_version, compacted_version}) ||
+            conflicts_with_empty_history(span, rows, pair.start_version())) {
+            return Status::Aborted("Compacted source no longer matches disk");
+        }
     }
     return Status::OK();
 }
@@ -1381,29 +1416,35 @@ namespace changelog_pair {
 
 // Match the original, successful source observation, not a new observation of
 // a compacted range. The request cannot supply a replacement event rowset.
-static bool matches_installed_request(const TChangelogDeriveRequest& request,
+static bool matches_installed_request(const TChangelogInspectRequest& req,
+                                      const TChangelogDeriveRequest* command,
                                       const PStagedEventReceipt& proof) {
-    const auto& observed = request.source;
-    const auto& req = observed.observed;
     const auto& f = req.__isset;
     const auto& wire = req.plan;
     const auto& fields = wire.__isset;
     const auto& source = proof.source();
     const auto& plan = source.plan();
     const auto& pair = proof.pair();
-    auto same_uid = [](const TUniqueId& id, const PUniqueId& uid) {
-        return id.hi == uid.hi() && id.lo == uid.lo();
-    };
+    if (command) {
+        const auto& observed = command->source;
+        auto same_uid = [](const TUniqueId& id, const PUniqueId& uid) {
+            return id.hi == uid.hi() && id.lo == uid.lo();
+        };
+        if (!command->__isset.source || !command->__isset.prefix_version ||
+            !command->__isset.lower_bound || !command->__isset.event_tso ||
+            command->prefix_version != proof.prefix_version() ||
+            command->lower_bound != proof.lower_bound() || command->event_tso != proof.event_tso() ||
+            !observed.__isset.status || observed.status.status_code != TStatusCode::OK ||
+            !observed.__isset.observed || !(observed.observed == req) || !observed.__isset.base_uid ||
+            !observed.__isset.companion_uid || !observed.__isset.load_id || !observed.__isset.rowset_id ||
+            !same_uid(observed.base_uid, source.tablet_uid()) ||
+            !same_uid(observed.companion_uid, proof.companion_uid()) ||
+            !same_uid(observed.load_id, source.load_id()) || observed.rowset_id != source.rowset_id()) {
+            return false;
+        }
+    }
     PChangelogWriteColumnMappings mapping;
-    return request.__isset.source && request.__isset.prefix_version && request.__isset.lower_bound &&
-           request.__isset.event_tso && request.prefix_version == proof.prefix_version() &&
-           request.lower_bound == proof.lower_bound() && request.event_tso == proof.event_tso() &&
-           observed.__isset.status && observed.status.status_code == TStatusCode::OK &&
-           observed.__isset.observed && observed.__isset.base_uid && observed.__isset.companion_uid &&
-           observed.__isset.load_id && observed.__isset.rowset_id &&
-           same_uid(observed.base_uid, source.tablet_uid()) &&
-           same_uid(observed.companion_uid, proof.companion_uid()) &&
-           same_uid(observed.load_id, source.load_id()) && observed.rowset_id == source.rowset_id() &&
+    return !f.dispatch &&
            f.backend_id && req.backend_id > 0 && req.backend_id == BackendOptions::get_backend_id() &&
            f.visible_version && req.visible_version == proof.version() &&
            f.base_only && req.base_only && !f.commit_tso &&
@@ -1429,29 +1470,30 @@ static bool matches_installed_request(const TChangelogDeriveRequest& request,
            mapping.SerializeAsString() == plan.mapping().SerializeAsString();
 }
 
+} // namespace changelog_pair
+
 // Read-only recovery for an already installed private event. Never generate an
 // event, publish a pair, or treat absence of a source version as a receipt.
-Status read_installed_event(TabletManager& manager, const TChangelogDeriveRequest& request,
-                            PStagedEventReceipt* receipt) {
+Status TabletManager::read_compacted_event(const TChangelogInspectRequest& req,
+                                           const TChangelogDeriveRequest* command,
+                                           PStagedEventReceipt* receipt) {
     if (!receipt) {
         return Status::InvalidArgument("Missing private receipt output");
     }
     receipt->Clear();
-    const auto& req = request.source.observed;
-    if (!request.__isset.source || !request.source.__isset.observed ||
-        !req.__isset.base_tablet_id || !req.__isset.companion_tablet_id ||
+    if (!req.__isset.base_tablet_id || !req.__isset.companion_tablet_id ||
         req.base_tablet_id <= 0 || req.companion_tablet_id <= 0 ||
         req.base_tablet_id == req.companion_tablet_id || !req.__isset.visible_version ||
         req.visible_version <= 0) {
         return Status::InvalidArgument("Invalid installed event request");
     }
     const std::string reason = "read installed changelog event";
-    RETURN_IF_ERROR(manager.register_transition_tablet(req.base_tablet_id, reason));
-    Defer release_base([&] { manager.unregister_transition_tablet(req.base_tablet_id, reason); });
-    RETURN_IF_ERROR(manager.register_transition_tablet(req.companion_tablet_id, reason));
-    Defer release_child([&] { manager.unregister_transition_tablet(req.companion_tablet_id, reason); });
-    auto base = manager.get_tablet(req.base_tablet_id);
-    auto child = manager.get_tablet(req.companion_tablet_id);
+    RETURN_IF_ERROR(register_transition_tablet(req.base_tablet_id, reason));
+    Defer release_base([&] { unregister_transition_tablet(req.base_tablet_id, reason); });
+    RETURN_IF_ERROR(register_transition_tablet(req.companion_tablet_id, reason));
+    Defer release_child([&] { unregister_transition_tablet(req.companion_tablet_id, reason); });
+    auto base = get_tablet(req.base_tablet_id);
+    auto child = get_tablet(req.companion_tablet_id);
     if (!base || !child || base->data_dir() != child->data_dir() || !child->is_used()) {
         return Status::Aborted("Missing installed event pair");
     }
@@ -1467,14 +1509,14 @@ Status read_installed_event(TabletManager& manager, const TChangelogDeriveReques
         }
         pair = *child->tablet_meta()->changelog_pair();
     }
-    if (!valid(pair) || pair.phase() != ChangelogPairPB::PREPARED ||
+    if (!changelog_pair::valid(pair) || pair.phase() != ChangelogPairPB::PREPARED ||
         pair.base_tablet_id() != req.base_tablet_id || pair.companion_tablet_id() != child->tablet_id() ||
         pair.companion_replica_id() != child->replica_id() || pair.schema_hash() != child->schema_hash()) {
         return Status::Aborted("Wrong installed event pair");
     }
     TabletMetaPB disk;
     RETURN_IF_ERROR(read_cleanup_header(child->data_dir(), pair, &disk));
-    RETURN_IF_ERROR(verify_live_event_owner(base.get(), child.get(), disk, false));
+    RETURN_IF_ERROR(verify_live_event_owner(base.get(), child.get(), disk, false, req.visible_version));
     RETURN_IF_ERROR(check_companion_rowsets(child.get(), false));
     RowsetSharedPtr rows;
     PStagedEventReceipt found;
@@ -1485,14 +1527,14 @@ Status read_installed_event(TabletManager& manager, const TChangelogDeriveReques
             child->tablet_meta()->changelog_tablet_id() != 0 ||
             !child->tablet_meta()->changelog_pair() ||
             child->tablet_meta()->changelog_pair()->phase() != ChangelogPairPB::PREPARED ||
-            !matches(*child->tablet_meta()->changelog_pair(), pair)) {
+            !changelog_pair::matches(*child->tablet_meta()->changelog_pair(), pair)) {
             return Status::Aborted("Changed installed event destination");
         }
         RETURN_IF_ERROR(verify_live_private_history(child.get(), pair, disk, base.get()));
         rows = child->get_rowset_by_version({req.visible_version, req.visible_version});
         const auto* proof = rows ? rows->rowset_meta()->staged_event() : nullptr;
         if (!proof || rows->rowset_id().to_string() != proof->event_rowset_id() ||
-            !matches_installed_request(request, *proof)) {
+            !changelog_pair::matches_installed_request(req, command, *proof)) {
             return Status::Aborted("Installed event does not match original observation");
         }
         found = *proof;
@@ -1503,8 +1545,6 @@ Status read_installed_event(TabletManager& manager, const TChangelogDeriveReques
     *receipt = std::move(found);
     return Status::OK();
 }
-
-} // namespace changelog_pair
 
 // A legacy PUBLISH never gets to infer a durable FE decision from local events.
 static Status check_activation_scope(const TabletManager::ChangelogActivation& decision,

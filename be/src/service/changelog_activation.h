@@ -28,7 +28,7 @@
 #include "storage/tablet/tablet_manager.h"
 
 namespace doris {
-class TxnManager;
+class StorageEngine;
 }
 
 namespace doris::changelog_pair {
@@ -36,10 +36,10 @@ namespace doris::changelog_pair {
 using EvidenceLookup = std::function<Status(const TNetworkAddress&, const TChangelogReplicaLookup&,
                                             TChangelogEvidenceGrant&)>;
 
-TChangelogInspectResult inspect_evidence(TxnManager& manager, const ClusterInfo* cluster,
+TChangelogInspectResult inspect_evidence(StorageEngine& engine, const ClusterInfo* cluster,
                                          const TChangelogInspectRequest& wire,
                                          const EvidenceLookup& lookup);
-TChangelogDeriveResult derive_evidence(TxnManager& manager, const ClusterInfo* cluster,
+TChangelogDeriveResult derive_evidence(StorageEngine& engine, const ClusterInfo* cluster,
                                        const TChangelogDeriveRequest& wire,
                                        const EvidenceLookup& lookup);
 
