@@ -189,6 +189,30 @@ public final class ChangelogSwitchInfo implements Writable {
         }
     }
 
+    // Only the decoder constructs this journal payload. A coverage sample cannot
+    // itself be submitted as a preparation intent or as an arbitrary Writable.
+    @Getter
+    public static final class ActivationRecord implements Writable {
+        private final ActivationDecision decision;
+
+        private ActivationRecord(ActivationDecision decision) {
+            this.decision = decision;
+        }
+
+        public ChangelogSwitchInfo getPrepared() {
+            return decision.prepared;
+        }
+
+        public static ActivationRecord read(DataInput in) throws IOException {
+            return new ActivationRecord(ActivationDecision.read(in));
+        }
+
+        @Override
+        public void write(DataOutput out) throws IOException {
+            decision.write(out);
+        }
+    }
+
     /**
      * Detached activation record. It is neither an intent nor a Writable and has no journal opcode.
      * The caller must independently prove continuous coverage in commit order. This format only

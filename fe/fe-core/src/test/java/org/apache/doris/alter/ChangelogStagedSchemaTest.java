@@ -29,6 +29,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.LocalReplica;
 import org.apache.doris.catalog.LocalTablet;
+import org.apache.doris.catalog.LocalTabletInvertedIndex;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MetaIdGenerator;
 import org.apache.doris.catalog.OlapTable;
@@ -39,13 +40,17 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.MetaNotFoundException;
+import org.apache.doris.common.io.Text;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.BackendHbResponse;
@@ -1352,6 +1357,7 @@ class ChangelogStagedSchemaTest {
         final List<Map<Long, Long>> starts = new ArrayList<>();
         boolean rejectPrefix;
         boolean corruptRead;
+        int loseReplyAt;
         int reads;
         int prefixes;
         Consumer<TChangelogDeriveResult> change = reply -> {};
@@ -1462,6 +1468,9 @@ class ChangelogStagedSchemaTest {
             table.writeUnlock();
             Assertions.assertEquals(2, prefixes);
             calls.add(request.deepCopy());
+            if (calls.size() == loseReplyAt) {
+                throw new TException("lost private derivation reply");
+            }
             TChangelogDeriveResult reply = new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.OK))
                     .setObserved(request).setEventRowsetId("event-" + calls.size()).setEventRows(3);
             change.accept(reply);
@@ -1644,6 +1653,86 @@ class ChangelogStagedSchemaTest {
         } finally {
             table.writeUnlock();
         }
+    }
+
+    private JournalEntity readActivation(byte[] bytes) throws Exception {
+        JournalEntity entry = new JournalEntity();
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            entry.readFields(in);
+            Assertions.assertEquals(0, in.available());
+        }
+        return entry;
+    }
+
+    @Test
+    void activationJournalDecodesAndReplaysExactlyOnceAfterCheckpoint() throws Exception {
+        EventPass events = new EventPass();
+        var decision = events.observe().activation;
+        OlapTable restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(events.table), OlapTable.class);
+        Env env = leader(restored);
+        LocalTabletInvertedIndex global = new LocalTabletInvertedIndex();
+        Mockito.when(env.getTabletInvertedIndex()).thenReturn(global);
+        for (Partition partition : restored.getPartitions()) {
+            long id = partition.getId();
+            restored.getPartitionInfo().setDataProperty(id, new DataProperty(TStorageMedium.HDD));
+            var source = partition.getBaseIndex().getTablets().get(0);
+            global.addTablet(source.getId(), new TabletMeta(1, 2, id, 3, 42, TStorageMedium.HDD, false));
+            for (Replica replica : source.getReplicas()) {
+                global.addReplica(source.getId(), replica);
+            }
+        }
+        Mockito.doCallRealMethod().when(env).replayChangelogActivation(Mockito.any());
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        out.writeShort(OperationType.OP_CHANGELOG_ACTIVATION);
+        Text.writeString(out, GsonUtils.GSON.toJson(decision));
+        JournalEntity entry = readActivation(bytes.toByteArray());
+        Assertions.assertEquals(OperationType.OP_CHANGELOG_ACTIVATION, entry.getOpCode());
+        Assertions.assertTrue(entry.getData() instanceof ChangelogSwitchInfo.ActivationRecord);
+        EditLog.loadJournal(env, 102L, entry);
+        Assertions.assertTrue(restored.hasChangelog());
+        Assertions.assertEquals(decision.getPeriodId(), restored.getChangelogPeriodId());
+        var index = restored.getPartition(4).getIndex(decision.getCompanionIndexId());
+        Assertions.assertNotNull(index);
+        for (Partition partition : restored.getPartitions()) {
+            var companion = partition.getIndex(decision.getCompanionIndexId()).getTablets().get(0);
+            TabletMeta meta = global.getTabletMeta(companion.getId());
+            Assertions.assertTrue(meta.isChangelog());
+            Assertions.assertEquals(partition.getId(), meta.getPartitionId());
+            for (Replica replica : companion.getReplicas()) {
+                Assertions.assertSame(replica,
+                        global.getReplica(companion.getId(), replica.getBackendIdWithoutException()));
+            }
+        }
+        bytes.reset();
+        entry.write(out);
+        EditLog.loadJournal(env, 102L, readActivation(bytes.toByteArray()));
+        Mockito.verify(env, Mockito.times(1)).onTableChanged(restored);
+        Assertions.assertSame(index, restored.getPartition(4).getIndex(decision.getCompanionIndexId()));
+        Assertions.assertEquals(501L, restored.getPartition(4).getTso().longValue());
+    }
+
+    @Test
+    void activationJournalRejectsPreparationAndPartialOrChangedTargets() throws Exception {
+        EventPass events = new EventPass();
+        var decision = events.observe().activation;
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        out.writeShort(OperationType.OP_CHANGELOG_ACTIVATION);
+        events.job.write(out);
+        Assertions.assertThrows(java.io.IOException.class, () -> readActivation(bytes.toByteArray()));
+        bytes.reset();
+        out.writeShort(OperationType.OP_CHANGELOG_ACTIVATION);
+        Text.writeString(out, GsonUtils.GSON.toJson(decision));
+        byte[] truncated = java.util.Arrays.copyOf(bytes.toByteArray(), bytes.size() - 1);
+        Assertions.assertThrows(java.io.IOException.class, () -> readActivation(truncated));
+        var record = (ChangelogSwitchInfo.ActivationRecord) readActivation(bytes.toByteArray()).getData();
+        OlapTable wrong = table(KeysType.DUP_KEYS);
+        Env env = leader(wrong);
+        Mockito.doCallRealMethod().when(env).replayChangelogActivation(Mockito.any());
+        Assertions.assertThrows(java.io.IOException.class, () -> env.replayChangelogActivation(record));
+        Assertions.assertFalse(wrong.hasChangelog());
+        Mockito.verify(env, Mockito.never()).onTableChanged(wrong);
     }
 
     @Test
@@ -1856,9 +1945,7 @@ class ChangelogStagedSchemaTest {
         Assertions.assertNull(moving.observe().activation);
     }
 
-    @Test
-    void visiblePagesProgressDuringCommitsAndRetryWithoutSkippingAnyLeg() throws Exception {
-        EventPass pass = new EventPass();
+    private void populateTwoPages(EventPass pass) {
         pass.manifests = new HashMap<>(pass.check.getPublished());
         for (long version = 44; version <= 171; version++) {
             long txn = version + 1000;
@@ -1868,6 +1955,115 @@ class ChangelogStagedSchemaTest {
         pass.table.getPartition(4).setVisibleVersionAndTime(171, 123460);
         // No entries from the rolling diagnostic sample. The new index has all 130.
         Mockito.when(pass.check.getPublished()).thenReturn(Map.of());
+    }
+
+    private EventPass completedTwoPages() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        pass.run(128);
+        Assertions.assertEquals(258, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(2);
+        Assertions.assertEquals(4, pass.calls.size());
+        var tail = pass.recovery.lastObservation(pass.job);
+        Assertions.assertTrue(tail.cursor.isComplete());
+        Assertions.assertNull(tail.activation);
+        pass.starts.clear();
+        return pass;
+    }
+
+    @Test
+    void completedRangeRechecksAllPagesAndKeepsPartitionCommitTimes() throws Exception {
+        EventPass pass = completedTwoPages();
+        pass.run(0);
+        var decision = pass.recovery.lastObservation(pass.job).activation;
+        Assertions.assertNotNull(decision);
+        Assertions.assertEquals(500, decision.getStartTso());
+        Assertions.assertEquals(Map.of(4L, 171L, 5L, 51L), decision.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 629L, 5L, 500L), decision.getLastCommits());
+        Assertions.assertEquals(Map.of(409L, 171L, 410L, 171L, 509L, 51L, 510L, 51L),
+                decision.getContinuousThrough());
+        var head = Map.of(4L, 41L, 5L, 50L);
+        var tail = Map.of(4L, 169L, 5L, 51L);
+        Assertions.assertEquals(List.of(head, tail, tail, head), pass.starts);
+        Assertions.assertEquals(524, pass.reads);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertEquals(627, pass.calls.get(257).getEventTso());
+        Assertions.assertEquals(628, pass.calls.get(258).getEventTso());
+    }
+
+    @Test
+    void lostTailReplyAndRevokedFirstPageRequireFreshEvidence() throws Exception {
+        EventPass pass = completedTwoPages();
+        pass.loseReplyAt = 259;
+        pass.run(0);
+        Assertions.assertEquals(259, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.loseReplyAt = 0;
+        pass.change = reply -> {
+            if (pass.calls.size() == 262) {
+                pass.manifests.remove(73L);
+            }
+        };
+        pass.run(0);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertEquals(500, pass.calls.get(0).getEventTso());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.change = reply -> {};
+        pass.run(0);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.manifests.put(73L, pass.first);
+        pass.run(0);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void oversizedVerificationStillLetsTheOrdinaryCursorProgress() throws Exception {
+        EventPass pass = completedTwoPages();
+        // 513 versions on one partition cannot fit in four verification pages. The
+        // independent ordinary cursor can still derive the next complete page.
+        for (long version = 172; version <= 299; version++) {
+            long txn = version + 1000;
+            pass.manifests.put(txn, pass.published(txn, Map.of(4L, version), version + 458));
+        }
+        commitBase(pass.table, 4, 554);
+        pass.table.getPartition(4).setVisibleVersionAndTime(554, 123463);
+        pass.run(128);
+        Assertions.assertEquals(List.of(Map.of(4L, 171L, 5L, 51L)), pass.starts);
+        Assertions.assertEquals(256, pass.calls.size());
+        var progress = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(Map.of(4L, 299L, 5L, 51L), progress.cursor.getAfter());
+        Assertions.assertNull(progress.activation);
+    }
+
+    @Test
+    void leaderChangeDuringSecondPageDiscardsAllReceipts() throws Exception {
+        EventPass pass = completedTwoPages();
+        pass.calls.clear();
+        pass.prefixes = 0;
+        pass.change = reply -> {
+            if (pass.calls.size() == 259) {
+                Mockito.when(pass.env.getEpoch()).thenReturn(4L);
+            }
+        };
+        pass.recovery.schedule(pass.env, Runnable::run, pass);
+        Assertions.assertEquals(259, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job));
+        pass.change = reply -> {};
+        pass.run(128);
+        Assertions.assertEquals(500, pass.calls.get(0).getEventTso());
+        pass.run(2);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void visiblePagesProgressDuringCommitsAndRetryWithoutSkippingAnyLeg() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
         var manager = pass.env.getGlobalTransactionMgr();
         Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
                 .thenReturn(ChangelogWritePlan.CommitStatus.CHANGED);
@@ -1909,8 +2105,28 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(2, pass.calls.size());
         Assertions.assertEquals(630, pass.calls.get(0).getEventTso());
         Assertions.assertEquals(41, pass.calls.get(0).getPrefixVersion());
+        // A commit during revalidation cannot move the sampled window or block the writer.
+        pass.change = reply -> {
+            if (pass.calls.size() == 259) {
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    commitBase(pass.table, 4, 173);
+                    pass.table.getPartition(4).setVisibleVersionAndTime(173, 123462);
+                } finally {
+                    pass.table.writeUnlock();
+                }
+            }
+        };
         pass.run(0);
-        Assertions.assertTrue(pass.calls.isEmpty());
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.change = reply -> {};
+        pass.manifests.put(1173L, pass.published(1173, Map.of(4L, 173L), 631));
+        pass.run(1);
+        Assertions.assertEquals(631, pass.calls.get(0).getEventTso());
+        pass.run(0);
+        Assertions.assertEquals(Map.of(4L, 631L, 5L, 500L),
+                pass.recovery.lastObservation(pass.job).activation.getLastCommits());
     }
 
     @Test

@@ -974,6 +974,11 @@ public class JournalEntity implements Writable {
                 isRead = true;
                 break;
             }
+            case OperationType.OP_CHANGELOG_ACTIVATION: {
+                data = ChangelogSwitchInfo.ActivationRecord.read(in);
+                isRead = true;
+                break;
+            }
             case OperationType.OP_CHANGELOG_SWITCH_INTENT: {
                 data = ChangelogSwitchInfo.read(in);
                 isRead = true;

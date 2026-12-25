@@ -429,6 +429,8 @@ public class OperationType {
 
     public static final short OP_CHANGELOG_SWITCH_INTENT = 501;
 
+    public static final short OP_CHANGELOG_ACTIVATION = 502;
+
     // For cloud.
     public static final short OP_UPDATE_CLOUD_REPLICA = 1000;
     @Deprecated

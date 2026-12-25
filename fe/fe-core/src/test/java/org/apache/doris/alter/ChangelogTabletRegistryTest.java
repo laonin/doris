@@ -1,0 +1,218 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.alter;
+
+import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.DataProperty;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.LocalReplica;
+import org.apache.doris.catalog.LocalTablet;
+import org.apache.doris.catalog.LocalTabletInvertedIndex;
+import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.RandomDistributionInfo;
+import org.apache.doris.catalog.Replica;
+import org.apache.doris.catalog.ReplicaAllocation;
+import org.apache.doris.catalog.SinglePartitionInfo;
+import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.TabletInvertedIndex;
+import org.apache.doris.catalog.TabletMeta;
+import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.persist.ChangelogSwitchInfo;
+import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.thrift.TCompressionType;
+import org.apache.doris.thrift.TStorageMedium;
+import org.apache.doris.thrift.TStorageType;
+
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+
+class ChangelogTabletRegistryTest {
+    private final TabletInvertedIndex registry = new LocalTabletInvertedIndex();
+    private OlapTable restored;
+    private ActivationDecision activation;
+
+    @BeforeEach
+    void restorePreparedImage() throws Exception {
+        Column key = new Column("k", PrimitiveType.INT);
+        key.setIsKey(true);
+        key.setUniqueId(3);
+        Column value = new Column("v", PrimitiveType.INT);
+        value.setUniqueId(7);
+        List<Column> columns = List.of(key, value);
+        OlapTable table = new OlapTable(2, "t", columns, KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new RandomDistributionInfo(2));
+        table.setBaseIndexId(3);
+        table.setCompressionType(TCompressionType.LZ4F);
+        table.setIndexMeta(3, "t", columns, 7, 42, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS);
+        table.getBaseIndexMeta().setMaxColUniqueId(12);
+        MaterializedIndex base = new MaterializedIndex(3, MaterializedIndex.IndexState.NORMAL);
+        Partition partition = new Partition(4, "p", base, new RandomDistributionInfo(2));
+        partition.setVisibleVersionAndTime(40, 123456);
+        partition.setNextVersion(41);
+        table.addPartition(partition);
+        table.getPartitionInfo().setDataProperty(4, new DataProperty(TStorageMedium.SSD));
+        table.getPartitionInfo().setReplicaAllocation(4, new ReplicaAllocation((short) 1));
+        for (long id : List.of(104L, 105L)) {
+            LocalTablet tablet = new LocalTablet(id);
+            LocalReplica replica = new LocalReplica(id + 100, 9, Replica.ReplicaState.NORMAL, 40, 42);
+            replica.setPathHash(309);
+            tablet.addReplica(replica, true);
+            base.addTablet(tablet, null, true);
+        }
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        Map<Long, Long> versions = Map.of(4L, 40L);
+        ChangelogSwitchInfo draft = new ChangelogSwitchInfo(1, 2, 101, 0, 7, versions,
+                table.getChangelogConfig(), plan.getTarget());
+        ChangelogStagedSchema staged;
+        table.readLock();
+        try {
+            staged = ChangelogStagedSchema.prepare(table, plan, 20, 1234);
+        } finally {
+            table.readUnlock();
+        }
+        ChangelogSwitchInfo intent = staged.freezePlacement(table, draft, new AtomicLong(300)::incrementAndGet);
+        ChangelogSwitchInfo prepared = intent.prepared();
+        ChangelogSwitchInfo frozen = prepared.withFrozenCut(500, versions);
+        var constructor = ActivationDecision.class.getDeclaredConstructor(ChangelogSwitchInfo.class,
+                long.class, long.class, Map.class, Map.class, Map.class);
+        constructor.setAccessible(true);
+        activation = constructor.newInstance(frozen, 3L, 20L, versions, Map.of(204L, 40L, 205L, 40L), Map.of());
+        table.writeLock();
+        try {
+            for (ChangelogSwitchInfo record : List.of(intent, prepared, frozen)) {
+                Assertions.assertTrue((boolean) Deencapsulation.invoke(table, "applyChangelogSwitchIntent", record));
+            }
+        } finally {
+            table.writeUnlock();
+        }
+        restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+        restored.writeLock();
+        try {
+            replay();
+        } finally {
+            restored.writeUnlock();
+        }
+    }
+
+    private void replay() {
+        Assertions.assertTrue((boolean) Deencapsulation.invoke(restored, "replayChangelogActivation", activation));
+    }
+
+    private Tablet companion(int n) {
+        return restored.getPartition(4).getIndex(20).getTablets().get(n);
+    }
+
+    private void register() throws AnalysisException {
+        restored.writeLock();
+        try {
+            registry.registerReplayedChangelog(1, restored);
+        } finally {
+            restored.writeUnlock();
+        }
+    }
+
+    @Test
+    void replayRepairsMissingReplicasAndKeepsBothDirectionsIdempotent() throws Exception {
+        register();
+        Tablet first = companion(0);
+        TabletMeta meta = registry.getTabletMeta(first.getId());
+        Assertions.assertEquals(1, meta.getDbId());
+        Assertions.assertEquals(2, meta.getTableId());
+        Assertions.assertEquals(4, meta.getPartitionId());
+        Assertions.assertEquals(20, meta.getIndexId());
+        Assertions.assertEquals(1234, meta.getOldSchemaHash());
+        Assertions.assertEquals(TStorageMedium.SSD, meta.getStorageMedium());
+        Assertions.assertTrue(meta.isChangelog());
+        registry.deleteReplica(companion(1).getId(), 9);
+        restored.writeLock();
+        try {
+            replay();
+            registry.registerReplayedChangelog(1, restored);
+        } finally {
+            restored.writeUnlock();
+        }
+        register();
+        Assertions.assertSame(meta, registry.getTabletMeta(first.getId()));
+        Assertions.assertEquals(2, registry.getTabletMetaMap().size());
+        Assertions.assertEquals(2, registry.getTabletNumByBackendId(9));
+        for (Tablet tablet : List.of(first, companion(1))) {
+            Replica replica = tablet.getReplicaByBackendId(9);
+            Assertions.assertSame(replica, registry.getReplica(tablet.getId(), 9));
+            Assertions.assertSame(replica, registry.getBackingReplicaMetaTable().get(9L, tablet.getId()));
+        }
+    }
+
+    @Test
+    void conflictsInSecondBucketCannotInstallFirstOrReplaceExistingObjects() {
+        long id = companion(1).getId();
+        TabletMeta foreign = new TabletMeta(99, 2, 4, 20, 1234, TStorageMedium.SSD, true);
+        registry.addTablet(id, foreign);
+        Assertions.assertThrows(AnalysisException.class, this::register);
+        Assertions.assertSame(foreign, registry.getTabletMeta(id));
+        Assertions.assertNull(registry.getTabletMeta(companion(0).getId()));
+        Assertions.assertEquals(0, registry.getTabletNumByBackendId(9));
+        registry.deleteTablet(id);
+        registry.addTablet(id, new TabletMeta(1, 2, 4, 20, 1234, TStorageMedium.SSD, true));
+        Replica foreignReplica = new LocalReplica(999, 9, Replica.ReplicaState.NORMAL, 40, 1234);
+        registry.addReplica(id, foreignReplica);
+        Assertions.assertThrows(AnalysisException.class, this::register);
+        Assertions.assertNull(registry.getTabletMeta(companion(0).getId()));
+        Assertions.assertSame(foreignReplica, registry.getReplica(id, 9));
+        Assertions.assertSame(foreignReplica, registry.getBackingReplicaMetaTable().get(9L, id));
+    }
+
+    @Test
+    void replicaIdOwnedByAnotherTabletAndBrokenLinksAreRejected() {
+        registry.addTablet(900, new TabletMeta(1, 8, 7, 6, 42, TStorageMedium.HDD, false));
+        long id = companion(1).getReplicaByBackendId(9).getId();
+        registry.addReplica(900, new LocalReplica(id, 12, Replica.ReplicaState.NORMAL, 40, 42));
+        Assertions.assertThrows(AnalysisException.class, this::register);
+        Assertions.assertEquals(1, registry.getTabletMetaMap().size());
+        Assertions.assertEquals(0, registry.getTabletNumByBackendId(9));
+        registry.deleteTablet(900);
+        companion(1).setChangelogBaseTabletId(104);
+        Assertions.assertThrows(AnalysisException.class, this::register);
+        Assertions.assertTrue(registry.getTabletMetaMap().isEmpty());
+        Assertions.assertTrue(registry.getBackingReplicaMetaTable().isEmpty());
+    }
+
+    @Test
+    void checkpointNeverUpdatesLiveIndex() throws Exception {
+        try (var env = Mockito.mockStatic(Env.class)) {
+            env.when(Env::isCheckpointThread).thenReturn(true);
+            register();
+        }
+        Assertions.assertTrue(registry.getTabletMetaMap().isEmpty());
+        Assertions.assertTrue(registry.getReplicaMetaTable().isEmpty());
+        Assertions.assertTrue(registry.getBackingReplicaMetaTable().isEmpty());
+    }
+}

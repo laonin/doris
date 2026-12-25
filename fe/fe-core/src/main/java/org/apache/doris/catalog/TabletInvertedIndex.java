@@ -18,6 +18,7 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.clone.PartitionRebalancer.TabletMove;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.cooldown.CooldownConf;
 import org.apache.doris.master.PartitionInfoCollector.PartitionCollectInfo;
@@ -26,6 +27,7 @@ import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TTablet;
 import org.apache.doris.thrift.TTabletMetaInfo;
 
+import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ListMultimap;
 import com.google.common.collect.SetMultimap;
@@ -37,6 +39,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -136,6 +139,98 @@ public abstract class TabletInvertedIndex {
         } finally {
             writeUnlock(stamp);
         }
+    }
+
+    /**
+     * Call immediately after successful activation replay, including an idempotent replay,
+     * before releasing the table write lock. A checkpoint rebuilds its own catalog only.
+     */
+    public final void registerReplayedChangelog(long dbId, OlapTable table) throws AnalysisException {
+        if (Env.isCheckpointThread()) {
+            return;
+        }
+        if (dbId <= 0 || table == null || !table.isWriteLockHeldByCurrentThread() || table.isDropped
+                || table.getId() <= 0 || !table.hasChangelog() || table.getChangelogPeriodId() <= 0
+                || table.getBaseIndexMeta() == null || table.getPartitionInfo() == null
+                || table.getPartitions().isEmpty()) {
+            throw new AnalysisException("Expected a locked, restored changelog table in database " + dbId);
+        }
+        MaterializedIndexMeta meta = table.getChangelogIndexMeta();
+        if (meta == null || !meta.isChangelogIndex() || meta.getIndexId() <= 0
+                || meta.getIndexId() == table.getBaseIndexId()
+                || meta.getIndexId() != table.getBaseIndexMeta().getChangelogIndexId()) {
+            throw new AnalysisException("Invalid restored changelog index on table " + table.getId());
+        }
+
+        // Snapshot only this table. No catalog calls while holding the global index stamp.
+        Map<Long, TabletMeta> tablets = new HashMap<>();
+        Table<Long, Long, Replica> replicas = HashBasedTable.create();
+        Map<Long, TabletMeta> pairs = new HashMap<>();
+        Set<Long> ids = new HashSet<>();
+        ids.add(table.getBaseIndexId());
+        ids.add(meta.getIndexId());
+        for (Partition partition : table.getPartitions()) {
+            long id = partition.getId();
+            DataProperty property = table.getPartitionInfo().getDataProperty(id);
+            MaterializedIndex base = partition.getBaseIndex();
+            MaterializedIndex index = partition.getIndex(meta.getIndexId());
+            if (id <= 0 || property == null || property.getStorageMedium() == null
+                    || base == null || base.getId() != table.getBaseIndexId() || base.isChangelog()
+                    || index == null || !index.isChangelog() || index.getId() != meta.getIndexId()
+                    || index.getState() != MaterializedIndex.IndexState.NORMAL
+                    || base.getTablets().isEmpty() || base.getTablets().size() != index.getTablets().size()) {
+                throw new AnalysisException("Invalid restored changelog partition " + id);
+            }
+            List<Tablet> buckets = base.getTablets();
+            List<Tablet> companions = index.getTablets();
+            for (int n = 0; n < buckets.size(); n++) {
+                Tablet source = buckets.get(n);
+                Tablet target = companions.get(n);
+                if (!(source instanceof LocalTablet) || !(target instanceof LocalTablet)
+                        || source.getId() <= 0 || target.getId() <= 0
+                        || !ids.add(source.getId()) || !ids.add(target.getId())
+                        || !source.hasChangelogTabletId() || source.getChangelogTabletId() != target.getId()
+                        || !target.hasChangelogBaseTabletId() || target.getChangelogBaseTabletId() != source.getId()
+                        || source.hasChangelogBaseTabletId() || target.hasChangelogTabletId()) {
+                    throw new AnalysisException("Invalid changelog pair in partition " + id + " bucket " + n);
+                }
+                TabletMeta expected = new TabletMeta(dbId, table.getId(), id, index.getId(), meta.getSchemaHash(),
+                        property.getStorageMedium(), true);
+                pairs.put(source.getId(), expected);
+                tablets.put(target.getId(), expected);
+                collectChangelogReplicas(source, target, expected.getOldSchemaHash(), ids, replicas);
+            }
+        }
+        installReplayedChangelog(table.getBaseIndexId(), pairs, tablets, replicas);
+    }
+
+    private static void collectChangelogReplicas(Tablet source, Tablet target, int hash, Set<Long> ids,
+            Table<Long, Long, Replica> replicas) throws AnalysisException {
+        Set<Long> backends = new HashSet<>();
+        for (Replica base : source.getReplicas()) {
+            if (!(base instanceof LocalReplica) || base.getId() <= 0 || !ids.add(base.getId())
+                    || !backends.add(base.getBackendIdWithoutException())) {
+                throw new AnalysisException("Invalid base replicas for tablet " + source.getId());
+            }
+        }
+        if (backends.isEmpty() || backends.size() != target.getReplicas().size()) {
+            throw new AnalysisException("Incomplete changelog replicas for tablet " + target.getId());
+        }
+        for (Replica replica : target.getReplicas()) {
+            long backend = replica == null ? -1 : replica.getBackendIdWithoutException();
+            // Schema and path hashes can be absent in an image. Never invent a path or mutate the replica.
+            if (!(replica instanceof LocalReplica) || backend <= 0 || !backends.remove(backend)
+                    || replica.getId() <= 0 || !ids.add(replica.getId())
+                    || (replica.getSchemaHash() != -1 && replica.getSchemaHash() != hash)) {
+                throw new AnalysisException("Invalid changelog replica for tablet " + target.getId());
+            }
+            replicas.put(target.getId(), backend, replica);
+        }
+    }
+
+    protected void installReplayedChangelog(long baseIndexId, Map<Long, TabletMeta> pairs,
+            Map<Long, TabletMeta> tablets, Table<Long, Long, Replica> replicas) throws AnalysisException {
+        throw new AnalysisException("Changelog activation replay requires a local tablet index");
     }
 
     public abstract void deleteTablet(long tabletId);

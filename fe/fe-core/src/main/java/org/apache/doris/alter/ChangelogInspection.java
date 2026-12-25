@@ -230,15 +230,16 @@ public final class ChangelogInspection {
     static int inspectPublished(Env env, OlapTable table, ChangelogSwitchInfo job, CommitCheck check,
             Map<Long, ChangelogPreparation.CatchUpTarget> targets, ChangelogStagedSchema.PairSender sender)
             throws AnalysisException {
-        return inspectPublished(env, table, job, check, targets, sender, new Evidence(job));
+        return inspectPublished(env, table, job, check, targets, sender, new Evidence(job),
+                check.getPublished(), () -> true);
     }
 
     static int inspectPublished(Env env, OlapTable table, ChangelogSwitchInfo job, CommitCheck check,
             Map<Long, ChangelogPreparation.CatchUpTarget> targets, ChangelogStagedSchema.PairSender sender,
-            Evidence evidence) throws AnalysisException {
+            Evidence evidence, Map<Long, Published> manifest, BooleanSupplier current) throws AnalysisException {
         int observed = 0;
         Map<Long, Long> frozen = job.hasValidFrozenCut() ? job.getFrozenCut().getCommitted() : Map.of();
-        for (Map.Entry<Long, Published> entry : check.getPublished().entrySet()) {
+        for (Map.Entry<Long, Published> entry : manifest.entrySet()) {
             long txnId = entry.getKey();
             Published published = entry.getValue();
             if (check.getPendingWrites().containsKey(txnId)) {
@@ -253,7 +254,7 @@ public final class ChangelogInspection {
                 if (range == null || version <= range.start || version > range.visible) {
                     continue;
                 }
-                if (!ChangelogStagedSchema.isCurrent(env, table, job)) {
+                if (!current.getAsBoolean() || !ChangelogStagedSchema.isCurrent(env, table, job)) {
                     return 0;
                 }
                 TChangelogInspectRequest request = request(job, txnId, plan, target.getKey(), target.getValue());
@@ -282,6 +283,14 @@ public final class ChangelogInspection {
             }
         }
         return observed;
+    }
+
+    static boolean sameSource(Published first, Published second) {
+        return first != null && second != null && first.getProbe() != null && second.getProbe() != null
+                && first.isBaseOnly() && second.isBaseOnly() && first.getEventTso() == second.getEventTso()
+                && first.getVersions().equals(second.getVersions())
+                && first.getProbe().getTargets().equals(second.getProbe().getTargets())
+                && first.getProbe().toThrift().equals(second.getProbe().toThrift());
     }
 
     // Collect all actual replicas of each touched partition. A quorum is enough to commit

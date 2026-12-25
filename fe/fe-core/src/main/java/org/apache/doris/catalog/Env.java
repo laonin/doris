@@ -2905,6 +2905,33 @@ public class Env {
         }
     }
 
+    public void replayChangelogActivation(ChangelogSwitchInfo.ActivationRecord record)
+            throws IOException, AnalysisException {
+        OlapTable table;
+        try {
+            table = changelogTable(record.getPrepared());
+        } catch (MetaNotFoundException absent) {
+            // A decision is ordered before any subsequent DROP. Never skip a missing target.
+            throw new IOException("Missing table for changelog activation", absent);
+        }
+        table.writeLock();
+        try {
+            boolean installed = table.hasChangelog();
+            if (!table.replayChangelogActivation(record.getDecision())) {
+                throw new IOException("Cannot replay changelog activation for table " + table.getId());
+            }
+            if (!isCheckpointThread()) {
+                getTabletInvertedIndex().registerReplayedChangelog(record.getPrepared().getDbId(), table);
+            }
+            if (installed) {
+                return;
+            }
+        } finally {
+            table.writeUnlock();
+        }
+        onTableChanged(table);
+    }
+
     public void replayChangelogSwitchIntent(ChangelogSwitchInfo info) throws MetaNotFoundException {
         OlapTable table = changelogTable(info);
         boolean applied;

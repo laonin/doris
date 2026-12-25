@@ -1056,6 +1056,10 @@ public class EditLog {
                     env.getBinlogManager().addModifyTableProperty(log, logId);
                     break;
                 }
+                case OperationType.OP_CHANGELOG_ACTIVATION: {
+                    env.replayChangelogActivation((ChangelogSwitchInfo.ActivationRecord) journal.getData());
+                    break;
+                }
                 case OperationType.OP_CHANGELOG_SWITCH_INTENT: {
                     env.replayChangelogSwitchIntent((ChangelogSwitchInfo) journal.getData());
                     break;

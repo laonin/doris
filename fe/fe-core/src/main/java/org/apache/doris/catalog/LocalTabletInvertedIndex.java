@@ -19,6 +19,7 @@ package org.apache.doris.catalog;
 
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.clone.PartitionRebalancer.TabletMove;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
@@ -49,6 +50,7 @@ import com.google.common.collect.Sets;
 import com.google.common.collect.Table;
 import com.google.common.collect.TreeMultimap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -721,6 +723,82 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
         }
 
         return false;
+    }
+
+    @Override
+    protected void installReplayedChangelog(long baseIndexId, Map<Long, TabletMeta> pairs,
+            Map<Long, TabletMeta> tablets, Table<Long, Long, Replica> replicas) throws AnalysisException {
+        LongOpenHashSet replicaIds = new LongOpenHashSet();
+        for (Replica replica : replicas.values()) {
+            replicaIds.add(replica.getId());
+        }
+        // StampedLock is not reentrant. Validate the entire batch before changing any of
+        // the three maps, including the backend lookup used by concurrent tablet reports.
+        long stamp = writeLock();
+        try {
+            for (var entry : pairs.entrySet()) {
+                checkTabletOwner(entry.getKey(), entry.getValue(), baseIndexId, false);
+            }
+            for (var entry : tablets.entrySet()) {
+                long id = entry.getKey();
+                checkTabletOwner(id, entry.getValue(), entry.getValue().getIndexId(), true);
+                for (var existing : replicaMetaTable.row(id).entrySet()) {
+                    if (replicas.get(id, existing.getKey()) != existing.getValue()) {
+                        throw new AnalysisException("Conflicting changelog replica on tablet " + id);
+                    }
+                }
+            }
+            for (long id : replicaIds) {
+                if (tabletMetaMap.containsKey(id)) {
+                    throw new AnalysisException("Changelog replica ID already used by tablet " + id);
+                }
+            }
+            // There is no global replica-ID lookup. Check even unrelated tablets for an
+            // alias. An existing entry is reusable only if it points to the catalog object.
+            for (var cell : replicaMetaTable.cellSet()) {
+                long id = cell.getValue().getId();
+                if (tablets.containsKey(id) || (replicaIds.contains(id)
+                        && replicas.get(cell.getRowKey(), cell.getColumnKey()) != cell.getValue())) {
+                    throw new AnalysisException("Conflicting global changelog ID " + id);
+                }
+            }
+            for (var cell : replicas.cellSet()) {
+                long tablet = cell.getRowKey();
+                long backend = cell.getColumnKey();
+                Map<Long, Replica> reverse = backingReplicaMetaTable.get(backend);
+                Replica existing = reverse == null ? null : reverse.get(tablet);
+                if (existing != replicaMetaTable.get(tablet, backend)) {
+                    throw new AnalysisException("Inconsistent backend index for changelog tablet " + tablet);
+                }
+            }
+            for (var entry : tablets.entrySet()) {
+                tabletMetaMap.putIfAbsent(entry.getKey().longValue(), entry.getValue());
+            }
+            for (var cell : replicas.cellSet()) {
+                long tablet = cell.getRowKey();
+                long backend = cell.getColumnKey();
+                if (!replicaMetaTable.contains(tablet, backend)) {
+                    replicaMetaTable.put(tablet, backend, cell.getValue());
+                    backingReplicaMetaTable.computeIfAbsent(backend, k -> new Long2ObjectOpenHashMap<>())
+                            .put(tablet, cell.getValue());
+                }
+            }
+        } finally {
+            writeUnlock(stamp);
+        }
+    }
+
+    private void checkTabletOwner(long id, TabletMeta expected, long indexId, boolean changelog)
+            throws AnalysisException {
+        TabletMeta existing = tabletMetaMap.get(id);
+        if (existing != null && (existing.getDbId() != expected.getDbId()
+                || existing.getTableId() != expected.getTableId()
+                || existing.getPartitionId() != expected.getPartitionId()
+                || existing.getIndexId() != indexId || existing.isChangelog() != changelog
+                || (changelog && (existing.getOldSchemaHash() != expected.getOldSchemaHash()
+                        || existing.getStorageMedium() != expected.getStorageMedium())))) {
+            throw new AnalysisException("Conflicting tablet metadata during changelog replay for tablet " + id);
+        }
     }
 
     @Override
