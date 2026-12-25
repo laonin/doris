@@ -401,6 +401,28 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return changelogSwitchIntent != null || installedChangelogActivation != null;
     }
 
+    // Only the installed catalog image may supply a publish projection. Capture its
+    // identity without holding the table lock during validation, decoding or any RPC.
+    public ActivationDecision captureChangelogActivation(long jobId) {
+        if (!tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            return null;
+        }
+        try {
+            ActivationDecision installed = installedChangelogActivation;
+            if (jobId <= 0 || installed == null || isDropped || pendingChangelogIntent != null
+                    || changelogSwitchIntent != null || !hasChangelog() || getBaseIndexMeta() == null
+                    || changelogPeriodId != jobId || installed.getPeriodId() != jobId
+                    || changelogPeriodStartTso != installed.getStartTso()
+                    || baseIndexId != installed.getBaseIndexId()
+                    || getBaseIndexMeta().getChangelogIndexId() != installed.getCompanionIndexId()) {
+                return null;
+            }
+            return installed;
+        } finally {
+            readUnlock();
+        }
+    }
+
     public ChangelogSwitchInfo getChangelogSwitchIntent() {
         return pendingChangelogIntent == null ? changelogSwitchIntent : null;
     }

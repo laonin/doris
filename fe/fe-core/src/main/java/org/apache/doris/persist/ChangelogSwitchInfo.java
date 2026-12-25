@@ -226,6 +226,7 @@ public final class ChangelogSwitchInfo implements Writable {
     public static final class ActivationDecision {
         @SerializedName("activationVersion")
         private final int version;
+        @Getter
         @SerializedName("prepared")
         private final ChangelogSwitchInfo prepared;
         @Getter

@@ -65,6 +65,7 @@ import java.util.PrimitiveIterator;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.stream.LongStream;
@@ -803,7 +804,7 @@ final class ChangelogPreparation {
         int sources = ChangelogInspection.inspect(env, table, job, check, sender);
         Map<Long, Published> manifest = verification == null ? check.getPublished() : verification.ordered;
         int published = ChangelogInspection.inspectPublished(env, table, job, check, sample, sender, evidence,
-                manifest, verification == null ? () -> true : () -> stableSample(env, table, job, epoch, check));
+                manifest, verification == null ? () -> true : () -> currentSample(env, table, job, epoch, check));
         for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
             ReplicaPair pair = entry.getValue();
             CatchUpTarget target = targets.get(pair.getPartitionId());
@@ -874,17 +875,37 @@ final class ChangelogPreparation {
             return null;
         }
         if (verification != null) {
-            // One fresh Evidence and one derive call span every page. This preserves UID,
-            // rowset, transaction and event-time checks across the page boundary.
-            if (candidate && status == CommitStatus.BE_UNVERIFIED && !advanced && cut.completeOrder
-                    && cut.prefixDebt.isEmpty() && requested == acknowledged && published == verification.legs
-                    && staged.checkRollingPlacement(table, job)
-                    && ChangelogInspection.derive(job, cut, manifest, sender, endpoints,
-                            () -> stableSample(env, table, job, epoch, check), evidence)) {
-                Map<Long, Published> retained = verification.reread(env, table, job, epoch, check);
-                if (retained != null) {
-                    activation = finishActivation(env, table, job, staged, epoch, check, cut,
-                            upper, evidence, endpoints, retained, sender);
+            // Private work may finish its finite range during a commit. Only a fresh,
+            // stable check can certify a later upper bound, never the old cursor.
+            CommitCut head = new CommitCut(epoch, cut.lowerBound, targets, confirmed, sample, check, manifest);
+            if (candidate && (status == CommitStatus.BE_UNVERIFIED || status == CommitStatus.CHANGED)
+                    && head.completeOrder && head.prefixDebt.isEmpty() && requested == acknowledged
+                    && published == verification.legs && staged.checkRollingPlacement(table, job)
+                    && ChangelogInspection.derive(job, head, manifest, sender, endpoints,
+                            () -> currentSample(env, table, job, epoch, check), evidence)) {
+                CommitCheck finalCheck = check;
+                if (!stableSample(env, table, job, epoch, check)) {
+                    // One extension only. Never chase an unbounded stream of new commits.
+                    CommitCheck fresh = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
+                    Verification extension = verification.extend(env, table, job, epoch, check, fresh, upper,
+                            targets, confirmed, evidence, endpoints, sender);
+                    if (extension != null) {
+                        verification = extension;
+                        finalCheck = fresh;
+                        cut = extension.extendedCut;
+                        status = CommitStatus.BE_UNVERIFIED;
+                        advanced = true;
+                        published = extension.legs;
+                    } else {
+                        finalCheck = null;
+                    }
+                }
+                if (finalCheck != null) {
+                    Map<Long, Published> retained = verification.reread(env, table, job, epoch, finalCheck);
+                    if (retained != null) {
+                        activation = finishActivation(env, table, job, staged, epoch, finalCheck, cut,
+                                verification.end.getUpper(), evidence, endpoints, retained, sender);
+                    }
                 }
                 if (activation != null) {
                     cursor = verification.end;
@@ -936,7 +957,6 @@ final class ChangelogPreparation {
     // invocation is evidence here. Oversized ranges remain private and can still catch up.
     private static final class Verification {
         private static final int PAGE_SIZE = 128;
-        private static final int MAX_PAGES = 4;
         private static final int MAX_REPLICA_LEGS = 4096;
 
         private final List<ChangelogSourceWindow> windows = new ArrayList<>();
@@ -947,16 +967,22 @@ final class ChangelogPreparation {
         static Verification collect(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
                 CommitCheck check, Map<Long, Long> scheduledThrough, Map<Long, Long> upper) throws AnalysisException {
             var frozen = job.getFrozenCut();
-            // Each transaction advances at least one partition. This cheap bound only skips
-            // small windows. Actual page membership must come from the version index.
+            // Budget the actual work, including every replica of every changed partition.
+            // A single transaction may change many partitions, and one small partition can
+            // span many pages. Reject an oversized range before reading any of its pages.
+            Map<Long, Integer> replicas = new HashMap<>();
+            job.getPlacement().getPairs().values().forEach(pair ->
+                    replicas.merge(pair.getPartitionId(), 1, Integer::sum));
+            long remaining = MAX_REPLICA_LEGS;
             long changes = 0;
             long arrivals = 0;
             for (var entry : upper.entrySet()) {
                 long delta = entry.getValue() - frozen.getCommitted().get(entry.getKey());
-                // A transaction can advance a given partition by only one version.
-                if (delta > (long) PAGE_SIZE * MAX_PAGES) {
+                int count = replicas.getOrDefault(entry.getKey(), 0);
+                if (delta < 0 || count == 0 || delta > remaining / count) {
                     return null;
                 }
+                remaining -= delta * count;
                 // This is a scheduling limit only. A large new suffix must first be
                 // processed by the ordinary pager, even if the old cursor was complete.
                 long extra = entry.getValue() - scheduledThrough.get(entry.getKey());
@@ -966,7 +992,7 @@ final class ChangelogPreparation {
                 arrivals += extra;
                 changes += delta;
             }
-            if (changes <= PAGE_SIZE) {
+            if (changes == 0) {
                 return null;
             }
             Verification result = new Verification();
@@ -974,7 +1000,7 @@ final class ChangelogPreparation {
             Map<Long, Long> through = new HashMap<>(frozen.getCommitted());
             long last = frozen.getLowerBound() - 1;
             while (!result.end.isComplete()) {
-                if (result.windows.size() == MAX_PAGES || !stableSample(env, table, job, epoch, check)) {
+                if (result.ordered.size() >= changes || !currentSample(env, table, job, epoch, check)) {
                     return null;
                 }
                 result.windows.add(result.end);
@@ -1009,7 +1035,8 @@ final class ChangelogPreparation {
                     return null;
                 }
             }
-            if (result.windows.size() < 2 || !through.equals(upper)) {
+            if (result.windows.isEmpty() || !through.equals(upper)
+                    || result.legs != MAX_REPLICA_LEGS - remaining) {
                 return null;
             }
             // The rolling scan may be incomplete. Any contradictory report still vetoes the pass.
@@ -1027,6 +1054,67 @@ final class ChangelogPreparation {
                 }
             }
             return result;
+        }
+
+        private CommitCut extendedCut;
+
+        private Verification extend(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
+                CommitCheck original, CommitCheck fresh, Map<Long, Long> previous,
+                Map<Long, CatchUpTarget> targets, Map<Long, Long> confirmed, ChangelogInspection.Evidence evidence,
+                Map<Long, BooleanSupplier> endpoints, ChangelogStagedSchema.PairSender sender) throws AnalysisException {
+            if (fresh == null || fresh == original || !fresh.getPendingWrites().isEmpty()
+                    || !fresh.getProbes().isEmpty() || !stableSample(env, table, job, epoch, fresh)) {
+                return null;
+            }
+            Map<Long, CatchUpTarget> latest;
+            if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                return null;
+            }
+            try {
+                if (env.getGlobalTransactionMgr().recheckChangelogCommits(table, original) != CommitStatus.CHANGED
+                        || env.getGlobalTransactionMgr().recheckChangelogCommits(table, fresh)
+                                != CommitStatus.BE_UNVERIFIED) {
+                    return null;
+                }
+                latest = catchUpTargets(table, job);
+            } finally {
+                table.readUnlock();
+            }
+            if (latest.values().stream().anyMatch(p -> p.committed != p.visible)) {
+                return null;
+            }
+            Map<Long, Long> upper = new HashMap<>();
+            latest.forEach((id, target) -> upper.put(id, target.committed));
+            if (previous.equals(upper)) {
+                return null;
+            }
+            Verification next = collect(env, table, job, epoch, fresh, previous, upper);
+            if (next == null || next.ordered.size() <= ordered.size()) {
+                return null;
+            }
+            // Reconstruct the entire index, including a formerly partial last page. A
+            // changed earlier source or a new transaction interleaved into the head vetoes it.
+            var entries = next.ordered.entrySet().iterator();
+            for (var prior : ordered.entrySet()) {
+                var entry = entries.next();
+                if (!entry.getKey().equals(prior.getKey())
+                        || !ChangelogInspection.sameSource(prior.getValue(), entry.getValue())) {
+                    return null;
+                }
+            }
+            Map<Long, Published> tail = new LinkedHashMap<>();
+            entries.forEachRemaining(entry -> tail.put(entry.getKey(), entry.getValue()));
+            var cut = new CommitCut(epoch, job.getFrozenCut().getLowerBound(), targets, confirmed,
+                    latest, fresh, next.ordered);
+            if (!cut.completeOrder || !cut.prefixDebt.isEmpty()
+                    || next.legs - legs != ChangelogInspection.inspectPublished(env, table, job, fresh,
+                            latest, sender, evidence, tail, () -> stableSample(env, table, job, epoch, fresh))
+                    || !ChangelogInspection.derive(job, cut, tail, sender, endpoints,
+                            () -> stableSample(env, table, job, epoch, fresh), evidence)) {
+                return null;
+            }
+            next.extendedCut = cut;
+            return next;
         }
 
         Map<Long, Published> reread(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch, CommitCheck check) {

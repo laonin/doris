@@ -2648,6 +2648,12 @@ public class DatabaseTransactionMgr {
                             partitionId, tableId, transactionState.getTransactionId(), db.getId());
                     continue;
                 }
+                // A delayed COMMITTED record may still need transaction bookkeeping.
+                // Never let it roll an already allocated partition or its replicas back.
+                if (isReplay && Config.isNotCloudMode() && table.getChangelogPeriodId() > 0
+                        && partitionCommitInfo.getVersion() < partition.getNextVersion()) {
+                    continue;
+                }
                 List<MaterializedIndex> allIndices = partition.getMaterializedIndices(
                         MaterializedIndex.IndexExtState.ALL, true);
                 for (MaterializedIndex index : allIndices) {
@@ -2745,6 +2751,22 @@ public class DatabaseTransactionMgr {
                     LOG.warn("partition {} in table {} does not exist when update catalog after visible."
                                     + " transaction: {}, db: {}",
                             partitionId, tableId, transactionState.getTransactionId(), db.getId());
+                    continue;
+                }
+                // Activation can install a private event timestamp at the same base
+                // version. A replay from the old period must not overwrite that timestamp
+                // or update replica state on newly installed companion tablets.
+                if (isReplay && Config.isNotCloudMode() && table.getChangelogPeriodId() > 0
+                        && newCommitVersion <= partition.getVisibleVersion()) {
+                    if (newCommitVersion == partition.getVisibleVersion()
+                            && partition.hasEmptyChangelogPeriod(table.getChangelogPeriodId())
+                            && (partitionCommitInfo.getVersionTime() != partition.getVisibleVersionTime()
+                                    || partitionCommitInfo.getTso() != partition.getTso())) {
+                        // An equal version with a conflicting tuple cannot prove an empty
+                        // period. Invalidate only that proof, keeping the installed tuple.
+                        partition.setVisibleVersionAndTime(newCommitVersion, partition.getVisibleVersionTime(),
+                                partition.getTso());
+                    }
                     continue;
                 }
                 List<MaterializedIndex> allIndices = partition
@@ -2855,6 +2877,11 @@ public class DatabaseTransactionMgr {
             long version = entry.getValue().getLeft();
             long versionTime = entry.getValue().getMiddle();
             OlapTable table = entry.getValue().getRight();
+            // Table and partition versions advance independently on multi-partition loads.
+            if (isReplay && Config.isNotCloudMode() && table.getChangelogPeriodId() > 0
+                    && version < table.getNextVersion()) {
+                continue;
+            }
             table.updateVisibleVersionAndTime(version, versionTime);
         }
         analysisManager.setNewPartitionLoaded(newPartitionLoadedTableIds);
@@ -3075,6 +3102,12 @@ public class DatabaseTransactionMgr {
         writeLock();
         changelogActivity.enter();
         try {
+            // Only a known terminal outcome can supersede COMMITTED. An old version
+            // alone does not prove visibility after history collection.
+            if (transactionState.getTransactionStatus() == TransactionStatus.COMMITTED
+                    && idToFinalStatusTransactionState.containsKey(transactionState.getTransactionId())) {
+                return;
+            }
             // set transaction status will call txn state change listener
             transactionState.replaySetTransactionStatus();
             if (transactionState.getTransactionStatus() == TransactionStatus.COMMITTED) {

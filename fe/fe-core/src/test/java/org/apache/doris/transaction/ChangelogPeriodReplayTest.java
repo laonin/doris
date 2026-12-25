@@ -40,6 +40,7 @@ import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
@@ -61,6 +62,11 @@ class ChangelogPeriodReplayTest {
     }
 
     private JournalEntity visible(long version, long tso) throws Exception {
+        return journal(version, tso, TransactionStatus.VISIBLE, 0, -1);
+    }
+
+    private JournalEntity journal(long version, long tso, TransactionStatus status,
+            long baseOnlyJob, long stagedTso) throws Exception {
         TransactionState txn = new TransactionState(1, List.of(2L), 100 + version, "load_" + version, null,
                 TransactionState.LoadJobSourceType.FRONTEND,
                 new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1),
@@ -69,10 +75,14 @@ class ChangelogPeriodReplayTest {
         info.setVersion(version);
         info.setVersionTime(1000 + version);
         info.setCommitTSO(tso);
+        if (baseOnlyJob > 0) {
+            info.markBaseOnly(baseOnlyJob);
+            info.stageCommitTime(stagedTso);
+        }
         info.addPartitionCommitInfo(new PartitionCommitInfo(4, "", version, 1000 + version, false, tso));
         txn.putIdToTableCommitInfo(2, info);
         txn.setCommitTSO(tso);
-        txn.setTransactionStatus(TransactionStatus.VISIBLE);
+        txn.setTransactionStatus(status);
         JournalEntity entry = new JournalEntity();
         entry.setOpCode(OperationType.OP_UPSERT_TRANSACTION_STATE);
         entry.setData(txn);
@@ -83,10 +93,12 @@ class ChangelogPeriodReplayTest {
         return read;
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void replayOfBaselinePreservesEmptyPeriodUntilFirstChange(boolean timestamped) throws Exception {
-        long baseline = timestamped ? START - 1 : -1L;
+    @FunctionalInterface
+    private interface Replay {
+        void run(Env env, GlobalTransactionMgr manager, OlapTable restored) throws Exception;
+    }
+
+    private void withImage(long baseline, Replay replay) throws Exception {
         Column key = new Column("k", PrimitiveType.INT);
         key.setIsKey(true);
         OlapTable table = new OlapTable(2, "t", List.of(key), KeysType.DUP_KEYS,
@@ -125,6 +137,15 @@ class ChangelogPeriodReplayTest {
         try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
             current.when(Env::getCurrentEnv).thenReturn(env);
             current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(manager);
+            replay.run(env, manager, restored);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void replayOfBaselinePreservesEmptyPeriodUntilFirstChange(boolean timestamped) throws Exception {
+        long baseline = timestamped ? START - 1 : -1L;
+        withImage(baseline, (env, manager, restored) -> {
             EditLog.loadJournal(env, 11L, visible(8, baseline));
             OlapTable checkpoint = image(restored);
             Assertions.assertEquals(27, checkpoint.getChangelogPeriodId());
@@ -144,6 +165,84 @@ class ChangelogPeriodReplayTest {
             Assertions.assertEquals(9, changed.getPartition(4).getVisibleVersion());
             Assertions.assertEquals(START, changed.getPartition(4).getTso());
             Assertions.assertFalse(changed.getPartition(4).hasEmptyChangelogPeriod(27));
-        }
+        });
+    }
+
+    @Test
+    void conflictingBaselineInvalidatesOnlyTheEmptyPeriodProof() throws Exception {
+        withImage(START - 10, (env, manager, restored) -> {
+            EditLog.loadJournal(env, 11L, visible(8, START - 11));
+            Partition partition = image(restored).getPartition(4);
+            Assertions.assertFalse(partition.hasEmptyChangelogPeriod(27));
+            Assertions.assertEquals(8, partition.getVisibleVersion());
+            Assertions.assertEquals(1008, partition.getVisibleVersionTime());
+            Assertions.assertEquals(START - 10, partition.getTso());
+        });
+    }
+
+    @Test
+    void delayedVisibleCannotMoveNewPeriodBehindItsFirstEvent() throws Exception {
+        withImage(START - 10, (env, manager, restored) -> {
+            restored.getPartition(4).setNextVersion(10);
+            EditLog.loadJournal(env, 12L, visible(9, START));
+            EditLog.loadJournal(env, 13L, visible(8, START - 10));
+            OlapTable checkpoint = image(restored);
+            Assertions.assertAll(
+                    () -> Assertions.assertEquals(9, checkpoint.getPartition(4).getVisibleVersion()),
+                    () -> Assertions.assertEquals(START, checkpoint.getPartition(4).getTso()),
+                    () -> Assertions.assertEquals(10, checkpoint.getNextVersion()),
+                    () -> Assertions.assertEquals(10, checkpoint.getPartition(4).getNextVersion()));
+            restored.getPartition(4).setNextVersion(11);
+            EditLog.loadJournal(env, 14L, visible(10, START + 1));
+            Assertions.assertEquals(START + 1, restored.getPartition(4).getTso());
+            Assertions.assertEquals(11, restored.getNextVersion());
+        });
+    }
+
+    @Test
+    void delayedBaseOnlyVisibleCannotEraseInstalledPrivateTimestamp() throws Exception {
+        withImage(-1, (env, manager, restored) -> {
+            // Activation installs the derived timestamp without allocating another base version.
+            Partition partition = restored.getPartition(4);
+            partition.setVisibleVersionAndTime(8, 1008, START);
+            restored.updateVisibleVersionAndTime(8, 1008);
+            JournalEntity late = journal(8, -1, TransactionStatus.VISIBLE, 27, START);
+            EditLog.loadJournal(env, 15L, late);
+            OlapTable checkpoint = image(restored);
+            Assertions.assertEquals(START, checkpoint.getPartition(4).getTso());
+            Assertions.assertFalse(checkpoint.getPartition(4).hasEmptyChangelogPeriod(27));
+            Assertions.assertEquals(8, checkpoint.getPartition(4).getVisibleVersion());
+            Assertions.assertEquals(-1, ((TransactionState) late.getData()).getCommitTSO());
+        });
+    }
+
+    @Test
+    void delayedCommitCannotReviveFinishedLoadOrRewindNextVersion() throws Exception {
+        withImage(-1, (env, manager, restored) -> {
+            EditLog.loadJournal(env, 16L, visible(8, -1));
+            restored.getPartition(4).setNextVersion(10);
+            EditLog.loadJournal(env, 17L, visible(9, START));
+            EditLog.loadJournal(env, 18L, journal(8, -1, TransactionStatus.COMMITTED, 0, -1));
+            Assertions.assertAll(
+                    () -> Assertions.assertEquals(TransactionStatus.VISIBLE,
+                            manager.getTransactionState(1, 108).getTransactionStatus()),
+                    () -> Assertions.assertTrue(manager.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of())
+                            .isEmpty()),
+                    () -> Assertions.assertEquals(10, restored.getPartition(4).getNextVersion()),
+                    () -> Assertions.assertEquals(START, restored.getPartition(4).getTso()));
+        });
+    }
+
+    @Test
+    void unknownOldCommitCannotRewindPartitionOrProveCompletion() throws Exception {
+        withImage(START - 10, (env, manager, restored) -> {
+            restored.getPartition(4).setNextVersion(10);
+            EditLog.loadJournal(env, 19L, visible(9, START));
+            EditLog.loadJournal(env, 20L, journal(8, START - 10, TransactionStatus.COMMITTED, 0, -1));
+            Assertions.assertEquals(TransactionStatus.COMMITTED, manager.getTransactionState(1, 108)
+                    .getTransactionStatus());
+            Assertions.assertEquals(10, restored.getPartition(4).getNextVersion());
+            Assertions.assertEquals(START, restored.getPartition(4).getTso());
+        });
     }
 }

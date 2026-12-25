@@ -113,6 +113,9 @@ public final class ChangelogInspection {
         private final Map<Long, Map<Long, TChangelogDeriveRequest>> receipts = new HashMap<>();
         private final Map<Long, Long> prefixes = new HashMap<>();
         private final List<Long> order = new ArrayList<>();
+        // A bounded extension in this same pass must keep the same tablets as its head.
+        private final Map<Long, TUniqueId> baseUids = new HashMap<>();
+        private final Map<Long, TUniqueId> companionUids = new HashMap<>();
         private final Set<String> eventIds = new HashSet<>();
 
         Evidence(ChangelogSwitchInfo owner) {
@@ -355,8 +358,6 @@ public final class ChangelogInspection {
                 || !ordered.values().stream().allMatch(source -> coversReplicas(job, source, counts))) {
             return false;
         }
-        Map<Long, TUniqueId> baseUids = new HashMap<>();
-        Map<Long, TUniqueId> companionUids = new HashMap<>();
         for (Map.Entry<Long, Published> entry : ordered.entrySet()) {
             Published source = entry.getValue();
             Probe probe = source.getProbe();
@@ -379,9 +380,9 @@ public final class ChangelogInspection {
                     // The sender may retain or mutate both arguments and responses. Keep a private snapshot.
                     TChangelogInspectResult snapshot = result.deepCopy();
                     if (!matches(read, snapshot)
-                            || !baseUids.computeIfAbsent(replica, k -> snapshot.getBaseUid())
+                            || !evidence.baseUids.computeIfAbsent(replica, k -> snapshot.getBaseUid())
                                     .equals(snapshot.getBaseUid())
-                            || !companionUids.computeIfAbsent(replica, k -> snapshot.getCompanionUid())
+                            || !evidence.companionUids.computeIfAbsent(replica, k -> snapshot.getCompanionUid())
                                     .equals(snapshot.getCompanionUid())) {
                         return false;
                     }
