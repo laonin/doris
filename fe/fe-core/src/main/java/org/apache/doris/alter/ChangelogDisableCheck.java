@@ -518,6 +518,11 @@ public final class ChangelogDisableCheck {
             sourceTable.readUnlock();
         }
         verifyReaderActivity();
+        // Group dispatch can start and finish while the drop marker or reader
+        // version is being checked. Do not resample the baseline or take a writer lock.
+        if (!activity.noNewStarts()) {
+            throw new AnalysisException("Cannot verify stable transaction activity during changelog disable");
+        }
     }
 
     // Compare with the original preflight even after encoding. A completed reader is

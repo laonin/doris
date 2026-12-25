@@ -1731,6 +1731,28 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void completedGroupDispatchDuringFinalCatalogCheckInvalidatesEncodedDecision() throws Exception {
+        InternalCatalog catalog = env.getInternalCatalog();
+        long generation = catalog.getConsumerDbDropVersion();
+        AtomicBoolean dispatched = new AtomicBoolean();
+        rejectDuringEncoding(() -> {
+            Mockito.when(env.getGlobalTransactionMgr()).thenReturn(transactions, transactions).thenAnswer(call -> {
+                // The final drop check runs after ActivityCheck has sampled transaction starts.
+                Mockito.when(catalog.getConsumerDbDropVersion()).thenAnswer(read -> {
+                    Assertions.assertTrue(dispatched.compareAndSet(false, true));
+                    try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+                        current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(transactions);
+                        ChangelogWritePlan.observeGroupPlan(1);
+                    }
+                    return generation;
+                }).thenReturn(generation);
+                return transactions;
+            }).thenReturn(transactions);
+        }, ExternalConsumers.DETACHED, "transaction activity");
+        Assertions.assertTrue(dispatched.get());
+    }
+
+    @Test
     void consumerDbDropDuringLastActivityCheckInvalidatesEncodedDecision() throws Exception {
         InternalCatalog catalog = env.getInternalCatalog();
         Database other = new Database(8, "consumers");

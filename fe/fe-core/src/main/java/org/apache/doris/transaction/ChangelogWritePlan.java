@@ -114,7 +114,13 @@ public final class ChangelogWritePlan {
         }
 
         public boolean unchanged(GlobalTransactionMgrIface manager) {
-            return activity != null && activity == activityFor(manager, dbId) && before == activity.started.get();
+            return activity != null && activity == activityFor(manager, dbId) && noNewStarts();
+        }
+
+        // A final local counter read after checking other observers. This supplements
+        // the manager identity check above and never calls back into the catalog.
+        public boolean noNewStarts() {
+            return activity != null && before == activity.started.get();
         }
     }
 
