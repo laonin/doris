@@ -517,6 +517,29 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void existingReaderFinishingBeforeTheFirstQueryScanInvalidatesDetachment() throws Exception {
+        TUniqueId query = new TUniqueId(5807L, 7L);
+        var active = reader(table.getId());
+        QeProcessorImpl.INSTANCE.registerQuery(query, active);
+        try {
+            Mockito.when(clock.getTSO()).thenAnswer(call -> {
+                Assertions.assertSame(active.getCoord(), QeProcessorImpl.INSTANCE.getCoordinator(query));
+                QeProcessorImpl.INSTANCE.unregisterQuery(query);
+                return NOW;
+            }).thenReturn(NOW);
+            AnalysisException stale = Assertions.assertThrows(AnalysisException.class, this::check);
+            Assertions.assertTrue(stale.getMessage().contains("Changelog reader activity"), stale.getMessage());
+            Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(query));
+            check().recheck(env, db, table, ExternalConsumers.DETACHED);
+            Assertions.assertThrows(AnalysisException.class, () -> ChangelogDisableCheck.preflight(env, db, table));
+        } finally {
+            if (QeProcessorImpl.INSTANCE.getCoordinator(query) == active.getCoord()) {
+                QeProcessorImpl.INSTANCE.unregisterQuery(query);
+            }
+        }
+    }
+
+    @Test
     void completedReaderDuringPreflightInvalidatesSnapshot() throws Exception {
         var restored = reader(table.getId());
         Mockito.when(clock.getTSO()).thenAnswer(call -> {

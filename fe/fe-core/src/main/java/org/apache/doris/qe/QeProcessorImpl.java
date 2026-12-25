@@ -231,8 +231,14 @@ public final class QeProcessorImpl implements QeProcessor {
 
     @Override
     public void unregisterQuery(TUniqueId queryId) {
-        QueryInfo queryInfo = coordinatorMap.remove(queryId);
+        QueryInfo queryInfo = coordinatorMap.get(queryId);
         if (queryInfo != null) {
+            // A query can predate the disable snapshot and finish before its first
+            // reader scan. Advance the generation before the entry can disappear.
+            // Inspect outside the map lock and never remove a replacement query.
+            observeChangelogReaders(queryInfo);
+        }
+        if (queryInfo != null && coordinatorMap.remove(queryId, queryInfo)) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("Deregister query id {}", DebugUtil.printId(queryId));
             }
