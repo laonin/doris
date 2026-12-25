@@ -3962,6 +3962,86 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(4, pass.calls.size());
     }
 
+    private EventPass appendDuringVerification(int count, boolean together) throws Exception {
+        EventPass pass = completedTwoPages();
+        var manager = pass.env.getGlobalTransactionMgr();
+        var fresh = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        AtomicLong generation = new AtomicLong();
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenAnswer(call -> generation.get() == 0 ? ChangelogWritePlan.CommitStatus.BE_UNVERIFIED
+                        : ChangelogWritePlan.CommitStatus.CHANGED);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, fresh))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Mockito.when(manager.inspectChangelogCommits(pass.job))
+                .thenAnswer(call -> generation.get() == 0 ? pass.check : fresh);
+        pass.change = reply -> {
+            if (pass.calls.size() != 3 || !generation.compareAndSet(0, 1)) {
+                return;
+            }
+            long a = 171;
+            long b = 51;
+            for (int n = 1; n <= count; n++) {
+                long txn = 2000L + n;
+                Map<Long, Long> versions;
+                if (together) {
+                    versions = Map.of(4L, ++a, 5L, ++b);
+                } else {
+                    versions = n % 2 == 1 ? Map.of(4L, ++a) : Map.of(5L, ++b);
+                }
+                pass.manifests.put(txn, pass.published(txn, versions, 629L + n));
+            }
+            Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                commitBase(pass.table, 4, a);
+                commitBase(pass.table, 5, b);
+                pass.table.getPartition(4).setVisibleVersionAndTime(a, 123470);
+                pass.table.getPartition(5).setVisibleVersionAndTime(b, 123471);
+            } finally {
+                pass.table.writeUnlock();
+            }
+        };
+        return pass;
+    }
+
+    @Test
+    void refreshCountsCrossPartitionTransactionsOnlyOnce() throws Exception {
+        EventPass pass = appendDuringVerification(128, true);
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(262 + 128 * 4, pass.calls.size());
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 299L, 5L, 179L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 757L, 5L, 757L), result.activation.getLastCommits());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void refreshCannotUseOnlyThreeOfTheLastFourReplicaReplies() throws Exception {
+        EventPass pass = appendDuringVerification(65, true);
+        pass.loseReplyAt = 262 + 65 * 4;
+        pass.run(0);
+        Assertions.assertEquals(pass.loseReplyAt, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        Assertions.assertFalse(pass.table.hasChangelog());
+    }
+
+    @Test
+    void refreshStillDefersMoreThanOnePageSplitAcrossPartitions() throws Exception {
+        EventPass pass = appendDuringVerification(129, false);
+        pass.run(0);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(128);
+        Assertions.assertEquals(256, pass.calls.size());
+        pass.run(1);
+        Assertions.assertEquals(2, pass.calls.size());
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 236L, 5L, 115L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 758L, 5L, 757L), result.activation.getLastCommits());
+    }
+
     @Test
     void oversizedVerificationStillLetsTheOrdinaryCursorProgress() throws Exception {
         EventPass pass = completedTwoPages();

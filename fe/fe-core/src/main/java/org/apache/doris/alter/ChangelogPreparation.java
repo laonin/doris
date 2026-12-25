@@ -1819,7 +1819,6 @@ public final class ChangelogPreparation {
                     replicas.merge(pair.getPartitionId(), 1, Integer::sum));
             long remaining = MAX_REPLICA_LEGS;
             long changes = 0;
-            long arrivals = 0;
             for (var entry : upper.entrySet()) {
                 long delta = entry.getValue() - frozen.getCommitted().get(entry.getKey());
                 int count = replicas.getOrDefault(entry.getKey(), 0);
@@ -1827,13 +1826,12 @@ public final class ChangelogPreparation {
                     return null;
                 }
                 remaining -= delta * count;
-                // This is a scheduling limit only. A large new suffix must first be
-                // processed by the ordinary pager, even if the old cursor was complete.
+                // Each transaction advances a given partition at most once. One partition
+                // alone can rule out a refresh, but summing deltas can count a cross-partition write twice.
                 long extra = entry.getValue() - scheduledThrough.get(entry.getKey());
-                if (extra < 0 || extra > PAGE_SIZE - arrivals) {
+                if (extra < 0 || extra > delta || extra > PAGE_SIZE) {
                     return null;
                 }
-                arrivals += extra;
                 changes += delta;
             }
             if (changes == 0) {
@@ -1843,6 +1841,7 @@ public final class ChangelogPreparation {
             result.end = ChangelogSourceWindow.freeze(job, frozen.getCommitted(), upper, frozen.getLowerBound());
             Map<Long, Long> through = new HashMap<>(frozen.getCommitted());
             long last = frozen.getLowerBound() - 1;
+            int arrivals = 0;
             while (!result.end.isComplete()) {
                 if (result.ordered.size() >= changes || !currentSample(env, table, job, epoch, check)) {
                     return null;
@@ -1866,13 +1865,28 @@ public final class ChangelogPreparation {
                     }
                     last = source.getEventTso();
                     result.legs += source.getProbe().getTargets().size();
+                    // The scheduled cursor must end between complete transactions. Count
+                    // new transactions once, while still charging every replica above.
+                    boolean arrived = false;
+                    boolean scheduled = false;
                     for (var leg : source.getVersions().entrySet()) {
                         Long previous = through.get(leg.getKey());
                         if (previous == null || leg.getValue() != previous + 1
                                 || leg.getValue() > upper.get(leg.getKey())) {
                             return null;
                         }
+                        if (leg.getValue() > scheduledThrough.get(leg.getKey())) {
+                            arrived = true;
+                        } else {
+                            scheduled = true;
+                        }
                         through.put(leg.getKey(), leg.getValue());
+                    }
+                    if (scheduled && (arrived || arrivals > 0)) {
+                        return null;
+                    }
+                    if (arrived && ++arrivals > PAGE_SIZE) {
+                        return null;
                     }
                 }
                 result.end = page.getNext();
