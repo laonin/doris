@@ -17,12 +17,41 @@
 
 package org.apache.doris.changelog;
 
+import org.apache.doris.alter.ChangelogStagedSchema;
+import org.apache.doris.analysis.TableScanParams;
+import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.LocalReplica;
+import org.apache.doris.catalog.LocalTablet;
+import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.RandomDistributionInfo;
+import org.apache.doris.catalog.RecyclePartitionParam;
+import org.apache.doris.catalog.Replica;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.rules.analysis.BindRelation;
+import org.apache.doris.nereids.trees.plans.RelationId;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.persist.ChangelogSwitchInfo;
+import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.tso.TSOTimestamp;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 class ChangelogPeriodTest {
     private static final long BEFORE = TSOTimestamp.composeRealTso(10_000L, 6L);
@@ -105,5 +134,155 @@ class ChangelogPeriodTest {
                 () -> ChangelogUtils.resolveScanRange(Pair.of(start, end), 2L, START, cutoff, rejectExpiredStart));
         Assertions.assertTrue(gap.getMessage().contains("Re-snapshot"), gap.getMessage());
         Assertions.assertFalse(gap.getMessage().contains(ChangelogUtils.CHANGELOG_OFFSET_EXPIRED));
+    }
+
+    // Only the checkpoint and row TSOs come from rolling5. The FE replay decisions are test inputs.
+    private static final long REQUEST = 471368820653031426L;
+    private static final long GAP = 471368821743812609L;
+    private static final long REOPEN = TSOTimestamp.nextTso(GAP);
+    private static final long FOLLOWING = 471368822825418753L;
+    private static final long TAIL_REQUEST = 471368878126792706L;
+
+    private static void apply(OlapTable table, ChangelogSwitchInfo job) {
+        Assertions.assertTrue((boolean) Deencapsulation.invoke(table, "applyChangelogSwitchIntent", job));
+    }
+
+    private static OlapTable closed() throws Exception {
+        Object fixture = Deencapsulation.newInstance(
+                Class.forName("org.apache.doris.alter.ChangelogTabletRegistryTest"));
+        Deencapsulation.invoke(fixture, "restorePreparedImage");
+        OlapTable table = Deencapsulation.getField(fixture, "restored");
+        ChangelogConfig off = new ChangelogConfig(table.getChangelogConfig());
+        off.mergeFromProperties(Map.of("changelog.enable", "false"));
+        ChangelogSwitchInfo close = new ChangelogSwitchInfo(1, 2, 102, 101, table.getBaseSchemaVersion(),
+                Map.of(4L, 40L), table.getChangelogConfig(), off);
+        table.writeLock();
+        try {
+            apply(table, close);
+            var cut = Deencapsulation.newInstance(ChangelogSwitchInfo.ClosedPeriod.class,
+                    table.getChangelogPeriodStartTso(), GAP - 1, 3L, 20L, table.getNextVersion(), Map.of());
+            apply(table, Deencapsulation.invoke(close, "disabled", cut));
+        } finally {
+            table.writeUnlock();
+        }
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertEquals(GAP - 1, table.getRetiredChangelogPeriod(101).getClosedPeriod().getEndTso());
+        return table;
+    }
+
+    private static void reopen(OlapTable table) throws Exception {
+        // The retired base tablets still carry the previous pairing. Exercise a distinct,
+        // valid placement on the same table without clearing those pointers in the test.
+        MaterializedIndex base = new MaterializedIndex(3, MaterializedIndex.IndexState.NORMAL);
+        LocalTablet tablet = new LocalTablet(106);
+        LocalReplica replica = new LocalReplica(206, 9, Replica.ReplicaState.NORMAL, 1, 42);
+        replica.setPathHash(309);
+        tablet.addReplica(replica, true);
+        base.addTablet(tablet, null, true);
+        table.writeLock();
+        try {
+            table.getPartitionInfo().setIsInMemory(4, false);
+            Partition retired = table.replacePartition(new Partition(5, "p", base, new RandomDistributionInfo(1)),
+                    new RecyclePartitionParam());
+            Assertions.assertEquals(4, retired.getId());
+        } finally {
+            table.writeUnlock();
+        }
+        Object plan = Deencapsulation.invoke(Class.forName("org.apache.doris.alter.ChangelogAlterPlan"),
+                "analyze", table.getName(), table.getChangelogConfig(),
+                Map.of("changelog.enable", "true", "changelog.ttl_seconds", "10"));
+        Map<Long, Long> versions = Map.of(5L, 1L);
+        ChangelogSwitchInfo job = new ChangelogSwitchInfo(1, 2, 103, 0, table.getBaseSchemaVersion(),
+                versions, table.getChangelogConfig(), Deencapsulation.invoke(plan, "getTarget"));
+        ChangelogStagedSchema schema;
+        table.readLock();
+        try {
+            schema = Deencapsulation.invoke(ChangelogStagedSchema.class, "prepare", table, plan, 21L, 1235);
+        } finally {
+            table.readUnlock();
+        }
+        LongSupplier ids = new AtomicLong(500)::incrementAndGet;
+        ChangelogSwitchInfo intent = Deencapsulation.invoke(schema, "freezePlacement", table, job, ids);
+        var prepared = intent.prepared();
+        var frozen = prepared.withFrozenCut(REOPEN, versions);
+        var decision = Deencapsulation.newInstance(ActivationDecision.class, frozen, 3L, 21L, versions,
+                Map.of(206L, 1L), Map.of());
+        table.writeLock();
+        try {
+            for (var record : List.of(intent, prepared, frozen)) {
+                apply(table, record);
+            }
+            Assertions.assertTrue((boolean) Deencapsulation.invoke(table, "replayChangelogActivation", decision));
+        } finally {
+            table.writeUnlock();
+        }
+    }
+
+    private static Pair<Long, Long> scan(OlapTable table, Map<String, String> params, long reference) {
+        var args = new TableScanParams("incr", params, List.of());
+        var relation = new UnboundRelation(new RelationId(1), List.of("t"), List.of(), false,
+                List.of(), List.of(), Optional.empty(), Optional.empty(), args, Optional.empty());
+        var context = Mockito.mock(CascadesContext.class);
+        var statement = Mockito.mock(StatementContext.class);
+        Mockito.when(context.getStatementContext()).thenReturn(statement);
+        Mockito.when(statement.getChangelogReferenceTso()).thenReturn(reference);
+        table.readLock();
+        try {
+            LogicalOlapScan scan = Deencapsulation.invoke(new BindRelation(), "makeOlapScan",
+                    table, relation, List.of("internal", "db"), context);
+            return ((OlapChangelogTableWrapper) scan.getTable()).getPartitionOffset(5);
+        } finally {
+            table.readUnlock();
+        }
+    }
+
+    private static Map<String, String> exact(long period, long start, long end) {
+        return Map.of("incrementType", "DETAIL", "periodId", Long.toString(period),
+                "startTso", Long.toString(start), "endTso", Long.toString(end));
+    }
+
+    private static void rejected(OlapTable table, Map<String, String> params, long reference, String reason) {
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> scan(table, params, reference));
+        Assertions.assertTrue(error.getMessage().contains(reason), error.getMessage());
+    }
+
+    @Test
+    void restoredCheckpointAfterReopen() throws Exception {
+        OlapTable table = closed();
+        rejected(table, exact(101, REQUEST, FOLLOWING), FOLLOWING, "requires changelog enabled");
+        reopen(table);
+        OlapTable restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+        Assertions.assertEquals(2, restored.getId());
+        Assertions.assertEquals(103, restored.getChangelogPeriodId());
+        Assertions.assertEquals(REOPEN, restored.getChangelogPeriodStartTso());
+        Assertions.assertEquals(GAP - 1, restored.getRetiredChangelogPeriod(101).getClosedPeriod().getEndTso());
+
+        // Even an otherwise valid range cannot resume a different recording on the same table.
+        rejected(restored, exact(101, REOPEN, FOLLOWING), FOLLOWING, "period mismatch");
+        rejected(restored, exact(0, REOPEN, FOLLOWING), FOLLOWING, "period mismatch");
+        // Use the captured open-ended positions. Only the supplied period IDs are synthetic.
+        Map<String, String> cursor = Map.of("incrementType", "DETAIL", "periodId", "103",
+                "startTso", Long.toString(REQUEST));
+        rejected(restored, cursor, FOLLOWING, "outside the current recording period");
+        rejected(restored, Map.of("incrementType", "DETAIL", "periodId", "101",
+                "startTso", Long.toString(TAIL_REQUEST)), TAIL_REQUEST, "period mismatch");
+        Assertions.assertEquals(Pair.of(FOLLOWING, null), scan(restored, Map.of("incrementType", "DETAIL",
+                "periodId", "103", "startTso", Long.toString(FOLLOWING)), FOLLOWING));
+        rejected(restored, exact(103, GAP, FOLLOWING), FOLLOWING, "outside the current recording period");
+        rejected(restored, exact(103, FOLLOWING, REOPEN), FOLLOWING, "Invalid exact INCR range");
+        rejected(restored, exact(103, REOPEN, REOPEN), FOLLOWING, "Invalid exact INCR range");
+        Assertions.assertEquals(TSOTimestamp.extractPhysicalTime(GAP), TSOTimestamp.extractPhysicalTime(REOPEN));
+        Assertions.assertEquals(Pair.of(REOPEN, REOPEN + 1),
+                scan(restored, exact(103, REOPEN, REOPEN + 1), FOLLOWING));
+
+        // At exactly ten seconds the inclusive TTL cutoff covers every counter in the opening millisecond.
+        long now = TSOTimestamp.composePhysicalTimestamp(TSOTimestamp.extractPhysicalTime(REOPEN) + 10_000);
+        long cutoff = TSOTimestamp.calculateCutoff(now, 10);
+        long retained = TSOTimestamp.nextTso(cutoff);
+        rejected(restored, cursor, now, "outside the current recording period");
+        rejected(restored, exact(103, GAP, FOLLOWING), now, "outside the current recording period");
+        rejected(restored, exact(103, cutoff, FOLLOWING), now, ChangelogUtils.CHANGELOG_OFFSET_EXPIRED);
+        Assertions.assertEquals(Pair.of(retained, FOLLOWING), scan(restored, exact(103, retained, FOLLOWING), now));
+        Assertions.assertEquals(Pair.of(retained, null), scan(restored, Map.of("incrementType", "DETAIL"), now));
     }
 }

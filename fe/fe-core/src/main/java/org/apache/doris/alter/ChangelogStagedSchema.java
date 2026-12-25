@@ -603,7 +603,8 @@ public final class ChangelogStagedSchema {
     interface PairSender {
         TStatus send(long backendId, TChangelogPairRequest request) throws TException;
 
-        // A receipt is valid only for this pass. The RPC sender also rechecks its endpoint.
+        // The returned check must be local and nonblocking: it also runs under the table
+        // write lock immediately before enqueue. Only cancel itself may perform an RPC.
         default BooleanSupplier cancel(long backendId, TChangelogPairRequest request) throws TException {
             TStatus status = send(backendId, request);
             boolean accepted = status != null && status.getStatusCode() == TStatusCode.OK;
@@ -683,6 +684,43 @@ public final class ChangelogStagedSchema {
         return PrepareResult.READY;
     }
 
+    // Only a complete cancellation pass can construct this evidence. Keep the original
+    // local endpoint checks across journal serialization, never re-pin the latest backend.
+    public static final class CleanupReceipts {
+        private final OlapTable table;
+        private final ChangelogSwitchInfo cancelled;
+        private final long epoch;
+        private final List<BooleanSupplier> receipts;
+
+        private CleanupReceipts(OlapTable table, ChangelogSwitchInfo cancelled, long epoch,
+                List<BooleanSupplier> receipts) {
+            this.table = table;
+            this.cancelled = cancelled;
+            this.epoch = epoch;
+            this.receipts = List.copyOf(receipts);
+        }
+
+        public ChangelogSwitchInfo cleaned() {
+            return cancelled.cleaned();
+        }
+
+        // A reservation hides the installed intent, so check identity just before reserving.
+        public boolean matches(OlapTable current) {
+            return current == table && table.getChangelogSwitchIntent() == cancelled
+                    && table.getChangelogPeriodId() == cancelled.getSourcePeriodId();
+        }
+
+        // Called under the table write lock. Receipt checks only read local FE metadata.
+        public boolean stillCurrent(Env env) {
+            for (BooleanSupplier receipt : receipts) {
+                if (!receipt.getAsBoolean()) {
+                    return false;
+                }
+            }
+            return env.isMaster() && env.isReady() && env.getEpoch() == epoch;
+        }
+    }
+
     // Only called after the CANCELLED journal entry is durable. A timeout is
     // ambiguous, so retry all original destinations on the next pass. The
     // journal transition checks job identity again after the unlocked calls.
@@ -722,8 +760,7 @@ public final class ChangelogStagedSchema {
                 || env.getEpoch() != epoch) {
             return false;
         }
-        env.recordChangelogSwitchIntent(job.cleaned());
-        return true;
+        return env.recordChangelogCleanup(new CleanupReceipts(table, job, epoch, receipts));
     }
 
     public List<Column> getBaseSchema() {

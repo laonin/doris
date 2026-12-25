@@ -101,6 +101,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -439,6 +440,11 @@ class ChangelogStagedSchemaTest {
     }
 
     private Env journalLeader(OlapTable table, List<ChangelogSwitchInfo> journal) throws Exception {
+        return journalLeader(table, journal, () -> { });
+    }
+
+    private Env journalLeader(OlapTable table, List<ChangelogSwitchInfo> journal, Runnable preparingCleanup)
+            throws Exception {
         Env env = leader(table);
         TSOService clock = Mockito.mock(TSOService.class);
         Mockito.when(env.getTSOService()).thenReturn(clock);
@@ -455,8 +461,13 @@ class ChangelogStagedSchemaTest {
         field.setAccessible(true);
         field.set(env, log);
         Mockito.doCallRealMethod().when(env).recordChangelogSwitchIntent(Mockito.any());
+        Mockito.doCallRealMethod().when(env).recordChangelogCleanup(Mockito.any());
         Mockito.when(log.prepareChangelogSwitchIntent(Mockito.any())).thenAnswer(call -> {
+            Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
             ChangelogSwitchInfo intent = call.getArgument(0);
+            if (intent.getState() == ChangelogSwitchInfo.State.CLEANED) {
+                preparingCleanup.run();
+            }
             EditLog.EditLogItem item = Mockito.mock(EditLog.EditLogItem.class);
             Mockito.when(item.await()).thenAnswer(await -> {
                 Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
@@ -464,7 +475,10 @@ class ChangelogStagedSchemaTest {
                 journal.add(reload(intent));
                 return (long) journal.size();
             });
-            return (EditLog.ChangelogSubmission) () -> item;
+            return (EditLog.ChangelogSubmission) () -> {
+                Assertions.assertTrue(table.isWriteLockHeldByCurrentThread());
+                return item;
+            };
         });
         return env;
     }
@@ -734,11 +748,70 @@ class ChangelogStagedSchemaTest {
         });
     }
 
-    @SuppressWarnings("unchecked")
-    private void checkRecycledCleanupRetry(Consumer<Backend> change) throws Exception {
+    @Test
+    void cleanupRejectsRestartDuringJournalPreparation() throws Exception {
+        checkRecycledCleanupRetry((env, backend) -> backend.setLastStartTime(99L), true);
+    }
+
+    @Test
+    void cleanupRejectsDiskChangeDuringJournalPreparation() throws Exception {
+        checkRecycledCleanupRetry((env, backend) -> {
+            DiskInfo replacement = new DiskInfo("/data");
+            replacement.setPathHash(309L);
+            backend.setDisks(ImmutableMap.of("/data", replacement));
+        }, true);
+    }
+
+    @Test
+    void cleanupRejectsNewTermDuringJournalPreparation() throws Exception {
+        checkRecycledCleanupRetry((env, backend) -> Mockito.when(env.getEpoch()).thenReturn(2L), true);
+    }
+
+    @Test
+    void cleanupCannotJournalWithoutReceipts() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
         Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo cancelled = startCleanupJob(env, table).cancelled();
+        env.recordChangelogSwitchIntent(cancelled);
+        Assertions.assertThrows(DdlException.class, () -> env.recordChangelogSwitchIntent(cancelled.cleaned()));
+        Assertions.assertSame(cancelled, table.getChangelogSwitchIntent());
+        Assertions.assertEquals(2, journal.size());
+    }
+
+    @Test
+    void cleanupRejectsSuccessorDuringJournalPreparation() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Runnable prepare = Mockito.mock(Runnable.class);
+        Env env = journalLeader(table, journal, prepare);
+        ChangelogSwitchInfo cancelled = startCleanupJob(env, table).cancelled();
+        env.recordChangelogSwitchIntent(cancelled);
+        ChangelogSwitchInfo next = new ChangelogSwitchInfo(1, 2, cancelled.getJobId() + 1, 0, 7,
+                cancelled.getPartitionVersions(), table.getChangelogConfig(), cancelled.getTarget());
+        Mockito.doAnswer(call -> {
+            env.replayChangelogSwitchIntent(cancelled.cleaned());
+            env.replayChangelogSwitchIntent(next);
+            return null;
+        }).when(prepare).run();
+        Assertions.assertFalse(ChangelogStagedSchema.cleanup(env, table, cancelled,
+                (be, op) -> new TStatus(TStatusCode.OK)));
+        Assertions.assertSame(next, table.getChangelogSwitchIntent());
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+        Assertions.assertEquals(2, journal.size());
+    }
+
+    private void checkRecycledCleanupRetry(Consumer<Backend> change) throws Exception {
+        checkRecycledCleanupRetry((env, backend) -> change.accept(backend), false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkRecycledCleanupRetry(BiConsumer<Env, Backend> change, boolean duringPreparation)
+            throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Runnable prepare = Mockito.mock(Runnable.class);
+        Env env = journalLeader(table, journal, prepare);
         ChangelogSwitchInfo job = startCleanupJob(env, table);
         env.recordChangelogSwitchIntent(job.cancelled());
         recycleForCleanup(env, table);
@@ -758,19 +831,29 @@ class ChangelogStagedSchemaTest {
             sent.add(op.getBaseReplicaId());
             return new TStatus(TStatusCode.OK);
         });
-        // All RPCs have returned when the final ownership check looks up the dropped table.
-        Database db = env.getInternalCatalog().getDbNullable(1L);
         AtomicLong changes = new AtomicLong();
-        Mockito.when(db.getTableNullable(2L)).thenAnswer(call -> {
-            if (sent.size() == 4 && changes.compareAndSet(0, 1)) {
-                change.accept(nine);
-            }
-            return null;
-        });
+        if (duringPreparation) {
+            Mockito.doAnswer(call -> {
+                Assertions.assertEquals(job.getPlacement().getPairs().keySet(), Set.copyOf(sent));
+                if (changes.compareAndSet(0, 1)) {
+                    change.accept(env, nine);
+                }
+                return null;
+            }).when(prepare).run();
+        } else {
+            Database db = env.getInternalCatalog().getDbNullable(1L);
+            Mockito.when(db.getTableNullable(2L)).thenAnswer(call -> {
+                if (sent.size() == 4 && changes.compareAndSet(0, 1)) {
+                    change.accept(env, nine);
+                }
+                return null;
+            });
+        }
         var sender = ChangelogPreparation.client(env, pool);
         var recovery = new ChangelogPreparation.Recovery();
         recovery.schedule(env, Runnable::run, sender);
         Assertions.assertEquals(1, changes.get());
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
         Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, table.getChangelogSwitchIntent().getState());
         Assertions.assertEquals(2, journal.size());
         Assertions.assertThrows(DdlException.class,
@@ -1426,6 +1509,8 @@ class ChangelogStagedSchemaTest {
         int prefixes;
         Consumer<TChangelogDeriveResult> change = reply -> {};
         Consumer<TChangelogInspectResult> firstRead = reply -> {};
+        Runnable afterWindow = () -> {};
+        Runnable appendCommitted = () -> {};
 
         EventPass() throws Exception {
             this(List.of());
@@ -1481,8 +1566,10 @@ class ChangelogStagedSchemaTest {
                         table.writeUnlock();
                         ChangelogSourceWindow cursor = invocation.getArgument(1);
                         starts.add(cursor.getAfter());
-                        return ChangelogSourceFixture.read(job, cursor,
+                        var page = ChangelogSourceFixture.read(job, cursor,
                                 manifests == null ? check.getPublished() : manifests);
+                        afterWindow.run();
+                        return page;
                     });
         }
 
@@ -2340,6 +2427,146 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(2056, pass.reads);
         Assertions.assertEquals(Map.of(4L, 1012L, 5L, 500L), decision.getLastCommits());
         Assertions.assertEquals(Map.of(4L, 554L, 5L, 51L), decision.getCommitted());
+    }
+
+    private EventPass singlePageWithConcurrentCommit(boolean visible) throws Exception {
+        EventPass pass = new EventPass();
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        var next = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var manager = pass.env.getGlobalTransactionMgr();
+        var extra = pass.published(1172, Map.of(4L, 44L, 5L, 52L), 502);
+        Mockito.when(next.getPublished()).thenReturn(Map.of(1172L, extra));
+        Mockito.when(manager.recheckChangelogCommits(pass.table, next))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenAnswer(call -> pass.manifests.containsKey(1172L)
+                        ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Mockito.when(manager.inspectChangelogCommits(pass.job))
+                .thenAnswer(call -> pass.manifests.containsKey(1172L) ? next : pass.check);
+        pass.appendCommitted = () -> {
+            Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                pass.manifests.put(1172L, extra);
+                commitBase(pass.table, 4, 44);
+                commitBase(pass.table, 5, 52);
+                pass.table.getPartition(4).setVisibleVersionAndTime(44, 123460);
+                if (visible) {
+                    pass.table.getPartition(5).setVisibleVersionAndTime(52, 123461);
+                }
+            } finally {
+                pass.table.writeUnlock();
+            }
+        };
+        pass.change = reply -> {
+            if (pass.calls.size() == 6) {
+                pass.appendCommitted.run();
+            }
+        };
+        return pass;
+    }
+
+    @Test
+    void singlePageExtendsIfTheFirstInspectionOverlapsACommit() throws Exception {
+        EventPass pass = singlePageWithConcurrentCommit(true);
+        pass.change = reply -> {};
+        pass.firstRead = reply -> {
+            if (!pass.manifests.containsKey(1172L)) {
+                pass.appendCommitted.run();
+            }
+        };
+        var result = pass.observe();
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 44L, 5L, 52L), result.activation.getCommitted());
+        Assertions.assertEquals(10, pass.calls.size());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void singlePageExtendsIfWriterFinishesInsideTheLastWindowRead() throws Exception {
+        EventPass pass = singlePageWithConcurrentCommit(true);
+        pass.change = reply -> {};
+        pass.afterWindow = () -> {
+            if (pass.starts.size() == 2) {
+                pass.appendCommitted.run();
+            }
+        };
+        var result = pass.observe();
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 44L, 5L, 52L), result.activation.getCommitted());
+        Assertions.assertEquals(10, pass.calls.size());
+        Assertions.assertEquals(4, pass.starts.size());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void singlePageCertifiesOneConcurrentMultiPartitionTailWithoutRepeatingTheHead() throws Exception {
+        EventPass pass = singlePageWithConcurrentCommit(true);
+        var result = pass.observe();
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 44L, 5L, 52L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 502L, 5L, 502L), result.activation.getLastCommits());
+        Assertions.assertEquals(result.activation.getCommitted(), result.cursor.getAfter());
+        Assertions.assertEquals(10, pass.calls.size());
+        Assertions.assertEquals(4, pass.calls.stream().filter(call -> call.getEventTso() == 502).count());
+        Assertions.assertTrue(result.prefixAdvanced);
+        var prepared = result.prepareActivation();
+        Assertions.assertNotNull(prepared);
+        Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+        try {
+            Assertions.assertNotNull(prepared.takeForReplay());
+        } finally {
+            pass.table.writeUnlock();
+        }
+    }
+
+    @Test
+    void singlePageTailMustBeVisibleCompleteAndPreserveTheOriginalReceipts() throws Exception {
+        EventPass partial = singlePageWithConcurrentCommit(false);
+        Assertions.assertNull(partial.observe().activation);
+        Assertions.assertEquals(6, partial.calls.size());
+
+        EventPass lost = singlePageWithConcurrentCommit(true);
+        lost.loseReplyAt = 10;
+        var incomplete = lost.observe();
+        Assertions.assertNull(incomplete.activation);
+        Assertions.assertEquals(10, lost.calls.size());
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), incomplete.cursor.getAfter());
+
+        EventPass changed = singlePageWithConcurrentCommit(true);
+        changed.replaceTailUid = true;
+        Assertions.assertNull(changed.observe().activation);
+
+        EventPass revoked = singlePageWithConcurrentCommit(true);
+        Consumer<TChangelogDeriveResult> append = revoked.change;
+        revoked.change = reply -> {
+            append.accept(reply);
+            if (revoked.calls.size() == 10) {
+                revoked.manifests.remove(73L);
+            }
+        };
+        Assertions.assertNull(revoked.observe().activation);
+        Assertions.assertEquals(10, revoked.calls.size());
+    }
+
+    @Test
+    void singlePageNeverFollowsASecondWriterOrCertifiesTheEarlierBound() throws Exception {
+        EventPass pass = singlePageWithConcurrentCommit(true);
+        Consumer<TChangelogDeriveResult> append = pass.change;
+        pass.change = reply -> {
+            append.accept(reply);
+            if (pass.calls.size() == 10) {
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    commitBase(pass.table, 4, 45);
+                    pass.table.getPartition(4).setVisibleVersionAndTime(45, 123462);
+                } finally {
+                    pass.table.writeUnlock();
+                }
+            }
+        };
+        Assertions.assertNull(pass.observe().activation);
+        Assertions.assertEquals(10, pass.calls.size());
+        Assertions.assertEquals(45, pass.table.getPartition(4).getCommittedVersion());
     }
 
     private EventPass extendingPass() throws Exception {
@@ -3675,7 +3902,7 @@ class ChangelogStagedSchemaTest {
         ChangelogSwitchInfo frozen = staged.freezePlacement(table, draft, new AtomicLong(1000)::incrementAndGet);
         ChangelogSwitchInfo next = new ChangelogSwitchInfo(1, 2, 102, 0, 7, staged.getPartitionVersions(),
                 table.getChangelogConfig(), frozen.getTarget());
-        Env env = leader(table);
+        Env env = journalLeader(table, new ArrayList<>());
         env.replayChangelogSwitchIntent(frozen);
         env.replayChangelogSwitchIntent(reload(frozen.cancelled()));
         ChangelogSwitchInfo cancel = table.getChangelogSwitchIntent();
@@ -3698,10 +3925,6 @@ class ChangelogStagedSchemaTest {
         }));
         Mockito.verify(env, Mockito.never()).recordChangelogSwitchIntent(Mockito.any());
         Mockito.when(env.isMaster()).thenReturn(true);
-        Mockito.doAnswer(invocation -> {
-            env.replayChangelogSwitchIntent(reload(invocation.getArgument(0)));
-            return null;
-        }).when(env).recordChangelogSwitchIntent(Mockito.any());
         Assertions.assertTrue(ChangelogStagedSchema.cleanup(env, table, cancel, (be, op) -> {
             calls.incrementAndGet();
             return new TStatus(TStatusCode.OK);

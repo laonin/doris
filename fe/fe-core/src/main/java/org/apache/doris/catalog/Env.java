@@ -20,6 +20,7 @@ package org.apache.doris.catalog;
 import org.apache.doris.alter.Alter;
 import org.apache.doris.alter.AlterJobV2;
 import org.apache.doris.alter.AlterJobV2.JobType;
+import org.apache.doris.alter.ChangelogStagedSchema.CleanupReceipts;
 import org.apache.doris.alter.MaterializedViewHandler;
 import org.apache.doris.alter.QuotaType;
 import org.apache.doris.alter.SchemaChangeHandler;
@@ -2860,6 +2861,18 @@ public class Env {
 
     // A preparation record alone never changes the published schema, recording period or retention.
     public void recordChangelogSwitchIntent(ChangelogSwitchInfo info) throws UserException {
+        if (info.getState() == ChangelogSwitchInfo.State.CLEANED) {
+            throw new DdlException("Changelog cleanup requires the original cancellation receipts");
+        }
+        recordChangelogSwitchIntent(info, null);
+    }
+
+    public boolean recordChangelogCleanup(CleanupReceipts cleanup) throws UserException {
+        return recordChangelogSwitchIntent(cleanup.cleaned(), cleanup);
+    }
+
+    private boolean recordChangelogSwitchIntent(ChangelogSwitchInfo info, CleanupReceipts cleanup)
+            throws UserException {
         if (info.getState() == ChangelogSwitchInfo.State.DISABLED) {
             throw new DdlException("Preparation cannot publish a changelog disable decision");
         }
@@ -2880,8 +2893,16 @@ public class Env {
                             table.getChangelogConfig())) {
                 throw new DdlException("Changelog source changed before preparation");
             }
+            if (cleanup != null && !cleanup.matches(table)) {
+                return false;
+            }
             table.reserveChangelogIntent(info);
             try {
+                // Serialization and lock acquisition may have outlived the original receipts.
+                if (cleanup != null && !cleanup.stillCurrent(this)) {
+                    table.releaseChangelogIntent(info);
+                    return false;
+                }
                 item = submission.enqueue();
             } catch (DdlException | RuntimeException e) {
                 table.releaseChangelogIntent(info);
@@ -2903,6 +2924,7 @@ public class Env {
         } finally {
             table.writeUnlock();
         }
+        return true;
     }
 
     public void replayChangelogActivation(ChangelogSwitchInfo.ActivationRecord record)

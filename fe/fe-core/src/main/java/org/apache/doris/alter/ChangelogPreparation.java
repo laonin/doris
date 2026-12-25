@@ -980,6 +980,7 @@ final class ChangelogPreparation {
         CommitCut cut = new CommitCut(epoch, job.getFrozenCut().getLowerBound(), targets, confirmed,
                 current, check, manifest);
         int derived = 0;
+        Verification ready = null;
         CommitCheck verifiedBy = check;
         ActivationDecision activation = null;
         Map<Long, BooleanSupplier> pins = prior == null ? Map.of() : prior.pinned;
@@ -996,35 +997,7 @@ final class ChangelogPreparation {
                     && published == verification.legs && staged.checkRollingPlacement(table, job)
                     && ChangelogInspection.derive(job, head, manifest, sender, endpoints,
                             () -> currentSample(env, table, job, epoch, check), evidence)) {
-                CommitCheck finalCheck = check;
-                if (!stableSample(env, table, job, epoch, check)) {
-                    // One extension only. Never chase an unbounded stream of new commits.
-                    CommitCheck fresh = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
-                    Verification extension = verification.extend(env, table, job, epoch, check, fresh, upper,
-                            targets, confirmed, evidence, endpoints, sender);
-                    if (extension != null) {
-                        verification = extension;
-                        finalCheck = fresh;
-                        cut = extension.extendedCut;
-                        status = CommitStatus.BE_UNVERIFIED;
-                        advanced = true;
-                        published = extension.legs;
-                    } else {
-                        finalCheck = null;
-                    }
-                }
-                if (finalCheck != null) {
-                    Map<Long, Published> retained = verification.reread(env, table, job, epoch, finalCheck);
-                    if (retained != null) {
-                        activation = finishActivation(env, table, job, staged, epoch, finalCheck, cut,
-                                verification.end.getUpper(), evidence, endpoints, retained, sender);
-                    }
-                }
-                if (activation != null) {
-                    verifiedBy = finalCheck;
-                    cursor = verification.end;
-                    pins = endpoints;
-                }
+                ready = verification;
             }
             if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
                 return null;
@@ -1051,15 +1024,63 @@ final class ChangelogPreparation {
                         && currentSample(env, table, job, epoch, check)) {
                     // The cursor schedules private work. Only a full set of current, independently
                     // checked receipts can form a candidate, even when the last page completed.
-                    if (status == CommitStatus.BE_UNVERIFIED && check.getPendingWrites().isEmpty()
-                            && cut.completeOrder && !advanced && cut.ordered.size() == page.getOrdered().size()) {
-                        activation = activationCandidate(env, table, job, staged, epoch, check, cut,
-                                cursor, upper, evidence, endpoints, sender);
+                    if ((status == CommitStatus.CHANGED || (status == CommitStatus.BE_UNVERIFIED && !advanced))
+                            && check.getPendingWrites().isEmpty() && check.getProbes().isEmpty()
+                            && page.getNext().isComplete()
+                            && cursor.getAfter().equals(job.getFrozenCut().getCommitted())) {
+                        // The first RPC can already overlap a commit. Validate the original
+                        // head against the original sample, then require an independent tail.
+                        CommitCut head = status == CommitStatus.CHANGED
+                                ? new CommitCut(epoch, cut.lowerBound, targets, confirmed, sample, check, manifest)
+                                : cut;
+                        if (head.completeOrder && head.prefixDebt.isEmpty()) {
+                            ready = Verification.completePage(job, cursor, page, head, upper, published);
+                        }
                     }
                     cursor = page.getNext();
                     derived = page.getOrdered().size();
                     pins = endpoints;
                 }
+            }
+        }
+        // A writer may commit during the first page too. Reuse the exact receipts
+        // from this pass and the same finite extension and source checks as a long range.
+        if (ready != null) {
+            CommitCheck finalCheck = check;
+            boolean moved = status == CommitStatus.CHANGED || !stableSample(env, table, job, epoch, check);
+            Map<Long, Published> retained = moved ? null : ready.reread(env, table, job, epoch, check);
+            // An unreadable or revoked head stays rejected. A successful final read
+            // can itself overlap the first new commit, so check its generation again.
+            if (moved || (retained != null && !stableSample(env, table, job, epoch, check))) {
+                retained = null;
+                // One extension only. Never chase an unbounded stream of new commits.
+                CommitCheck fresh = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
+                Verification extension = ready.extend(env, table, job, epoch, check, fresh, upper,
+                        targets, confirmed, evidence, endpoints, sender);
+                if (extension != null) {
+                    ready = extension;
+                    finalCheck = fresh;
+                    cut = extension.extendedCut;
+                    status = CommitStatus.BE_UNVERIFIED;
+                    advanced = true;
+                    published = extension.legs;
+                    if (derived > 0) {
+                        derived = extension.ordered.size();
+                    }
+                    retained = ready.reread(env, table, job, epoch, finalCheck);
+                }
+            }
+            if (retained != null) {
+                activation = finishActivation(env, table, job, staged, epoch, finalCheck, cut,
+                        ready.end.getUpper(), evidence, endpoints, retained, sender);
+            }
+            if (activation != null) {
+                verifiedBy = finalCheck;
+                cursor = ready.end;
+                pins = endpoints;
+            }
+            if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+                return null;
             }
         }
         return new CatchUpPass(job, requested, acknowledged, confirmed, status, advanced,
@@ -1079,6 +1100,35 @@ final class ChangelogPreparation {
         private final Map<Long, Published> ordered = new LinkedHashMap<>();
         private ChangelogSourceWindow end;
         private int legs;
+
+        // A final page of a longer walk is not independently sufficient. Require
+        // the original boundary, every ordered source and every inspected replica.
+        static Verification completePage(ChangelogSwitchInfo job, ChangelogSourceWindow start,
+                ChangelogSourceWindow.Batch page, CommitCut cut, Map<Long, Long> upper, int inspected) {
+            if (!start.getAfter().equals(job.getFrozenCut().getCommitted())
+                    || !start.getUpper().equals(upper) || page.getNext() == null || !page.getNext().isComplete()
+                    || !upper.equals(page.getNext().getAfter()) || !upper.equals(page.getNext().getUpper())
+                    || page.getOrdered().isEmpty() || page.getOrdered().size() > PAGE_SIZE
+                    || !new ArrayList<>(cut.ordered.keySet()).equals(new ArrayList<>(page.getOrdered().keySet()))) {
+                return null;
+            }
+            Verification result = new Verification();
+            for (var entry : page.getOrdered().entrySet()) {
+                Published source = entry.getValue();
+                if (!ChangelogInspection.sameSource(cut.ordered.get(entry.getKey()), source)
+                        || source.getProbe().getTargets().size() > MAX_REPLICA_LEGS - result.legs) {
+                    return null;
+                }
+                result.legs += source.getProbe().getTargets().size();
+                result.ordered.put(entry.getKey(), source);
+            }
+            if (result.legs != inspected) {
+                return null;
+            }
+            result.windows.add(start);
+            result.end = page.getNext();
+            return result;
+        }
 
         static Verification collect(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
                 CommitCheck check, Map<Long, Long> scheduledThrough, Map<Long, Long> upper) throws AnalysisException {
