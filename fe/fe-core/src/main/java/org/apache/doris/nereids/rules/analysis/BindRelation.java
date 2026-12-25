@@ -163,6 +163,9 @@ import java.util.stream.Collectors;
  * Rule to bind relations in query plan.
  */
 public class BindRelation extends OneAnalysisRuleFactory {
+    private static final String PERIOD_ID = "periodId";
+    private static final String START_TSO = "startTso";
+    private static final String END_TSO = "endTso";
     private static final Logger LOG = LogManager.getLogger(StatementContext.class);
 
     @Override
@@ -279,10 +282,21 @@ public class BindRelation extends OneAnalysisRuleFactory {
         StreamScanType changeScanType = checkChangeScanCondition((OlapTable) table, unboundRelation.getScanParams());
         if (changeScanType != null) {
             OlapTable originTable = (OlapTable) table;
-            Pair<Long, Long> timestampRange = parseTimestampRange(unboundRelation.getScanParams());
-            timestampRange = applyChangelogTtl(timestampRange, originTable, changeScanType,
-                    unboundRelation.getScanParams().getMapParams().containsKey(OlapScanNode.OLAP_START_TIMESTAMP),
+            TableScanParams params = unboundRelation.getScanParams();
+            rejectChangelogTimeTravel(originTable, unboundRelation);
+            if (originTable.getChangelogPeriodId() > 0 && !params.getListParams().isEmpty()) {
+                throw new AnalysisException("INCR requires named parameters for a recorded period");
+            }
+            boolean exact = params.getMapParams().containsKey(START_TSO);
+            Pair<Long, Long> requested = parseTimestampRange(params, originTable);
+            Pair<Long, Long> timestampRange = resolveChangelogRange(requested, originTable,
+                    exact || changeScanType == StreamScanType.MIN_DELTA,
                     cascadesContext.getStatementContext());
+            // Keep period errors first. Compare the original endpoints, never a TTL-clipped start.
+            if (!exact && originTable.getChangelogPeriodId() > 0 && requested.first != null
+                    && requested.second != null && requested.first >= requested.second) {
+                throw new AnalysisException("INCR requires startTimestamp before endTimestamp");
+            }
             table = new OlapChangelogTableWrapper((OlapTable) table,
                     CollectionUtils.isEmpty(partIds)
                             ? makeUniformedTimestampScanStates(originTable.getPartitionIds(), timestampRange)
@@ -368,6 +382,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
             UnboundRelation unboundRelation, List<String> qualifier) {
         OlapTable baseTable = (OlapTable) olapTableStream.getBaseTableOrNereidsAnalysisException();
         checkNotLegacyChangelog(baseTable);
+        rejectChangelogTimeTravel(baseTable, unboundRelation);
         List<Long> partIds = getPartitionIds(baseTable, unboundRelation, qualifier).stream()
                 .distinct().collect(ImmutableList.toImmutableList());
         boolean hasSpecifiedPartitions = !partIds.isEmpty();
@@ -586,13 +601,17 @@ public class BindRelation extends OneAnalysisRuleFactory {
             List<Long> partIds, List<Long> tabletIds, CascadesContext cascadesContext) {
         validateTimeTravel(olapTable);
         long targetTso = resolveSnapshotTso(snapshot);
+        // The snapshot ends just after the requested point. An end equal to the period start
+        // still describes the previous period, even though the MoW before-image scan starts there.
+        ChangelogUtils.validatePeriodBounds(null, targetTso, olapTable.getChangelogPeriodId(),
+                olapTable.getChangelogPeriodStartTso());
         if (olapTable.getKeysType() == KeysType.DUP_KEYS) {
             return addCommitTsoFilter(scan, targetTso, olapTable);
         }
         // Reconstructing a MoW snapshot needs every before-image since the target TSO.
         // Reuse MIN_DELTA's explicit-start validation; clamping would silently lose rows.
-        applyChangelogTtl(Pair.of(targetTso, null), olapTable, StreamScanType.MIN_DELTA,
-                true, cascadesContext.getStatementContext());
+        resolveChangelogRange(Pair.of(targetTso, null), olapTable, true,
+                cascadesContext.getStatementContext());
         return buildMowTimeTravelUnion(scan, olapTable, targetTso, unboundRelation,
                 qualifier, partIds, tabletIds, cascadesContext);
     }
@@ -773,6 +792,19 @@ public class BindRelation extends OneAnalysisRuleFactory {
         return Optional.of(new LogicalTVFRelation(unboundRelation.getRelationId(), tvf, ImmutableList.of()));
     }
 
+    // INCR and Table Stream scans return before buildTimeTravelPlan. Never silently discard
+    // an AS OF point on a table with a recording boundary. Keep legacy period-zero behavior.
+    private void rejectChangelogTimeTravel(OlapTable table, UnboundRelation relation) {
+        if (!relation.getTableSnapshot().isPresent()
+                || (table.getChangelogPeriodId() == 0 && table.getChangelogPeriodStartTso() == 0)) {
+            return;
+        }
+        long end = resolveSnapshotTso(relation.getTableSnapshot().get());
+        ChangelogUtils.validatePeriodBounds(null, end, table.getChangelogPeriodId(),
+                table.getChangelogPeriodStartTso());
+        throw new AnalysisException("Cannot combine INCR or Table Stream reads with FOR VERSION/TIME AS OF");
+    }
+
     private StreamScanType checkChangeScanCondition(OlapTable olapTable, TableScanParams scanParams)
             throws AnalysisException {
         if (scanParams == null || !scanParams.incrementalRead()) {
@@ -789,6 +821,9 @@ public class BindRelation extends OneAnalysisRuleFactory {
         keys.remove(OlapScanNode.OLAP_INCREMENT_TYPE);
         keys.remove(OlapScanNode.OLAP_START_TIMESTAMP);
         keys.remove(OlapScanNode.OLAP_END_TIMESTAMP);
+        keys.remove(PERIOD_ID);
+        keys.remove(START_TSO);
+        keys.remove(END_TSO);
         if (!keys.isEmpty()) {
             throw new ParseException("Unsupported parameter in incr query: " + keys);
         }
@@ -815,12 +850,45 @@ public class BindRelation extends OneAnalysisRuleFactory {
         return streamScanType;
     }
 
-    private Pair<Long, Long> parseTimestampRange(TableScanParams scanParams) {
+    private static long parsePosition(Map<String, String> params, String key) {
+        String value = params.get(key);
+        if (value == null || value.isEmpty() || !value.chars().allMatch(c -> c >= '0' && c <= '9')) {
+            throw new AnalysisException("Expected a decimal integer for " + key);
+        }
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException e) {
+            throw new AnalysisException("Out of range value for " + key, e);
+        }
+    }
+
+    private Pair<Long, Long> parseTimestampRange(TableScanParams scanParams, OlapTable table) {
         Map<String, String> params = scanParams.getMapParams();
+        // A checkpoint must keep both the recording period and logical counter.
+        // Never reinterpret a raw TSO as milliseconds or silently clip an expired cursor.
+        if (params.containsKey(START_TSO) || params.containsKey(END_TSO) || params.containsKey(PERIOD_ID)) {
+            if (!params.containsKey(START_TSO) || !params.containsKey(PERIOD_ID)
+                    || params.containsKey(OlapScanNode.OLAP_START_TIMESTAMP)
+                    || params.containsKey(OlapScanNode.OLAP_END_TIMESTAMP)) {
+                throw new AnalysisException("Exact INCR requires periodId and startTso without timestamps");
+            }
+            long period = parsePosition(params, PERIOD_ID);
+            long start = parsePosition(params, START_TSO);
+            Long end = params.containsKey(END_TSO) ? parsePosition(params, END_TSO) : null;
+            if (period <= 0 || period != table.getChangelogPeriodId()) {
+                throw new AnalysisException("Changelog period mismatch. Re-snapshot the table: period_id="
+                        + table.getChangelogPeriodId() + ", period_start_tso=" + table.getChangelogPeriodStartTso()
+                        + ", requested_period_id=" + period + ", start_tso=" + start + ", end_tso=" + end);
+            }
+            if (start > TSOTimestamp.MAX_REAL_TSO || (end != null && end <= start)) {
+                throw new AnalysisException("Invalid exact INCR range [startTso, endTso)");
+            }
+            return Pair.of(start, end);
+        }
         // @incr reads a left-closed right-open range [startTso, endTso): BE applies GE/LT directly.
         // composePhysicalTimestamp maps a millisecond to its start (logical counter 0), so GE includes
         // the whole startMs and LT excludes the whole endMs. No +1 shift is needed here.
-        // Keep an omitted start distinct from an explicit one until the TTL window is applied.
+        // Keep an omitted start distinct from an explicit one until period and TTL validation.
         Long startTimestamp = params.containsKey(OlapScanNode.OLAP_START_TIMESTAMP)
                 ? TSOTimestamp.composePhysicalTimestamp(OlapScanNode.parseChangeTimestamp(
                         params.get(OlapScanNode.OLAP_START_TIMESTAMP)))
@@ -833,15 +901,15 @@ public class BindRelation extends OneAnalysisRuleFactory {
         return Pair.of(startTimestamp, endTimestamp);
     }
 
-    private Pair<Long, Long> applyChangelogTtl(Pair<Long, Long> range, OlapTable table,
-            StreamScanType scanType, boolean explicitStart, StatementContext statementContext) {
-        if (!table.hasChangelogTtl()) {
-            return Pair.of(range.first == null ? TSOTimestamp.composePhysicalTimestamp(0) : range.first, range.second);
+    private Pair<Long, Long> resolveChangelogRange(Pair<Long, Long> range, OlapTable table,
+            boolean rejectExpiredStart, StatementContext statementContext) {
+        Long cutoffTso = null;
+        if (table.hasChangelogTtl()) {
+            cutoffTso = TSOTimestamp.calculateCutoff(statementContext.getChangelogReferenceTso(),
+                    table.getChangelogConfig().getTtlSeconds());
         }
-        long cutoffTso = TSOTimestamp.calculateCutoff(statementContext.getChangelogReferenceTso(),
-                table.getChangelogConfig().getTtlSeconds());
-        return Pair.of(ChangelogUtils.effectiveStartTso(range.first, cutoffTso,
-                explicitStart && scanType == StreamScanType.MIN_DELTA), range.second);
+        return ChangelogUtils.resolveScanRange(range, table.getChangelogPeriodId(), table.getChangelogPeriodStartTso(),
+                cutoffTso, rejectExpiredStart);
     }
 
     /**

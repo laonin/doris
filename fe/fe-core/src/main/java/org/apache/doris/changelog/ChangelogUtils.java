@@ -17,6 +17,7 @@
 
 package org.apache.doris.changelog;
 
+import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.tso.TSOTimestamp;
 
@@ -35,6 +36,48 @@ public class ChangelogUtils {
 
     public static String wrapChangelogIndexName(String originTableName) {
         return CHANGELOG_INDEX_NAME + "(" + originTableName + ")";
+    }
+
+    /**
+     * Check an inclusive start or exclusive end before TTL clipping or advancing a stored offset.
+     * Period zero is the original format without a recorded boundary.
+     */
+    public static void validatePeriodBounds(Long startTso, Long endTso, long periodId, long periodStartTso) {
+        if (periodId < 0 || (periodId == 0 && periodStartTso != 0)) {
+            throw new AnalysisException("Inconsistent changelog period metadata");
+        }
+        if (periodId > 0) {
+            if (periodStartTso <= 0 || periodStartTso > TSOTimestamp.MAX_REAL_TSO) {
+                throw new AnalysisException("Invalid start TSO for changelog period " + periodId
+                        + ": period_start_tso=" + periodStartTso);
+            }
+            if ((startTso != null && startTso < periodStartTso)
+                    || (endTso != null && endTso <= periodStartTso)) {
+                throw new AnalysisException("Changelog range is outside the current recording period."
+                        + " Re-snapshot the table before resuming incremental reads: period_id=" + periodId
+                        + ", period_start_tso=" + periodStartTso + ", start_tso=" + startTso
+                        + ", end_tso=" + endTso);
+            }
+        }
+    }
+
+    /**
+     * Resolve [startTso, endTso) against the current recording period and optional inclusive TTL cutoff.
+     * Check the original bounds first: clipping an old offset to the TTL window could hide a recording gap.
+     */
+    public static Pair<Long, Long> resolveScanRange(Pair<Long, Long> range, long periodId, long periodStartTso,
+            Long cutoffTso, boolean rejectExpiredStart) {
+        validatePeriodBounds(range.first, range.second, periodId, periodStartTso);
+
+        // An omitted start requests all retained changes in this period, even for MIN_DELTA.
+        long startTso = range.first == null ? 0L : range.first;
+        if (cutoffTso != null) {
+            startTso = effectiveStartTso(range.first, cutoffTso, rejectExpiredStart);
+        }
+        if (periodId > 0 && range.first == null) {
+            startTso = Math.max(startTso, periodStartTso);
+        }
+        return Pair.of(startTso, range.second);
     }
 
     /**

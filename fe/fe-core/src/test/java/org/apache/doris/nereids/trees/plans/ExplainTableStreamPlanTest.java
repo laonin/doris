@@ -86,6 +86,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -807,6 +808,45 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
                 org.apache.doris.nereids.exceptions.AnalysisException.class,
                 () -> planner.planWithLock(logicalPlan, PhysicalProperties.ANY));
         Assertions.assertTrue(exception.getMessage().contains(ChangelogUtils.CHANGELOG_OFFSET_EXPIRED));
+    }
+
+    @Test
+    public void testOldStreamOffsetCannotCrossRecordingGap() throws Exception {
+        Database database = Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream");
+        OlapTable table = (OlapTable) database.getTableOrMetaException("tbl_dup_stream_ttl_offset");
+        Field period = OlapTable.class.getDeclaredField("changelogPeriodId");
+        Field start = OlapTable.class.getDeclaredField("changelogPeriodStartTso");
+        period.setAccessible(true);
+        start.setAccessible(true);
+        long originalId = table.getChangelogPeriodId();
+        long originalStart = table.getChangelogPeriodStartTso();
+        long reference = TSOTimestamp.composePhysicalTimestamp(System.currentTimeMillis());
+        // Simulate recovery of a stale stream after a new period was installed.
+        table.writeLock();
+        try {
+            period.setLong(table, 200);
+            start.setLong(table, reference - 1);
+        } finally {
+            table.writeUnlock();
+        }
+        try {
+            String sql = "select * from test_stream.s_dup_ttl";
+            AnalysisException user = Assertions.assertThrows(AnalysisException.class,
+                    () -> normalizeStreamRead(sql, reference, Optional.empty()));
+            Assertions.assertTrue(user.getMessage().contains("Re-snapshot"), user.getMessage());
+            AnalysisException ivm = Assertions.assertThrows(AnalysisException.class,
+                    () -> normalizeStreamRead(sql, reference,
+                            Optional.of(IvmRewriteContext.incremental(Mockito.mock(MTMV.class)))));
+            Assertions.assertTrue(ivm.getMessage().contains("Re-snapshot"), ivm.getMessage());
+        } finally {
+            table.writeLock();
+            try {
+                period.setLong(table, originalId);
+                start.setLong(table, originalStart);
+            } finally {
+                table.writeUnlock();
+            }
+        }
     }
 
     @Test

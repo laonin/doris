@@ -112,6 +112,21 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
         if (scan.isReset()) {
             return makeResetOlapFullScan(scan, cascadesContext);
         }
+        // RESET establishes a new baseline. Other reads must check the stored point itself:
+        // getPartitionOffsets advances it by one, and a base-table snapshot skips the changelog scan.
+        OlapTableStreamWrapper wrapper = scan.getTable();
+        OlapTable baseTable = wrapper.getBaseTable();
+        long period = baseTable.getChangelogPeriodId();
+        long periodStart = baseTable.getChangelogPeriodStartTso();
+        if (period != 0 || periodStart != 0) {
+            for (Long id : wrapper.filterPeriodCheckPartitionIds(scan.getSelectedPartitionIds())) {
+                Pair<Long, Long> stored = wrapper.getOutputUpdate(id);
+                if (stored != null) {
+                    Long start = wrapper.startsAtPeriodBoundary(id) ? Long.valueOf(periodStart) : stored.first;
+                    ChangelogUtils.validatePeriodBounds(start, null, period, periodStart);
+                }
+            }
+        }
         if (scan.isSnapshot()) {
             return makeSnapshotScan(scan, cascadesContext);
         }
@@ -238,12 +253,15 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
 
     private Map<Long, Pair<Long, Long>> applyChangelogTtl(CascadesContext cascadesContext, OlapTable table,
             Map<Long, Pair<Long, Long>> offsetMap, BaseTableStream.StreamScanType scanType) {
-        if (!table.hasChangelogTtl()) {
+        long period = table.getChangelogPeriodId();
+        long lowerBound = table.getChangelogPeriodStartTso();
+        if (!table.hasChangelogTtl() && period == 0 && lowerBound == 0) {
             return offsetMap;
         }
-        long cutoffTso = TSOTimestamp.calculateCutoff(
-                cascadesContext.getStatementContext().getChangelogReferenceTso(),
-                table.getChangelogConfig().getTtlSeconds());
+        Long cutoffTso = table.hasChangelogTtl()
+                ? TSOTimestamp.calculateCutoff(cascadesContext.getStatementContext().getChangelogReferenceTso(),
+                        table.getChangelogConfig().getTtlSeconds())
+                : null;
         // An expired start is rejected for MIN_DELTA and clipped to the first retained TSO otherwise. An IVM read
         // rejects it whatever its scan type: a duplicate-key base table is read APPEND_ONLY, and a clipped start
         // would skip the rows written between the offset and the cutoff while the refresh succeeds. The rejection
@@ -252,8 +270,7 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
                 || cascadesContext.getStatementContext().isIvmMTMVRewrite();
         return offsetMap.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey, entry -> {
             Pair<Long, Long> range = entry.getValue();
-            return Pair.of(ChangelogUtils.effectiveStartTso(range.first, cutoffTso,
-                    range.first != null && rejectExpiredStart), range.second);
+            return ChangelogUtils.resolveScanRange(range, period, lowerBound, cutoffTso, rejectExpiredStart);
         }));
     }
 
