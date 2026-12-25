@@ -2389,7 +2389,9 @@ public class SchemaChangeHandler extends AlterHandler {
                     InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), name, PrivPredicate.ALTER)) {
                 continue;
             }
-            String progress = installed == null ? "N/A" : "100%";
+            ChangelogSwitchInfo.ClosedPeriod closed = job.getState() == ChangelogSwitchInfo.State.DISABLED
+                    ? job.getClosedPeriod() : null;
+            String progress = installed != null || closed != null ? "100%" : "N/A";
             if (prepared) {
                 int count = job.getPlacement().getPairs().size();
                 progress = count + "/" + count + " replicas prepared" + changelogRecovery.lastPass(job);
@@ -2401,8 +2403,14 @@ public class SchemaChangeHandler extends AlterHandler {
             // The start TSO is the recording boundary, not the journal flush time.
             info.add(TimeUtils.longToTimeStringWithms(job.getFinishTimeMs()));
             info.add("CHANGELOG");
-            info.add(job.getPlacement() == null ? -1L : job.getPlacement().getIndexId());
-            info.add(baseIndexId);
+            // A retired index is no longer in the live table. Use the journaled pair.
+            if (closed != null) {
+                info.add(closed.getIndexId());
+                info.add(closed.getBaseIndexId());
+            } else {
+                info.add(job.getPlacement() == null ? -1L : job.getPlacement().getIndexId());
+                info.add(baseIndexId);
+            }
             info.add(Integer.toString(job.getSchemaVersion()));
             info.add(-1L);
             if (awaitingConfirmation) {
@@ -2411,9 +2419,11 @@ public class SchemaChangeHandler extends AlterHandler {
             } else if (installed != null) {
                 info.add("FINISHED");
                 info.add("ACTIVE period " + installed.getPeriodId() + " start TSO " + installed.getStartTso());
+            } else if (closed != null) {
+                info.add("FINISHED");
+                info.add("DISABLED period " + job.getSourcePeriodId() + " end TSO " + closed.getEndTso());
             } else {
-                info.add(job.getState() == ChangelogSwitchInfo.State.DISABLED ? "FINISHED"
-                        : (job.isReleased() ? "CANCELLED" : "RUNNING"));
+                info.add(job.isReleased() ? "CANCELLED" : "RUNNING");
                 info.add(job.getState().name() + " target period " + job.getTargetPeriodId()
                         + (prepared ? " awaiting catch-up, not recording. " + targets : "")
                         + (job.getCancelReason() == null ? "" : " reason " + job.getCancelReason())

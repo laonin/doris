@@ -196,6 +196,30 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void showReportsRetiredPeriodBoundaryOnlyAfterReplay() throws Exception {
+        ChangelogSwitchInfo closed = simulatedClose();
+        SchemaChangeHandler handler = new SchemaChangeHandler();
+        var pending = handler.getAlterJobInfosByDb(db).get(0);
+        Assertions.assertEquals("RUNNING", pending.get(9));
+        Assertions.assertFalse(pending.get(10).toString().contains("end TSO"));
+        env.replayChangelogSwitchIntent(closed);
+        env.replayChangelogSwitchIntent(closed);
+        OlapTable restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+        for (OlapTable snapshot : List.of(table, restored)) {
+            Mockito.when(db.getTables()).thenReturn(List.of(snapshot));
+            var rows = handler.getAlterJobInfosByDb(db);
+            Assertions.assertEquals(1, rows.size());
+            var row = rows.get(0);
+            Assertions.assertEquals(closed.getJobId(), row.get(0));
+            Assertions.assertEquals("FINISHED", row.get(9));
+            Assertions.assertEquals("DISABLED period 0 end TSO " + closed.getClosedPeriod().getEndTso(), row.get(10));
+            Assertions.assertEquals(16L, row.get(5));
+            Assertions.assertEquals(3L, row.get(6));
+            Assertions.assertEquals("100%", row.get(11));
+        }
+    }
+
+    @Test
     void durableDecisionCannotRetireAfterBusinessVersionAdvanced() throws Exception {
         ChangelogSwitchInfo closed = simulatedClose();
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
