@@ -166,7 +166,8 @@ public final class QeProcessorImpl implements QeProcessor {
                         CHANGELOG_READERS.incrementAndGet(0);
                         return;
                     }
-                    if (source instanceof OlapChangelogTableWrapper) {
+                    // Direct index and INCR queries can finish entirely between disable checks.
+                    if (source instanceof OlapChangelogTableWrapper || scan.isReadChangelog()) {
                         CHANGELOG_READERS.incrementAndGet(readerSlot(source.getId()));
                     }
                 }

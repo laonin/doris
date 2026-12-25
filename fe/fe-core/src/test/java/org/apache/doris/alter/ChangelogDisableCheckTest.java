@@ -541,6 +541,26 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void completedIndexReadDuringEncodingInvalidatesBoundary() throws Exception {
+        commit(4, 2, EXPIRED);
+        var direct = scanQuery(indexScan(16));
+        rejectDuringEncoding(() -> finishReader(new TUniqueId(7001L, 1L), direct),
+                ExternalConsumers.DETACHED, "Changelog reader activity");
+    }
+
+    @Test
+    void completedIncrementalReadInvalidatesOnlyEarlierPreflight() throws Exception {
+        var before = check();
+        var scan = indexScan(3);
+        scan.setScanParams(new TableScanParams("incr", Map.of("incrementType", "DETAIL"), List.of()));
+        finishReader(new TUniqueId(7002L, 2L), scanQuery(scan));
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(stale.getMessage().contains("Changelog reader activity"), stale.getMessage());
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
     void completedUnrelatedScansDoNotInvalidatePreflight() throws Exception {
         var before = check();
         finishReader(new TUniqueId(5803L, 3L), scanQuery(table));
