@@ -1440,8 +1440,10 @@ public final class ChangelogPreparation {
         }
         int sources = ChangelogInspection.inspect(env, table, job, check, sender);
         Map<Long, Published> manifest = verification == null ? check.getPublished() : verification.ordered;
-        int published = ChangelogInspection.inspectPublished(env, table, job, check, sample, sender, evidence,
-                manifest, verification == null ? () -> true : () -> currentSample(env, table, job, epoch, check));
+        boolean chunked = verification != null && verification.legs > Verification.CHUNK_LEGS;
+        int published = chunked ? 0 : ChangelogInspection.inspectPublished(env, table, job, check, sample,
+                sender, evidence, manifest,
+                verification == null ? () -> true : () -> currentSample(env, table, job, epoch, check));
         for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
             ReplicaPair pair = entry.getValue();
             CatchUpTarget target = targets.get(pair.getPartitionId());
@@ -1520,10 +1522,18 @@ public final class ChangelogPreparation {
             // stable check can certify a later upper bound, never the old cursor.
             CommitCut head = new CommitCut(epoch, cut.lowerBound, targets, confirmed, sample, check, manifest);
             if (candidate && head.completeOrder && head.prefixDebt.isEmpty() && requested == acknowledged
-                    && published == verification.legs && staged.checkRollingPlacement(table, job)
-                    && ChangelogInspection.derive(job, head, manifest, sender, endpoints,
-                            () -> currentSample(env, table, job, epoch, check), evidence)) {
-                ready = verification;
+                    && staged.checkRollingPlacement(table, job)) {
+                BooleanSupplier currentCheck = () -> currentSample(env, table, job, epoch, check);
+                if (chunked) {
+                    if (Verification.deriveChunks(env, table, job, check, sample, sender, evidence, head,
+                            manifest, endpoints, currentCheck)) {
+                        published = verification.legs;
+                        ready = verification;
+                    }
+                } else if (published == verification.legs && ChangelogInspection.derive(job, head, manifest,
+                        sender, endpoints, currentCheck, evidence)) {
+                    ready = verification;
+                }
             }
             if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
                 return null;
@@ -1652,7 +1662,10 @@ public final class ChangelogPreparation {
     // invocation is evidence here. Oversized ranges remain private and can still catch up.
     private static final class Verification {
         private static final int PAGE_SIZE = 128;
-        private static final int MAX_REPLICA_LEGS = 4096;
+        // Bound full RPC snapshots separately from the lightweight transaction index.
+        // An individual transaction is never split across chunks.
+        private static final int CHUNK_LEGS = 4096;
+        private static final int MAX_REPLICA_LEGS = 4 * CHUNK_LEGS;
         private static final int MAX_REFRESHES = 4;
 
         private final List<ChangelogSourceWindow> windows = new ArrayList<>();
@@ -1675,7 +1688,7 @@ public final class ChangelogPreparation {
             for (var entry : page.getOrdered().entrySet()) {
                 Published source = entry.getValue();
                 if (!ChangelogInspection.sameSource(cut.ordered.get(entry.getKey()), source)
-                        || source.getProbe().getTargets().size() > MAX_REPLICA_LEGS - result.legs) {
+                        || source.getProbe().getTargets().size() > CHUNK_LEGS - result.legs) {
                     return null;
                 }
                 result.legs += source.getProbe().getTargets().size();
@@ -1740,6 +1753,7 @@ public final class ChangelogPreparation {
                     if (source == null || !source.isBaseOnly() || source.getProbe() == null
                             || source.getVersions().isEmpty() || source.getEventTso() <= last
                             || source.getEventTso() > TSOTimestamp.MAX_REAL_TSO
+                            || source.getProbe().getTargets().size() > CHUNK_LEGS
                             || result.ordered.putIfAbsent(entry.getKey(), source) != null
                             || source.getProbe().getTargets().size() > MAX_REPLICA_LEGS - result.legs) {
                         return null;
@@ -1779,6 +1793,49 @@ public final class ChangelogPreparation {
                 }
             }
             return result;
+        }
+
+        // Read and derive complete transactions in commit order. The first read,
+        // independent second read and full reply must agree before releasing a chunk.
+        // Never mix receipts from earlier invocations, including after a lost reply.
+        private static boolean deriveChunks(Env env, OlapTable table, ChangelogSwitchInfo job,
+                CommitCheck check, Map<Long, CatchUpTarget> sample, ChangelogStagedSchema.PairSender sender,
+                ChangelogInspection.Evidence evidence, CommitCut cut, Map<Long, Published> manifest,
+                Map<Long, BooleanSupplier> endpoints, BooleanSupplier current) throws AnalysisException {
+            if (manifest.isEmpty() || !evidence.fold(cut)) {
+                return false;
+            }
+            Map<Long, Published> chunk = new LinkedHashMap<>();
+            int legs = 0;
+            for (var entry : manifest.entrySet()) {
+                int count = entry.getValue().getProbe().getTargets().size();
+                if (count <= 0 || count > CHUNK_LEGS) {
+                    return false;
+                }
+                if (count > CHUNK_LEGS - legs) {
+                    if (!deriveChunk(env, table, job, check, sample, sender, evidence, cut,
+                            chunk, legs, endpoints, current)) {
+                        return false;
+                    }
+                    chunk.clear();
+                    legs = 0;
+                }
+                chunk.put(entry.getKey(), entry.getValue());
+                legs += count;
+            }
+            return deriveChunk(env, table, job, check, sample, sender, evidence, cut,
+                    chunk, legs, endpoints, current);
+        }
+
+        private static boolean deriveChunk(Env env, OlapTable table, ChangelogSwitchInfo job,
+                CommitCheck check, Map<Long, CatchUpTarget> sample, ChangelogStagedSchema.PairSender sender,
+                ChangelogInspection.Evidence evidence, CommitCut cut, Map<Long, Published> chunk,
+                int legs, Map<Long, BooleanSupplier> endpoints, BooleanSupplier current) throws AnalysisException {
+            return !job.expiredAt(System.currentTimeMillis()) && current.getAsBoolean()
+                    && legs == ChangelogInspection.inspectPublished(env, table, job, check, sample,
+                            sender, evidence, chunk, current)
+                    && ChangelogInspection.derive(job, cut, chunk, sender, endpoints, current, evidence)
+                    && evidence.fold(cut);
         }
 
         private CommitCut extendedCut;
@@ -1843,10 +1900,8 @@ public final class ChangelogPreparation {
             var cut = new CommitCut(epoch, job.getFrozenCut().getLowerBound(), targets, confirmed,
                     latest, fresh, next.ordered);
             if (!cut.completeOrder || !cut.prefixDebt.isEmpty()
-                    || next.legs - legs != ChangelogInspection.inspectPublished(env, table, job, fresh,
-                            latest, sender, evidence, tail, () -> currentSample(env, table, job, epoch, fresh))
-                    || !ChangelogInspection.derive(job, cut, tail, sender, endpoints,
-                            () -> currentSample(env, table, job, epoch, fresh), evidence)) {
+                    || !deriveChunks(env, table, job, fresh, latest, sender, evidence, cut, tail, endpoints,
+                            () -> currentSample(env, table, job, epoch, fresh))) {
                 return null;
             }
             next.extendedCut = cut;

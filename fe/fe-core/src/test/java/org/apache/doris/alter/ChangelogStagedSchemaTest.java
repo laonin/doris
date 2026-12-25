@@ -2851,6 +2851,54 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void longHistoryVerifiesInChunksWithoutLosingTheFirstTransaction() throws Exception {
+        EventPass pass = new EventPass();
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        for (long n = 1; n <= 1023; n++) {
+            long txn = n + 1000;
+            pass.manifests.put(txn, pass.published(txn, Map.of(4L, 43 + n, 5L, 51 + n), 501 + n));
+        }
+        var index = ChangelogSourceFixture.indexed(pass.job, pass.manifests);
+        var manager = pass.env.getGlobalTransactionMgr();
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.of());
+        Mockito.doAnswer(call -> {
+            Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            pass.table.writeUnlock();
+            return index.read(call.getArgument(1));
+        }).when(manager).readChangelogWindow(Mockito.same(pass.job), Mockito.any());
+        commitBase(pass.table, 4, 1066);
+        commitBase(pass.table, 5, 1074);
+        pass.table.getPartition(4).setVisibleVersionAndTime(1066, 123463);
+        pass.table.getPartition(5).setVisibleVersionAndTime(1074, 123463);
+        for (int n = 0; n < 8; n++) {
+            pass.run(128);
+        }
+        pass.run(1);
+        Assertions.assertTrue(pass.recovery.lastObservation(pass.job).cursor.isComplete());
+        // The final four-leg transaction does not fit after the first 4094.
+        // A late event cannot reuse a source rowset from the discarded snapshots.
+        pass.change = reply -> {
+            if (pass.calls.size() == 1) {
+                Assertions.assertEquals(4094 + 4, pass.reads);
+            } else if (pass.calls.size() == 4095) {
+                reply.setEventRowsetId(pass.calls.get(0).getSource().getRowsetId());
+            }
+        };
+        pass.run(0);
+        Assertions.assertEquals(4095, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.change = reply -> {};
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(4098, pass.calls.size());
+        Assertions.assertEquals(8196, pass.reads);
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 1066L, 5L, 1074L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 1524L, 5L, 1524L), result.activation.getLastCommits());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
     void fivePagesUseActualReplicaWorkAndRejectLateDuplicate() throws Exception {
         EventPass pass = new EventPass();
         populateTwoPages(pass);

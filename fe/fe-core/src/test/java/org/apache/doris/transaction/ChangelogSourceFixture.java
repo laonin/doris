@@ -32,6 +32,15 @@ public final class ChangelogSourceFixture {
 
     public static ChangelogSourceWindow.Batch read(ChangelogSwitchInfo job, ChangelogSourceWindow cursor,
             Map<Long, ChangelogWritePlan.Published> sources) throws AnalysisException {
+        return indexed(job, sources).read(cursor);
+    }
+
+    public interface Pages {
+        ChangelogSourceWindow.Batch read(ChangelogSourceWindow cursor) throws AnalysisException;
+    }
+
+    // A fixed history can share the same real index across all page reads.
+    public static Pages indexed(ChangelogSwitchInfo job, Map<Long, ChangelogWritePlan.Published> sources) {
         var retained = new HashMap<Long, TransactionState>();
         var index = new ChangelogSourceWindow.Index();
         for (var entry : sources.entrySet()) {
@@ -50,6 +59,6 @@ public final class ChangelogSourceFixture {
             retained.put(entry.getKey(), state);
             index.add(state, retained);
         }
-        return cursor.read(job, index, retained);
+        return cursor -> cursor.read(job, index, retained);
     }
 }
