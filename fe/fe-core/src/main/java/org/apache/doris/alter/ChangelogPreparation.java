@@ -42,6 +42,7 @@ import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.BackendService;
 import org.apache.doris.thrift.TChangelogDeriveRequest;
 import org.apache.doris.thrift.TChangelogDeriveResult;
+import org.apache.doris.thrift.TChangelogEvidenceGrant;
 import org.apache.doris.thrift.TChangelogInspectRequest;
 import org.apache.doris.thrift.TChangelogInspectResult;
 import org.apache.doris.thrift.TChangelogPairAction;
@@ -458,15 +459,23 @@ public final class ChangelogPreparation {
 
             @Override
             public TChangelogInspectResult inspect(TChangelogInspectRequest request) throws TException {
-                return withClient(env, pool, request.getBackendId(), null,
-                        (client, current) -> client.inspectChangelogWrite(request));
+                if (request == null || request.isSetDispatch()) {
+                    throw new TException("Invalid changelog inspection");
+                }
+                var grant = new TChangelogEvidenceGrant().setInspection(request.deepCopy());
+                return evidence(env, pool, table, job, epoch, grant,
+                        (client, wire) -> client.inspectChangelogWrite(wire.getInspection()));
             }
 
             @Override
             public TChangelogDeriveResult derive(TChangelogDeriveRequest request) throws TException {
-                TChangelogInspectRequest source = request.getSource().getObserved();
-                return withClient(env, pool, source.getBackendId(), source.getPathHash(),
-                        (client, current) -> client.deriveChangelogEvents(request));
+                if (request == null || request.isSetDispatch() || !request.isSetSource()
+                        || !request.getSource().isSetObserved()) {
+                    throw new TException("Invalid changelog derivation");
+                }
+                var grant = new TChangelogEvidenceGrant().setDerivation(request.deepCopy());
+                return evidence(env, pool, table, job, epoch, grant,
+                        (client, wire) -> client.deriveChangelogEvents(wire.getDerivation()));
             }
 
             @Override
@@ -479,6 +488,142 @@ public final class ChangelogPreparation {
     @FunctionalInterface
     private interface Call<T> {
         T invoke(BackendService.Client client, BooleanSupplier current) throws TException;
+    }
+
+    // The frozen job and the FE commit-order scan determine the source. Never grant
+    // a new operation from a replica's description of its own history.
+    private static final Map<UUID, PendingEvidence> EVIDENCE = new ConcurrentHashMap<>();
+
+    private record PendingEvidence(Env env, OlapTable table, ChangelogSwitchInfo job, String host,
+            TChangelogReplicaLookup dispatch, TChangelogEvidenceGrant grant, TChangelogInspectRequest read,
+            BooleanSupplier endpoint, AtomicBoolean answered) {
+        boolean current() {
+            if (env.getEpoch() != dispatch.getLeaderEpoch() || !endpoint.getAsBoolean()
+                    || !table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                return false;
+            }
+            try {
+                if (job.isReleased() || table.hasPendingChangelogIntent() || job.expiredAt(System.currentTimeMillis())
+                        || !ChangelogStagedSchema.isCurrent(env, table, job)
+                        || table.getBaseIndexId() != job.getPlacement().getSourceIndexId()) {
+                    return false;
+                }
+                Partition part = table.getPartition(read.getPartitionId());
+                if (part == null || part.getState() != Partition.PartitionState.NORMAL
+                        || (read.isSetVisibleVersion() && part.getVisibleVersion() < read.getVisibleVersion())) {
+                    return false;
+                }
+                var tablet = part.getBaseIndex().getTablet(read.getBaseTabletId());
+                var replica = tablet == null ? null : tablet.getReplicaByBackendId(read.getBackendId());
+                return replica != null && replica.getId() == read.getBaseReplicaId()
+                        && replica.getPathHash() == read.getPathHash() && env.getEpoch() == dispatch.getLeaderEpoch();
+            } finally {
+                table.readUnlock();
+            }
+        }
+    }
+
+    public static TChangelogEvidenceGrant lookupEvidence(TNetworkAddress peer, TChangelogReplicaLookup ask) {
+        TChangelogEvidenceGrant empty = new TChangelogEvidenceGrant();
+        if (peer == null || ask == null || !ask.isSetDispatchId()) {
+            return empty;
+        }
+        UUID id = new UUID(ask.getDispatchId().getHi(), ask.getDispatchId().getLo());
+        PendingEvidence pending = EVIDENCE.get(id);
+        if (pending == null || !pending.dispatch.equals(ask)
+                || !ChangelogPublish.samePeer(pending.host, peer.getHostname()) || !pending.current()) {
+            return empty;
+        }
+        var answer = pending.grant.deepCopy();
+        if (!pending.current() || !EVIDENCE.remove(id, pending)) {
+            return empty;
+        }
+        pending.answered.set(true);
+        return answer;
+    }
+
+    private static boolean validSource(ChangelogSwitchInfo job, TChangelogInspectRequest read,
+            TChangelogDeriveRequest derive) throws AnalysisException {
+        if (job == null || job.getPlacement() == null || job.getFrozenCut() == null
+                || !read.isSetPlan() || read.isSetDispatch()) {
+            return false;
+        }
+        var pair = job.getPlacement().getPairs().get(read.getBaseReplicaId());
+        var expected = pair == null ? null : ChangelogInspection.request(job, read.getPlan().getWriteTxnId(),
+                read.getPlan(), read.getBaseReplicaId(), pair);
+        if (expected == null) {
+            return false;
+        }
+        if (read.isSetVisibleVersion()) {
+            if (read.getVisibleVersion() <= expected.getStartVersion()) {
+                return false;
+            }
+            expected.setVisibleVersion(read.getVisibleVersion());
+            if (read.isSetBaseOnly() && read.isBaseOnly()) {
+                expected.setBaseOnly(true);
+            } else if (read.isSetCommitTso() && read.getCommitTso() > 0) {
+                expected.setCommitTso(read.getCommitTso());
+            } else {
+                return false;
+            }
+        }
+        return expected.equals(read) && (derive == null || (read.isBaseOnly()
+                && ChangelogInspection.matches(read, derive.getSource()) && derive.isSetPrefixVersion()
+                && derive.getPrefixVersion() >= job.getFrozenCut().getCommitted().getOrDefault(
+                        read.getPartitionId(), Long.MAX_VALUE)
+                && derive.getPrefixVersion() < read.getVisibleVersion() && derive.isSetLowerBound()
+                && derive.getLowerBound() == job.getFrozenCut().getLowerBound()
+                && derive.isSetEventTso() && derive.getEventTso() >= derive.getLowerBound()));
+    }
+
+    @FunctionalInterface
+    private interface EvidenceCall<T> {
+        T invoke(BackendService.Client client, TChangelogEvidenceGrant wire) throws TException;
+    }
+
+    private static <T> T evidence(Env env, GenericPool<BackendService.Client> pool, OlapTable table,
+            ChangelogSwitchInfo job, long epoch, TChangelogEvidenceGrant grant, EvidenceCall<T> call)
+            throws TException {
+        TChangelogDeriveRequest derive = grant.getDerivation();
+        var read = derive == null ? grant.getInspection() : derive.getSource().getObserved();
+        try {
+            if (table == null || env.getEpoch() != epoch || !validSource(job, read, derive)) {
+                throw new TException("Unbound or inconsistent changelog evidence");
+            }
+        } catch (AnalysisException e) {
+            throw new TException("Changed changelog placement", e);
+        }
+        return withClient(env, pool, read.getBackendId(), read.getPathHash(), (client, current) -> {
+            Backend node = env.getClusterInfo().getBackend(read.getBackendId());
+            if (node == null || !current.getAsBoolean()) {
+                throw new TException("Lost changelog source");
+            }
+            UUID id = UUID.randomUUID();
+            var ask = new TChangelogReplicaLookup()
+                    .setDispatchId(new TUniqueId(id.getMostSignificantBits(), id.getLeastSignificantBits()))
+                    .setLeaderEpoch(epoch).setBackendId(read.getBackendId()).setProcessEpoch(node.getProcessEpoch())
+                    .setBaseReplicaId(read.getBaseReplicaId()).setPathHash(read.getPathHash());
+            if (derive == null) {
+                read.setDispatch(ask);
+            } else {
+                derive.setDispatch(ask);
+            }
+            var pending = new PendingEvidence(env, table, job, node.getHost(), ask, grant, read,
+                    current, new AtomicBoolean());
+            if (!pending.current() || EVIDENCE.putIfAbsent(id, pending) != null) {
+                throw new TException("Changelog evidence deferred");
+            }
+            try {
+                var wire = grant.deepCopy();
+                T result = call.invoke(client, wire);
+                if (!pending.answered.get() || !wire.equals(grant) || !pending.current()) {
+                    throw new TException("Unconfirmed changelog evidence");
+                }
+                return result;
+            } finally {
+                EVIDENCE.remove(id, pending);
+            }
+        });
     }
 
     // A grant is valid only while its originating synchronous RPC is outstanding.

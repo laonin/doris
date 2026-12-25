@@ -3450,6 +3450,63 @@ class ChangelogStagedSchemaTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    void inspectionNeedsItsOwnLiveCallbackAndRejectsReadReplay() throws Exception {
+        EventPass pass = new EventPass();
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(pass.env.getClusterInfo()).thenReturn(cluster);
+        Backend node = cleanupBackend(9L, 11L);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(node);
+        var peer = new TNetworkAddress(node.getHost(), 50233);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        var sender = ChangelogPreparation.client(pass.env, pool).bind(pass.table, pass.job);
+        var pair = pass.job.getPlacement().getPairs().get(409L);
+        var read = ChangelogInspection.request(pass.job, 73L, pass.first.getProbe().toThrift(), 409L, pair)
+                .setVisibleVersion(42).setBaseOnly(true);
+        List<TChangelogReplicaLookup> callbacks = new ArrayList<>();
+        Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
+            TChangelogInspectRequest wire = call.getArgument(0);
+            var ask = wire.getDispatch();
+            callbacks.add(ask.deepCopy());
+            if (callbacks.size() > 1) {
+                var wrong = ask.deepCopy().setProcessEpoch(ask.getProcessEpoch() + 1);
+                Assertions.assertFalse(ChangelogPreparation.lookupEvidence(peer, wrong).isSetInspection());
+                var answer = ChangelogPreparation.lookupEvidence(peer, ask);
+                Assertions.assertEquals(wire, answer.getInspection());
+                Assertions.assertFalse(answer.isSetDerivation());
+                Assertions.assertFalse(ChangelogPreparation.lookupEvidence(peer, ask).isSetInspection());
+            }
+            return pass.inspect(read.deepCopy());
+        });
+        Assertions.assertThrows(TException.class, () -> sender.inspect(read));
+        Assertions.assertFalse(ChangelogPreparation.lookupEvidence(peer, callbacks.get(0)).isSetInspection());
+        var result = sender.inspect(read);
+        Assertions.assertTrue(ChangelogInspection.matches(read, result));
+        Assertions.assertFalse(read.isSetDispatch());
+        Assertions.assertNotEquals(callbacks.get(0), callbacks.get(1));
+        var injected = read.deepCopy().setDispatch(callbacks.get(1));
+        Assertions.assertThrows(TException.class, () -> sender.inspect(injected));
+        Assertions.assertThrows(TException.class, () -> sender.inspect(read.deepCopy().setPathHash(1L)));
+        var derive = new TChangelogDeriveRequest().setSource(result).setLowerBound(500)
+                .setPrefixVersion(41).setEventTso(500);
+        Assertions.assertThrows(TException.class, () -> sender.derive(derive.deepCopy().setEventTso(499)));
+        Assertions.assertThrows(TException.class, () -> sender.derive(derive.deepCopy().setPrefixVersion(42)));
+        Assertions.assertThrows(TException.class, () -> sender.derive(derive.deepCopy().setDispatch(callbacks.get(1))));
+        Mockito.verify(client, Mockito.never()).deriveChangelogEvents(Mockito.any());
+        Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> {
+            TChangelogDeriveRequest wire = call.getArgument(0);
+            var ask = wire.getDispatch();
+            Assertions.assertFalse(wire.getSource().getObserved().isSetDispatch());
+            Mockito.when(pass.env.getEpoch()).thenReturn(4L);
+            Assertions.assertFalse(ChangelogPreparation.lookupEvidence(peer, ask).isSetDerivation());
+            return new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.OK));
+        });
+        Assertions.assertThrows(TException.class, () -> sender.derive(derive));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void deriveClientCannotCombineReceiptsAcrossBackendRestarts() throws Exception {
         EventPass pass = new EventPass();
         SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
@@ -3465,8 +3522,27 @@ class ChangelogStagedSchemaTest {
             TChangelogPairRequest request = call.getArgument(0);
             return pass.send(0, acknowledge(cluster.getBackend(request.getPathHash() - 300L), request));
         });
-        Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> pass.inspect(call.getArgument(0)));
-        Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> pass.derive(call.getArgument(0)));
+        Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
+            TChangelogInspectRequest wire = call.getArgument(0);
+            var peer = new TNetworkAddress(cluster.getBackend(wire.getBackendId()).getHost(), 50233);
+            var grant = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
+            Assertions.assertEquals(wire, grant.getInspection());
+            Assertions.assertFalse(grant.isSetDerivation());
+            var clean = grant.getInspection();
+            clean.unsetDispatch();
+            return pass.inspect(clean);
+        });
+        Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> {
+            TChangelogDeriveRequest wire = call.getArgument(0);
+            var peer = new TNetworkAddress(cluster.getBackend(wire.getDispatch().getBackendId()).getHost(), 50233);
+            var grant = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
+            Assertions.assertEquals(wire, grant.getDerivation());
+            Assertions.assertFalse(grant.isSetInspection());
+            Assertions.assertFalse(ChangelogPreparation.lookupEvidence(peer, wire.getDispatch()).isSetDerivation());
+            var clean = grant.getDerivation();
+            clean.unsetDispatch();
+            return pass.derive(clean);
+        });
         pass.change = reply -> {
             if (pass.calls.size() == 6) {
                 long last = reply.getObserved().getSource().getObserved().getBackendId();

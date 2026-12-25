@@ -172,6 +172,7 @@ import org.apache.doris.thrift.TBeginTxnRequest;
 import org.apache.doris.thrift.TBeginTxnResult;
 import org.apache.doris.thrift.TBinlog;
 import org.apache.doris.thrift.TCertBasedAuth;
+import org.apache.doris.thrift.TChangelogEvidenceGrant;
 import org.apache.doris.thrift.TChangelogPreparationGrant;
 import org.apache.doris.thrift.TChangelogReplicaActivation;
 import org.apache.doris.thrift.TChangelogReplicaLookup;
@@ -417,6 +418,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     public FrontendServiceImpl(ExecuteEnv exeEnv) {
         masterImpl = new MasterImpl();
         this.exeEnv = exeEnv;
+    }
+
+    @Override
+    public TChangelogEvidenceGrant lookupChangelogEvidence(TChangelogReplicaLookup request) {
+        return ChangelogPreparation.lookupEvidence(getClientAddr(), request);
     }
 
     @Override
