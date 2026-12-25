@@ -284,6 +284,64 @@ TEST_F(GroupRowsetBuilderTest, recoverMultipleChangelogPairsInOneTxn) {
     }
 }
 
+TEST_F(GroupRowsetBuilderTest, StagedMappingSurvivesTransportWithoutActivatingAnIndex) {
+    const auto descriptors = testutil::create_descriptor_table({});
+    TOlapTableSchemaParam wire;
+    wire.db_id = 1;
+    wire.table_id = 2;
+    wire.version = 4;
+    wire.tuple_desc = descriptors.tupleDescriptors[0];
+    wire.indexes.resize(1);
+    wire.indexes[0].id = 3;
+    wire.indexes[0].schema_hash = 0;
+    TChangelogWriteColumnMapping entry;
+    entry.__set_source_column_unique_id(1);
+    entry.__set_current_column_unique_id(8);
+    TChangelogWriteColumnMappings mapping;
+    mapping.__set_need_historical_value(false);
+    mapping.__set_entries({entry});
+    TStagedChangelogWrite hint;
+    hint.__set_db_id(1);
+    hint.__set_table_id(2);
+    hint.__set_schema_version(4);
+    hint.__set_write_txn_id(20);
+    hint.__set_job_id(40);
+    hint.__set_source_period_id(7);
+    hint.__set_target_period_id(40);
+    hint.__set_source_index_id(3);
+    hint.__set_companion_index_id(6);
+    hint.__set_mapping(mapping);
+    wire.__set_staged_changelog_write(hint);
+    OlapTableSchemaParam input;
+    ASSERT_TRUE(input.init(wire).ok());
+    ASSERT_NE(nullptr, input.staged_changelog_write(20, 3));
+    EXPECT_EQ(nullptr, input.staged_changelog_write(21, 3));
+    EXPECT_EQ(nullptr, input.staged_changelog_write(20, 6));
+    EXPECT_TRUE(input.changelog_index_schemas().empty());
+    EXPECT_EQ(0, input.indexes()[0]->changelog_index_id);
+    POlapTableSchemaParam encoded;
+    input.to_protobuf(&encoded);
+    ASSERT_TRUE(encoded.has_staged_changelog_write());
+    OlapTableSchemaParam decoded;
+    ASSERT_TRUE(decoded.init(encoded).ok());
+    const auto* plan = decoded.staged_changelog_write(20, 3);
+    ASSERT_NE(nullptr, plan);
+    EXPECT_EQ(40, plan->job_id());
+    EXPECT_EQ(8, plan->mapping().entries(0).current_column_unique_id());
+    EXPECT_TRUE(decoded.changelog_index_schemas().empty());
+    encoded.mutable_staged_changelog_write()->set_table_id(99);
+    OlapTableSchemaParam wrong;
+    ASSERT_TRUE(wrong.init(encoded).ok());
+    EXPECT_EQ(nullptr, wrong.staged_changelog_write(20, 3));
+    wire.staged_changelog_write.__isset.source_period_id = false;
+    OlapTableSchemaParam incomplete;
+    ASSERT_TRUE(incomplete.init(wire).ok());
+    EXPECT_EQ(nullptr, incomplete.staged_changelog_write(20, 3));
+    POlapTableSchemaParam ordinary;
+    incomplete.to_protobuf(&ordinary);
+    EXPECT_FALSE(ordinary.has_staged_changelog_write());
+}
+
 TEST_F(GroupRowsetBuilderTest, MappingRequiredOnlyForPositiveSourceRelationship) {
     const auto descriptors = testutil::create_descriptor_table({});
     TOlapTableSchemaParam wire;

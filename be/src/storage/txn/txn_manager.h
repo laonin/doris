@@ -50,6 +50,11 @@
 namespace doris {
 class OlapMeta;
 class PChangelogWriteColumnMappings;
+class PStagedChangelogWrite;
+class ChangelogPairPB;
+namespace changelog_pair {
+class StagedWriteSource;
+} // namespace changelog_pair
 struct TabletPublishStatistics;
 struct PartialUpdateInfo;
 
@@ -256,6 +261,11 @@ public:
                                        DeleteBitmapPtr delete_bitmap,
                                        const RowsetIdUnorderedSet& rowset_ids,
                                        std::shared_ptr<PartialUpdateInfo> partial_update_info);
+    // Background observation, not an acknowledgement of a complete changelog rowset.
+    Status inspect_staged_write(const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
+                                TPartitionId partition_id,
+                                std::shared_ptr<const changelog_pair::StagedWriteSource>* result);
+
     void get_all_commit_tablet_txn_info_by_tablet(
             const Tablet& tablet, CommitTabletTxnInfoVec* commit_tablet_txn_info_vec);
 

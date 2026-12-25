@@ -40,6 +40,8 @@
 #include "storage/changelog.h"
 #include "storage/data_dir.h"
 #include "storage/olap_common.h"
+#include "storage/olap_define.h"
+#include "storage/olap_meta.h"
 #include "storage/partial_update_info.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/pending_rowset_helper.h"
@@ -48,6 +50,7 @@
 #include "storage/schema_change/schema_change.h"
 #include "storage/segment/segment_loader.h"
 #include "storage/storage_engine.h"
+#include "storage/tablet/staged_changelog_write.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_meta_manager.h"
@@ -528,6 +531,101 @@ Status TxnManager::commit_txn(OlapMeta* meta, TPartitionId partition_id,
                     << ", rowsetid: " << rowset_ptr->rowset_id()
                     << ", version: " << rowset_ptr->version().first;
     }
+    return Status::OK();
+}
+
+// Collect immutable lookup keys only. Publication can mutate the rowset after the transaction
+// map lock is released, so never inspect the live rowset metadata or the current schema here.
+Status TxnManager::inspect_staged_write(
+        const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
+        std::shared_ptr<const changelog_pair::StagedWriteSource>* result) {
+    result->reset();
+    const auto txn_id = plan.write_txn_id();
+    if (txn_id <= 0 || partition_id <= 0 || !changelog_pair::valid(pair) ||
+        pair.phase() != ChangelogPairPB::PREPARED || pair.job_id() != plan.job_id() ||
+        pair.period_id() != plan.target_period_id()) {
+        return Status::Aborted("Invalid staged changelog source for transaction {}", txn_id);
+    }
+
+    auto base = _engine.tablet_manager()->get_tablet(pair.base_tablet_id());
+    auto companion = _engine.tablet_manager()->get_tablet(pair.companion_tablet_id());
+    if (!base || !companion || !base->is_used() || !companion->is_used() ||
+        base->data_dir() != companion->data_dir() || !base->data_dir() ||
+        static_cast<int64_t>(base->data_dir()->path_hash()) != pair.path_hash()) {
+        return Status::Aborted("Missing or relocated staged changelog tablets");
+    }
+    auto* meta = base->data_dir()->get_meta();
+    if (!meta) {
+        return Status::Aborted("Staged changelog metadata unavailable");
+    }
+    const auto uid = base->tablet_uid();
+    const auto companion_uid = companion->tablet_uid();
+    const auto schema_hash = base->schema_hash();
+    PUniqueId load_id;
+    RowsetId rowset_id;
+    {
+        std::shared_lock lock(_get_txn_map_lock(txn_id), std::try_to_lock);
+        if (!lock) {
+            return Status::Aborted("Busy transaction map for staged changelog");
+        }
+        auto& txns = _get_txn_tablet_map(txn_id);
+        const auto txn = txns.find({partition_id, txn_id});
+        if (txn == txns.end()) {
+            return Status::Aborted("Missing staged changelog transaction {}", txn_id);
+        }
+        const auto entry = txn->second.find(TabletInfo(pair.base_tablet_id(), uid));
+        if (entry == txn->second.end() || !entry->second) {
+            return Status::Aborted("Missing staged changelog source replica");
+        }
+        const auto& info = *entry->second;
+        if (info.state != TxnState::COMMITTED || !info.rowset || info.attach_changelog.rowset ||
+            info.attach_changelog.tablet || info.ingest ||
+            (info.partial_update_info && info.partial_update_info->is_partial_update())) {
+            return Status::Aborted("No eligible committed full-row write for transaction {}",
+                                   txn_id);
+        }
+        load_id = info.load_id;
+        rowset_id = info.rowset->rowset_id();
+    }
+
+    // No tablet or transaction lock is held during disk I/O, decoding or UID resolution.
+    std::vector<std::string> keys {
+            fmt::format("{}{}_{}", HEADER_PREFIX, pair.base_tablet_id(), schema_hash),
+            fmt::format("{}{}_{}", HEADER_PREFIX, pair.companion_tablet_id(), pair.schema_hash()),
+            fmt::format("{}{}_{}", ROWSET_PREFIX, uid.to_string(), rowset_id.to_string())};
+    std::vector<std::string> values;
+    // A full-row registration can race installation of the in-memory partial-update info.
+    // Check the durable marker at the same sequence number as the pending rowset.
+    auto partial = fmt::format("{}{}_{}_{}", PARTIAL_UPDATE_INFO_PREFIX, pair.base_tablet_id(),
+                               partition_id, txn_id);
+    RETURN_IF_ERROR(meta->get_snapshot(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, keys, partial,
+                                       &values));
+    TabletMetaPB source;
+    TabletMetaPB destination;
+    RowsetMetaPB rows;
+    if (values.size() != 3 || !source.ParseFromString(values[0]) ||
+        !destination.ParseFromString(values[1]) || !rows.ParseFromString(values[2]) ||
+        !(uid == source.tablet_uid()) || !(companion_uid == destination.tablet_uid()) ||
+        source.schema_hash() != schema_hash || rows.rowset_id_v2() != rowset_id.to_string() ||
+        !load_id.IsInitialized() || rows.load_id().hi() != load_id.hi() ||
+        rows.load_id().lo() != load_id.lo() || !rows.has_tablet_schema() ||
+        !destination.has_schema() ||
+        rows.tablet_schema().schema_version() != plan.schema_version()) {
+        return Status::Aborted("Staged changelog disk source changed for transaction {}", txn_id);
+    }
+    auto observed = changelog_pair::StagedWriteSource::capture(
+            plan, pair, partition_id, static_cast<int64_t>(base->data_dir()->path_hash()), source,
+            destination, rows);
+    if (!observed) {
+        return Status::Aborted("Unverified staged changelog source for transaction {}", txn_id);
+    }
+    auto input = std::make_shared<TabletSchema>();
+    auto output = std::make_shared<TabletSchema>();
+    input->init_from_pb(rows.tablet_schema());
+    output->init_from_pb(destination.schema());
+    std::shared_ptr<const changelog::ResolvedChangelogLayout> layout;
+    RETURN_IF_ERROR(changelog::resolve_layout(input, output, plan.mapping(), &layout));
+    *result = std::make_shared<const changelog_pair::StagedWriteSource>(std::move(*observed));
     return Status::OK();
 }
 
