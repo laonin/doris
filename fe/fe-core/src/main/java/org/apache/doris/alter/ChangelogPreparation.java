@@ -1290,20 +1290,27 @@ public final class ChangelogPreparation {
 
         // Ordering-only rehearsal. Does not install a writer schema.
         EditLog.EditLogItem tryOrder(BlockingQueue<EditLog.EditLogItem> queue) throws AnalysisException {
-            return order(queue, null);
+            return order(queue, null, null);
         }
 
         public EditLog.EditLogItem tryJournalHandoff(EditLog journal, BlockingQueue<EditLog.EditLogItem> queue)
                 throws AnalysisException, IOException {
-            Env env = pass.proof.env;
-            if (env != Env.getCurrentEnv() || journal != env.getEditLog() || !Config.enable_batch_editlog
-                    || Config.forbid_running_alter_job || !Config.enable_feature_changelog) {
-                return null;
-            }
-            return tryHandoff(queue);
+            return journal != null && liveJournal(journal) ? tryHandoff(queue, journal) : null;
         }
 
+        private boolean liveJournal(EditLog journal) {
+            Env env = pass.proof.env;
+            return env == Env.getCurrentEnv() && journal == env.getEditLog() && Config.enable_batch_editlog
+                    && !Config.forbid_running_alter_job && Config.enable_feature_changelog;
+        }
+
+        // Detached queue used to rehearse installation without a live journal.
         EditLog.EditLogItem tryHandoff(BlockingQueue<EditLog.EditLogItem> queue) throws AnalysisException, IOException {
+            return tryHandoff(queue, null);
+        }
+
+        private EditLog.EditLogItem tryHandoff(BlockingQueue<EditLog.EditLogItem> queue, EditLog journal)
+                throws AnalysisException, IOException {
             var table = pass.proof.table;
             if (taken.get() || table.isWriteLockHeldByCurrentThread() || !pass.matchesObservation()) {
                 return null;
@@ -1311,11 +1318,11 @@ public final class ChangelogPreparation {
             var staged = pass.proof.staged;
             var indexes = staged.buildCompanions(table, pass.job, pass.activation);
             var draft = table.prepareChangelogDraft(pass.activation, staged, indexes);
-            return draft == null ? null : order(queue, draft);
+            return draft == null ? null : order(queue, draft, journal);
         }
 
-        private EditLog.EditLogItem order(BlockingQueue<EditLog.EditLogItem> queue, OlapTable.ActivationDraft draft)
-                throws AnalysisException {
+        private EditLog.EditLogItem order(BlockingQueue<EditLog.EditLogItem> queue,
+                OlapTable.ActivationDraft draft, EditLog journal) throws AnalysisException {
             OlapTable table = pass.proof.table;
             if (table.isWriteLockHeldByCurrentThread() || !taken.compareAndSet(false, true)) {
                 return null;
@@ -1323,7 +1330,19 @@ public final class ChangelogPreparation {
             // Reserve FIFO position before checking the transaction generation. Never offer or
             // await a journal entry under the table lock. A failed check consumes the proof.
             try (var slot = EditLog.ActivationSlot.offer(queue, entity)) {
-                if (slot == null || !table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+                if (slot == null) {
+                    return null;
+                }
+                // Building a large draft may outlive the admission heartbeats. Re-read
+                // local membership outside the table lock, including nodes without a
+                // replica in this job. The flusher can discard the slot at any time.
+                if (journal != null) {
+                    ChangelogAlterPlan.checkCluster();
+                    if (!liveJournal(journal)) {
+                        return null;
+                    }
+                }
+                if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
                     return null;
                 }
                 try {

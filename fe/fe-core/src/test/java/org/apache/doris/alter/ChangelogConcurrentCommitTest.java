@@ -429,6 +429,21 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void lostFrontendCapabilityAfterOfferLeavesBaseWriterUnaffected() throws Exception {
+        handoff("journalLostFe");
+    }
+
+    @Test
+    void newIncompatibleBackendAfterOfferLeavesBaseWriterUnaffected() throws Exception {
+        handoff("journalNewBe");
+    }
+
+    @Test
+    void pauseAfterOfferLeavesBaseWriterUnaffected() throws Exception {
+        handoff("journalPaused");
+    }
+
+    @Test
     void flusherWinsLiveOfferWithoutHoldingUpNextCommit() throws Exception {
         handoff("journalDrained");
     }
@@ -462,6 +477,15 @@ class ChangelogConcurrentCommitTest {
             var cluster = Mockito.mock(org.apache.doris.system.SystemInfoService.class);
             Mockito.when(cluster.getAllBackendsByAllCluster()).thenReturn(
                     com.google.common.collect.ImmutableMap.of(9L, be));
+            if ("journalLostFe".equals(mode)) {
+                Mockito.when(fe.supportsOnlineChangelog()).thenAnswer(call -> queue.isEmpty());
+            } else if ("journalNewBe".equals(mode)) {
+                var joining = Mockito.mock(org.apache.doris.system.Backend.class);
+                Mockito.when(joining.getId()).thenReturn(12L);
+                Mockito.when(cluster.getAllBackendsByAllCluster()).thenAnswer(call -> queue.isEmpty()
+                        ? com.google.common.collect.ImmutableMap.of(9L, be)
+                        : com.google.common.collect.ImmutableMap.of(9L, be, 12L, joining));
+            }
             FakeEnv.setEnv(leader);
             FakeEnv.setSystemInfo(cluster);
             if ("journalSchedule".equals(mode)) {
@@ -491,6 +515,14 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertThrows(org.apache.doris.common.AnalysisException.class,
                         () -> ChangelogPreparation.Recovery.tryActivate(leader, pass));
                 Mockito.verifyNoInteractions(journal);
+                return null;
+            }
+            if ("journalLostFe".equals(mode) || "journalNewBe".equals(mode)) {
+                var missing = Assertions.assertThrows(org.apache.doris.common.AnalysisException.class,
+                        () -> ChangelogPreparation.Recovery.tryActivate(leader, pass));
+                Assertions.assertTrue(missing.getMessage().contains("journalLostFe".equals(mode)
+                        ? "capability on FE" : "capability on BE 12"), missing.getMessage());
+                Assertions.assertEquals(1, queue.size());
                 return null;
             }
             EditLog.EditLogItem item = ChangelogPreparation.Recovery.tryActivate(leader, pass);
@@ -548,6 +580,9 @@ class ChangelogConcurrentCommitTest {
                 public boolean offer(EditLog.EditLogItem item) {
                     Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
                     boolean added = super.offer(item);
+                    if ("journalPaused".equals(mode)) {
+                        Config.forbid_running_alter_job = true;
+                    }
                     if ("journalEpoch".equals(mode)) {
                         Mockito.when(leader.getEpoch()).thenReturn(pass.cut.epoch + 1);
                     }
