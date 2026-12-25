@@ -43,6 +43,8 @@ import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
 import org.apache.doris.transaction.ChangelogWritePlan.CommitStatus;
+import org.apache.doris.tso.TSOService;
+import org.apache.doris.tso.TSOTimestamp;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -84,7 +86,11 @@ final class ChangelogPreparation {
                     + " replicas acknowledged, transaction check " + pass.commitStatus
                     + ", transactions with unverified replica reports " + pass.unverifiedTransactions
                     + ", committed sources observed " + pass.observedSources
-                    + ", published sources observed " + pass.publishedSources;
+                    + ", published sources observed " + pass.publishedSources
+                    + (pass.cut == null ? ", commit boundary unavailable"
+                            : ", sampled lower bound " + pass.cut.lowerBound
+                            + ", partitions awaiting prefix " + pass.cut.prefixDebt.size()
+                            + ", partitions advanced after sample " + pass.cut.advancedThrough.size());
         }
 
         void track(ChangelogSwitchInfo job) {
@@ -433,6 +439,57 @@ final class ChangelogPreparation {
         }
     }
 
+    // Capture committed versions, including commits awaiting visibility, under the
+    // same table read lock as the clock observation. Neither the earlier inspection
+    // nor a later RPC acknowledgement determines which side a commit belongs to.
+    static final class CommitCut {
+        enum Side { BEFORE, AFTER, UNKNOWN }
+
+        final long lowerBound;
+        final Map<Long, Long> committed;
+        final Map<Long, Long> prefixDebt;
+        final Map<Long, Long> advancedThrough;
+
+        CommitCut(long lowerBound, Map<Long, CatchUpTarget> sample, Map<Long, Long> confirmed,
+                Map<Long, CatchUpTarget> latest) {
+            this.lowerBound = lowerBound;
+            Map<Long, Long> versions = new HashMap<>();
+            Map<Long, Long> debt = new HashMap<>();
+            Map<Long, Long> after = new HashMap<>();
+            sample.forEach((id, target) -> {
+                versions.put(id, target.committed);
+                // Acknowledgements can cover at most the original visible target.
+                long through = confirmed.getOrDefault(id, target.start);
+                if (through < target.committed) {
+                    debt.put(id, through + 1);
+                }
+                if (latest.get(id).committed > target.committed) {
+                    after.put(id, latest.get(id).committed);
+                }
+            });
+            committed = Map.copyOf(versions);
+            prefixDebt = Map.copyOf(debt);
+            advancedThrough = Map.copyOf(after);
+        }
+
+        // Classify all touched partitions together. A mixed or preallocated timestamp
+        // cannot excuse a missing event. The caller must still verify durable coverage.
+        Side classify(Map<Long, Long> versions, long tso) {
+            if (versions.isEmpty() || tso > TSOTimestamp.MAX_REAL_TSO || (tso != -1 && tso <= 0)) {
+                return Side.UNKNOWN;
+            }
+            boolean before = tso == -1 || tso < lowerBound;
+            for (Map.Entry<Long, Long> entry : versions.entrySet()) {
+                Long cut = committed.get(entry.getKey());
+                Long version = entry.getValue();
+                if (cut == null || version == null || version <= 0 || (version <= cut) != before) {
+                    return Side.UNKNOWN;
+                }
+            }
+            return before ? Side.BEFORE : Side.AFTER;
+        }
+    }
+
     // Acknowledgements are volatile observations of one frozen pass. They cannot be combined
     // across leaders, used as a publication fence or substituted for a commit-order decision.
     static final class CatchUpPass {
@@ -445,10 +502,11 @@ final class ChangelogPreparation {
         final int unverifiedTransactions;
         final int observedSources;
         final int publishedSources;
+        final CommitCut cut;
 
         CatchUpPass(ChangelogSwitchInfo job, int requested, int acknowledged, Map<Long, Long> confirmedVersions,
                 CommitStatus commitStatus, boolean prefixAdvanced, int unverifiedTransactions,
-                int observedSources, int publishedSources) {
+                int observedSources, int publishedSources, CommitCut cut) {
             this.job = job;
             this.requested = requested;
             this.acknowledged = acknowledged;
@@ -458,11 +516,12 @@ final class ChangelogPreparation {
             this.unverifiedTransactions = unverifiedTransactions;
             this.observedSources = observedSources;
             this.publishedSources = publishedSources;
+            this.cut = cut;
         }
     }
 
     private static CatchUpPass catchUp(Env env, OlapTable table, ChangelogSwitchInfo job,
-            ChangelogStagedSchema staged, Map<Long, CatchUpTarget> targets, CommitCheck check,
+            ChangelogStagedSchema staged, Map<Long, CatchUpTarget> targets, long lowerBound, CommitCheck check,
             ChangelogStagedSchema.PairSender sender)
             throws AnalysisException {
         if (!staged.checkRollingPlacement(table, job)) {
@@ -511,6 +570,7 @@ final class ChangelogPreparation {
             return null;
         }
         CommitStatus status;
+        Map<Long, CatchUpTarget> current = targets;
         boolean advanced = false;
         table.readLock();
         try {
@@ -521,8 +581,8 @@ final class ChangelogPreparation {
             if (status == null || status == CommitStatus.STALE_JOB) {
                 return null;
             }
-            if (requested > 0) {
-                Map<Long, CatchUpTarget> current = catchUpTargets(table, job);
+            if (requested > 0 || lowerBound > 0) {
+                current = catchUpTargets(table, job);
                 for (Map.Entry<Long, CatchUpTarget> entry : targets.entrySet()) {
                     CatchUpTarget now = current.get(entry.getKey());
                     advanced |= now.visible > entry.getValue().visible;
@@ -534,9 +594,13 @@ final class ChangelogPreparation {
         } finally {
             table.readUnlock();
         }
+        // Construct the immutable ranges outside the table lock. Even a fully
+        // acknowledged prefix cannot establish event coverage for the new suffix.
+        CommitCut cut = lowerBound > 0 && env.isMaster() && env.isReady()
+                ? new CommitCut(lowerBound, targets, confirmed, current) : null;
         return new CatchUpPass(job, requested, acknowledged, confirmed, status, advanced,
                 status == CommitStatus.PENDING_WRITES ? check.getProbes().size() : 0,
-                status == CommitStatus.PENDING_WRITES ? sources : 0, published);
+                status == CommitStatus.PENDING_WRITES ? sources : 0, published, cut);
     }
 
     // Each pass starts from the durable catalog, never from a client-side list of receipts.
@@ -594,6 +658,7 @@ final class ChangelogPreparation {
         try {
             ChangelogStagedSchema staged;
             Map<Long, CatchUpTarget> targets = null;
+            long lowerBound = -1;
             table.readLock();
             try {
                 if (table.getChangelogSwitchIntent() != job) {
@@ -603,12 +668,16 @@ final class ChangelogPreparation {
                 staged = ChangelogStagedSchema.restoreDescriptor(table, job);
                 if (job.getState() == State.PREPARED) {
                     targets = catchUpTargets(table, job);
+                    TSOService clock = env.getTSOService();
+                    if (clock != null) {
+                        lowerBound = clock.tryChangelogLowerBound(env);
+                    }
                 }
             } finally {
                 table.readUnlock();
             }
             if (targets != null) {
-                return catchUp(env, table, job, staged, targets, check, sender);
+                return catchUp(env, table, job, staged, targets, lowerBound, check, sender);
             }
             prepared = staged.prepareAll(env, table, job, sender);
         } catch (AnalysisException e) {

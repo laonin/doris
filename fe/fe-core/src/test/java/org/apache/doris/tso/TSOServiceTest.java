@@ -163,6 +163,57 @@ public class TSOServiceTest {
     }
 
     @Test
+    public void testChangelogSampleNeverAllocatesOrBorrowsANewWindow() throws Exception {
+        Mockito.when(env.getTSOService()).thenReturn(tsoService);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        setGlobalTimestamp(tsoService, 100L, 5L);
+        Assertions.assertEquals(-1L, tsoService.tryChangelogLowerBound(env));
+        setInitializedFlag(tsoService, true);
+        Assertions.assertEquals(-1L, tsoService.tryChangelogLowerBound(env));
+        tsoService.replayWindowEndTSO(new TSOServiceState(101L, 0L));
+        long previous = tsoService.getTSO();
+        long bound = tsoService.tryChangelogLowerBound(env);
+        Assertions.assertEquals(TSOTimestamp.nextTso(previous), bound);
+        Assertions.assertEquals(bound, tsoService.tryChangelogLowerBound(env));
+        Assertions.assertEquals(previous, tsoService.getCurrentTSO());
+        Assertions.assertEquals(bound, tsoService.getTSO());
+        setGlobalTimestamp(tsoService, 100L, TSOTimestamp.MAX_LOGICAL_COUNTER);
+        Assertions.assertEquals(-1L, tsoService.tryChangelogLowerBound(env));
+        setGlobalTimestamp(tsoService, 101L, 1L);
+        Assertions.assertEquals(-1L, tsoService.tryChangelogLowerBound(env));
+        setGlobalTimestamp(tsoService, 100L, 8L);
+        Mockito.when(env.isMaster()).thenReturn(false);
+        Assertions.assertEquals(-1L, tsoService.tryChangelogLowerBound(env));
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.getTSOService()).thenReturn(new TSOService());
+        Assertions.assertEquals(-1L, tsoService.tryChangelogLowerBound(env));
+    }
+
+    @Test
+    public void testChangelogSampleSkipsBusyClock() throws Exception {
+        Mockito.when(env.getTSOService()).thenReturn(tsoService);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        setGlobalTimestamp(tsoService, 100L, 5L);
+        setInitializedFlag(tsoService, true);
+        tsoService.replayWindowEndTSO(new TSOServiceState(101L, 0L));
+        Field field = TSOService.class.getDeclaredField("lock");
+        field.setAccessible(true);
+        ReentrantLock lock = (ReentrantLock) field.get(tsoService);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        lock.lock();
+        try {
+            Future<Long> sample = worker.submit(() -> tsoService.tryChangelogLowerBound(env));
+            Assertions.assertEquals(-1L, sample.get(2, TimeUnit.SECONDS).longValue());
+        } finally {
+            lock.unlock();
+            worker.shutdownNow();
+        }
+        Assertions.assertEquals(TSOTimestamp.composeRealTso(100, 6), tsoService.tryChangelogLowerBound(env));
+    }
+
+    @Test
     public void testGetTSOThrowsOnLogicalOverflow() throws Exception {
         boolean originalEnableFeatureChangelog = Config.enable_feature_changelog;
         try {

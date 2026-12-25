@@ -300,18 +300,43 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
         }
     }
 
-    // DROP DATABASE recycles an empty DB. Require its original membership and the
-    // separate table entry. A name match alone never identifies a database or table.
+    // Capture immediately after a successful insertion, under the DB and table write locks.
+    public RecycleTableInfo getTableDropReceipt(long dbId, Table table) {
+        RecycleTableInfo entry = idToTable.get(table.getId());
+        return entry != null && entry.getDbId() == dbId && entry.getTable() == table ? entry : null;
+    }
+
+    // Called under the DROP locks after logDropTable returns or while replaying OP_DROP_TABLE.
+    // Neither recycling (also used by REPLACE) nor a zero timestamp proves a standalone drop.
+    public void confirmTableDrop(RecycleTableInfo receipt, Table table, long dbId, long tableId,
+            boolean forceDrop, Long recycleTime) {
+        if (receipt != null && receipt == idToTable.get(tableId) && receipt.getTable() == table
+                && table instanceof OlapTable && table.isDropped && table.getId() == tableId
+                && receipt.getDbId() == dbId && !idToDatabase.containsKey(dbId)
+                && recycleTime != null && (forceDrop ? recycleTime == 0 : recycleTime > 0)
+                && recycleTime.equals(idToRecycleTime.get(tableId))) {
+            receipt.standaloneDropTime = recycleTime;
+        }
+    }
+
+    // A prior DROP TABLE is outside the DB snapshot. Its receipt authorizes cleanup only,
+    // never membership in RECOVER DATABASE or in the same-name database eviction set.
     public Table getRecycledChangelogTable(long dbId, long tableId) {
         RecycleDatabaseInfo owner = idToDatabase.get(dbId);
+        RecycleTableInfo entry = idToTable.get(tableId);
         if (owner == null || owner.dropPending || owner.getDb().getId() != dbId
-                || !owner.getTableIds().contains(tableId)) {
+                || entry == null || entry.getDbId() != dbId) {
             return null;
         }
-        Table table = getRecycledTable(dbId, tableId);
-        return table instanceof OlapTable && table.getId() == tableId
-                && owner.getTableNames().contains(table.getName()) && idToDatabase.get(dbId) == owner
-                ? table : null;
+        Table table = entry.getTable();
+        if (!(table instanceof OlapTable) || table.getId() != tableId) {
+            return null;
+        }
+        Long dropTime = entry.standaloneDropTime;
+        boolean verified = owner.getTableIds().contains(tableId)
+                ? owner.getTableNames().contains(table.getName())
+                : dropTime != null && dropTime.equals(idToRecycleTime.get(tableId));
+        return verified && idToTable.get(tableId) == entry && idToDatabase.get(dbId) == owner ? table : null;
     }
 
     public List<OlapTable> getRecycledChangelogTables() {
@@ -1879,6 +1904,10 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
         private long dbId;
         @SerializedName("t")
         private Table table;
+
+        // Absent in older images and on non-journaled entries. FORCE explicitly records zero.
+        @SerializedName("standaloneDropTime")
+        private volatile Long standaloneDropTime;
 
         public RecycleTableInfo() {
             // for persist

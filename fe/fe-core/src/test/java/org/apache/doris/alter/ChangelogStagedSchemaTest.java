@@ -17,6 +17,7 @@
 
 package org.apache.doris.alter;
 
+import org.apache.doris.alter.ChangelogPreparation.CommitCut;
 import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.CatalogRecycleBin;
 import org.apache.doris.catalog.ChangelogConfig;
@@ -66,6 +67,7 @@ import org.apache.doris.transaction.GlobalTransactionMgrIface;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.transaction.TransactionStatus;
 import org.apache.doris.transaction.TxnWriteSchemaSnapshot;
+import org.apache.doris.tso.TSOService;
 
 import com.google.gson.JsonObject;
 import org.apache.thrift.TException;
@@ -882,6 +884,63 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void commitCutFreezesInvisibleVersionsAndSeparatesLaterWrites() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        TSOService clock = Mockito.mock(TSOService.class);
+        Mockito.when(env.getTSOService()).thenReturn(clock);
+        Mockito.when(clock.tryChangelogLowerBound(env)).thenReturn(500L, -1L);
+        commitBase(table, 4, 42);
+        table.getPartition(4).setVisibleVersionAndTime(41, 123457);
+        AtomicLong attempts = new AtomicLong();
+        ChangelogPreparation.CatchUpPass pass = ChangelogPreparation.resume(env, table, (be, op) -> {
+            Assertions.assertEquals(41L, op.getCatchUpVersion());
+            if (attempts.incrementAndGet() == 1) {
+                CompletableFuture<Void> writer = CompletableFuture.runAsync(() -> {
+                    for (long version = 43; version <= 62; version++) {
+                        table.writeLock();
+                        try {
+                            commitBase(table, 4, version);
+                            table.getPartition(4).setVisibleVersionAndTime(version, 123457 + version);
+                            commitBase(table, 5, version + 8);
+                        } finally {
+                            table.writeUnlock();
+                        }
+                    }
+                });
+                Assertions.assertDoesNotThrow(() -> writer.get(5, TimeUnit.SECONDS));
+            }
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(2, attempts.get());
+        CommitCut cut = pass.cut;
+        Assertions.assertEquals(500L, cut.lowerBound);
+        Assertions.assertEquals(Map.of(4L, 42L, 5L, 50L), cut.committed);
+        Assertions.assertEquals(Map.of(4L, 42L), cut.prefixDebt);
+        Assertions.assertEquals(Map.of(4L, 62L, 5L, 70L), cut.advancedThrough);
+        Assertions.assertEquals(CommitCut.Side.BEFORE, cut.classify(Map.of(4L, 42L), -1));
+        Assertions.assertEquals(CommitCut.Side.BEFORE, cut.classify(Map.of(4L, 42L, 5L, 50L), 499));
+        Assertions.assertEquals(CommitCut.Side.AFTER, cut.classify(Map.of(4L, 43L, 5L, 51L), 500));
+        Assertions.assertEquals(CommitCut.Side.UNKNOWN, cut.classify(Map.of(4L, 43L), 499));
+        Assertions.assertEquals(CommitCut.Side.UNKNOWN, cut.classify(Map.of(4L, 43L), -1));
+        Assertions.assertEquals(CommitCut.Side.UNKNOWN, cut.classify(Map.of(4L, 42L, 5L, 51L), 501));
+        Assertions.assertEquals(CommitCut.Side.UNKNOWN, cut.classify(Map.of(6L, 51L), 501));
+        Assertions.assertEquals(CommitCut.Side.UNKNOWN, cut.classify(Map.of(4L, 43L), Long.MAX_VALUE));
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> cut.committed.put(4L, 62L));
+        ChangelogPreparation.CatchUpPass busy = ChangelogPreparation.resume(env, table,
+                (be, op) -> new TStatus(TStatusCode.OK));
+        Assertions.assertNull(busy.cut);
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
     void slowCatchUpDoesNotHoldUpBaseOrMoveAnInflightTarget() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
@@ -1238,16 +1297,25 @@ class ChangelogStagedSchemaTest {
 
     private Database recycleDatabaseForCleanup(Env env, OlapTable table, boolean replay, Set<Long> members)
             throws Exception {
+        recycleForCleanup(env, table);
+        return dropDatabaseAfterTable(env, replay, true, Set.of("t"), members);
+    }
+
+    private Database dropDatabaseAfterTable(Env env, boolean replay, boolean force, Set<String> names,
+            Set<Long> members) throws Exception {
         InternalCatalog catalog = env.getInternalCatalog();
         Database original = catalog.getDbNullable(1L);
-        recycleForCleanup(env, table);
+        Mockito.when(original.getTableNullable(2L)).thenReturn(null);
+        Mockito.when(original.getTables()).thenReturn(List.of());
+        Mockito.doThrow(new MetaNotFoundException("dropped")).when(original)
+                .getTableOrMetaException(2L, Table.TableType.OLAP);
         Mockito.when(original.getFullName()).thenReturn("orders");
         Mockito.when(original.getTableIds()).thenReturn(List.of());
         Mockito.when(original.isDropped()).thenReturn(true);
         // A regression must fail before an instant erase could touch the process-wide Env.
         Mockito.when(original.getFunctions()).thenAnswer(call -> Assertions.fail("erased original DB"));
-        Assertions.assertTrue(env.getRecycleBin().recycleDatabase(original, Set.of("t"), members,
-                replay, true, 0));
+        Assertions.assertTrue(env.getRecycleBin().recycleDatabase(original, names, members,
+                replay, force, force ? 0L : 150L));
         Mockito.when(catalog.getDbNullable(1L)).thenReturn(null);
         Mockito.when(catalog.getDbOrMetaException(1L)).thenThrow(new MetaNotFoundException("dropped DB"));
         Database replacement = Mockito.mock(Database.class);
@@ -1257,6 +1325,233 @@ class ChangelogStagedSchemaTest {
         Mockito.when(catalog.getDbNullable(99L)).thenReturn(replacement);
         Mockito.when(catalog.getDbIds()).thenReturn(List.of(99L));
         return original;
+    }
+
+    private void dropBeforeDatabase(Env env, OlapTable table, boolean replay, boolean force, EditLog log)
+            throws Exception {
+        InternalCatalog catalog = env.getInternalCatalog();
+        Database db = catalog.getDbNullable(1L);
+        Mockito.when(db.getFullName()).thenReturn("orders");
+        Mockito.when(db.writeLockIfExist()).thenReturn(true);
+        Mockito.when(db.getTableOrMetaException(2L)).thenReturn(table);
+        Mockito.doAnswer(call -> {
+            table.markDropped();
+            return null;
+        }).when(db).unregisterTable(2L);
+        Mockito.doCallRealMethod().when(catalog).unprotectDropTable(Mockito.eq(db), Mockito.same(table),
+                Mockito.eq(force), Mockito.eq(replay), Mockito.anyLong());
+        Env services = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(services.getEditLog()).thenReturn(log);
+        CatalogRecycleBin bin = env.getRecycleBin();
+        try (var current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(services);
+            current.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            current.when(Env::getCurrentRecycleBin).thenReturn(bin);
+            if (replay) {
+                Mockito.doCallRealMethod().when(catalog).replayDropTable(db, 2L, force, force ? 0L : 101L);
+                catalog.replayDropTable(db, 2L, force, force ? 0L : 101L);
+            } else {
+                Mockito.doCallRealMethod().when(catalog).dropTableWithoutCheck(db, table, false, force);
+                catalog.dropTableWithoutCheck(db, table, false, force);
+                Mockito.verify(log).logDropTable(Mockito.argThat(info -> info.getDbId() == 1L
+                        && info.getTableId() == 2L && info.isForceDrop() == force
+                        && info.getRecycleTime().equals(bin.getRecycleTimeById(2L))));
+            }
+        }
+        Assertions.assertSame(table, bin.getRecycledTable(1L, 2L));
+    }
+
+    @Test
+    void standaloneDropSurvivesImageAndRetriesAfterDatabaseDrop() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        dropBeforeDatabase(env, table, false, false, Mockito.mock(EditLog.class));
+        CatalogRecycleBin bin = env.getRecycleBin();
+        ByteArrayOutputStream image = new ByteArrayOutputStream();
+        bin.write(new DataOutputStream(image));
+        Database db = dropDatabaseAfterTable(env, false, false, Set.of(), Set.of());
+        ChangelogPreparation.Recovery recovery = new ChangelogPreparation.Recovery();
+        recovery.schedule(env, Runnable::run, (be, op) -> Assertions.fail("DROP DATABASE pending"));
+        Assertions.assertEquals(1, journal.size());
+        bin.confirmDatabaseDrop(db);
+        Assertions.assertSame(table, bin.getRecycledChangelogTable(1L, 2L));
+        AtomicLong sent = new AtomicLong();
+        recovery.schedule(env, Runnable::run, (be, op) -> {
+            Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, journal.get(1).getState());
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            return sent.incrementAndGet() == 1 ? null : new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(4, sent.get());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertThrows(DdlException.class, () -> bin.eraseDatabaseInstantly(1L));
+
+        CatalogRecycleBin restored = CatalogRecycleBin.read(new DataInputStream(
+                new ByteArrayInputStream(image.toByteArray())));
+        OlapTable copy = (OlapTable) restored.getRecycledTable(1L, 2L);
+        Assertions.assertNotSame(table, copy);
+        Env next = journalLeader(copy, journal);
+        Mockito.when(next.getRecycleBin()).thenReturn(restored);
+        dropDatabaseAfterTable(next, true, false, Set.of(), Set.of());
+        Assertions.assertSame(copy, restored.getRecycledChangelogTable(1L, 2L));
+        next.replayChangelogSwitchIntent(reload(journal.get(1)));
+        List<Long> retried = new ArrayList<>();
+        new ChangelogPreparation.Recovery().schedule(next, Runnable::run, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(job.getJobId(), op.getJobId());
+            Assertions.assertFalse(copy.isWriteLockHeldByCurrentThread());
+            retried.add(op.getBaseReplicaId());
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(job.getPlacement().getPairs().keySet(), Set.copyOf(retried));
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(2).getState());
+        env.replayChangelogSwitchIntent(reload(journal.get(2)));
+        CatalogRecycleBin.checkChangelogTableErasure(table);
+        CatalogRecycleBin.checkChangelogTableErasure(copy);
+        try (var current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(next);
+            restored.replayEraseTable(2L);
+        }
+        Assertions.assertTrue(restored.isRecycleDatabase(1L));
+        Assertions.assertNull(restored.getRecycledChangelogTable(1L, 2L));
+        new ChangelogPreparation.Recovery().schedule(next, Runnable::run,
+                (be, op) -> Assertions.fail("erased receipt"));
+        Mockito.verify(next.getInternalCatalog(), Mockito.never()).getDbNullable("orders");
+    }
+
+    @Test
+    void failedDropJournalCannotAuthorizeCleanup() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        startCleanupJob(env, table);
+        EditLog log = Mockito.mock(EditLog.class);
+        IllegalStateException failed = new IllegalStateException("DROP not committed");
+        Mockito.doThrow(failed).when(log).logDropTable(Mockito.any());
+        Assertions.assertSame(failed, Assertions.assertThrows(IllegalStateException.class,
+                () -> dropBeforeDatabase(env, table, false, true, log)));
+        CatalogRecycleBin bin = env.getRecycleBin();
+        Assertions.assertSame(table, bin.getRecycledTable(1L, 2L));
+        dropDatabaseAfterTable(env, true, false, Set.of("t"), Set.of(7L));
+        Assertions.assertNull(bin.getRecycledChangelogTable(1L, 2L));
+        new ChangelogPreparation.Recovery().schedule(env, Runnable::run,
+                (be, op) -> Assertions.fail("unconfirmed table drop"));
+        Assertions.assertEquals(1, journal.size());
+        Assertions.assertThrows(DdlException.class, () -> bin.eraseDatabaseInstantly(1L));
+    }
+
+    @Test
+    void replayMustDropTheRegisteredInstanceToConfirmTheReceipt() throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        startCleanupJob(env, table);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        OlapTable replacement = existingTable();
+        Mockito.when(db.getTableNullable(2L)).thenReturn(replacement);
+        dropBeforeDatabase(env, table, true, false, Mockito.mock(EditLog.class));
+        dropDatabaseAfterTable(env, true, false, Set.of(), Set.of());
+        Assertions.assertNull(env.getRecycleBin().getRecycledChangelogTable(1L, 2L));
+        Assertions.assertThrows(DdlException.class, () -> env.getRecycleBin().eraseDatabaseInstantly(1L));
+    }
+
+    @Test
+    void standaloneDropReceiptBindsExactEntryObjectAndJournalTime() throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        startCleanupJob(env, table);
+        CatalogRecycleBin bin = env.getRecycleBin();
+        table.markDropped();
+        Assertions.assertTrue(bin.recycleTable(1L, table, true, false, 101L));
+        var old = bin.getTableDropReceipt(1L, table);
+        Assertions.assertNotNull(old);
+        bin.confirmTableDrop(old, table, 1L, 2L, false, 101L);
+        try (var current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            bin.replayEraseTable(2L);
+        }
+        Assertions.assertNull(bin.getRecycledTable(1L, 2L));
+        Assertions.assertNull(bin.getRecycleTimeById(2L));
+        Assertions.assertTrue(bin.recycleTable(1L, table, true, false, 101L));
+        var fresh = bin.getTableDropReceipt(1L, table);
+        Assertions.assertNotNull(fresh);
+        Assertions.assertNotSame(old, fresh);
+        // Even a matching replay cannot adopt a duplicate entry for this same table instance.
+        table.unmarkDropped();
+        dropBeforeDatabase(env, table, true, false, Mockito.mock(EditLog.class));
+        OlapTable other = existingTable();
+        other.markDropped();
+        Assertions.assertNull(bin.getTableDropReceipt(1L, other));
+        Assertions.assertNull(bin.getTableDropReceipt(99L, table));
+        bin.confirmTableDrop(old, table, 1L, 2L, false, 101L);
+        bin.confirmTableDrop(fresh, other, 1L, 2L, false, 101L);
+        bin.confirmTableDrop(fresh, table, 99L, 2L, false, 101L);
+        bin.confirmTableDrop(fresh, table, 1L, 2L, false, 102L);
+        bin.confirmTableDrop(fresh, table, 1L, 2L, true, 101L);
+        dropDatabaseAfterTable(env, true, false, Set.of(), Set.of());
+        Assertions.assertNull(bin.getRecycledChangelogTable(1L, 2L));
+        Assertions.assertThrows(DdlException.class, () -> bin.eraseDatabaseInstantly(1L));
+    }
+
+    @Test
+    void replayedStandaloneDropSurvivesNameCapsWithoutJoiningDatabaseRecovery() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        env.recordChangelogSwitchIntent(job.cancelled());
+        dropBeforeDatabase(env, table, true, true, Mockito.mock(EditLog.class));
+        CatalogRecycleBin bin = env.getRecycleBin();
+        OlapTable newer = Mockito.mock(OlapTable.class);
+        Mockito.when(newer.getId()).thenReturn(7L);
+        Mockito.when(newer.getName()).thenReturn("t");
+        Mockito.when(newer.getType()).thenReturn(Table.TableType.OLAP);
+        Mockito.when(newer.tryReadLock(0, TimeUnit.MILLISECONDS)).thenReturn(true);
+        Assertions.assertTrue(bin.recycleTable(1L, newer, true, false, 200L));
+        Database original = dropDatabaseAfterTable(env, true, false, Set.of("t"), Set.of(7L));
+        InternalCatalog catalog = env.getInternalCatalog();
+        Database replacement = catalog.getDbNullable(99L);
+        Assertions.assertTrue(bin.recycleDatabase(replacement, Set.of(), Set.of(), true, false, 300L));
+        Assertions.assertNull(bin.getRecycledChangelogTable(99L, 2L));
+        Mockito.doCallRealMethod().when(catalog).beforeEraseTable(1L, table, false);
+        var tableCap = CatalogRecycleBin.class.getDeclaredMethod("eraseTableWithSameName", long.class,
+                String.class, long.class, int.class, List.class);
+        var dbCap = CatalogRecycleBin.class.getDeclaredMethod("eraseDatabaseWithSameName", String.class,
+                long.class, int.class, List.class);
+        tableCap.setAccessible(true);
+        dbCap.setAccessible(true);
+        try (var current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            tableCap.invoke(bin, 1L, "t", Long.MAX_VALUE, 1, new ArrayList<>(List.of(2L, 7L)));
+            dbCap.invoke(bin, "orders", Long.MAX_VALUE, 1, new ArrayList<>(List.of(1L, 99L)));
+        }
+        Mockito.verify(catalog).beforeEraseTable(1L, table, false);
+        bin.setRecycleTimeByIdForReplay(2L, 123L);
+        Assertions.assertNull(bin.getRecycledChangelogTable(1L, 2L));
+        bin.setRecycleTimeByIdForReplay(2L, 0L);
+        Assertions.assertSame(table, bin.getRecycledChangelogTable(1L, 2L));
+        Assertions.assertSame(newer, bin.getRecycledChangelogTable(1L, 7L));
+        Assertions.assertSame(original, bin.recoverDatabase("orders", 1L));
+        Mockito.verify(original).registerTable(newer);
+        Mockito.verify(original, Mockito.never()).registerTable(table);
+        Assertions.assertNull(bin.getRecycledChangelogTable(1L, 2L));
+        Assertions.assertNull(bin.getRecycledTable(1L, 7L));
+        Assertions.assertSame(table, bin.getRecycledTable(1L, 2L));
+        Mockito.when(original.isDropped()).thenReturn(false);
+        Mockito.when(original.getTables()).thenReturn(List.of(newer));
+        Mockito.when(original.getTableNullable(7L)).thenReturn(newer);
+        Mockito.when(catalog.getDbNullable(1L)).thenReturn(original);
+        Mockito.doReturn(original).when(catalog).getDbOrMetaException(1L);
+        Mockito.when(catalog.getDbIds()).thenReturn(List.of(1L));
+        new ChangelogPreparation.Recovery().schedule(env, Runnable::run, (be, op) -> {
+            Assertions.assertEquals(job.getJobId(), op.getJobId());
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(2).getState());
+        catalog.beforeEraseTable(1L, table, false);
+        Mockito.verify(catalog, Mockito.never()).getDbNullable("orders");
     }
 
     @Test

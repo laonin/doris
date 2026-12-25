@@ -322,6 +322,33 @@ public class TSOService extends MasterDaemon {
     }
 
     /**
+     * Observe a lower bound on future allocations during a table commit-order sample.
+     * No allocation, registration, retry or waiting. An in-flight transaction can already
+     * own an earlier timestamp, so this is meaningful only with the table version cut.
+     * A missing sample defers the switch, never a transaction.
+     */
+    public long tryChangelogLowerBound(Env env) {
+        if (env == null || env.getTSOService() != this || !env.isReady() || !env.isMaster()
+                || Config.isCloudMode() || !lock.tryLock()) {
+            return -1;
+        }
+        try {
+            long physical = globalTimestamp.getPhysicalTimestamp();
+            long logical = globalTimestamp.getLogicalCounter();
+            if (!isTsoEnabled() || !isInitialized.get() || physical <= 0
+                    || physical > TSOTimestamp.MAX_PHYSICAL_TIMESTAMP || logical < 0
+                    || logical >= TSOTimestamp.MAX_LOGICAL_COUNTER
+                    || physical >= durableState.getWindowEndPhysicalTimeMs()) {
+                return -1;
+            }
+            long current = globalTimestamp.composeTimestamp();
+            return current < TSOTimestamp.MAX_REAL_TSO ? TSOTimestamp.nextTso(current) : -1;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
      * Get the current composed TSO timestamp
      *
      * @return Current TSO timestamp combining physical time and logical counter

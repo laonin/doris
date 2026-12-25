@@ -1030,7 +1030,8 @@ public class InternalCatalog implements CatalogIf<Database> {
         }
         long recycleTime = 0;
         try {
-            unprotectDropTable(db, table, forceDrop, false, 0);
+            CatalogRecycleBin.RecycleTableInfo receipt =
+                    unprotectDropTableWithReceipt(db, table, forceDrop, false, 0);
             if (watch != null) {
                 watch.split();
                 costTimes.put("4:unprotectDropTable", watch.getSplitTime());
@@ -1044,6 +1045,8 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
             DropInfo info = new DropInfo(db.getId(), table.getId(), tableName, isView, forceDrop, recycleTime);
             Env.getCurrentEnv().getEditLog().logDropTable(info);
+            Env.getCurrentRecycleBin().confirmTableDrop(receipt, table, info.getDbId(), info.getTableId(),
+                    info.isForceDrop(), info.getRecycleTime());
             // The leader's initial scan may have run between unregister and recycle.
             // Queue only a hint here. Recovery rechecks the durable job outside the DROP locks.
             if (table instanceof OlapTable && ((OlapTable) table).hasChangelogSwitchHistory()) {
@@ -1076,6 +1079,17 @@ public class InternalCatalog implements CatalogIf<Database> {
         return String.format("Use 'DROP %s %s.%s'", type, dbName, table.getName());
     }
 
+    private CatalogRecycleBin.RecycleTableInfo unprotectDropTableWithReceipt(Database db, Table table,
+            boolean isForceDrop, boolean isReplay, long recycleTime) throws DdlException {
+        // Replay looks up the table before taking the DB lock. Check the registered instance
+        // under both locks, and never certify an earlier entry on a duplicate insert.
+        boolean original = table instanceof OlapTable && !table.isDropped
+                && db.getTableNullable(table.getId()) == table;
+        boolean recycled = unprotectDropTable(db, table, isForceDrop, isReplay, recycleTime);
+        return recycled && original
+                ? Env.getCurrentRecycleBin().getTableDropReceipt(db.getId(), table) : null;
+    }
+
     public boolean unprotectDropTable(Database db, Table table, boolean isForceDrop, boolean isReplay,
             long recycleTime) throws DdlException {
         if (table instanceof MTMV) {
@@ -1097,11 +1111,12 @@ public class InternalCatalog implements CatalogIf<Database> {
         db.unregisterTable(table.getId());
         Env.getCurrentEnv().onTableChanged(table);
         StopWatch watch = StopWatch.createStarted();
-        Env.getCurrentRecycleBin().recycleTable(db.getId(), table, isReplay, isForceDrop, recycleTime);
+        boolean recycled = Env.getCurrentRecycleBin()
+                .recycleTable(db.getId(), table, isReplay, isForceDrop, recycleTime);
         watch.stop();
         LOG.info("finished dropping table[{}] in db[{}] recycleTable cost: {}ms",
                 table.getName(), db.getFullName(), watch.getTime());
-        return true;
+        return recycled;
     }
 
     public void unprotectDropIvmStreams(Database db, MTMV mtmv, boolean isForceDrop, boolean isReplay)
@@ -1142,7 +1157,12 @@ public class InternalCatalog implements CatalogIf<Database> {
         db.writeLock();
         table.writeLock();
         try {
-            unprotectDropTable(db, table, isForceDrop, isReplay, recycleTime);
+            CatalogRecycleBin.RecycleTableInfo receipt =
+                    unprotectDropTableWithReceipt(db, table, isForceDrop, isReplay, recycleTime);
+            if (isReplay) {
+                Env.getCurrentRecycleBin().confirmTableDrop(receipt, table, db.getId(), tableId,
+                        isForceDrop, recycleTime);
+            }
         } finally {
             table.writeUnlock();
             db.writeUnlock();
