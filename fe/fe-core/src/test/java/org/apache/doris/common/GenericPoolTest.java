@@ -21,6 +21,9 @@ import org.apache.doris.thrift.BackendService;
 import org.apache.doris.thrift.TAgentPublishRequest;
 import org.apache.doris.thrift.TAgentResult;
 import org.apache.doris.thrift.TAgentTaskRequest;
+import org.apache.doris.thrift.TChangelogInspectRequest;
+import org.apache.doris.thrift.TChangelogInspectResult;
+import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TCheckStorageFormatResult;
 import org.apache.doris.thrift.TCheckWarmUpCacheAsyncRequest;
 import org.apache.doris.thrift.TCheckWarmUpCacheAsyncResponse;
@@ -110,6 +113,16 @@ public class GenericPoolTest {
     }
 
     private static class InternalProcessor implements BackendService.Iface {
+        @Override
+        public TChangelogInspectResult inspectChangelogWrite(TChangelogInspectRequest request) {
+            throw new UnsupportedOperationException("Changelog inspection is not supported by this test backend");
+        }
+
+        @Override
+        public TStatus switchChangelogPair(TChangelogPairRequest request) {
+            throw new UnsupportedOperationException("Changelog pair RPC not supported by this test backend");
+        }
+
         public InternalProcessor() {
             //
         }

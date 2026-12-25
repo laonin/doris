@@ -35,6 +35,9 @@ import org.apache.doris.thrift.TAgentResult;
 import org.apache.doris.thrift.TAgentTaskRequest;
 import org.apache.doris.thrift.TBackend;
 import org.apache.doris.thrift.TBackendInfo;
+import org.apache.doris.thrift.TChangelogInspectRequest;
+import org.apache.doris.thrift.TChangelogInspectResult;
+import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TCheckStorageFormatResult;
 import org.apache.doris.thrift.TCheckWarmUpCacheAsyncRequest;
 import org.apache.doris.thrift.TCheckWarmUpCacheAsyncResponse;
@@ -146,6 +149,16 @@ public class MockedBackendFactory {
     public abstract static class BeThriftService implements BackendService.Iface {
         protected MockedBackend backend;
         protected Backend backendInFe;
+
+        @Override
+        public TChangelogInspectResult inspectChangelogWrite(TChangelogInspectRequest request) {
+            throw new UnsupportedOperationException("Changelog inspection is not supported by this test backend");
+        }
+
+        @Override
+        public TStatus switchChangelogPair(TChangelogPairRequest request) {
+            throw new UnsupportedOperationException("Changelog pair RPC not supported by this test backend");
+        }
 
         public void setBackend(MockedBackend backend) {
             this.backend = backend;
