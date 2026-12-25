@@ -702,7 +702,8 @@ static Status record_changelog_decision(const TChangelogPairRequest& op,
     const auto& meta = base->tablet_meta();
     auto decision = changelog_pair::decide(meta->changelog_pair(), meta->changelog_tablet_id(),
                                            identity, companion != nullptr);
-    if (decision == Decision::REJECT) {
+    if (decision == Decision::REJECT ||
+        (meta->changelog_pair() && meta->changelog_pair()->has_activation())) {
         return Status::Aborted("Stale or conflicting changelog pair");
     }
     // A lost publish reply may be retried after legitimate events have arrived.
@@ -1075,6 +1076,374 @@ Status read_installed_event(TabletManager& manager, const TChangelogDeriveReques
 
 } // namespace changelog_pair
 
+// A legacy PUBLISH never gets to infer a durable FE decision from local events.
+static Status check_activation_scope(const TabletManager::ChangelogActivation& decision,
+                                     const TChangelogPairRequest& op, const ChangelogPairPB& pair) {
+    const auto& req = op.companion;
+    const auto replica = decision.base_replicas.find(op.base_replica_id);
+    const auto part = decision.partitions.find(req.partition_id);
+    if (decision.version != 2 || decision.db_id <= 0 || decision.table_id != req.table_id ||
+        decision.job_id != op.job_id || decision.job_id != op.period_id ||
+        decision.source_period_id != 0 || decision.mapping.entries_size() == 0 ||
+        decision.base_index_id <= 0 ||
+        decision.companion_index_id <= 0 || decision.base_index_id == decision.companion_index_id ||
+        decision.start_tso <= 0 || decision.start_tso == std::numeric_limits<int64_t>::max() ||
+        replica == decision.base_replicas.end() || part == decision.partitions.end()) {
+        return Status::Aborted("Missing or unrelated changelog activation");
+    }
+    const auto& placement = replica->second;
+    const auto& range = part->second;
+    if (placement.partition_id != req.partition_id || placement.backend_id <= 0 ||
+        placement.backend_id != BackendOptions::get_backend_id() ||
+        placement.base_schema_hash != req.base_schema_hash ||
+        placement.prepared.phase() != ChangelogPairPB::PREPARED ||
+        placement.prepared.has_activation() ||
+        !changelog_pair::matches(placement.prepared, pair) ||
+        range.frozen < pair.start_version() || range.committed < range.frozen ||
+        range.committed == std::numeric_limits<int64_t>::max() ||
+        placement.continuous_through != range.committed ||
+        range.last_event_tso.has_value() != (range.committed > range.frozen) ||
+        (range.last_event_tso && (*range.last_event_tso < decision.start_tso ||
+                                  *range.last_event_tso == std::numeric_limits<int64_t>::max()))) {
+        return Status::Aborted("Wrong changelog activation replica or range");
+    }
+    return changelog::validate_mapping(decision.mapping);
+}
+
+// Before checkpoint a visible base version may only have a standalone key.
+// Admit the same version in both places only when its physical binding agrees.
+struct PublishBaseRow {
+    int64_t end;
+    std::string id;
+    std::string binding;
+    bool operator==(const PublishBaseRow&) const = default;
+};
+
+static Status read_publish_base_rows(Tablet* base, const TabletMetaPB& owner, int64_t through,
+                                     std::map<int64_t, PublishBaseRow>* rows) {
+    if (owner.inc_rs_metas_size()) {
+        return Status::Aborted("Ambiguous changelog base history");
+    }
+    auto add = [&](const RowsetMetaPB& row, bool standalone) {
+        if (!row.has_rowset_state() || row.rowset_state() != VISIBLE || !row.has_start_version() ||
+            !row.has_end_version() || row.start_version() < 0 || row.end_version() > through ||
+            row.end_version() < row.start_version() || row.rowset_id_v2().empty() ||
+            row.is_recycled() || row.has_staged_event() ||
+            (row.end_version() > owner.changelog_pair().start_version() && row.has_commit_tso() &&
+             (row.commit_tso().start_tso() != -1 || row.commit_tso().end_tso() != -1)) ||
+            (row.has_tablet_id() && row.tablet_id() != base->tablet_id()) ||
+            (row.has_partition_id() && row.partition_id() != base->partition_id()) ||
+            (row.has_tablet_uid() && !(base->tablet_uid() == row.tablet_uid()))) {
+            return false;
+        }
+        PublishBaseRow ref {row.end_version(), row.rowset_id_v2(),
+                            row.staged_changelog().SerializeAsString()};
+        auto [it, fresh] = rows->emplace(row.start_version(), ref);
+        return fresh || (standalone && it->second == ref);
+    };
+    for (const auto& row : owner.rs_metas()) {
+        if (!add(row, false)) {
+            return Status::Aborted("Invalid durable changelog base version");
+        }
+    }
+    bool valid = true;
+    auto prefix = ROWSET_PREFIX + base->tablet_uid().to_string() + "_";
+    RETURN_IF_ERROR(base->data_dir()->get_meta()->iterate(
+            ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, prefix,
+            [&](std::string_view key, std::string_view value) {
+                RowsetMetaPB row;
+                valid = value.size() <= std::numeric_limits<int>::max() &&
+                        row.ParseFromArray(value.data(), static_cast<int>(value.size())) &&
+                        key == prefix + row.rowset_id_v2() && row.has_tablet_uid() &&
+                        row.has_tablet_id() && row.has_partition_id() && add(row, true);
+                return valid;
+            }));
+    return valid ? Status::OK() : Status::Aborted("Unresolved changelog base write");
+}
+
+// Both headers are pinned. check_prepared_history orders the events and checks
+// the empty prefix. The durable decision supplies the independent upper bound,
+// frozen boundary and last TSO for this partition, including zero-row events.
+static Status check_activation_history(const TabletManager::ChangelogActivation& decision,
+                                       const ChangelogPairPB& pair, Tablet* base, Tablet* child,
+                                       const TabletMetaPB& disk,
+                                       const std::map<int64_t, PublishBaseRow>& persisted,
+                                       std::vector<RowsetSharedPtr>* events) {
+    const auto& range = decision.partitions.at(child->partition_id());
+    const auto end = range.committed;
+    Versions source;
+    for (const auto& [version, rows] : base->rowset_map()) {
+        auto it = persisted.find(version.first);
+        const auto live = rows->rowset_meta()->get_rowset_pb(true);
+        if (it == persisted.end() || it->second.end != version.second ||
+            it->second.id != rows->rowset_id().to_string() || rows->rowset_meta_state() != VISIBLE ||
+            live.has_staged_event() ||
+            it->second.binding != live.staged_changelog().SerializeAsString() ||
+            conflicts_with_empty_history(version, rows, pair.start_version())) {
+            return Status::Aborted("Changed changelog activation source");
+        }
+        source.push_back(version);
+    }
+    if (source.size() != persisted.size() || base->max_version_unlocked() != end ||
+        !covers_changelog_prefix(source, end) || child->max_version_unlocked() != end ||
+        disk.tablet_state() != PB_RUNNING ||
+        !owns_cleanup_history(disk, base->tablet_uid(), base->schema_hash()) ||
+        !matches_cleanup_copy(child, disk) ||
+        child->rowset_map().size() != static_cast<size_t>(disk.rs_metas_size()) ||
+        child->tablet_meta()->all_rs_metas().size() != child->rowset_map().size()) {
+        return Status::Aborted("Incomplete changelog activation history");
+    }
+    Versions versions;
+    int64_t frozen = -1;
+    RETURN_IF_ERROR(check_prepared_history(child, pair, true, &versions, &frozen));
+    if (!covers_changelog_prefix(versions, end) ||
+        (frozen < 0 ? end : frozen) != range.frozen) {
+        return Status::Aborted("Changed frozen changelog prefix");
+    }
+    std::shared_ptr<const changelog::ResolvedChangelogLayout> layout;
+    RETURN_IF_ERROR(changelog::resolve_layout(base->tablet_schema_unlocked(),
+                                              child->tablet_schema_unlocked(), decision.mapping,
+                                              &layout));
+    const auto mapping = decision.mapping.SerializeAsString();
+    std::optional<int64_t> last;
+    for (const auto& row : disk.rs_metas()) {
+        auto live = child->get_rowset_by_version({row.start_version(), row.end_version()});
+        if (!live || live->rowset_id().to_string() != row.rowset_id_v2() ||
+            live->rowset_meta()->get_rowset_pb(true).has_staged_changelog()) {
+            return Status::Aborted("Wrong changelog activation rowset");
+        }
+        if (!row.has_staged_event()) {
+            continue;
+        }
+        const auto& proof = row.staged_event();
+        const auto& plan = proof.source().plan();
+        const auto* current = live->rowset_meta()->staged_event();
+        if (!current || current->SerializeAsString() != proof.SerializeAsString() ||
+            proof.prefix_version() != range.frozen || proof.lower_bound() != decision.start_tso ||
+            proof.version() > end || plan.db_id() != decision.db_id ||
+            plan.source_period_id() != decision.source_period_id ||
+            plan.schema_version() != base->tablet_schema_unlocked()->schema_version() ||
+            plan.source_index_id() != decision.base_index_id ||
+            plan.companion_index_id() != decision.companion_index_id ||
+            plan.mapping().SerializeAsString() != mapping) {
+            return Status::Aborted("Foreign changelog activation receipt");
+        }
+        // A compacted base can lose the singleton. Never substitute the compacted
+        // rowset as its source, or ignore a conflicting singleton still present.
+        auto original = base->get_rowset_by_version({proof.version(), proof.version()});
+        if (original) {
+            auto pb = original->rowset_meta()->get_rowset_pb(true);
+            if (!changelog_pair::matches_staged_rowset(plan, pb) ||
+                pb.staged_changelog().SerializeAsString() != proof.source().SerializeAsString() ||
+                pb.db_id() != decision.db_id || pb.table_id() != decision.table_id ||
+                pb.index_id() != decision.base_index_id || pb.txn_id() != plan.write_txn_id() ||
+                pb.num_rows() != proof.event_rows()) {
+                return Status::Aborted("Changelog activation source binding changed");
+            }
+        }
+        if (proof.version() == end) {
+            last = proof.event_tso();
+        }
+        events->push_back(std::move(live));
+    }
+    if (static_cast<int64_t>(events->size()) != end - range.frozen || last != range.last_event_tso) {
+        return Status::Aborted("Incomplete changelog events or wrong final TSO");
+    }
+    return Status::OK();
+}
+
+// The base header is the commit record. Its activation covers the exact local
+// projection, including the immutable cut and both physical tablet incarnations.
+static ChangelogPairPB bind_activation(const TabletManager::ChangelogActivation& decision,
+                                       ChangelogPairPB pair, const PUniqueId& base_uid,
+                                       const PUniqueId& child_uid) {
+    const auto& replica = decision.base_replicas.at(pair.base_replica_id());
+    const auto& range = decision.partitions.at(replica.partition_id);
+    auto* receipt = pair.mutable_activation();
+    receipt->set_version(decision.version);
+    receipt->set_db_id(decision.db_id);
+    receipt->set_table_id(decision.table_id);
+    receipt->set_partition_id(replica.partition_id);
+    receipt->set_backend_id(replica.backend_id);
+    receipt->set_base_schema_hash(*replica.base_schema_hash);
+    receipt->set_source_period_id(decision.source_period_id);
+    receipt->set_base_index_id(decision.base_index_id);
+    receipt->set_companion_index_id(decision.companion_index_id);
+    receipt->set_start_tso(decision.start_tso);
+    receipt->set_frozen(range.frozen);
+    receipt->set_committed(range.committed);
+    if (range.last_event_tso) {
+        receipt->set_last_event_tso(*range.last_event_tso);
+    }
+    *receipt->mutable_mapping() = decision.mapping;
+    *receipt->mutable_base_uid() = base_uid;
+    *receipt->mutable_companion_uid() = child_uid;
+    return pair;
+}
+
+// A historical PUBLISHED link without a receipt cannot prove this activation.
+// Compare the complete projected receipt, never just the job or current version.
+static bool matches_activation(const ChangelogPairPB& tag, const ChangelogPairPB& expected) {
+    return tag.phase() == ChangelogPairPB::PUBLISHED && tag.has_activation() &&
+           changelog_pair::matches(tag, expected) &&
+           tag.activation().SerializeAsString() == expected.activation().SerializeAsString();
+}
+
+Status TabletManager::verify_changelog_publish(const TChangelogPairRequest& op,
+                                               const ActivationLookup& lookup) {
+    return _apply_changelog_publish(op, lookup, false);
+}
+
+Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op,
+                                            const ActivationLookup& lookup) {
+    return _apply_changelog_publish(op, lookup, true);
+}
+
+Status TabletManager::_apply_changelog_publish(const TChangelogPairRequest& op,
+                                             const ActivationLookup& lookup, bool commit) {
+    ChangelogPairPB pair;
+    RETURN_IF_ERROR(parse_changelog_pair(op, &pair));
+    if (op.action != TChangelogPairAction::PUBLISH || !lookup) {
+        return Status::InvalidArgument("Changelog publish requires a durable activation");
+    }
+    const auto& req = op.companion;
+    const auto durable = lookup(req.table_id, op.job_id);
+    if (!durable) {
+        return Status::Aborted("No durable changelog activation");
+    }
+    // Snapshot the projection before any transition. No callbacks under BE locks.
+    const auto decision = *durable;
+    RETURN_IF_ERROR(check_activation_scope(decision, op, pair));
+
+    const std::string reason = "verify changelog publish";
+    RETURN_IF_ERROR(register_transition_tablet(req.base_tablet_id, reason));
+    Defer release_base([&] { unregister_transition_tablet(req.base_tablet_id, reason); });
+    RETURN_IF_ERROR(register_transition_tablet(req.tablet_id, reason));
+    Defer release_child([&] { unregister_transition_tablet(req.tablet_id, reason); });
+    auto base = get_tablet(req.base_tablet_id);
+    auto child = get_tablet(req.tablet_id);
+    if (!base || !child || !base->is_used() || base->data_dir() != child->data_dir() ||
+        (req.__isset.storage_medium && req.storage_medium != base->data_dir()->storage_medium())) {
+        return Status::Aborted("Missing or relocated changelog activation pair");
+    }
+    std::unique_lock base_pin(base->get_migration_lock(), std::try_to_lock);
+    std::unique_lock child_pin(child->get_migration_lock(), std::try_to_lock);
+    if (!base_pin || !child_pin) {
+        return Status::Aborted("Changelog activation registration busy");
+    }
+    std::vector<RowsetSharedPtr> events;
+    bool replayed = false;
+    auto observe = [&](bool install) -> Status {
+        TabletMetaPB disk;
+        TabletMetaPB owner;
+        RETURN_IF_ERROR(read_cleanup_header(child->data_dir(), pair, &disk));
+        RETURN_IF_ERROR(read_cleanup_owner(child.get(), disk, &owner));
+        const auto published = bind_activation(decision, pair, owner.tablet_uid(), disk.tablet_uid());
+        const bool replay = commit && owner.changelog_pair().phase() == ChangelogPairPB::PUBLISHED;
+        std::map<int64_t, PublishBaseRow> persisted;
+        if (!replay) {
+            bool pending = false;
+            RETURN_IF_ERROR(inspect_companion_writes(_engine, child.get(), false, &pending));
+            int64_t partition = 0;
+            std::set<int64_t> txns;
+            _engine.txn_manager()->get_tablet_related_txns(base->tablet_id(), base->tablet_uid(),
+                                                          &partition, &txns);
+            // A durable partial-update marker can precede in-memory registration.
+            // Use a delimited tablet prefix so a different tablet cannot veto this one.
+            for (auto id : {base->tablet_id(), child->tablet_id()}) {
+                auto prefix = fmt::format("{}{}_", PARTIAL_UPDATE_INFO_PREFIX, id);
+                RETURN_IF_ERROR(base->data_dir()->get_meta()->iterate(
+                        ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, prefix,
+                        [&](std::string_view, std::string_view) {
+                            pending = true;
+                            return false;
+                        }));
+            }
+            if (pending || !txns.empty()) {
+                return Status::Aborted("Changelog activation has in-flight writes");
+            }
+            RETURN_IF_ERROR(read_publish_base_rows(
+                    base.get(), owner, decision.partitions.at(req.partition_id).committed,
+                    &persisted));
+        }
+
+        std::shared_lock child_header(child->get_header_lock(), std::try_to_lock);
+        std::shared_lock read(base->get_header_lock(), std::defer_lock);
+        std::unique_lock write(base->get_header_lock(), std::defer_lock);
+        if (!child_header || !(install ? write.try_lock() : read.try_lock())) {
+            return Status::Aborted("Changelog activation headers busy");
+        }
+        RETURN_IF_ERROR(check_changelog_companion(req, pair, base->data_dir(), child.get()));
+        RETURN_IF_ERROR(check_changelog_base(op, base.get()));
+        const auto& meta = base->tablet_meta();
+        const auto& tag = meta->changelog_pair();
+        const auto state = changelog_pair::decide(tag, meta->changelog_tablet_id(), pair, true);
+        if ((state != changelog_pair::Decision::PUBLISH &&
+             state != changelog_pair::Decision::REPLAY) ||
+            !tag || owner.changelog_pair().SerializeAsString() != tag->SerializeAsString() ||
+            owner.changelog_tablet_id() != meta->changelog_tablet_id() ||
+            owner.tablet_state() != PB_RUNNING || owner.schema_hash() != base->schema_hash() ||
+            owner.shard_id() != meta->shard_id() || !(base->tablet_uid() == owner.tablet_uid()) ||
+            !base->tablet_uid().initialized() || base->tablet_uid() == disk.tablet_uid() ||
+            disk.tablet_state() != PB_RUNNING || disk.table_id() != req.table_id ||
+            disk.partition_id() != req.partition_id || !(child->tablet_uid() == disk.tablet_uid()) ||
+            disk.shard_id() != child->tablet_meta()->shard_id() ||
+            disk.changelog_pair().has_activation() ||
+            child->tablet_meta()->changelog_pair()->has_activation() ||
+            (tag->has_activation() && !matches_activation(*tag, published))) {
+            return Status::Aborted("Conflicting changelog activation owner");
+        }
+        if (replay) {
+            // New writes and compaction may have advanced both tablets. Never
+            // recreate the link or infer the original cut from their maxima.
+            if (install || state != changelog_pair::Decision::REPLAY ||
+                !matches_activation(*tag, published)) {
+                return Status::Aborted("Missing or mismatched changelog activation receipt");
+            }
+            replayed = true;
+            return Status::OK();
+        }
+        std::vector<RowsetSharedPtr> current;
+        RETURN_IF_ERROR(check_activation_history(decision, pair, base.get(), child.get(), disk,
+                                                 persisted, &current));
+        if (!install) {
+            events = std::move(current);
+            return Status::OK();
+        }
+        if (state != changelog_pair::Decision::PUBLISH || events != current ||
+            base->data_dir()->reach_capacity_limit(0)) {
+            return Status::Aborted("Changelog activation changed or disk full");
+        }
+        return meta->_publish_changelog_pair(base->data_dir(), published);
+    };
+    RETURN_IF_ERROR(observe(false));
+    if (replayed) {
+        return Status::OK();
+    }
+    // Keep the transition and rowset references, not the writer registration
+    // locks, across file I/O. A competing registration wins over publication.
+    if (commit) {
+        child_pin.unlock();
+        base_pin.unlock();
+    }
+    for (const auto& rows : events) {
+        if (!rows->check_rowset_segment()) {
+            return Status::Aborted("Unreadable changelog activation event");
+        }
+    }
+    // File checks ran without headers. Re-read both durable headers and transaction
+    // evidence, then recheck live history under the final exclusive base header.
+    if (!commit) {
+        return Status::OK();
+    }
+    if (get_tablet(req.base_tablet_id) != base || get_tablet(req.tablet_id) != child ||
+        !base_pin.try_lock() || !child_pin.try_lock() || !base->is_used() ||
+        base->data_dir() != child->data_dir()) {
+        return Status::Aborted("Changelog activation registration changed");
+    }
+    return observe(true);
+}
+
 Status TabletManager::check_migration_rowsets(Tablet* tablet) {
     if (!tablet->is_changelog_tablet()) {
         return Status::OK();
@@ -1096,6 +1465,13 @@ Status TabletManager::check_migration_rowsets(Tablet* tablet) {
 Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
     ChangelogPairPB identity;
     RETURN_IF_ERROR(parse_changelog_pair(op, &identity));
+#if !defined(BE_TEST) || defined(BE_BENCHMARK)
+    // The historical empty-only PUBLISH is exercised by internal pair tests.
+    // Never allow a decision-less request to publish even a quiet production pair.
+    if (op.action == TChangelogPairAction::PUBLISH) {
+        return Status::Aborted("Changelog publish requires a durable activation");
+    }
+#endif
     const auto& req = op.companion;
     // Serialize jobs targeting different destinations on the same base and
     // refuse concurrent clone, migration or drop instead of waiting for them.

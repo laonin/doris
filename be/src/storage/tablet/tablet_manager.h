@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <shared_mutex>
 #include <string>
@@ -77,6 +78,45 @@ public:
                          RuntimeProfile* profile);
 
     Status switch_changelog_pair(const TChangelogPairRequest& request);
+
+    // Read-only projection of the journaled FE activation (v2). Never construct it
+    // from the pair RPC, a PREPARED header, or a caller-supplied "committed" flag.
+    struct ChangelogActivation {
+        struct Range {
+            int64_t frozen = 0;
+            int64_t committed = 0;
+            std::optional<int64_t> last_event_tso;
+        };
+        struct Replica {
+            ChangelogPairPB prepared;
+            int64_t partition_id = 0;
+            int64_t backend_id = 0;
+            std::optional<int32_t> base_schema_hash;
+            int64_t continuous_through = 0;
+        };
+        int32_t version = 0;
+        int64_t db_id = 0;
+        int64_t table_id = 0;
+        int64_t job_id = 0;
+        int64_t source_period_id = -1;
+        int64_t start_tso = 0;
+        int64_t base_index_id = 0;
+        int64_t companion_index_id = 0;
+        PChangelogWriteColumnMappings mapping;
+        std::map<int64_t, Range> partitions;
+        std::map<int64_t, Replica> base_replicas;
+    };
+
+    // Trusted lookup by table and job. Absence or an undecided intent must return
+    // null. Verification neither changes the link nor authorizes a later blind save.
+    using ActivationLookup = std::function<std::shared_ptr<const ChangelogActivation>(
+            int64_t table_id, int64_t job_id)>;
+    Status verify_changelog_publish(const TChangelogPairRequest& request,
+                                    const ActivationLookup& lookup);
+
+    // Internal PUBLISH only. The existing RPC has no decision authority.
+    Status switch_changelog_pair(const TChangelogPairRequest& request,
+                                 const ActivationLookup& lookup);
 
     // Caller holds the exclusive migration lock, without a tablet shard or header lock.
     static Status check_migration_rowsets(Tablet* tablet);
@@ -195,6 +235,9 @@ public:
                                              uint64_t* max_base_rowset_delete_bitmap_score);
 
 private:
+    Status _apply_changelog_publish(const TChangelogPairRequest& request,
+                                    const ActivationLookup& lookup, bool commit);
+
     // Add a tablet pointer to StorageEngine
     // If force, drop the existing tablet add this new one
     //

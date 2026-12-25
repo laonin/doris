@@ -385,6 +385,8 @@ public:
     }
 
 private:
+    friend class TabletManager;
+    Status _publish_changelog_pair(DataDir* data_dir, const ChangelogPairPB& pair);
     Status _save_meta(DataDir* data_dir);
     void _check_mow_rowset_cache_version_size(size_t rowset_cache_version_size);
 

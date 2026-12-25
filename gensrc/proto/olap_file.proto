@@ -822,6 +822,28 @@ message ChangelogPairPB {
     optional int64 start_version = 8;
     optional int64 path_hash = 9;
     optional Phase phase = 10;
+
+    // Only on a PUBLISHED base. The pair itself carries the job, period,
+    // prepared start, replica identities, companion schema and path.
+    message Activation {
+        optional int32 version = 1;
+        optional int64 db_id = 2;
+        optional int64 table_id = 3;
+        optional int64 partition_id = 4;
+        optional int64 backend_id = 5;
+        optional int32 base_schema_hash = 6;
+        optional int64 source_period_id = 7;
+        optional int64 base_index_id = 8;
+        optional int64 companion_index_id = 9;
+        optional int64 start_tso = 10;
+        optional int64 frozen = 11;
+        optional int64 committed = 12;
+        optional int64 last_event_tso = 13;
+        optional PChangelogWriteColumnMappings mapping = 14;
+        optional PUniqueId base_uid = 15;
+        optional PUniqueId companion_uid = 16;
+    }
+    optional Activation activation = 11;
 }
 
 message TabletMetaPB {
