@@ -2037,16 +2037,27 @@ public class DatabaseTransactionMgr {
             if (idToRunningTransactionState.remove(transactionState.getTransactionId()) != null) {
                 runningTxnNums.decrementAndGet();
             }
-            TransactionState previous = idToFinalStatusTransactionState.put(
-                    transactionState.getTransactionId(), transactionState);
-            if (previous != null) {
-                changelogSources.remove(previous.getTransactionId());
+            long txnId = transactionState.getTransactionId();
+            TransactionState previous = idToFinalStatusTransactionState.put(txnId, transactionState);
+            // Replaying a final state replaces its contents, never its position in the expiry queue.
+            if (previous == null) {
+                if (transactionState.isShortTxn()) {
+                    finalStatusTransactionStateDequeShort.add(transactionState);
+                } else {
+                    finalStatusTransactionStateDequeLong.add(transactionState);
+                }
             }
-            changelogSources.add(transactionState, idToFinalStatusTransactionState);
-            if (transactionState.isShortTxn()) {
-                finalStatusTransactionStateDequeShort.add(transactionState);
-            } else {
-                finalStatusTransactionStateDequeLong.add(transactionState);
+            try {
+                if (previous != null) {
+                    changelogSources.remove(txnId);
+                }
+                if (transactionState.getTransactionStatus() == TransactionStatus.VISIBLE
+                        && transactionState.mayHaveStagedSource()) {
+                    changelogSources.add(transactionState, idToFinalStatusTransactionState);
+                }
+            } catch (RuntimeException e) {
+                // Optional source discovery must never interrupt normal publication or image replay.
+                LOG.warn("Failed to index staged changelog source for transaction {}", txnId, e);
             }
             if (transactionState.getSubTxnIds() != null) {
                 if (transactionState.getTransactionStatus() == TransactionStatus.VISIBLE
@@ -2416,6 +2427,12 @@ public class DatabaseTransactionMgr {
         }
     }
 
+    // Queue entries preserve order. The retained map supplies the current replay image,
+    // including revoked reports and the finish time used for expiry.
+    private TransactionState latestFinalState(TransactionState queued) {
+        return idToFinalStatusTransactionState.getOrDefault(queued.getTransactionId(), queued);
+    }
+
     private Pair<Long, Integer> unprotectedRemoveUselessTxns(long currentMillis,
             ConcurrentLinkedDeque<TransactionState> finalStatusTransactionStateDeque, int left) {
         long latestTxnId = -1;
@@ -2423,7 +2440,7 @@ public class DatabaseTransactionMgr {
         TransactionState transactionState;
         while ((transactionState = finalStatusTransactionStateDeque.peekFirst()) != null
                 && numOfClearedTransaction < left) {
-            if (transactionState.isExpired(currentMillis)) {
+            if (latestFinalState(transactionState).isExpired(currentMillis)) {
                 finalStatusTransactionStateDeque.pollFirst();
                 clearTransactionState(transactionState.getTransactionId());
                 latestTxnId = transactionState.getTransactionId();
@@ -2435,7 +2452,7 @@ public class DatabaseTransactionMgr {
         while ((Config.label_num_threshold > 0 && finalStatusTransactionStateDeque.size() > Config.label_num_threshold)
                 && numOfClearedTransaction < left) {
             transactionState = finalStatusTransactionStateDeque.peekFirst();
-            if (transactionState != null && transactionState.getFinishTime() != -1) {
+            if (transactionState != null && latestFinalState(transactionState).getFinishTime() != -1) {
                 finalStatusTransactionStateDeque.pollFirst();
                 clearTransactionState(transactionState.getTransactionId());
                 latestTxnId = transactionState.getTransactionId();
@@ -2450,7 +2467,11 @@ public class DatabaseTransactionMgr {
     private TransactionState removeFinalTransaction(long txnId) {
         TransactionState removed = idToFinalStatusTransactionState.remove(txnId);
         if (removed != null) {
-            changelogSources.remove(txnId);
+            try {
+                changelogSources.remove(txnId);
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to retire staged changelog source for transaction {}", txnId, e);
+            }
         }
         return removed;
     }
@@ -3094,11 +3115,11 @@ public class DatabaseTransactionMgr {
 
         // Use 2 queues instead of idToFinalStatusTransactionState to keep the order in queues.
         for (TransactionState transactionState : finalStatusTransactionStateDequeShort) {
-            transactionState.write(out);
+            latestFinalState(transactionState).write(out);
         }
 
         for (TransactionState transactionState : finalStatusTransactionStateDequeLong) {
-            transactionState.write(out);
+            latestFinalState(transactionState).write(out);
         }
     }
 

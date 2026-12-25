@@ -25,7 +25,9 @@ import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.cloud.catalog.CloudPartition;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.ChangelogSwitchInfo;
@@ -52,10 +54,12 @@ public final class ChangelogDisableCheck {
 
     private static final class CatalogCheck {
         private final InternalCatalog catalog;
+        private final Database sourceDb;
         private final long epoch;
         private final long drops;
 
-        CatalogCheck(Env env) throws AnalysisException {
+        CatalogCheck(Env env, Database db) throws AnalysisException {
+            sourceDb = db;
             epoch = env.getEpoch();
             catalog = env.getInternalCatalog();
             drops = catalog.getConsumerDbDropVersion();
@@ -78,12 +82,16 @@ public final class ChangelogDisableCheck {
     private final long periodId;
     private final long periodStart;
     private final long topology;
+    private final OlapTable sourceTable;
+    private final long nextTableVersion;
+    private final long baseIndexId;
     private final long companionId;
     private final int schemaVersion;
     private final long referenceTso;
     private final ChangelogConfig config;
     // These are local identity guards, never persisted or compared by mutable value.
     private final Map<Long, Partition> partitions = new HashMap<>();
+    private final Map<Long, MaterializedIndex> bases = new HashMap<>();
     private final Map<Long, MaterializedIndex> companions = new HashMap<>();
     private final Map<Long, Long> versions = new HashMap<>();
     private final Map<Long, Long> lastCommits = new HashMap<>();
@@ -95,11 +103,19 @@ public final class ChangelogDisableCheck {
         tableId = table.getId();
         periodId = table.getChangelogPeriodId();
         periodStart = table.getChangelogPeriodStartTso();
+        if (Config.isCloudMode() || table.getBaseIndexMeta() == null) {
+            throw new AnalysisException("Cannot verify local changelog versions for table " + tableId);
+        }
+        sourceTable = table;
+        // In local mode this is the next business version assigned by DatabaseTransactionMgr.
+        nextTableVersion = table.getNextVersion();
+        baseIndexId = table.getBaseIndexId();
         topology = table.getPartitionTopologyVersion();
         schemaVersion = table.getBaseSchemaVersion();
         config = new ChangelogConfig(table.getChangelogConfig());
         this.referenceTso = referenceTso;
-        if (dbId <= 0 || tableId <= 0 || !config.isTtlEnabled() || config.getConfigVersion() < 0
+        if (baseIndexId <= 0 || nextTableVersion <= 1 || table.conflictsWithRetiredChangelog()
+                || dbId <= 0 || tableId <= 0 || !config.isTtlEnabled() || config.getConfigVersion() < 0
                 || referenceTso <= 0 || referenceTso > TSOTimestamp.MAX_REAL_TSO
                 || periodId < 0 || periodStart < 0 || periodStart > referenceTso
                 || (periodId == 0) != (periodStart == 0)) {
@@ -117,6 +133,12 @@ public final class ChangelogDisableCheck {
         long cutoff = TSOTimestamp.calculateCutoff(referenceTso, config.getTtlSeconds());
         for (Partition partition : table.getPartitions()) {
             long id = partition.getId();
+            MaterializedIndex base = partition.getBaseIndex();
+            if (partition instanceof CloudPartition || base == null || base.getId() != baseIndexId
+                    || base.getState() != MaterializedIndex.IndexState.NORMAL) {
+                throw new AnalysisException("Cannot verify local base index for partition " + id);
+            }
+            bases.put(id, base);
             long visible = partition.getVisibleVersion();
             if (id <= 0 || partition.getState() != Partition.PartitionState.NORMAL
                     || visible < Partition.PARTITION_INIT_VERSION || visible != partition.getCommittedVersion()
@@ -181,7 +203,9 @@ public final class ChangelogDisableCheck {
 
     private static ChangelogDisableCheck inspect(long dbId, OlapTable table, long referenceTso,
             CatalogCheck catalogCheck) throws AnalysisException {
-        table.readLock();
+        if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            throw new AnalysisException("Cannot inspect changelog during a table change");
+        }
         try {
             return new ChangelogDisableCheck(dbId, table, referenceTso, catalogCheck);
         } finally {
@@ -190,33 +214,47 @@ public final class ChangelogDisableCheck {
     }
 
     static void preflight(Env env, Database db, OlapTable table) throws UserException {
-        // Doris has no complete registry of external readers. An empty list of
-        // Table Streams cannot establish that a Flink checkpoint was retired.
-        check(env, db, table, ExternalConsumers.UNKNOWN);
+        prepareDisable(env, db, table);
+    }
+
+    static ChangelogDisableCheck prepareDisable(Env env, Database db, OlapTable table) throws UserException {
+        return check(env, db, table, externalConsumers(env, db, table));
+    }
+
+    // No authoritative external checkpoint retirement proof exists yet. Neither the
+    // SQL preflight nor the decision builder accepts a caller-supplied override.
+    static ExternalConsumers externalConsumers(Env env, Database db, OlapTable table) {
+        return ExternalConsumers.UNKNOWN;
     }
 
     static ChangelogDisableCheck check(Env env, Database db, OlapTable table, ExternalConsumers consumers)
             throws UserException {
-        CatalogCheck catalogCheck = new CatalogCheck(env);
+        CatalogCheck catalogCheck = new CatalogCheck(env, db);
         verifyIdentity(env, db, table);
-        long referenceTso;
-        try {
-            // Allocate on the leader, outside the table lock. A cached clock may be uncalibrated.
-            referenceTso = env.getTSOService().getTSO();
-        } catch (RuntimeException e) {
-            throw new AnalysisException("Cannot obtain a current changelog retention timestamp", e);
-        }
-        ChangelogDisableCheck snapshot = inspect(db.getId(), table, referenceTso, catalogCheck);
+        ChangelogDisableCheck snapshot = inspect(db.getId(), table, leaderTso(env), catalogCheck);
         verifyTransactions(env, db.getId(), table.getId());
         ChangelogDependencies.checkInternal(db.getId(), table.getId(), env.getInternalCatalog().getDbs());
         catalogCheck.verify(env);
+        requireDetached(consumers);
+        return snapshot;
+    }
+
+    private static long leaderTso(Env env) throws AnalysisException {
+        try {
+            // Never consult a remote clock under a table lock.
+            return env.getTSOService().getTSO();
+        } catch (RuntimeException e) {
+            throw new AnalysisException("Cannot obtain a current changelog retention timestamp", e);
+        }
+    }
+
+    private static void requireDetached(ExternalConsumers consumers) throws AnalysisException {
         if (consumers == ExternalConsumers.ACTIVE) {
             throw new AnalysisException("An external consumer still depends on the changelog");
         }
         if (consumers != ExternalConsumers.DETACHED) {
             throw new AnalysisException("Cannot verify that external changelog consumers have detached");
         }
-        return snapshot;
     }
 
     private static void verifyIdentity(Env env, Database db, OlapTable table) throws AnalysisException {
@@ -259,13 +297,32 @@ public final class ChangelogDisableCheck {
                 || tables.stream().anyMatch(id -> id == null || id <= 0 || id == tableId);
     }
 
-    // Re-read rather than relying on the preflight's TTL or dependency snapshot.
-    // The caller must already serialize the decision with commits and registrations.
+    // The existing diagnostic API never yields a decision, even for a simulated DETACHED.
     void recheck(Env env, Database db, OlapTable table, ExternalConsumers consumers) throws UserException {
-        if (catalogCheck == null) {
+        recheck(env, db, table, consumers, null);
+    }
+
+    public record Boundary(long startTso, long endTso, long baseIndexId, long companionId,
+            Map<Long, Long> lastCommits) {
+    }
+
+    // Only ChangelogDisableDecision consumes this snapshot. Its caller must order the decision
+    // with commits and registrations. A returned boundary is not a reservation or a journal write.
+    public Boundary recheckForCommit(Env env, Database db, OlapTable table, ChangelogSwitchInfo job)
+            throws UserException {
+        if (job == null || table.isWriteLockHeldByCurrentThread() || db.isWriteLockHeldByCurrentThread()) {
+            throw new AnalysisException("Expected a disable preparation outside catalog and table write locks");
+        }
+        return recheck(env, db, table, externalConsumers(env, db, table), job);
+    }
+
+    private Boundary recheck(Env env, Database db, OlapTable table, ExternalConsumers consumers,
+            ChangelogSwitchInfo job) throws UserException {
+        if (catalogCheck == null || catalogCheck.sourceDb != db) {
             throw new AnalysisException("Missing changelog dependency preflight");
         }
         catalogCheck.verify(env);
+        long intentEpoch = table.getChangelogPlanEpoch();
         ActivityCheck activity = new ActivityCheck(env.getGlobalTransactionMgr(), dbId);
         ChangelogDependencies.Registrations registrations =
                 new ChangelogDependencies.Registrations(env.getInternalCatalog().getDbs());
@@ -279,40 +336,68 @@ public final class ChangelogDisableCheck {
         ChangelogDependencies.checkInternal(dbId, tableId, env.getInternalCatalog().getDbs());
         verifyTransactions(env, dbId, tableId);
         registrations.verify(env.getInternalCatalog().getDbs());
-        // A partition can advance during registration checks. Sample it together with
-        // the full TTL policy (an extension can publish twice at the same generation).
-        ChangelogDisableCheck last;
-        if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-            throw new AnalysisException("Cannot verify final changelog retention for table " + tableId);
+        // The close TSO must fall inside the activity and registration observations.
+        // The second external read and the clock must run outside the source lock.
+        long endTso = current.referenceTso;
+        if (job != null) {
+            endTso = leaderTso(env);
+            if (endTso <= current.referenceTso || endTso <= periodStart) {
+                throw new AnalysisException("Missing advancing changelog disable boundary");
+            }
+            requireDetached(externalConsumers(env, db, table));
+            verifyTransactions(env, dbId, tableId);
         }
-        try {
-            verifyRetention(table);
-            last = new ChangelogDisableCheck(dbId, table, current.referenceTso, null);
-        } finally {
-            table.readUnlock();
-        }
-        verifyUnchanged(last);
+        // Bracket the same source snapshot with registration generations. An earlier
+        // database can register a Stream while a later database is being verified.
+        verifySourceAt(table, job, endTso);
         verifyIdentity(env, db, table);
         catalogCheck.verify(env);
-        // Use the locked partition snapshot as the common observation point. An earlier
-        // database can register a Stream while a later database is being verified. Reuse
-        // the original generations on both sides of the snapshot, including for a
-        // create followed by a drop. Never acquire a database or MV lock under the table.
         registrations.verify(env.getInternalCatalog().getDbs());
         catalogCheck.verify(env);
-        // A TTL-only publication need not advance the transaction counter.
+        // Even an already-expired version advance or a TTL-only publication during
+        // registration verification invalidates the boundary. Re-read the whole source.
+        ChangelogDisableCheck last = verifySourceAt(table, job, endTso);
+        Boundary boundary = job == null ? null : new Boundary(periodStart, endTso, baseIndexId,
+                companionId, Map.copyOf(last.lastCommits));
+        // A writer can join after the last transaction scan, even without a visible version.
+        // Close the observation interval only after all table and catalog reads.
+        if (job != null && table.getChangelogPlanEpoch() != intentEpoch) {
+            throw new AnalysisException("Changelog preparation changed during disable");
+        }
+        if (!activity.unchanged(env.getGlobalTransactionMgr())) {
+            throw new AnalysisException("Cannot verify stable transaction activity during changelog disable");
+        }
+        return boundary;
+    }
+
+    private ChangelogDisableCheck verifySourceAt(OlapTable table, ChangelogSwitchInfo job, long endTso)
+            throws AnalysisException {
         if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
             throw new AnalysisException("Cannot verify final changelog retention for table " + tableId);
         }
+        ChangelogDisableCheck snapshot;
         try {
             verifyRetention(table);
+            if (job != null) {
+                verifyIntent(table, job, endTso);
+            }
+            snapshot = new ChangelogDisableCheck(dbId, table, endTso, null);
         } finally {
             table.readUnlock();
         }
-        // A writer can join after the last transaction scan, even without a visible version.
-        // Close the observation interval only after all table and catalog reads.
-        if (!activity.unchanged(env.getGlobalTransactionMgr())) {
-            throw new AnalysisException("Cannot verify stable transaction activity during changelog disable");
+        verifyUnchanged(snapshot);
+        return snapshot;
+    }
+
+    private void verifyIntent(OlapTable table, ChangelogSwitchInfo job, long endTso) throws AnalysisException {
+        if (table.isDropped || table.hasPendingChangelogIntent() || table.getChangelogSwitchIntent() != job
+                || job.getState() != ChangelogSwitchInfo.State.PREPARING || job.getPlacement() != null
+                || job.getDbId() != dbId || job.getTableId() != tableId || job.getJobId() <= periodId
+                || job.getTargetPeriodId() != 0 || !job.matchesSource(periodId, schemaVersion, config)
+                || !versions.equals(job.getPartitionVersions())
+                || job.expiredAt(TSOTimestamp.extractPhysicalTime(endTso))
+                || table.isTemporary() || table.isLegacyChangelog() || table.getIndexNameById(companionId) == null) {
+            throw new AnalysisException("Missing or stale changelog disable preparation for table " + tableId);
         }
     }
 
@@ -325,11 +410,13 @@ public final class ChangelogDisableCheck {
     private void verifyUnchanged(ChangelogDisableCheck current) throws AnalysisException {
         if (dbId != current.dbId || tableId != current.tableId || periodId != current.periodId
                 || periodStart != current.periodStart || topology != current.topology
-                || companionId != current.companionId
+                || sourceTable != current.sourceTable || nextTableVersion != current.nextTableVersion
+                || baseIndexId != current.baseIndexId || companionId != current.companionId
                 || schemaVersion != current.schemaVersion || !config.equals(current.config)
                 || current.referenceTso < referenceTso || !versions.equals(current.versions)
                 || !lastCommits.equals(current.lastCommits)
                 || versions.keySet().stream().anyMatch(id -> partitions.get(id) != current.partitions.get(id)
+                        || bases.get(id) != current.bases.get(id)
                         || companions.get(id) != current.companions.get(id))) {
             throw new AnalysisException("Changelog state changed since preflight, recheck required");
         }

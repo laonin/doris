@@ -31,6 +31,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.SinglePartitionInfo;
+import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.TableStreamBaseTableInfo;
@@ -41,6 +42,8 @@ import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVCacheManager;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.ivm.IvmInfo;
+import org.apache.doris.persist.ChangelogDisableDecision;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TStorageType;
@@ -62,6 +65,10 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -133,6 +140,182 @@ class ChangelogDisableCheckTest {
 
     private ChangelogDisableCheck check() throws Exception {
         return ChangelogDisableCheck.check(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    private ChangelogSwitchInfo installDisable() throws Exception {
+        Mockito.when(env.getInternalCatalog().getDbOrMetaException(1L)).thenReturn(db);
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(table);
+        Mockito.doCallRealMethod().when(env).replayChangelogSwitchIntent(Mockito.any());
+        ChangelogConfig target = ChangelogAlterPlan.analyze("t", table.getChangelogConfig(),
+                Map.of("changelog.enable", "false")).getTarget();
+        ChangelogSwitchInfo job = new ChangelogSwitchInfo(1, 2, 42, 0, 7,
+                Map.of(4L, table.getPartition(4).getVisibleVersion(), 5L, table.getPartition(5).getVisibleVersion()),
+                table.getChangelogConfig(), target);
+        env.replayChangelogSwitchIntent(job);
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        return job;
+    }
+
+    @Test
+    void detachedDiagnosticCannotAuthorizeARealDecision() throws Exception {
+        ChangelogSwitchInfo job = installDisable();
+        ChangelogDisableCheck diagnostic = check();
+        AnalysisException failure = Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogDisableDecision.atCommit(diagnostic, env, db, table, job));
+        Assertions.assertTrue(failure.getMessage().contains("external changelog consumers"), failure.getMessage());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void freshBoundaryBuildsOnlyAReplayableDecision() throws Exception {
+        commit(4, 8, EXPIRED);
+        ChangelogConfig policy = new ChangelogConfig(table.getChangelogConfig());
+        policy.setConfigVersion(9);
+        table.setChangelogConfig(policy);
+        ChangelogSwitchInfo job = installDisable();
+        long boundary = TSOTimestamp.nextTso(NOW);
+        Mockito.when(clock.getTSO()).thenReturn(NOW, NOW, boundary);
+        ChangelogSwitchInfo decision;
+        // Simulate only the external authority. All state transitions and retention checks are real.
+        try (MockedStatic<ChangelogDisableCheck> proof = Mockito.mockStatic(
+                ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS)) {
+            proof.when(() -> ChangelogDisableCheck.externalConsumers(env, db, table))
+                    .thenReturn(ExternalConsumers.DETACHED);
+            ChangelogDisableCheck preflight = ChangelogDisableCheck.prepareDisable(env, db, table);
+            decision = ChangelogDisableDecision.atCommit(preflight, env, db, table, job);
+        }
+        Assertions.assertTrue(decision.follows(job));
+        Assertions.assertEquals(ChangelogSwitchInfo.State.DISABLED, decision.getState());
+        Assertions.assertEquals(boundary, decision.getClosedPeriod().getEndTso());
+        Assertions.assertEquals(Map.of(4L, EXPIRED), decision.getClosedPeriod().getLastCommits());
+        Assertions.assertEquals(Map.of(4L, 8L, 5L, 1L), decision.getPartitionVersions());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertNotNull(table.getPartition(4).getIndex(16));
+
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        decision.write(new DataOutputStream(bytes));
+        ChangelogSwitchInfo persisted = ChangelogSwitchInfo.read(
+                new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+        env.replayChangelogSwitchIntent(persisted);
+        long epoch = table.getChangelogPlanEpoch();
+        env.replayChangelogSwitchIntent(persisted);
+        Assertions.assertEquals(epoch, table.getChangelogPlanEpoch());
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+        Assertions.assertEquals(9, table.getChangelogConfig().getConfigVersion());
+        Assertions.assertEquals(boundary, table.getRetiredChangelogPeriod(0).getClosedPeriod().getEndTso());
+        Assertions.assertNull(table.getPartition(4).getIndex(16));
+        Assertions.assertNotNull(table.getPartition(4).getIndex(3));
+    }
+
+    @Test
+    void stalledClockAndTtlExtendedAtTheCutRejectTheDecision() throws Exception {
+        commit(4, 8, EXPIRED);
+        ChangelogSwitchInfo job = installDisable();
+        ChangelogDisableCheck before = check();
+        Mockito.when(clock.getTSO()).thenReturn(NOW, NOW, NOW).thenAnswer(call -> {
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                ChangelogConfig extended = new ChangelogConfig(table.getChangelogConfig());
+                extended.setTtlSeconds(11);
+                table.setChangelogConfig(extended);
+            } finally {
+                table.writeUnlock();
+            }
+            return NOW + 1;
+        });
+        try (MockedStatic<ChangelogDisableCheck> proof = Mockito.mockStatic(
+                ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS)) {
+            proof.when(() -> ChangelogDisableCheck.externalConsumers(env, db, table))
+                    .thenReturn(ExternalConsumers.DETACHED);
+            AnalysisException stalled = Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogDisableDecision.atCommit(before, env, db, table, job));
+            Assertions.assertTrue(stalled.getMessage().contains("advancing"), stalled.getMessage());
+            AnalysisException changed = Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogDisableDecision.atCommit(before, env, db, table, job));
+            Assertions.assertTrue(changed.getMessage().contains("retention changed"), changed.getMessage());
+        }
+        Assertions.assertEquals(11, table.getChangelogConfig().getTtlSeconds());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void lostExternalEvidenceAndLateStreamBlockDecision() throws Exception {
+        ChangelogSwitchInfo job = installDisable();
+        Database other = new Database(8, "consumers");
+        Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(db, other));
+        OlapTableStream stream = sourceStream();
+        ChangelogDisableCheck before = check();
+        Mockito.when(clock.getTSO()).thenReturn(NOW, NOW + 1, NOW + 2, NOW + 3);
+        try (MockedStatic<ChangelogDisableCheck> proof = Mockito.mockStatic(
+                ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS)) {
+            proof.when(() -> ChangelogDisableCheck.externalConsumers(env, db, table))
+                    .thenReturn(ExternalConsumers.DETACHED, ExternalConsumers.UNKNOWN, ExternalConsumers.DETACHED)
+                    .thenAnswer(call -> {
+                        Assertions.assertTrue(other.registerTable(stream));
+                        return ExternalConsumers.DETACHED;
+                    });
+            AnalysisException unknown = Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogDisableDecision.atCommit(before, env, db, table, job));
+            Assertions.assertTrue(unknown.getMessage().contains("external changelog consumers"), unknown.getMessage());
+            AnalysisException changed = Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogDisableDecision.atCommit(before, env, db, table, job));
+            Assertions.assertTrue(changed.getMessage().contains("Consumer registration changed"), changed.getMessage());
+        }
+        Assertions.assertSame(stream, other.getTableNullable(stream.getId()));
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void lateGroupWriteAndCancelledJobCannotProduceDecision() throws Exception {
+        ChangelogSwitchInfo job = installDisable();
+        ChangelogDisableCheck before = check();
+        Mockito.when(clock.getTSO()).thenReturn(NOW, NOW + 1, NOW + 2, NOW + 3);
+        try (MockedStatic<ChangelogDisableCheck> proof = Mockito.mockStatic(
+                ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS)) {
+            proof.when(() -> ChangelogDisableCheck.externalConsumers(env, db, table))
+                    .thenReturn(ExternalConsumers.DETACHED).thenAnswer(call -> {
+                        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+                            current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(transactions);
+                            ChangelogWritePlan.observeGroupPlan(1);
+                        }
+                        return ExternalConsumers.DETACHED;
+                    }).thenReturn(ExternalConsumers.DETACHED);
+            AnalysisException writer = Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogDisableDecision.atCommit(before, env, db, table, job));
+            Assertions.assertTrue(writer.getMessage().contains("transaction activity"), writer.getMessage());
+            env.replayChangelogSwitchIntent(job.cancelled());
+            AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogDisableDecision.atCommit(before, env, db, table, job));
+            Assertions.assertTrue(stale.getMessage().contains("stale changelog disable"), stale.getMessage());
+        }
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void businessVersionOrExpiredWriteDuringLastRegistrationReadInvalidatesCheck() throws Exception {
+        ChangelogDisableCheck before = check();
+        Mockito.when(db.getConsumerRegistrationVersion()).thenReturn(0L, 0L).thenAnswer(call -> {
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                commit(4, 2, EXPIRED);
+            } finally {
+                table.writeUnlock();
+            }
+            return 0L;
+        }).thenReturn(0L);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        ChangelogDisableCheck after = check();
+        table.updateVisibleVersionAndTime(table.getNextVersion(), 123457);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> after.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertEquals(2, table.getPartition(4).getVisibleVersion());
+        Assertions.assertTrue(table.hasChangelog());
     }
 
     @Test

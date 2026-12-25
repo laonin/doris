@@ -50,6 +50,7 @@
 #include "runtime/exec_env.h"
 #include "service/backend_options.h"
 #include "storage/active_tablet_stats.h"
+#include "storage/changelog.h"
 #include "storage/compaction/cumulative_compaction_policy.h"
 #include "storage/compaction/cumulative_compaction_time_series_policy.h"
 #include "storage/data_dir.h"
@@ -366,7 +367,8 @@ static bool owns_cleanup_history(const TabletMetaPB& disk, const TabletUid& base
             !plan.has_schema_version() || plan.schema_version() < 0 || !plan.mapping().entries_size() ||
             proof.prefix_version() != prefix || (lower && lower != proof.lower_bound()) ||
             proof.event_tso() <= tso || !txns.insert(row->txn_id()).second ||
-            !sources.insert(source.rowset_id()).second) {
+            ids.contains(source.rowset_id()) || !sources.insert(source.rowset_id()).second ||
+            !changelog::validate_mapping(plan.mapping()).ok()) {
             return false;
         }
         lower = proof.lower_bound();
@@ -631,7 +633,7 @@ static bool matches_cleanup_copy(Tablet* tablet, const TabletMetaPB& disk) {
     return events == 0;
 }
 
-static Status verify_private_retirement(Tablet* tablet, const ChangelogPairPB& pair,
+static Status verify_live_private_history(Tablet* tablet, const ChangelogPairPB& pair,
                                         const TabletMetaPB& disk, Tablet* base) {
     if (disk.tablet_state() != PB_RUNNING || !changelog_pair::matches(disk.changelog_pair(), pair) ||
         !owns_cleanup_history(disk, base->tablet_uid(), base->schema_hash()) ||
@@ -639,6 +641,38 @@ static Status verify_private_retirement(Tablet* tablet, const ChangelogPairPB& p
         return Status::Aborted("Unverified changelog cleanup history");
     }
     return check_prepared_history(tablet, pair, true);
+}
+
+// A completed install survives base compaction. The source rowset can be stale
+// or gone, but the two tablet incarnations and their durable decisions must agree.
+// Call under the transition registrations and companion migration pin. No shard
+// or tablet header lock is held across the owner lookup.
+static Status verify_live_event_owner(Tablet* base, Tablet* companion, const TabletMetaPB& disk,
+                                      bool cancelling) {
+    TabletMetaPB owner;
+    RETURN_IF_ERROR(read_cleanup_owner(companion, disk, &owner));
+    const auto& pair = disk.changelog_pair();
+    const auto& saved = owner.changelog_pair();
+    std::shared_lock lock(base->get_header_lock(), std::try_to_lock);
+    if (!lock) {
+        return Status::Aborted("Busy private event owner");
+    }
+    const auto& meta = base->tablet_meta();
+    const auto& live = meta->changelog_pair();
+    if (!live || !changelog_pair::matches(*live, pair) || !changelog_pair::matches(saved, pair) ||
+        live->phase() != saved.phase() ||
+        (saved.phase() != ChangelogPairPB::PREPARED &&
+         !(cancelling && saved.phase() == ChangelogPairPB::CANCELLED)) ||
+        owner.tablet_state() != PB_RUNNING || base->tablet_state() != TabletState::TABLET_RUNNING ||
+        owner.changelog_tablet_id() != 0 || meta->changelog_tablet_id() != 0 ||
+        !base->is_used() || base->is_changelog_tablet() || base->data_dir() != companion->data_dir() ||
+        owner.tablet_id() != base->tablet_id() || owner.replica_id() != base->replica_id() ||
+        owner.table_id() != base->table_id() || owner.partition_id() != base->partition_id() ||
+        owner.schema_hash() != base->schema_hash() || owner.shard_id() != meta->shard_id() ||
+        !(base->tablet_uid() == owner.tablet_uid())) {
+        return Status::Aborted("Changed private event owner");
+    }
+    return Status::OK();
 }
 
 static Status record_changelog_decision(const TChangelogPairRequest& op,
@@ -801,6 +835,20 @@ static Status append_empty_changelog_range(Tablet* companion, const Version& ver
 static Status catch_up_changelog_pair(const TChangelogPairRequest& op,
                                       const ChangelogPairPB& identity, Tablet* base,
                                       Tablet* companion) {
+    // A lost install reply can leave an older map than the durable header.
+    // Never save an empty range over such an event, even after the base was
+    // compacted and no singleton source is available to derive it again.
+    TabletMetaPB disk;
+    RETURN_IF_ERROR(read_cleanup_header(companion->data_dir(), identity, &disk));
+    const bool installed = has_private_receipt(disk);
+    std::unique_lock<std::shared_timed_mutex> pin;
+    if (installed) {
+        pin = std::unique_lock(companion->get_migration_lock(), std::try_to_lock);
+        if (!pin) {
+            return Status::Aborted("Busy private event history");
+        }
+        RETURN_IF_ERROR(verify_live_event_owner(base, companion, disk, false));
+    }
     std::unique_lock lock(companion->get_header_lock(), std::try_to_lock);
     if (!lock) {
         return Status::Aborted("Changelog companion busy");
@@ -810,6 +858,12 @@ static Status catch_up_changelog_pair(const TChangelogPairRequest& op,
     Versions versions;
     int64_t frozen = -1;
     RETURN_IF_ERROR(check_prepared_history(companion, identity, true, &versions, &frozen));
+    if (installed != (frozen >= 0) ||
+        (installed && (disk.tablet_state() != PB_RUNNING ||
+                       !owns_cleanup_history(disk, base->tablet_uid(), base->schema_hash()) ||
+                       !matches_cleanup_copy(companion, disk)))) {
+        return Status::Aborted("Private catch-up history differs from disk");
+    }
     if (frozen >= 0 && op.catch_up_version > frozen) {
         return Status::Aborted("Cannot extend an empty prefix through private events");
     }
@@ -864,6 +918,135 @@ static Status inspect_companion_writes(StorageEngine& engine, Tablet* tablet, bo
     *pending = !txns.empty();
     return check_companion_rowsets(tablet, allow_visible);
 }
+
+namespace changelog_pair {
+
+// Match the original, successful source observation, not a new observation of
+// a compacted range. The request cannot supply a replacement event rowset.
+static bool matches_installed_request(const TChangelogDeriveRequest& request,
+                                      const PStagedEventReceipt& proof) {
+    const auto& observed = request.source;
+    const auto& req = observed.observed;
+    const auto& f = req.__isset;
+    const auto& wire = req.plan;
+    const auto& fields = wire.__isset;
+    const auto& source = proof.source();
+    const auto& plan = source.plan();
+    const auto& pair = proof.pair();
+    auto same_uid = [](const TUniqueId& id, const PUniqueId& uid) {
+        return id.hi == uid.hi() && id.lo == uid.lo();
+    };
+    PChangelogWriteColumnMappings mapping;
+    return request.__isset.source && request.__isset.prefix_version && request.__isset.lower_bound &&
+           request.__isset.event_tso && request.prefix_version == proof.prefix_version() &&
+           request.lower_bound == proof.lower_bound() && request.event_tso == proof.event_tso() &&
+           observed.__isset.status && observed.status.status_code == TStatusCode::OK &&
+           observed.__isset.observed && observed.__isset.base_uid && observed.__isset.companion_uid &&
+           observed.__isset.load_id && observed.__isset.rowset_id &&
+           same_uid(observed.base_uid, source.tablet_uid()) &&
+           same_uid(observed.companion_uid, proof.companion_uid()) &&
+           same_uid(observed.load_id, source.load_id()) && observed.rowset_id == source.rowset_id() &&
+           f.backend_id && req.backend_id > 0 && req.backend_id == BackendOptions::get_backend_id() &&
+           f.visible_version && req.visible_version == proof.version() &&
+           f.base_only && req.base_only && !f.commit_tso &&
+           f.partition_id && req.partition_id == source.partition_id() &&
+           f.base_schema_hash && req.base_schema_hash == source.schema_hash() &&
+           f.base_tablet_id && req.base_tablet_id == pair.base_tablet_id() &&
+           f.base_replica_id && req.base_replica_id == pair.base_replica_id() &&
+           f.companion_tablet_id && req.companion_tablet_id == pair.companion_tablet_id() &&
+           f.companion_replica_id && req.companion_replica_id == pair.companion_replica_id() &&
+           f.start_version && req.start_version == pair.start_version() &&
+           f.path_hash && req.path_hash == pair.path_hash() &&
+           f.schema_hash && req.schema_hash == pair.schema_hash() &&
+           f.plan && fields.db_id && wire.db_id == plan.db_id() &&
+           fields.table_id && wire.table_id == plan.table_id() &&
+           fields.job_id && wire.job_id == plan.job_id() &&
+           fields.write_txn_id && wire.write_txn_id == plan.write_txn_id() &&
+           fields.schema_version && wire.schema_version == plan.schema_version() &&
+           fields.source_period_id && wire.source_period_id == plan.source_period_id() &&
+           fields.target_period_id && wire.target_period_id == plan.target_period_id() &&
+           fields.source_index_id && wire.source_index_id == plan.source_index_id() &&
+           fields.companion_index_id && wire.companion_index_id == plan.companion_index_id() &&
+           fields.mapping && changelog::mapping_from_thrift(wire.mapping, &mapping).ok() &&
+           mapping.SerializeAsString() == plan.mapping().SerializeAsString();
+}
+
+// Read-only recovery for an already installed private event. Never generate an
+// event, publish a pair, or treat absence of a source version as a receipt.
+Status read_installed_event(TabletManager& manager, const TChangelogDeriveRequest& request,
+                            PStagedEventReceipt* receipt) {
+    if (!receipt) {
+        return Status::InvalidArgument("Missing private receipt output");
+    }
+    receipt->Clear();
+    const auto& req = request.source.observed;
+    if (!request.__isset.source || !request.source.__isset.observed ||
+        !req.__isset.base_tablet_id || !req.__isset.companion_tablet_id ||
+        req.base_tablet_id <= 0 || req.companion_tablet_id <= 0 ||
+        req.base_tablet_id == req.companion_tablet_id || !req.__isset.visible_version ||
+        req.visible_version <= 0) {
+        return Status::InvalidArgument("Invalid installed event request");
+    }
+    const std::string reason = "read installed changelog event";
+    RETURN_IF_ERROR(manager.register_transition_tablet(req.base_tablet_id, reason));
+    Defer release_base([&] { manager.unregister_transition_tablet(req.base_tablet_id, reason); });
+    RETURN_IF_ERROR(manager.register_transition_tablet(req.companion_tablet_id, reason));
+    Defer release_child([&] { manager.unregister_transition_tablet(req.companion_tablet_id, reason); });
+    auto base = manager.get_tablet(req.base_tablet_id);
+    auto child = manager.get_tablet(req.companion_tablet_id);
+    if (!base || !child || base->data_dir() != child->data_dir() || !child->is_used()) {
+        return Status::Aborted("Missing installed event pair");
+    }
+    std::unique_lock pin(child->get_migration_lock(), std::try_to_lock);
+    if (!pin) {
+        return Status::Aborted("Busy installed event destination");
+    }
+    ChangelogPairPB pair;
+    {
+        std::shared_lock header(child->get_header_lock(), std::try_to_lock);
+        if (!header || !child->tablet_meta()->changelog_pair()) {
+            return Status::Aborted("No private event identity");
+        }
+        pair = *child->tablet_meta()->changelog_pair();
+    }
+    if (!valid(pair) || pair.phase() != ChangelogPairPB::PREPARED ||
+        pair.base_tablet_id() != req.base_tablet_id || pair.companion_tablet_id() != child->tablet_id() ||
+        pair.companion_replica_id() != child->replica_id() || pair.schema_hash() != child->schema_hash()) {
+        return Status::Aborted("Wrong installed event pair");
+    }
+    TabletMetaPB disk;
+    RETURN_IF_ERROR(read_cleanup_header(child->data_dir(), pair, &disk));
+    RETURN_IF_ERROR(verify_live_event_owner(base.get(), child.get(), disk, false));
+    RETURN_IF_ERROR(check_companion_rowsets(child.get(), false));
+    RowsetSharedPtr rows;
+    PStagedEventReceipt found;
+    {
+        std::shared_lock header(child->get_header_lock(), std::try_to_lock);
+        if (!header || !child->is_changelog_tablet() ||
+            child->tablet_state() != TabletState::TABLET_RUNNING ||
+            child->tablet_meta()->changelog_tablet_id() != 0 ||
+            !child->tablet_meta()->changelog_pair() ||
+            child->tablet_meta()->changelog_pair()->phase() != ChangelogPairPB::PREPARED ||
+            !matches(*child->tablet_meta()->changelog_pair(), pair)) {
+            return Status::Aborted("Changed installed event destination");
+        }
+        RETURN_IF_ERROR(verify_live_private_history(child.get(), pair, disk, base.get()));
+        rows = child->get_rowset_by_version({req.visible_version, req.visible_version});
+        const auto* proof = rows ? rows->rowset_meta()->staged_event() : nullptr;
+        if (!proof || rows->rowset_id().to_string() != proof->event_rowset_id() ||
+            !matches_installed_request(request, *proof)) {
+            return Status::Aborted("Installed event does not match original observation");
+        }
+        found = *proof;
+    }
+    if (!rows->check_rowset_segment()) {
+        return Status::Aborted("Unreadable installed event");
+    }
+    *receipt = std::move(found);
+    return Status::OK();
+}
+
+} // namespace changelog_pair
 
 Status TabletManager::check_migration_rowsets(Tablet* tablet) {
     if (!tablet->is_changelog_tablet()) {
@@ -948,11 +1131,15 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
                                                      &pending_companion_write));
             if (op.action == TChangelogPairAction::CANCEL) {
                 RETURN_IF_ERROR(read_cleanup_header(observed->data_dir(), identity, &cancellation_header));
+                if (has_private_receipt(cancellation_header)) {
+                    RETURN_IF_ERROR(verify_live_event_owner(observed_base.get(), observed.get(),
+                                                            cancellation_header, true));
+                }
                 std::shared_lock header(observed->get_header_lock(), std::try_to_lock);
                 if (!header) {
                     return Status::Aborted("Changelog companion busy before cancellation");
                 }
-                RETURN_IF_ERROR(verify_private_retirement(observed.get(), identity,
+                RETURN_IF_ERROR(verify_live_private_history(observed.get(), identity,
                                                           cancellation_header, observed_base.get()));
             }
         }
@@ -1033,7 +1220,7 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
                 return Status::Aborted("Changelog companion busy during cancellation");
             }
             RETURN_IF_ERROR(check_changelog_companion(req, identity, dir, companion.get()));
-            RETURN_IF_ERROR(verify_private_retirement(companion.get(), identity,
+            RETURN_IF_ERROR(verify_live_private_history(companion.get(), identity,
                                                       cancellation_header, base.get()));
             RETURN_IF_ERROR(companion->tablet_meta()->save_changelog_companion(dir, true));
         }
@@ -1594,7 +1781,7 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
                         current.table_id != id.table_id || current.partition_id != id.partition_id) {
                         return Status::Aborted("Changelog orphan changed before shutdown");
                     }
-                    RETURN_IF_ERROR(verify_private_retirement(to_drop_tablet.get(), id.pair,
+                    RETURN_IF_ERROR(verify_live_private_history(to_drop_tablet.get(), id.pair,
                                                               disk, base.get()));
                     if (!is_drop_table_or_partition && !keep_files) {
                         RETURN_IF_ERROR(to_drop_tablet->tablet_meta()->save_changelog_companion(

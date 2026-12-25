@@ -21,6 +21,7 @@
 #include <gen_cpp/olap_file.pb.h>
 
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,13 +35,63 @@
 #include "storage/key/row_key_encoder.h"
 #include "storage/mow/historical_row_fetcher.h"
 #include "storage/partial_update_info.h"
+#include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/segment/historical_row_retriever.h"
+#include "storage/tablet/base_tablet.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/transform/transform_util.h"
 #include "util/time.h"
 
 namespace doris::changelog {
+
+// The ordinary writer sees the latest base version. A delayed background
+// reader must see V-1 even if V and V+1 have already overwritten the same key.
+Status pin_staged_before_image(RowsetWriterContext& context, const RowsetSharedPtr& visible) {
+    auto& cfg = context.write_changelog_opt().write_changelog_config();
+    auto& source = cfg.source;
+    auto base = source.base_tablet;
+    if (!base || !visible || !source.tablet_schema || !cfg.write_before ||
+        source.tablet_schema->keys_type() != UNIQUE_KEYS || !base->enable_unique_key_merge_on_write() ||
+        source.tablet_schema->has_sequence_col() || source.is_transient_rowset_writer ||
+        source.source_write_type != DataWriteType::TYPE_DIRECT || source.mow_context ||
+        source.partial_update_info || context.txn_id <= 0 || visible->num_segments() != 1 ||
+        visible->rowset_meta_state() != VISIBLE || visible->start_version() <= 1 ||
+        visible->start_version() != visible->end_version() || visible->rowset_meta()->tablet_id() != base->tablet_id()) {
+        return Status::Aborted("Cannot pin staged full-row MoW history");
+    }
+    const auto version = visible->start_version() - 1;
+    auto ids = std::make_shared<RowsetIdUnorderedSet>();
+    std::vector<RowsetSharedPtr> rows;
+    {
+        // Use the base tablet's version graph, and only current rowsets.
+        // A compaction crossing V-1 must defer activation, never read V instead.
+        std::shared_lock lock(base->get_header_lock(), std::try_to_lock);
+        if (!lock || base->get_rowset_by_version(visible->version()) != visible) {
+            return Status::Aborted("Staged before-image source changed or busy");
+        }
+        RETURN_IF_ERROR(base->get_all_rs_id_unlocked(version, ids.get()));
+        rows = base->get_rowset_by_ids(ids.get());
+    }
+    if (rows.size() != ids->size() || ids->contains(visible->rowset_id())) {
+        return Status::Aborted("Incomplete staged before-image snapshot");
+    }
+    for (const auto& rowset : rows) {
+        if (!rowset || rowset->end_version() > version || rowset->rowset_meta_state() != VISIBLE ||
+            rowset->rowset_meta()->tablet_id() != base->tablet_id() || rowset->rowset_meta()->has_delete_predicate()) {
+            return Status::Aborted("Unusable staged before-image history");
+        }
+    }
+    auto full = std::make_shared<PartialUpdateInfo>();
+    RETURN_IF_ERROR(full->init(base->tablet_id(), context.txn_id, *source.tablet_schema,
+                               UniqueKeyUpdateModePB::UPSERT, PartialUpdateNewRowPolicyPB::APPEND,
+                               {}, false, 0, 0, "UTC", ""));
+    source.mow_context = std::make_shared<MowContext>(version, context.txn_id, std::move(ids),
+                                                      std::move(rows),
+                                                      std::make_shared<DeleteBitmap>(base->tablet_id()));
+    source.partial_update_info = std::move(full);
+    return Status::OK();
+}
 
 static bool is_compatible_type_shape(const TabletColumn& source, const TabletColumn& target,
                                      bool allow_nullable_widening) {

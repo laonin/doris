@@ -122,12 +122,22 @@ public final class ChangelogSourceWindow {
 
         // A late mixed schema retry can revoke the staged reports even on a VISIBLE
         // transaction. Remove the original keys, never reconstruct them from its current schema.
-        private final ConcurrentHashMap<Long, List<Key>> byTransaction = new ConcurrentHashMap<>();
+        // Conditional removal must compare installation identity. A replacement can have
+        // exactly the same transaction ID and partition versions after replay.
+        private static final class Registration {
+            private final List<Key> keys;
+
+            private Registration(int size) {
+                keys = new ArrayList<>(size);
+            }
+        }
+
+        private final ConcurrentHashMap<Long, Registration> byTransaction = new ConcurrentHashMap<>();
 
         void remove(long txn) {
-            List<Key> keys = byTransaction.remove(txn);
-            if (keys != null) {
-                discard(keys);
+            Registration removed = byTransaction.remove(txn);
+            if (removed != null) {
+                discard(removed.keys);
             }
         }
 
@@ -142,38 +152,64 @@ public final class ChangelogSourceWindow {
             if (state.getTransactionStatus() != TransactionStatus.VISIBLE) {
                 return;
             }
+            Map<Long, TableCommitInfo> tables = state.getIdToTableCommitInfos();
+            if (tables == null || tables.isEmpty()) {
+                return;
+            }
             long txn = state.getTransactionId();
-            List<Key> keys = null;
-            for (TableCommitInfo table : state.getIdToTableCommitInfos().values()) {
-                if (table == null || !state.hasStagedSource(table.getTableId())
-                        || table.getIdToPartitionCommitInfo() == null) {
+            // Materialize only scalar keys and times before touching either index. In particular,
+            // a failing second partition cannot leave a first leg with no reverse entry.
+            Map<Key, Slot> pending = null;
+            for (var entry : tables.entrySet()) {
+                Long tableId = entry.getKey();
+                if (tableId == null || !state.hasStagedSource(tableId)) {
                     continue;
+                }
+                TableCommitInfo table = entry.getValue();
+                if (table == null || table.getTableId() != tableId) {
+                    return;
+                }
+                Map<Long, PartitionCommitInfo> parts = table.getIdToPartitionCommitInfo();
+                if (parts == null || parts.isEmpty()) {
+                    return;
                 }
                 long tso = table.getCommitTSO() == -1 ? table.getStagedCommitTso() : table.getCommitTSO();
                 Slot slot = new Slot(txn, tso, 1);
-                if (keys == null) {
-                    keys = new ArrayList<>();
+                if (pending == null) {
+                    pending = new HashMap<>();
                 }
-                for (PartitionCommitInfo part : table.getIdToPartitionCommitInfo().values()) {
-                    if (part != null) {
-                        Key key = new Key(table.getTableId(), part.getPartitionId(), part.getVersion());
-                        keys.add(key);
-                        slots.merge(key, slot, (old, ignored) -> new Slot(0, 0, old.owners + 1));
+                for (var leg : parts.entrySet()) {
+                    PartitionCommitInfo part = leg.getValue();
+                    if (part == null || leg.getKey() == null || part.getPartitionId() != leg.getKey()) {
+                        return;
                     }
+                    pending.put(new Key(tableId, leg.getKey(), part.getVersion()), slot);
                 }
             }
-            if (keys != null) {
-                // An expiry concurrent with installation must not leave a dangling index.
-                if (byTransaction.putIfAbsent(txn, keys) != null
-                        || (retained.get(txn) != state && byTransaction.remove(txn, keys))) {
-                    discard(keys);
+            if (pending == null || retained.get(txn) != state || byTransaction.containsKey(txn)) {
+                return;
+            }
+            Registration registration = new Registration(pending.size());
+            boolean installed = false;
+            try {
+                for (var entry : pending.entrySet()) {
+                    slots.merge(entry.getKey(), entry.getValue(), (old, ignored) -> new Slot(0, 0, old.owners + 1));
+                    registration.keys.add(entry.getKey());
                 }
+                installed = byTransaction.putIfAbsent(txn, registration) == null;
+            } finally {
+                if (!installed) {
+                    discard(registration.keys);
+                }
+            }
+            if (installed && retained.get(txn) != state && byTransaction.remove(txn, registration)) {
+                discard(registration.keys);
             }
         }
 
         Slot require(Key key) throws AnalysisException {
             Slot slot = slots.get(key);
-            if (slot == null || slot.txn <= 0) {
+            if (slot == null || slot.txn <= 0 || !byTransaction.containsKey(slot.txn)) {
                 throw new AnalysisException("Missing, expired or ambiguous changelog source for partition "
                         + key.partition + " version " + key.version);
             }
@@ -240,6 +276,19 @@ public final class ChangelogSourceWindow {
         for (var entry : sampled.entrySet()) {
             if (retained.get(entry.getKey()) != entry.getValue()) {
                 throw new AnalysisException("Changelog source expired during lookup for transaction " + entry.getKey());
+            }
+            // A mixed retry can revoke the original reports without replacing the transaction.
+            if (!entry.getValue().hasStagedSource(job.getTableId())) {
+                throw new AnalysisException("Changelog reports revoked during lookup for transaction "
+                        + entry.getKey());
+            }
+            Published source = ordered.get(entry.getKey());
+            for (var leg : source.getVersions().entrySet()) {
+                Slot slot = index.require(new Key(job.getTableId(), leg.getKey(), leg.getValue()));
+                if (slot.txn != entry.getKey() || slot.tso != source.getEventTso()) {
+                    throw new AnalysisException("Changelog source changed during lookup for transaction "
+                            + entry.getKey());
+                }
             }
         }
         return new Batch(ordered, new ChangelogSourceWindow(job, through, upper, previous));

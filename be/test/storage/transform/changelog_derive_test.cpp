@@ -49,6 +49,7 @@
 #include "storage/mow/mow_transform_test_base.h"
 #include "storage/partial_update_info.h"
 #include "storage/transform/block_transform.h"
+#include "storage/transform/changelog_derive.h"
 #include "testutil/test_config.h"
 
 namespace doris {
@@ -1107,6 +1108,75 @@ TEST_F(ChangelogDeriveTest, MowDeleteExistingAndNewKey) {
 // ===========================================================================
 // §5.3.3 / §5.3.4 BEFORE image (write_before=true). Previously 0 coverage.
 // ===========================================================================
+
+// Background replay is delayed until after a subsequent update. Neither the
+// replayed version itself nor a future version may supply the BEFORE image.
+TEST_F(ChangelogDeriveTest, StagedBeforeUsesExactPredecessorAfterAnotherUpdate) {
+    auto schema = create_changelog_pu_source_schema();
+    auto target = create_changelog_before_schema();
+    auto fill = [](Block& block, int32_t value) {
+        auto guard = block.mutate_columns_scoped();
+        auto& cols = guard.mutable_columns();
+        int32_t key = 1;
+        int8_t deleted = 0;
+        cols[0]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+        cols[1]->insert_data(reinterpret_cast<const char*>(&value), sizeof(value));
+        cols[2]->insert_data(reinterpret_cast<const char*>(&value), sizeof(value));
+        cols[3]->insert_data(reinterpret_cast<const char*>(&deleted), sizeof(deleted));
+    };
+    TabletSharedPtr base;
+    auto old = write_rowset_block(schema, 9010, 2, [&](Block& block) { fill(block, 10); }, &base);
+    TabletSharedPtr unused;
+    auto current = write_rowset_block(schema, 9011, 3, [&](Block& block) { fill(block, 11); }, &unused);
+    auto later = write_rowset_block(schema, 9012, 4, [&](Block& block) { fill(block, 12); }, &unused);
+    ASSERT_TRUE(old && current && later);
+    old->make_visible({0, 2}, -1);
+    ASSERT_TRUE(base->add_inc_rowset(current).ok());
+    ASSERT_TRUE(base->add_inc_rowset(later).ok());
+    RowsetWriterContext rwc;
+    rwc.txn_id = 73;
+    rwc.tablet = base;
+    rwc.tablet_schema = target;
+    rwc.write_type = DataWriteType::TYPE_DIRECT;
+    rwc.write_changelog_opt().enable = true;
+    auto& cfg = rwc.write_changelog_opt().write_changelog_config();
+    cfg.source.base_tablet = base;
+    cfg.source.tablet_schema = schema;
+    cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
+    cfg.write_before = true;
+    // An earlier version is missing. Do not silently convert the update to an insert.
+    EXPECT_FALSE(changelog::pin_staged_before_image(rwc, current).ok());
+    EXPECT_FALSE(cfg.source.mow_context);
+    EXPECT_FALSE(cfg.source.partial_update_info);
+    ASSERT_TRUE(base->add_inc_rowset(old).ok());
+    auto st = changelog::pin_staged_before_image(rwc, current);
+    ASSERT_TRUE(st.ok()) << st;
+    ASSERT_TRUE(cfg.source.mow_context);
+    EXPECT_EQ(2, cfg.source.mow_context->max_version);
+    ASSERT_EQ(1, cfg.source.mow_context->rowset_ptrs.size());
+    EXPECT_EQ(old, cfg.source.mow_context->rowset_ptrs.front());
+    EXPECT_FALSE(changelog::pin_staged_before_image(rwc, later).ok());
+    register_segment_lsns(rwc, 1);
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    auto chain = build_transform_chain(rwc);
+    auto ctx = exec_ctx(target, &rwc);
+    ctx.tablet = base;
+    ctx.mow_context = cfg.source.mow_context;
+    ctx.partial_update_info = cfg.source.partial_update_info;
+    Block block = schema->create_storage_block();
+    fill(block, 11);
+    ASSERT_TRUE(apply_no_correctness_check(chain, ctx, &block).ok());
+    ASSERT_EQ(1, block.rows());
+    ASSERT_EQ(8, block.columns());
+    EXPECT_EQ(static_cast<int64_t>(ChangelogOp::UPDATE), read_op(block, target->changelog_op_col_idx(), 0));
+    EXPECT_EQ(11, read_int(block, 1, 0));
+    EXPECT_EQ(11, read_int(block, 2, 0));
+    EXPECT_FALSE(read_is_null(block, 3, 0));
+    EXPECT_FALSE(read_is_null(block, 4, 0));
+    EXPECT_EQ(10, read_int(block, 3, 0));
+    EXPECT_EQ(10, read_int(block, 4, 0));
+    EXPECT_EQ(1000, read_lsn(block, target->changelog_lsn_col_idx(), 0));
+}
 
 // B19/B21: UPDATE & DELETE rows mirror the historical value columns into the
 // BEFORE columns; the APPEND row (no history) has BEFORE == NULL. BEFORE

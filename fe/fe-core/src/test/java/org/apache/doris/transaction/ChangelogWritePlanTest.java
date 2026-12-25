@@ -32,12 +32,15 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.persist.BatchRemoveTransactionsOperationV2;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.Placement;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.GroupCommitBlockSink;
 import org.apache.doris.planner.OlapTableSink;
+import org.apache.doris.task.PublishVersionTask;
 import org.apache.doris.thrift.TChangelogWriteColumnMapping;
 import org.apache.doris.thrift.TChangelogWriteColumnMappings;
 import org.apache.doris.thrift.TOlapTableSchemaParam;
@@ -55,7 +58,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -522,6 +531,213 @@ class ChangelogWritePlanTest {
                 () -> manager.readChangelogWindow(prepared, window));
         Assertions.assertTrue(expired.getMessage().contains("expired during lookup"));
         Assertions.assertEquals(20L, window.getAfter().get(5L).longValue());
+    }
+
+    @Test
+    void frozenWindowMissingCommitInfoCannotInterruptImageLoading() throws Exception {
+        ChangelogSwitchInfo prepared = windowJob();
+        DatabaseTransactionMgr manager = new DatabaseTransactionMgr(1, Mockito.mock(Env.class), null);
+        ChangelogSourceWindow window = ChangelogSourceWindow.freeze(prepared, prepared.getPartitionVersions(),
+                Map.of(5L, 11L, 8L, 10L), 100);
+        var json = GsonUtils.GSON.toJsonTree(windowSource(91, 101, 11, 0)).getAsJsonObject();
+        json.add("idToTableCommitInfos", null);
+        TransactionState missing = GsonUtils.GSON.fromJson(json, TransactionState.class);
+        Assertions.assertNull(missing.getIdToTableCommitInfos());
+        manager.unprotectUpsertTransactionState(missing, true);
+        TransactionState empty = Mockito.spy(txn(92, LoadJobSourceType.BACKEND_STREAMING, 2L));
+        empty.setTransactionStatus(TransactionStatus.VISIBLE);
+        manager.unprotectUpsertTransactionState(empty, true);
+        Mockito.verify(empty, Mockito.never()).getIdToTableCommitInfos();
+        Assertions.assertSame(missing, manager.getTransactionState(91L));
+        Assertions.assertEquals(TransactionStatus.VISIBLE, manager.getLabelState("load_92"));
+        Assertions.assertEquals(2, manager.getTransactionNum());
+        Assertions.assertTrue(manager.inspectChangelogCommits(prepared).getPublished().isEmpty());
+        Assertions.assertThrows(AnalysisException.class, () -> manager.readChangelogWindow(prepared, window));
+        manager.replayBatchRemoveTransaction(new BatchRemoveTransactionsOperationV2(1, 92, -1));
+        Assertions.assertEquals(0, manager.getTransactionNum());
+    }
+
+    @Test
+    void frozenWindowRepeatedImageRetainsOnlyLatestManifestAndExpiresOnce() throws Exception {
+        ChangelogSwitchInfo prepared = windowJob();
+        Env env = Mockito.mock(Env.class);
+        EditLog log = Mockito.mock(EditLog.class);
+        Mockito.when(env.getEditLog()).thenReturn(log);
+        DatabaseTransactionMgr manager = new DatabaseTransactionMgr(1, env, null);
+        ChangelogSourceWindow window = ChangelogSourceWindow.freeze(prepared, prepared.getPartitionVersions(),
+                Map.of(5L, 11L, 8L, 10L), 100);
+        TransactionState first = windowSource(93, 101, 11, 0);
+        first.setFinishTime(Long.MAX_VALUE);
+        manager.unprotectUpsertTransactionState(first, true);
+        manager.unprotectUpsertTransactionState(first, true);
+        Assertions.assertEquals(1, manager.getTransactionNum());
+        Assertions.assertTrue(manager.readChangelogWindow(prepared, window).getNext().isComplete());
+        TransactionState replacement = windowSource(93, 101, 11, 0);
+        replacement.setFinishTime(1L);
+        replacement.registerWriteSchema(93, plan(93));
+        manager.unprotectUpsertTransactionState(replacement, true);
+        Assertions.assertThrows(AnalysisException.class, () -> manager.readChangelogWindow(prepared, window));
+        ByteArrayOutputStream image = new ByteArrayOutputStream();
+        manager.unprotectWriteAllTransactionStates(new DataOutputStream(image));
+        try (DataInputStream input = new DataInputStream(new ByteArrayInputStream(image.toByteArray()))) {
+            TransactionState saved = TransactionState.read(input);
+            Assertions.assertEquals(93, saved.getTransactionId());
+            Assertions.assertNull(saved.getPublishedChangelogSource(prepared));
+            Assertions.assertEquals(-1, input.read());
+        }
+        // Expiry must consult the replacement finish time, without changing retention settings.
+        manager.removeUselessTxns(Long.MAX_VALUE - 1);
+        Assertions.assertEquals(0, manager.getTransactionNum());
+        Assertions.assertNull(manager.getTransactionState(93L));
+        manager.unprotectUpsertTransactionState(windowSource(93, 102, 11, 0), true);
+        Assertions.assertEquals(102L, manager.readChangelogWindow(prepared, window)
+                .getOrdered().get(93L).getEventTso());
+        Assertions.assertEquals(Map.of(5L, 11L, 8L, 10L), window.getUpper());
+    }
+
+    @Test
+    void frozenWindowLateCleanupCannotRemoveIdenticalReplayedKeys() throws Exception {
+        ChangelogSwitchInfo prepared = windowJob();
+        ChangelogSourceWindow window = ChangelogSourceWindow.freeze(prepared, prepared.getPartitionVersions(),
+                Map.of(5L, 11L, 8L, 10L), 100);
+        ChangelogSourceWindow.Index index = new ChangelogSourceWindow.Index();
+        TransactionState old = windowSource(98, 101, 11, 0);
+        TransactionState replay = windowSource(98, 102, 11, 0);
+        // Expire and restore the same keys between reverse registration and the
+        // original installer's final retention check. No thread scheduling dependency.
+        Map<Long, TransactionState> retained = new HashMap<>() {
+            private int reads;
+
+            @Override
+            public TransactionState get(Object key) {
+                if (++reads == 2) {
+                    remove(98L);
+                    index.remove(98L);
+                    put(98L, replay);
+                    index.add(replay, this);
+                }
+                return super.get(key);
+            }
+        };
+        retained.put(98L, old);
+        index.add(old, retained);
+        Assertions.assertTrue(retained.containsValue(replay));
+        Assertions.assertEquals(102L, window.read(prepared, index, retained).getOrdered().get(98L).getEventTso());
+    }
+
+    @Test
+    void frozenWindowFailedSecondLegCannotPoisonRebuiltKeys() throws Exception {
+        ChangelogSwitchInfo prepared = windowJob();
+        DatabaseTransactionMgr manager = new DatabaseTransactionMgr(1, Mockito.mock(Env.class), null);
+        ChangelogSourceWindow window = ChangelogSourceWindow.freeze(prepared, prepared.getPartitionVersions(),
+                Map.of(5L, 11L, 8L, 11L), 100);
+        TransactionState broken = windowSource(94, 101, 11, 11);
+        TableCommitInfo info = Mockito.spy(broken.getTableCommitInfo(2));
+        Map<Long, PartitionCommitInfo> legs = new LinkedHashMap<>();
+        legs.put(5L, info.getPartitionCommitInfo(5));
+        PartitionCommitInfo failed = Mockito.spy(info.getPartitionCommitInfo(8));
+        Mockito.doThrow(new IllegalStateException("unreadable version")).when(failed).getVersion();
+        legs.put(8L, failed);
+        Mockito.doReturn(legs).when(info).getIdToPartitionCommitInfo();
+        broken.putIdToTableCommitInfo(2, info);
+        manager.unprotectUpsertTransactionState(broken, true);
+        Mockito.verify(failed).getVersion();
+        Assertions.assertEquals(TransactionStatus.VISIBLE, manager.getLabelState("load_94"));
+        Assertions.assertThrows(AnalysisException.class, () -> manager.readChangelogWindow(prepared, window));
+        manager.cleanLabel("load_94", true);
+        manager.unprotectUpsertTransactionState(windowSource(95, 102, 11, 11), true);
+        Assertions.assertTrue(manager.readChangelogWindow(prepared, window).getNext().isComplete());
+    }
+
+    @Test
+    void frozenWindowRejectsInPlaceReportRevocationDuringLookup() throws Exception {
+        ChangelogSwitchInfo prepared = windowJob();
+        DatabaseTransactionMgr manager = new DatabaseTransactionMgr(1, Mockito.mock(Env.class), null);
+        ChangelogSourceWindow window = ChangelogSourceWindow.freeze(prepared, prepared.getPartitionVersions(),
+                Map.of(5L, 12L, 8L, 10L), 100);
+        TransactionState first = windowSource(96, 101, 11, 0);
+        TransactionState last = Mockito.spy(windowSource(97, 102, 12, 0));
+        manager.unprotectUpsertTransactionState(first, true);
+        manager.unprotectUpsertTransactionState(last, true);
+        Mockito.doAnswer(call -> {
+            first.registerWriteSchema(96, plan(96));
+            return call.callRealMethod();
+        }).when(last).getPublishedChangelogSource(prepared);
+        Assertions.assertThrows(AnalysisException.class, () -> manager.readChangelogWindow(prepared, window));
+        Assertions.assertSame(first, manager.getTransactionState(96L));
+        Assertions.assertEquals(prepared.getPartitionVersions(), window.getAfter());
+    }
+
+    @Test
+    void frozenWindowIndexFailureCannotAbortBasePublication() throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable dup = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            Partition part = dup.getPartition(CatalogTestUtil.testPartitionId2);
+            long before = part.getVisibleVersion();
+            long be = CatalogTestUtil.testBackendId1;
+            long tablet = CatalogTestUtil.testTabletId2;
+            part.getBaseIndex().getTablet(tablet).getReplicaByBackendId(be).setPathHash(14);
+            ChangelogSwitchInfo intent = new ChangelogSwitchInfo(db.getId(), dup.getId(), 40, 0,
+                    dup.getBaseSchemaVersion(), Map.of(part.getId(), before), dup.getChangelogConfig(),
+                    new ChangelogConfig(true, 86400, false))
+                    .withPlacement(new Placement(41, Map.of(part.getId(), "template"),
+                            Map.of(CatalogTestUtil.testReplicaId4,
+                                    new ReplicaPair(part.getId(), tablet, be, 14, 42, 43)),
+                            dup.getBaseIndexId(), mappedJob().getPlacement().getMapping()));
+            ChangelogSwitchInfo prepared = intent.prepared();
+            dup.writeLock();
+            try {
+                Assertions.assertTrue((boolean) Deencapsulation.invoke(dup, "applyChangelogSwitchIntent", intent));
+                Assertions.assertTrue((boolean) Deencapsulation.invoke(dup, "applyChangelogSwitchIntent", prepared));
+            } finally {
+                dup.writeUnlock();
+            }
+            TSOService clock = Mockito.mock(TSOService.class);
+            Deencapsulation.setField(env, "tsoService", clock);
+            Mockito.when(clock.tryAllocateStagedCommitTso(env)).thenReturn(701L);
+            TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
+                    TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+            long id = global.beginTransaction(db.getId(), List.of(dup.getId()), "window_failure", coordinator,
+                    LoadJobSourceType.BACKEND_STREAMING, 600);
+            TOlapTableSchemaParam wire = new TOlapTableSchemaParam().setDbId(db.getId())
+                    .setTableId(dup.getId()).setVersion(dup.getBaseSchemaVersion());
+            TxnWriteSchemaSnapshot snapshot;
+            dup.readLock();
+            try {
+                snapshot = TxnWriteSchemaSnapshot.captureForSink(db.getId(), id, dup, false)
+                        .attachStagedWrite(wire, id, dup);
+            } finally {
+                dup.readUnlock();
+            }
+            global.registerWriteSchema(db.getId(), id, snapshot);
+            global.commitTransaction(db, List.of(dup), id, List.of(new TabletCommitInfo(tablet, be)), 1000, null);
+            TransactionState state = log.getTransaction(id);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+            Assertions.assertTrue(state.hasStagedSource(dup.getId()));
+            TableCommitInfo info = Mockito.spy(state.getTableCommitInfo(dup.getId()));
+            Mockito.doThrow(new IllegalStateException("staged time unavailable")).when(info).getStagedCommitTso();
+            state.putIdToTableCommitInfo(dup.getId(), info);
+            PublishVersionTask task = new PublishVersionTask(be, id, db.getId(), null, System.currentTimeMillis());
+            task.setFinished(true);
+            task.setSuccTablets(Map.of(tablet, before + 1));
+            state.addPublishVersionTask(be, task);
+            Map<Long, Long> visible = new HashMap<>();
+            global.finishTransaction(db.getId(), id, visible, new HashMap<>());
+            Mockito.verify(info).getStagedCommitTso();
+            Assertions.assertEquals(TransactionStatus.VISIBLE, global.getTransactionState(db.getId(), id)
+                    .getTransactionStatus());
+            Assertions.assertEquals(before + 1, part.getVisibleVersion());
+            Assertions.assertEquals(before + 1, visible.get(part.getId()).longValue());
+            Assertions.assertEquals(-1L, state.getCommitTSO());
+            ChangelogSourceWindow window = ChangelogSourceWindow.freeze(prepared,
+                    prepared.getPartitionVersions(), Map.of(part.getId(), before + 1), 700);
+            Assertions.assertThrows(AnalysisException.class, () -> global.readChangelogWindow(prepared, window));
+        }
     }
 
     @Test

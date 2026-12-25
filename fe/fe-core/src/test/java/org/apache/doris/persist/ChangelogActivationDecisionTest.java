@@ -1,0 +1,221 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.persist;
+
+import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.common.io.Text;
+import org.apache.doris.common.io.Writable;
+import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
+import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision.Replay;
+import org.apache.doris.persist.ChangelogSwitchInfo.Placement;
+import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.thrift.TChangelogWriteColumnMapping;
+import org.apache.doris.thrift.TChangelogWriteColumnMappings;
+import org.apache.doris.transaction.ChangelogWriteMapping;
+import org.apache.doris.tso.TSOTimestamp;
+
+import com.google.gson.JsonObject;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+class ChangelogActivationDecisionTest {
+    private static final long START = TSOTimestamp.composeRealTso(10000, 1);
+    private static final Map<Long, Long> CUT = Map.of(4L, 12L, 5L, 81L);
+    private static final Map<Long, Long> COMMITTED = Map.of(4L, 15L, 5L, 81L);
+    private static final Map<Long, Long> COVERAGE = Map.of(41L, 15L, 42L, 15L, 51L, 81L);
+
+    private ChangelogSwitchInfo preparing(long job) {
+        ChangelogWriteMapping mapping = ChangelogWriteMapping.fromThrift(new TChangelogWriteColumnMappings()
+                .setNeedHistoricalValue(false).setEntries(List.of(new TChangelogWriteColumnMapping()
+                        .setSourceColumnUniqueId(1).setCurrentColumnUniqueId(8))));
+        Placement placement = new Placement(6, Map.of(4L, "p4", 5L, "p5"), Map.of(
+                41L, new ReplicaPair(4, 40, 9, 309, 140, 141),
+                42L, new ReplicaPair(4, 40, 10, 310, 140, 142),
+                51L, new ReplicaPair(5, 50, 9, 309, 150, 151)), 3, mapping);
+        return new ChangelogSwitchInfo(1, 2, job, 0, 7, Map.of(4L, 10L, 5L, 81L),
+                new ChangelogConfig(), new ChangelogConfig(true, 86400, false)).withPlacement(placement);
+    }
+
+    private ChangelogSwitchInfo frozen() {
+        return preparing(20).prepared().withFrozenCut(START, CUT);
+    }
+
+    private ActivationDecision decision(ChangelogSwitchInfo job) {
+        return new ActivationDecision(job, 3, 6, COMMITTED, COVERAGE);
+    }
+
+    private DataInputStream input(ByteArrayOutputStream bytes) {
+        return new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()));
+    }
+
+    private ActivationDecision reload(ActivationDecision decision) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        decision.write(new DataOutputStream(bytes));
+        return ActivationDecision.read(input(bytes));
+    }
+
+    @Test
+    void duplicateReplayKeepsTheOriginalTimeAndRejectsCancellationAndReplacement() throws Exception {
+        ChangelogSwitchInfo job = frozen();
+        Map<Long, Long> committed = new HashMap<>(COMMITTED);
+        Map<Long, Long> coverage = new HashMap<>(COVERAGE);
+        ActivationDecision first = new ActivationDecision(job, 3, 6, committed, coverage);
+        committed.put(4L, 16L);
+        coverage.put(41L, 16L);
+        coverage.put(42L, 16L);
+        ChangelogSwitchInfo restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(job), ChangelogSwitchInfo.class);
+        Replay replay = new Replay(restored);
+        ActivationDecision durable = reload(first);
+        Assertions.assertFalse(replay.apply(durable, committed));
+        Assertions.assertNull(replay.getDecision());
+        Assertions.assertTrue(replay.apply(durable, COMMITTED));
+        Assertions.assertEquals(START, durable.getStartTso());
+        Assertions.assertEquals(20, durable.getPeriodId());
+        Assertions.assertEquals(3, durable.getBaseIndexId());
+        Assertions.assertEquals(6, durable.getCompanionIndexId());
+        Assertions.assertEquals(job.getPlacement(), durable.getPlacement());
+        Assertions.assertEquals(job.getTarget(), durable.getTarget());
+        Assertions.assertEquals(COMMITTED, durable.getCommitted());
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> durable.getCommitted().clear());
+        Assertions.assertTrue(replay.apply(reload(first), committed));
+        Assertions.assertFalse(replay.apply(new ActivationDecision(job, 3, 6, committed, coverage), committed));
+        Assertions.assertFalse(replay.apply(job.cancelled()));
+        Assertions.assertFalse(replay.apply(job.cancelled(ChangelogSwitchInfo.CancelReason.TIMEOUT)));
+        Assertions.assertSame(durable, replay.getDecision());
+    }
+
+    @Test
+    void restoredActivationRejectsLateCleanupAndKeepsItsBoundaryAfterMoreCommits() throws Exception {
+        ChangelogSwitchInfo job = frozen();
+        ActivationDecision image = reload(decision(job));
+        Replay restored = new Replay(image);
+        Map<Long, Long> latest = Map.of(4L, 27L, 5L, 92L);
+        Assertions.assertTrue(restored.apply(reload(decision(job)), latest));
+        Assertions.assertFalse(restored.apply(job.cancelled()));
+        Assertions.assertFalse(restored.apply(job.cancelled().cleaned()));
+        Assertions.assertFalse(restored.apply(preparing(21)));
+        Assertions.assertSame(image, restored.getDecision());
+        Assertions.assertEquals(START, restored.getDecision().getStartTso());
+        Assertions.assertEquals(COMMITTED, restored.getDecision().getCommitted());
+    }
+
+    @Test
+    void activationRequiresTheExactPreparedJobAndCut() throws Exception {
+        ChangelogSwitchInfo initial = preparing(20);
+        ChangelogSwitchInfo pending = initial.prepared();
+        ChangelogSwitchInfo job = pending.withFrozenCut(START, CUT);
+        ActivationDecision value = reload(decision(job));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> decision(initial));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> decision(pending));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> decision(job.cancelled()));
+        Replay replay = new Replay(initial);
+        Assertions.assertFalse(replay.apply(value, COMMITTED));
+        Assertions.assertTrue(replay.apply(pending));
+        Assertions.assertFalse(replay.apply(value, COMMITTED));
+        Assertions.assertTrue(replay.apply(job));
+        Assertions.assertFalse(replay.apply(decision(pending.withFrozenCut(START + 1, CUT)), COMMITTED));
+        Assertions.assertFalse(replay.apply(decision(pending.withFrozenCut(START, COMMITTED)), COMMITTED));
+        Assertions.assertTrue(replay.apply(job.cancelled()));
+        Assertions.assertFalse(replay.apply(value, COMMITTED));
+        Assertions.assertTrue(replay.apply(job.cancelled().cleaned()));
+        ChangelogSwitchInfo next = preparing(21);
+        Assertions.assertTrue(replay.apply(next));
+        Assertions.assertTrue(replay.apply(next.prepared()));
+        Assertions.assertTrue(replay.apply(next.prepared().withFrozenCut(START + 1, CUT)));
+        Assertions.assertFalse(replay.apply(value, COMMITTED));
+        Assertions.assertNull(replay.getDecision());
+    }
+
+    @Test
+    void everyPartitionAndEveryFrozenReplicaMustCoverExactlyTheCommittedVersion() {
+        ChangelogSwitchInfo job = frozen();
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new ActivationDecision(job, 7, 6,
+                COMMITTED, COVERAGE));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new ActivationDecision(job, 3, 7,
+                COMMITTED, COVERAGE));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new ActivationDecision(job, 3, 6,
+                Map.of(4L, 15L), COVERAGE));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new ActivationDecision(job, 3, 6,
+                Map.of(4L, 11L, 5L, 81L), Map.of(41L, 11L, 42L, 11L, 51L, 81L)));
+        for (Map<Long, Long> incomplete : List.of(Map.of(41L, 15L, 51L, 81L),
+                Map.of(41L, 15L, 42L, 14L, 51L, 81L), Map.of(41L, 15L, 42L, 16L, 51L, 81L),
+                Map.of(41L, 15L, 42L, 15L, 51L, 81L, 52L, 81L))) {
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> new ActivationDecision(job, 3, 6, COMMITTED, incomplete));
+        }
+    }
+
+    private ActivationDecision readJson(JsonObject json) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        Text.writeString(new DataOutputStream(bytes), json.toString());
+        return ActivationDecision.read(input(bytes));
+    }
+
+    @Test
+    void malformedImagesCannotBypassValidationOrChangeReplicaOwnership() throws Exception {
+        ChangelogSwitchInfo job = frozen();
+        JsonObject image = GsonUtils.GSON.toJsonTree(decision(job)).getAsJsonObject();
+        for (String field : List.of("activationVersion", "startTso", "periodId", "baseIndexId", "companionIndexId")) {
+            JsonObject edited = image.deepCopy();
+            edited.addProperty(field, 99L);
+            Assertions.assertThrows(IOException.class, () -> readJson(edited));
+        }
+        JsonObject old = image.deepCopy();
+        old.getAsJsonObject("prepared").remove("frozenCut");
+        Assertions.assertThrows(IOException.class, () -> readJson(old));
+        JsonObject wrongPeriod = image.deepCopy();
+        wrongPeriod.getAsJsonObject("prepared").addProperty("period", 19L);
+        Assertions.assertThrows(IOException.class, () -> readJson(wrongPeriod));
+        JsonObject missing = image.deepCopy();
+        missing.getAsJsonObject("continuousThrough").remove("42");
+        Assertions.assertThrows(IOException.class, () -> readJson(missing));
+        JsonObject moved = image.deepCopy();
+        moved.getAsJsonObject("prepared").getAsJsonObject("placement").getAsJsonObject("pairs")
+                .getAsJsonObject("41").addProperty("path", 999L);
+        Assertions.assertFalse(new Replay(job).apply(readJson(moved), COMMITTED));
+        JsonObject changed = image.deepCopy();
+        changed.addProperty("startTso", START + 1);
+        changed.getAsJsonObject("prepared").getAsJsonObject("frozenCut").addProperty("lowerBound", START + 1);
+        Assertions.assertFalse(new Replay(job).apply(readJson(changed), COMMITTED));
+    }
+
+    @Test
+    void activationIsNotAnIntentOrAnExistingJournalPayload() throws Exception {
+        Assertions.assertFalse(Writable.class.isAssignableFrom(ActivationDecision.class));
+        Assertions.assertFalse(ChangelogSwitchInfo.class.isAssignableFrom(ActivationDecision.class));
+        ChangelogSwitchInfo job = frozen();
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        decision(job).write(new DataOutputStream(bytes));
+        ChangelogSwitchInfo wrongType = ChangelogSwitchInfo.read(input(bytes));
+        Assertions.assertFalse(wrongType.follows(null));
+        Assertions.assertFalse(wrongType.follows(job));
+        bytes.reset();
+        job.write(new DataOutputStream(bytes));
+        Assertions.assertThrows(IOException.class, () -> ActivationDecision.read(input(bytes)));
+    }
+}

@@ -349,6 +349,13 @@ public class TransactionState implements Writable, GsonPostProcessable {
         return subTxnIds != null || writeSchemas.values().stream().anyMatch(tables -> tables.containsKey(tableId));
     }
 
+    // Only a registered root write can pass getPublishedChangelogSource. Avoid even
+    // opening the table commit map for unregistered loads and subtransactions.
+    boolean mayHaveStagedSource() {
+        Map<Long, Map<Long, TxnWriteSchemaSnapshot>> schemas = writeSchemas;
+        return subTxnIds == null && schemas.size() == 1 && schemas.containsKey(transactionId);
+    }
+
     // Do not acquire the transaction monitor during replay or label cleanup.
     boolean hasStagedSource(long tableId) {
         TxnWriteSchemaSnapshot snapshot = writeSchemas.getOrDefault(transactionId, Map.of()).get(tableId);
@@ -491,7 +498,8 @@ public class TransactionState implements Writable, GsonPostProcessable {
     ChangelogWritePlan.Published getPublishedChangelogSource(ChangelogSwitchInfo job) {
         if (transactionStatus != TransactionStatus.VISIBLE || subTxnIds != null
                 || !subTxnIdToTableCommitInfo.isEmpty() || !ChangelogWritePlan.isPreparingEnable(job)
-                || job.getDbId() != dbId || writeSchemas.size() != 1 || errorReplicas == null) {
+                || job.getDbId() != dbId || writeSchemas.size() != 1 || errorReplicas == null
+                || idToTableCommitInfos == null) {
             return null;
         }
         TxnWriteSchemaSnapshot snapshot = writeSchemas.getOrDefault(transactionId, Map.of()).get(job.getTableId());
@@ -614,8 +622,12 @@ public class TransactionState implements Writable, GsonPostProcessable {
         // Mixed-version logs can contain the old base-only marker alongside a
         // dispatch mapping. On recovery only revoke a marker, never infer one.
         if (!writeSchemas.isEmpty()) {
-            for (TableCommitInfo info : idToTableCommitInfos.values()) {
-                markBaseOnlyCommit(transactionId, info, info.getBaseOnlyJob());
+            if (idToTableCommitInfos != null) {
+                for (TableCommitInfo info : idToTableCommitInfos.values()) {
+                    if (info != null) {
+                        markBaseOnlyCommit(transactionId, info, info.getBaseOnlyJob());
+                    }
+                }
             }
             subTxnIdToTableCommitInfo.forEach((id, info) -> markBaseOnlyCommit(id, info, info.getBaseOnlyJob()));
         }

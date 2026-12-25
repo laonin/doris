@@ -24,6 +24,9 @@ namespace doris {
 struct RowsetWriterContext;
 namespace changelog {
 struct ResolvedChangelogLayout;
+
+// Reconstruct a full MoW write from history strictly preceding this visible rowset.
+Status pin_staged_before_image(RowsetWriterContext& context, const RowsetSharedPtr& visible);
 }
 
 namespace segment_v2 {

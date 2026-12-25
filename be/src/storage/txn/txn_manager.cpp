@@ -43,6 +43,7 @@
 #include "load/delta_writer/delta_writer.h"
 #include "core/block/block.h"
 #include "storage/changelog.h"
+#include "storage/transform/changelog_derive.h"
 #include "storage/iterators.h"
 #include "storage/rowset/rowset_writer.h"
 #include "storage/schema.h"
@@ -677,7 +678,8 @@ static Status build_private_events(const PStagedChangelogWrite& plan,
     // A before-image probe must use version V-1. Do not let the normal direct
     // writer probe a newer tablet snapshot. Sequence suppression needs its own
     // publication bitmap as well.
-    if (layout->need_historical_value || schema->sequence_col_idx() >= 0 ||
+    if ((layout->need_historical_value && schema->keys_type() != UNIQUE_KEYS) ||
+        schema->sequence_col_idx() >= 0 ||
         (schema->keys_type() != DUP_KEYS &&
          (schema->keys_type() != UNIQUE_KEYS || !base->enable_unique_key_merge_on_write() ||
           visible->num_segments() != 1))) {
@@ -701,11 +703,14 @@ static Status build_private_events(const PStagedChangelogWrite& plan,
     context.allocated_lsn_map = std::make_shared<segment_v2::SegmentAllocatedLsnMap>();
     context.write_changelog_opt().enable = true;
     auto& cfg = context.write_changelog_opt().write_changelog_config();
-    cfg.write_before = false;
+    cfg.write_before = layout->need_historical_value;
     cfg.layout = layout;
     cfg.source.tablet_schema = schema;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.base_tablet = base;
+    if (cfg.write_before) {
+        RETURN_IF_ERROR(changelog::pin_staged_before_image(context, visible));
+    }
     auto writer = DORIS_TRY(companion->create_rowset_writer(context, false));
     draft->guard = draft->engine.pending_local_rowsets().add(context.rowset_id);
     auto beta = std::dynamic_pointer_cast<BetaRowset>(visible);

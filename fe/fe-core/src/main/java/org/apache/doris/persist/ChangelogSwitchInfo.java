@@ -35,8 +35,11 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Preparation and cancellation never change recording. Only a distinct durable DISABLED
@@ -182,6 +185,200 @@ public final class ChangelogSwitchInfo implements Writable {
                 }
             }
             return true;
+        }
+    }
+
+    /**
+     * Detached activation record. It is neither an intent nor a Writable and has no journal opcode.
+     * The caller must independently prove continuous coverage in commit order. This format only
+     * checks that the supplied watermarks describe the entire frozen placement at that instant.
+     */
+    static final class ActivationDecision {
+        @SerializedName("activationVersion")
+        private final int version;
+        @SerializedName("prepared")
+        private final ChangelogSwitchInfo prepared;
+        @Getter
+        @SerializedName("periodId")
+        private final long periodId;
+        @Getter
+        @SerializedName("startTso")
+        private final long startTso;
+        @Getter
+        @SerializedName("baseIndexId")
+        private final long baseIndexId;
+        @Getter
+        @SerializedName("companionIndexId")
+        private final long companionIndexId;
+        @SerializedName("committed")
+        private final Map<Long, Long> committed;
+        // Keyed by base replica id, just like Placement.pairs. A partition maximum loses holes.
+        @SerializedName("continuousThrough")
+        private final Map<Long, Long> continuousThrough;
+
+        ActivationDecision(ChangelogSwitchInfo prepared, long baseIndexId, long companionIndexId,
+                Map<Long, Long> committed, Map<Long, Long> continuousThrough) {
+            Preconditions.checkArgument(prepared != null && prepared.hasValidFrozenCut());
+            this.version = 1;
+            this.prepared = prepared;
+            this.periodId = prepared.jobId;
+            this.startTso = prepared.frozenCut.lowerBound;
+            this.baseIndexId = baseIndexId;
+            this.companionIndexId = companionIndexId;
+            this.committed = Map.copyOf(committed);
+            this.continuousThrough = Map.copyOf(continuousThrough);
+            Preconditions.checkArgument(valid(), "Incomplete changelog activation decision");
+        }
+
+        Map<Long, Long> getCommitted() {
+            return Collections.unmodifiableMap(committed);
+        }
+
+        Placement getPlacement() {
+            return prepared.placement;
+        }
+
+        ChangelogConfig getTarget() {
+            return prepared.getTarget();
+        }
+
+        private boolean valid() {
+            if (version != 1 || prepared == null || !prepared.hasValidFrozenCut()
+                    || prepared.dbId <= 0 || prepared.tableId <= 0 || prepared.jobId <= 0
+                    || prepared.sourcePeriodId != 0 || periodId != prepared.jobId
+                    || startTso != prepared.frozenCut.lowerBound || prepared.closedPeriod != null
+                    || prepared.cancelReason != null || prepared.finishTimeMs != -1
+                    || prepared.source == null || prepared.source.isEnable() || prepared.target == null
+                    || !prepared.target.isTtlEnabled()
+                    || prepared.source.getConfigVersion() != prepared.target.getConfigVersion()) {
+                return false;
+            }
+            Placement plan = prepared.placement;
+            if (plan == null || baseIndexId <= 0 || companionIndexId <= 0 || baseIndexId == companionIndexId
+                    || baseIndexId != plan.sourceIndexId || companionIndexId != plan.indexId || plan.mapping == null
+                    || plan.templates == null || plan.pairs == null || committed == null || continuousThrough == null
+                    || !committed.keySet().equals(prepared.partitionVersions.keySet())
+                    || !committed.keySet().equals(plan.templates.keySet())
+                    || !continuousThrough.keySet().equals(plan.pairs.keySet())) {
+                return false;
+            }
+            var mapping = plan.mapping.toThrift();
+            if (mapping.getEntries().isEmpty() || !plan.mapping.equals(ChangelogWriteMapping.fromThrift(mapping))
+                    || mapping.isNeedHistoricalValue() != prepared.target.getNeedHistoricalValue()) {
+                return false;
+            }
+            for (Map.Entry<Long, Long> entry : committed.entrySet()) {
+                String template = plan.templates.get(entry.getKey());
+                Long end = entry.getValue();
+                if (template == null || template.isBlank() || end == null || end == Long.MAX_VALUE
+                        || end < prepared.frozenCut.committed.get(entry.getKey())) {
+                    return false;
+                }
+            }
+            return coversPlacement(plan);
+        }
+
+        private boolean coversPlacement(Placement plan) {
+            Set<Long> partitions = new HashSet<>();
+            Set<Long> ids = new HashSet<>();
+            ids.add(baseIndexId);
+            ids.add(companionIndexId);
+            Map<Long, ReplicaPair> tablets = new HashMap<>();
+            Map<Long, Set<Long>> backends = new HashMap<>();
+            for (Map.Entry<Long, ReplicaPair> entry : plan.pairs.entrySet()) {
+                Long replica = entry.getKey();
+                ReplicaPair pair = entry.getValue();
+                if (replica == null || replica <= 0 || pair == null || pair.baseTabletId <= 0
+                        || pair.companionId <= 0 || pair.replicaId <= 0 || pair.backendId <= 0 || pair.pathHash == -1
+                        || !ids.add(replica) || !ids.add(pair.replicaId) || !committed.containsKey(pair.partitionId)
+                        || !committed.get(pair.partitionId).equals(continuousThrough.get(replica))
+                        || !backends.computeIfAbsent(pair.baseTabletId, k -> new HashSet<>()).add(pair.backendId)) {
+                    return false;
+                }
+                ReplicaPair first = tablets.putIfAbsent(pair.baseTabletId, pair);
+                if (first == null) {
+                    if (!ids.add(pair.baseTabletId) || !ids.add(pair.companionId)) {
+                        return false;
+                    }
+                } else if (pair.partitionId != first.partitionId || pair.companionId != first.companionId) {
+                    return false;
+                }
+                partitions.add(pair.partitionId);
+            }
+            return partitions.equals(committed.keySet());
+        }
+
+        private boolean matches(ChangelogSwitchInfo current) {
+            return current != null && current.hasValidFrozenCut() && current.cancelReason == null
+                    && current.closedPeriod == null && current.finishTimeMs == prepared.finishTimeMs
+                    && current.dbId == prepared.dbId && current.tableId == prepared.tableId
+                    && current.jobId == prepared.jobId && current.createTimeMs == prepared.createTimeMs
+                    && current.timeoutSeconds == prepared.timeoutSeconds
+                    && current.sourcePeriodId == prepared.sourcePeriodId
+                    && current.schemaVersion == prepared.schemaVersion && prepared.source.equals(current.source)
+                    && prepared.target.equals(current.target) && prepared.placement.equals(current.placement)
+                    && prepared.partitionVersions.equals(current.partitionVersions)
+                    && prepared.frozenCut.equals(current.frozenCut);
+        }
+
+        void write(DataOutput out) throws IOException {
+            Text.writeString(out, GsonUtils.GSON.toJson(this));
+        }
+
+        static ActivationDecision read(DataInput in) throws IOException {
+            String json = Text.readString(in);
+            try {
+                ActivationDecision value = GsonUtils.GSON.fromJson(json, ActivationDecision.class);
+                if (value != null && value.valid()) {
+                    return value;
+                }
+            } catch (RuntimeException e) {
+                throw new IOException("Malformed changelog activation decision", e);
+            }
+            throw new IOException("Invalid changelog activation decision");
+        }
+
+        // Detached transition check only. After activation, no preparation record (including
+        // a previously issued cancellation) can replace the decision. Closing a period is separate.
+        static final class Replay {
+            private ChangelogSwitchInfo intent;
+            @Getter
+            private ActivationDecision decision;
+
+            Replay(ChangelogSwitchInfo intent) {
+                this.intent = Objects.requireNonNull(intent);
+            }
+
+            // Restore the terminal value from an image without sampling the now newer base versions.
+            Replay(ActivationDecision installed) {
+                Preconditions.checkArgument(installed.valid());
+                this.intent = installed.prepared;
+                this.decision = installed;
+            }
+
+            boolean apply(ChangelogSwitchInfo next) {
+                if (decision != null || !next.follows(intent)) {
+                    return false;
+                }
+                intent = next;
+                return true;
+            }
+
+            boolean apply(ActivationDecision next, Map<Long, Long> currentCommitted) {
+                if (!next.valid() || !next.matches(intent)) {
+                    return false;
+                }
+                if (decision != null) {
+                    // Later commits must not change the original decision on duplicate replay.
+                    return decision.committed.equals(next.committed)
+                            && decision.continuousThrough.equals(next.continuousThrough);
+                }
+                if (!next.committed.equals(currentCommitted)) {
+                    return false;
+                }
+                decision = next;
+                return true;
+            }
         }
     }
 
