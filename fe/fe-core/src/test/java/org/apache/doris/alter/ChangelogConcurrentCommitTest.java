@@ -389,6 +389,16 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void queuedWriterStopsObservationBeforeSecondBackendCheck() throws Exception {
+        handoff("queuedReadPin");
+    }
+
+    @Test
+    void queuedWriterStopsJournalHandoffBeforeSecondBackendCheck() throws Exception {
+        handoff("queuedWritePin");
+    }
+
+    @Test
     void busyInvertedIndexDiscardsOnlyTheActivation() throws Exception {
         handoff("busy");
     }
@@ -779,6 +789,22 @@ class ChangelogConcurrentCommitTest {
             Mockito.when(leader.isReady()).thenReturn(true);
             Mockito.when(leader.isMaster()).thenReturn(true);
             Mockito.when(leader.getInternalCatalog()).thenReturn(env.getInternalCatalog());
+            AtomicLong examined = new AtomicLong();
+            var waiter = new java.util.concurrent.atomic.AtomicReference<Future<?>>();
+            Runnable enqueue = () -> {
+                waiter.set(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                    table.writeLock();
+                    table.writeUnlock();
+                }));
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!table.hasChangelogLockWaiters() && System.nanoTime() < until) {
+                    Thread.yield();
+                }
+                Assertions.assertTrue(table.hasChangelogLockWaiters());
+            };
+            boolean queueOnRead = "queuedReadPin".equals(mode);
+            boolean queueOnWrite = "queuedWritePin".equals(mode);
+            var armed = new java.util.concurrent.atomic.AtomicBoolean();
             ChangelogPreparation.CatchUpPass pass;
             if (mode.startsWith("journalPublished")) {
                 var stagedClock = Mockito.mock(org.apache.doris.tso.TSOService.class);
@@ -790,9 +816,23 @@ class ChangelogConcurrentCommitTest {
                 a += committed;
                 b += committed;
             } else {
-                pass = ChangelogPreparation.resume(leader, table, (be, op) -> {
-                    Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
-                    return new TStatus(TStatusCode.OK);
+                pass = ChangelogPreparation.resume(leader, table, new ChangelogStagedSchema.PairSender() {
+                    @Override
+                    public TStatus send(long be, TChangelogPairRequest op) {
+                        Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
+                        return new TStatus(TStatusCode.OK);
+                    }
+
+                    @Override
+                    public java.util.function.BooleanSupplier pin(long backendId, long pathHash) {
+                        return () -> {
+                            if (armed.get() && table.isWriteLockHeldByCurrentThread() == queueOnWrite
+                                    && examined.incrementAndGet() == 1) {
+                                enqueue.run();
+                            }
+                            return true;
+                        };
+                    }
                 });
             }
             Assertions.assertNotNull(pass);
@@ -849,8 +889,6 @@ class ChangelogConcurrentCommitTest {
                     return registry;
                 });
             }
-            AtomicLong examined = new AtomicLong();
-            var waiter = new java.util.concurrent.atomic.AtomicReference<Future<?>>();
             if ("queued".equals(mode)) {
                 Map<Long, TabletMeta> metas = Deencapsulation.getField(registry, "tabletMetaMap");
                 for (var part : table.getPartitions()) {
@@ -859,15 +897,7 @@ class ChangelogConcurrentCommitTest {
                         Mockito.doAnswer(call -> {
                             if (table.isWriteLockHeldByCurrentThread() && examined.incrementAndGet() == 1) {
                                 // Arrive after the last placement check, during the first registry lookup.
-                                waiter.set(java.util.concurrent.CompletableFuture.runAsync(() -> {
-                                    table.writeLock();
-                                    table.writeUnlock();
-                                }));
-                                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                                while (!table.hasChangelogLockWaiters() && System.nanoTime() < until) {
-                                    Thread.yield();
-                                }
-                                Assertions.assertTrue(table.hasChangelogLockWaiters());
+                                enqueue.run();
                             }
                             return call.callRealMethod();
                         }).when(meta).getStorageMedium();
@@ -879,13 +909,14 @@ class ChangelogConcurrentCommitTest {
             long stamp = "busy".equals(mode) ? indexLock.readLock() : 0;
             EditLog.EditLogItem accepted;
             try {
+                armed.set(queueOnRead || queueOnWrite);
                 accepted = live ? offerToJournal(mode, leader, pass, queue) : detached.tryHandoff(queue);
             } finally {
                 if (stamp != 0) {
                     indexLock.unlockRead(stamp);
                 }
             }
-            if ("queued".equals(mode)) {
+            if ("queued".equals(mode) || queueOnRead || queueOnWrite) {
                 Assertions.assertNotNull(waiter.get());
                 waiter.get().get(5, TimeUnit.SECONDS);
                 Assertions.assertEquals(1, examined.get());

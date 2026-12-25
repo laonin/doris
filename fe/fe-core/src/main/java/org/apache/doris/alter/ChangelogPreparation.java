@@ -1271,9 +1271,15 @@ public final class ChangelogPreparation {
                     return false;
                 }
             }
-            // Pins inspect local backend identities only. Check the transaction generation last.
-            return pinned.values().stream().allMatch(BooleanSupplier::getAsBoolean)
-                    && !job.expiredAt(System.currentTimeMillis()) && env.isMaster() && env.isReady()
+            // A writer can queue during a backend identity check under either lock.
+            // Discard this observation before visiting another replica or checking the writer generation.
+            for (BooleanSupplier pin : pinned.values()) {
+                if (table.hasChangelogLockWaiters() || !pin.getAsBoolean()) {
+                    return false;
+                }
+            }
+            return !table.hasChangelogLockWaiters() && !job.expiredAt(System.currentTimeMillis())
+                    && env.isMaster() && env.isReady()
                     && env.getEpoch() == cut.epoch
                     && env.getGlobalTransactionMgr().recheckChangelogCommits(table, proof.check)
                             == CommitStatus.BE_UNVERIFIED;
