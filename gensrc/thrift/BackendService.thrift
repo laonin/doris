@@ -18,6 +18,7 @@
 namespace cpp doris
 namespace java org.apache.doris.thrift
 
+include "Descriptors.thrift"
 include "Status.thrift"
 include "Types.thrift"
 include "PlanNodes.thrift"
@@ -407,7 +408,57 @@ struct TPythonPackageInfo {
     2: optional string version
 }
 
+// Separate RPC: an older BE must reject this method rather than execute CREATE
+// (which immediately binds the base tablet). Never fall back to submit_tasks.
+enum TChangelogPairAction {
+    PREPARE = 1,
+    PUBLISH = 2,
+    CANCEL = 3,
+    CATCH_UP = 4
+}
+
+struct TChangelogPairRequest {
+    1: optional TChangelogPairAction action
+    2: optional i64 job_id
+    3: optional i64 period_id
+    4: optional i64 base_replica_id
+    5: optional i64 path_hash
+    // Frozen for all phases, including retries after a lost response.
+    6: optional AgentService.TCreateTabletReq companion
+    // Only for CATCH_UP. Last base version committed before publication.
+    // Never change the original identity or the version in companion.
+    7: optional i64 catch_up_version
+}
+
+// Read-only. Keep this separate from all actions that mutate a tablet or its ownership.
+struct TChangelogInspectRequest {
+    1: optional Descriptors.TStagedChangelogWrite plan
+    2: optional i64 backend_id
+    3: optional i64 partition_id
+    4: optional i64 base_tablet_id
+    5: optional i64 base_replica_id
+    6: optional i64 companion_tablet_id
+    7: optional i64 companion_replica_id
+    8: optional i64 path_hash
+    9: optional i32 schema_hash
+    10: optional i64 start_version
+    11: optional i32 base_schema_hash
+}
+
+// Evidence of one local source snapshot only. No publication or event acknowledgement.
+struct TChangelogInspectResult {
+    1: optional Status.TStatus status
+    2: optional TChangelogInspectRequest observed
+    3: optional Types.TUniqueId base_uid
+    4: optional Types.TUniqueId companion_uid
+    5: optional Types.TUniqueId load_id
+    6: optional string rowset_id
+}
+
 service BackendService {
+    TChangelogInspectResult inspect_changelog_write(1:TChangelogInspectRequest request);
+    Status.TStatus switch_changelog_pair(1:TChangelogPairRequest request);
+
     AgentService.TAgentResult submit_tasks(1:list<AgentService.TAgentTaskRequest> tasks);
 
     AgentService.TAgentResult make_snapshot(1:AgentService.TSnapshotRequest snapshot_request);

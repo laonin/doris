@@ -757,6 +757,27 @@ message RowTtlConfigPB {
 
 // ATTN: When adding or deleting fields, please update `message TabletMetaCloudPB`
 // simultaneously and modify the conversion function in the be/src/cloud/pb_convert.{h,cpp}.
+// Local only. The base keeps the last decision, including cancellation, to
+// reject delayed work. The companion retains its original preparation identity.
+message ChangelogPairPB {
+    enum Phase {
+        UNKNOWN = 0;
+        PREPARED = 1;
+        PUBLISHED = 2;
+        CANCELLED = 3;
+    }
+    optional int64 job_id = 1;
+    optional int64 period_id = 2;
+    optional int64 base_tablet_id = 3;
+    optional int64 base_replica_id = 4;
+    optional int64 companion_tablet_id = 5;
+    optional int64 companion_replica_id = 6;
+    optional int32 schema_hash = 7;
+    optional int64 start_version = 8;
+    optional int64 path_hash = 9;
+    optional Phase phase = 10;
+}
+
 message TabletMetaPB {
     optional int64 table_id = 1;    // ?
     optional int64 partition_id = 2;    // ?
@@ -805,6 +826,7 @@ message TabletMetaPB {
     // Used by a base tablet to find its paired changelog tablet.
     // ATTN(changelog-rename): formerly "binlog_tablet_id"
     optional int64 changelog_tablet_id = 37;
+    optional ChangelogPairPB changelog_pair = 39;
     optional RowTtlConfigPB row_ttl_config = 38;
 
     // For cloud

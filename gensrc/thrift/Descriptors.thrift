@@ -389,6 +389,21 @@ struct TOlapTableIndexSchema {
     8: optional TChangelogWriteColumnMappings changelog_column_mappings
 }
 
+// Unpublished write identity. Missing or invalid metadata only defers activation.
+// This never selects an active companion or acknowledges a persisted event.
+struct TStagedChangelogWrite {
+    1: optional i64 db_id
+    2: optional i64 table_id
+    3: optional i64 schema_version
+    4: optional i64 write_txn_id
+    5: optional i64 job_id
+    6: optional i64 source_period_id
+    7: optional i64 target_period_id
+    8: optional i64 source_index_id
+    9: optional i64 companion_index_id
+    10: optional TChangelogWriteColumnMappings mapping
+}
+
 struct TOlapTableSchemaParam {
     1: required i64 db_id
     2: required i64 table_id
@@ -413,6 +428,7 @@ struct TOlapTableSchemaParam {
     // Unused: row TTL tables reject partial updates. Keep these field IDs for compatibility.
     18: optional i32 row_ttl_source_column_unique_id = -1
     19: optional TColumn row_ttl_source_column
+    20: optional TStagedChangelogWrite staged_changelog_write
 }
 
 struct TTabletLocation {

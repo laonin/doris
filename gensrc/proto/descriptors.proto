@@ -108,6 +108,21 @@ message POlapTableIndexSchema {
     optional PChangelogWriteColumnMappings changelog_column_mappings = 7;
 };
 
+// Unpublished write identity. Missing or invalid metadata only defers activation.
+// This never selects an active companion or acknowledges a persisted event.
+message PStagedChangelogWrite {
+    optional int64 db_id = 1;
+    optional int64 table_id = 2;
+    optional int64 schema_version = 3;
+    optional int64 write_txn_id = 4;
+    optional int64 job_id = 5;
+    optional int64 source_period_id = 6;
+    optional int64 target_period_id = 7;
+    optional int64 source_index_id = 8;
+    optional int64 companion_index_id = 9;
+    optional PChangelogWriteColumnMappings mapping = 10;
+};
+
 message POlapTableSchemaParam {
     required int64 db_id = 1;
     required int64 table_id = 2;
@@ -133,4 +148,5 @@ message POlapTableSchemaParam {
     // Unused: row TTL tables reject partial updates. Keep these field IDs for compatibility.
     optional int32 row_ttl_source_column_unique_id = 19 [default = -1];
     optional ColumnPB row_ttl_source_column = 20;
+    optional PStagedChangelogWrite staged_changelog_write = 21;
 };
