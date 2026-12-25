@@ -270,8 +270,9 @@ public abstract class TabletInvertedIndex {
         final Table<Long, Long, Replica> originals = HashBasedTable.create();
         final Set<Long> ids = new HashSet<>();
 
-        boolean capture(long dbId, long tableId, Partition partition, MaterializedIndex index,
+        boolean capture(long dbId, OlapTable table, Partition partition, MaterializedIndex index,
                 int hash, TStorageMedium medium, Map<Long, ReplicaPair> remaining) throws AnalysisException {
+            long tableId = table.getId();
             var sources = partition.getBaseIndex().getTablets();
             var targets = index.getTablets();
             if (sources.size() != targets.size() || sources.isEmpty()) {
@@ -293,6 +294,10 @@ public abstract class TabletInvertedIndex {
                 collectChangelogReplicas(source, target, expected, ids, replicas, remaining);
                 for (Replica replica : source.getReplicas()) {
                     originals.put(source.getId(), replica.getBackendIdWithoutException(), replica);
+                }
+                // A writer may have queued during this tablet. Discard the draft before scanning another.
+                if (table.hasChangelogLockWaiters()) {
+                    return false;
                 }
             }
             return true;

@@ -834,7 +834,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 var property = getPartitionInfo().getDataProperty(entry.getKey());
                 if (part == null || property == null || property.getStorageMedium() == null
                         || changelogSwitchIntent != job || hasChangelogLockWaiters()
-                        || !draft.registration.capture(job.getDbId(), getId(), part, entry.getValue(),
+                        || !draft.registration.capture(job.getDbId(), this, part, entry.getValue(),
                                 schema.getChangelogIndex().getSchemaHash(), property.getStorageMedium(), remaining)) {
                     return null;
                 }

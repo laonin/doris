@@ -70,10 +70,15 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 class ChangelogTabletRegistryTest {
     private final TabletInvertedIndex registry = new LocalTabletInvertedIndex();
+    private OlapTable preparedTable;
+    private ChangelogStagedSchema staged;
     private OlapTable restored;
     private ActivationDecision activation;
 
@@ -110,7 +115,6 @@ class ChangelogTabletRegistryTest {
         Map<Long, Long> versions = Map.of(4L, 40L);
         ChangelogSwitchInfo draft = new ChangelogSwitchInfo(1, 2, 101, 0, 7, versions,
                 table.getChangelogConfig(), plan.getTarget());
-        ChangelogStagedSchema staged;
         table.readLock();
         try {
             staged = ChangelogStagedSchema.prepare(table, plan, 20, 1234);
@@ -132,6 +136,7 @@ class ChangelogTabletRegistryTest {
         } finally {
             table.writeUnlock();
         }
+        preparedTable = table;
         restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
         restored.writeLock();
         try {
@@ -156,6 +161,59 @@ class ChangelogTabletRegistryTest {
         } finally {
             restored.writeUnlock();
         }
+    }
+
+    @Test
+    void draftYieldsBeforeSecondTabletWhenWriterQueuesDuringFirstCapture() throws Exception {
+        OlapTable table = preparedTable;
+        var job = activation.getPrepared();
+        var indexes = staged.buildCompanions(table, job, activation);
+        var index = Mockito.spy(indexes.get(4L));
+        var targets = index.getTablets();
+        Assertions.assertEquals(2, targets.size());
+        Tablet first = Mockito.spy(targets.get(0));
+        Tablet second = Mockito.spy(targets.get(1));
+        Mockito.doReturn(List.of(first, second)).when(index).getTablets();
+
+        // Queue a real writer after the partition check, while examining the first tablet.
+        var writer = new AtomicReference<CompletableFuture<Void>>();
+        Mockito.doAnswer(call -> {
+            if (writer.get() == null) {
+                writer.set(CompletableFuture.runAsync(() -> {
+                    table.writeLock();
+                    table.writeUnlock();
+                }));
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!table.hasChangelogLockWaiters() && System.nanoTime() < until) {
+                    Thread.yield();
+                }
+                Assertions.assertTrue(table.hasChangelogLockWaiters());
+            }
+            return call.callRealMethod();
+        }).when(first).getReplicas();
+
+        long epoch = table.getChangelogPlanEpoch();
+        var draft = table.prepareChangelogDraft(activation, staged, Map.of(4L, index));
+        Assertions.assertNotNull(writer.get());
+        writer.get().get(5, TimeUnit.SECONDS);
+        Mockito.verifyNoInteractions(second);
+        Assertions.assertNull(draft);
+        Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+        try {
+            Assertions.assertSame(job, table.getChangelogSwitchIntent());
+            Assertions.assertEquals(epoch, table.getChangelogPlanEpoch());
+            Assertions.assertFalse(table.hasPendingChangelogIntent());
+            Assertions.assertFalse(table.hasChangelog());
+            Assertions.assertEquals(0, table.getChangelogPeriodId());
+            Assertions.assertNull(table.getPartition(4).getIndex(20));
+            for (Tablet base : table.getPartition(4).getBaseIndex().getTablets()) {
+                Assertions.assertFalse(base.hasChangelogTabletId());
+            }
+        } finally {
+            table.writeUnlock();
+        }
+        // The same placement must still support a complete retry.
+        Assertions.assertNotNull(table.prepareChangelogDraft(activation, staged, indexes));
     }
 
     @Test
