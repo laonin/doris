@@ -1692,6 +1692,18 @@ public final class ChangelogPreparation {
                     retained = null;
                 }
                 if (++refreshes > Verification.MAX_REFRESHES) {
+                    // A later write exhausted this visit. Retain only the last fully checked
+                    // position so the ordinary pager need not derive the same tail twice.
+                    // Never pass this reread to finishActivation: the sample is not stable.
+                    if (ready.extendedCut != null && !ready.end.getAfter().equals(cursor.getAfter())) {
+                        var prefix = ready.reread(env, table, job, epoch, finalCheck);
+                        if (prefix != null && evidence.verify(job, cut, ready.end.getUpper(), prefix) != null
+                                && endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
+                                && staged.checkRollingPlacement(table, job)) {
+                            cursor = ready.end;
+                            pins = endpoints;
+                        }
+                    }
                     break;
                 }
                 CommitCheck fresh = env.getGlobalTransactionMgr().inspectChangelogCommits(job);

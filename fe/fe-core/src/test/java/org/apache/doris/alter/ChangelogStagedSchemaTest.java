@@ -3735,6 +3735,47 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void exhaustedRefreshKeepsTheVerifiedPositionButNoActivationProof() throws Exception {
+        EventPass pass = movingHead(8);
+        pass.run(0);
+        var last = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNull(last.prepareActivation());
+        Assertions.assertEquals(176, pass.table.getPartition(4).getCommittedVersion());
+        Assertions.assertEquals(270, pass.calls.size());
+        Assertions.assertEquals(Map.of(4L, 175L, 5L, 51L), last.cursor.getAfter());
+        pass.change = reply -> {};
+        pass.starts.clear();
+        pass.run(1);
+        Assertions.assertEquals(List.of(last.cursor.getAfter()), pass.starts);
+        Assertions.assertEquals(2, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        // Only a fresh full pass can publish, even after the burst stops.
+        pass.run(0);
+        Assertions.assertEquals(272, pass.calls.size());
+        var verified = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(verified.activation);
+        Assertions.assertEquals(Map.of(4L, 176L, 5L, 51L), verified.activation.getCommitted());
+        Assertions.assertNotNull(verified.prepareActivation());
+    }
+
+    @Test
+    void revokedHeadAtRefreshLimitCannotAdvanceTheSchedulingCursor() throws Exception {
+        EventPass pass = movingHead(8);
+        var append = pass.change;
+        pass.change = reply -> {
+            append.accept(reply);
+            if (pass.calls.size() == 270) {
+                Assertions.assertNotNull(pass.manifests.remove(73L));
+            }
+        };
+        pass.run(0);
+        var last = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNull(last.prepareActivation());
+        Assertions.assertEquals(270, pass.calls.size());
+        Assertions.assertEquals(Map.of(4L, 171L, 5L, 51L), last.cursor.getAfter());
+    }
+
+    @Test
     void extensionStopsAtOneFreshRangeAndLeavesNextCommitForOrdinaryPaging() throws Exception {
         EventPass pass = extendingPass();
         var more = pass.published(1173, Map.of(4L, 173L), 631);
