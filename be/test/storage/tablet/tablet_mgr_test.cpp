@@ -21,6 +21,7 @@
 #include <gen_cpp/FrontendService_types.h>
 #include <gen_cpp/MasterService_types.h>
 #include <gen_cpp/Types_types.h>
+#include <fmt/format.h>
 #include <gmock/gmock-actions.h>
 #include <gmock/gmock-matchers.h>
 #include <gtest/gtest-message.h>
@@ -61,6 +62,7 @@
 #include "storage/data_dir.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
+#include "storage/olap_meta.h"
 #include "storage/options.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset.h"
@@ -892,6 +894,70 @@ protected:
         placement.continuous_through = 6;
     }
 
+    // Publish via the transaction manager with an independently supplied mapping.
+    // Keep the standalone keys until a normal checkpoint. Zero-row transactions
+    // are still versions; neither tablet may be inferred from the other.
+    Status publish_after_cut(const Activation& d, int64_t version, bool add_child = true) {
+        auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+        auto* txns = engine.txn_manager();
+        const int64_t txn = 67 + version;
+        PUniqueId load;
+        load.set_hi(15);
+        load.set_lo(txn);
+        auto base = mgr->get_tablet(101);
+        auto child = mgr->get_tablet(102);
+        auto make = [&](const TabletSharedPtr& tablet) -> RowsetSharedPtr {
+            auto meta = std::make_shared<RowsetMeta>();
+            meta->set_tablet_id(tablet->tablet_id());
+            meta->set_tablet_uid(tablet->tablet_uid());
+            meta->set_tablet_schema_hash(tablet->schema_hash());
+            meta->set_partition_id(tablet->partition_id());
+            meta->set_db_id(7);
+            meta->set_table_id(123);
+            meta->set_index_id(tablet->is_changelog_tablet() ? 82 : 81);
+            meta->set_rowset_type(BETA_ROWSET);
+            meta->set_tablet_schema(tablet->tablet_schema());
+            meta->set_txn_id(txn);
+            meta->set_load_id(load);
+            meta->set_empty(true);
+            meta->set_num_rows(0);
+            meta->set_num_segments(0);
+            meta->set_rowset_state(COMMITTED);
+            meta->set_rowset_id(engine.next_rowset_id());
+            if (tablet->is_changelog_tablet()) {
+                meta->mark_changelog();
+            }
+            return std::make_shared<BetaRowset>(tablet->tablet_schema(), meta, tablet->tablet_path());
+        };
+        auto left = make(base);
+        auto right = make(child);
+        PChangelogGroupBinding group;
+        if (!changelog_pair::bind_group(d.base_replicas.at(201).prepared,
+                                        left->rowset_meta()->get_rowset_pb(true),
+                                        right->rowset_meta()->get_rowset_pb(true), &group)) {
+            return Status::InternalError("Unable to bind first grouped write");
+        }
+        left->rowset_meta()->set_changelog_group(group);
+        right->rowset_meta()->set_changelog_group(group);
+        ChangelogTxnInfo attached;
+        attached.column_mappings = std::make_shared<const PChangelogWriteColumnMappings>(d.mapping);
+        attached.tablet = child;
+        attached.rowset = right;
+        RETURN_IF_ERROR(txns->prepare_txn(456, *base, txn, load));
+        auto guard = engine.pending_local_rowsets().add(left->rowset_id());
+        RETURN_IF_ERROR(txns->commit_txn(456, *base, txn, load, left, std::move(guard),
+                                         false, nullptr, attached));
+        TabletPublishStatistics stats;
+        std::shared_ptr<TabletTxnInfo> lifetime;
+        RETURN_IF_ERROR(txns->publish_txn(456, base, txn, {version, version}, &stats, lifetime,
+                                          500 + version - 6, attached.column_mappings));
+        RETURN_IF_ERROR(base->add_inc_rowset(left));
+        if (add_child) {
+            RETURN_IF_ERROR(child->add_inc_rowset(right));
+        }
+        return Status::OK();
+    }
+
     Status verify_activation(const Activation& record) {
         auto request = op;
         request.__set_action(Action::PUBLISH);
@@ -1210,6 +1276,56 @@ TEST_F(ChangelogPairManagerTest, PublishHeaderSyncLeavesRegistrationOpenForGroup
     EXPECT_EQ(1, writes);
 }
 
+TEST_F(ChangelogPairManagerTest, ActivateBehindTwoVisibleGroupsKeepsOriginalCut) {
+    Activation d;
+    ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore_backend([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    ASSERT_TRUE(publish_after_cut(d, 7).ok());
+    EXPECT_TRUE(verify_activation(d).ok());
+    ASSERT_TRUE(publish_after_cut(d, 8).ok());
+    EXPECT_TRUE(verify_activation(d).ok());
+    auto request = op;
+    request.__set_action(Action::PUBLISH);
+    auto lookup = [&](auto, auto) { return std::make_shared<const Activation>(d); };
+    ASSERT_TRUE(mgr->switch_changelog_pair(request, lookup).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(request, lookup).ok());
+    for (auto id : {101, 102}) {
+        auto tablet = mgr->get_tablet(id);
+        std::shared_lock header(tablet->get_header_lock());
+        EXPECT_EQ(8, tablet->max_version_unlocked());
+        for (int v : {7, 8}) {
+            auto row = tablet->get_rowset_by_version({v, v});
+            ASSERT_TRUE(row);
+            EXPECT_EQ(500 + v - 6, row->commit_tso().start_tso());
+        }
+        if (id == 101) {
+            ASSERT_TRUE(tablet->tablet_meta()->changelog_pair());
+            const auto& cut = tablet->tablet_meta()->changelog_pair()->activation();
+            EXPECT_EQ(6, cut.committed());
+            EXPECT_EQ(500, cut.last_event_tso());
+            EXPECT_EQ(102, tablet->tablet_meta()->changelog_tablet_id());
+        }
+    }
+}
+
+TEST_F(ChangelogPairManagerTest, RejectIncompleteLiveGroupEvenWithDurablePublication) {
+    Activation d;
+    ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore_backend([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    ASSERT_TRUE(publish_after_cut(d, 7, false).ok());
+    EXPECT_FALSE(verify_activation(d).ok());
+    auto request = op;
+    request.__set_action(Action::PUBLISH);
+    auto lookup = [&](auto, auto) { return std::make_shared<const Activation>(d); };
+    EXPECT_FALSE(mgr->switch_changelog_pair(request, lookup).ok());
+    EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    EXPECT_FALSE(cancel(op).ok());
+}
+
 TEST_F(ChangelogPairManagerTest, ResumeSyncedDecisionWhenLiveHeaderBusy) {
     Activation d;
     ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
@@ -1258,6 +1374,19 @@ TEST_F(ChangelogPairManagerTest, ResumeSyncedDecisionWhenLiveHeaderBusy) {
     ASSERT_FALSE(result.ok());
     EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
     EXPECT_FALSE(cancel(op).ok());
+    auto replacement = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 101, 3333, replacement).ok());
+    replacement->set_tablet_uid(TabletUid::gen_uid());
+    std::string bytes;
+    replacement->serialize(&bytes);
+    EXPECT_FALSE(mgr->load_tablet_from_meta(dir.get(), 101, 3333, bytes, true, true).ok());
+    ASSERT_EQ(base, mgr->get_tablet(101));
+    // Neither a queued legacy DROP nor an explicit partition DROP may turn
+    // this durable decision into a SHUTDOWN header with no installed link.
+    EXPECT_FALSE(mgr->drop_tablet(101, 0, false).ok());
+    EXPECT_FALSE(mgr->drop_tablet(101, 201, true).ok());
+    ASSERT_EQ(base, mgr->get_tablet(101));
+    EXPECT_EQ(TabletState::TABLET_RUNNING, base->tablet_state());
     --d.start_tso;
     EXPECT_FALSE(mgr->switch_changelog_pair(request, lookup).ok());
     ++d.start_tso;
@@ -1295,6 +1424,45 @@ TEST_F(ChangelogPairManagerTest, ColdLoadFoldsReceiptWithoutRevertingNewerHeader
         EXPECT_EQ(4, reloaded->cumulative_layer_point());
         EXPECT_TRUE(fail_pair_put(request, 0, lookup).ok());
     }
+}
+
+TEST_F(ChangelogPairManagerTest, ColdLoadRetiresOnlyDuplicateShutdownReceipt) {
+    Activation d;
+    ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    auto request = op;
+    request.__set_action(Action::PUBLISH);
+    auto lookup = [&](auto, auto) { return std::make_shared<const Activation>(d); };
+    ASSERT_TRUE(mgr->switch_changelog_pair(request, lookup).ok());
+    const auto uid = mgr->get_tablet(101)->tablet_uid();
+    const auto key = fmt::format("changelog_activation_v1_101_{}_{}_{}_{}", uid.hi, uid.lo,
+                                 op.job_id, op.period_id);
+    constexpr auto cf = ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX;
+    std::string receipt;
+    ASSERT_TRUE(dir->get_meta()->get(cf, key, &receipt).ok());
+    ASSERT_TRUE(mgr->drop_tablet(101, 201, true).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    std::string bytes;
+    ASSERT_TRUE(dir->get_meta()->get(cf, key, &bytes).ok());
+    ASSERT_EQ(receipt, bytes);
+    // Supply the second physical shutdown header in the isolated store.
+    // No authorization to sweep private events is inferred from it.
+    ASSERT_TRUE(mgr->get_tablet(102));
+    ASSERT_TRUE(mgr->get_tablet(102)->tablet_meta()->save_changelog_companion(dir.get(), true).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    EXPECT_TRUE(dir->get_meta()->get(cf, key, &bytes).is<ErrorCode::META_KEY_NOT_FOUND>());
+    auto owner = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 101, 3333, owner).ok());
+    ASSERT_TRUE(owner->changelog_pair());
+    EXPECT_EQ(receipt, owner->changelog_pair()->SerializeAsString());
+    EXPECT_EQ(uid, owner->tablet_uid());
+    EXPECT_EQ(TabletState::TABLET_SHUTDOWN, owner->tablet_state());
+    EXPECT_EQ(nullptr, mgr->get_tablet(101));
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
 }
 
 TEST_F(ChangelogPairManagerTest, FailedForceReloadCannotOrphanPublishedReceipt) {

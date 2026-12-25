@@ -63,6 +63,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/staged_changelog_write.h"
 #include "storage/tablet/changelog_group.h"
+#include "storage/tablet/changelog_visible_publish.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_meta_manager.h"
@@ -1199,7 +1200,9 @@ Status TxnManager::publish_txn(
         attached_changelog->rowset_meta()->changelog_group()) {
         return Status::Aborted("Missing changelog group on base rowset");
     }
-    if (const auto* group = rowset->rowset_meta()->changelog_group()) {
+    const auto* group = rowset->rowset_meta()->changelog_group();
+    const bool record_publish = group && group->prepared().job_id() == group->prepared().period_id();
+    if (group) {
         if (!attached_changelog || !attached_changelog->rowset_meta()->changelog_group() ||
             !tablet_txn_info->attach_changelog.tablet ||
             group->txn_id() != transaction_id || group->partition_id() != partition_id ||
@@ -1213,6 +1216,26 @@ Status TxnManager::publish_txn(
             group->SerializeAsString() !=
                     attached_changelog->rowset_meta()->changelog_group()->SerializeAsString()) {
             return Status::Aborted("Changelog group changed before transaction publish");
+        }
+        if (record_publish) {
+            const auto& writer_mapping = tablet_txn_info->attach_changelog.column_mappings;
+            auto consistent_retry = [&](const RowsetSharedPtr& rows) {
+                const auto& m = rows->rowset_meta();
+                return m->rowset_state() == COMMITTED ||
+                       (m->rowset_state() == VISIBLE && m->start_version() == version.first &&
+                        m->end_version() == version.second && m->has_commit_tso() &&
+                        m->commit_tso().start_tso() == commit_tso &&
+                        m->commit_tso().end_tso() == commit_tso);
+            };
+            if (version.first != version.second ||
+                !changelog_pair::visible_detail::valid_version(group->prepared(), version.first,
+                                                               commit_tso) ||
+                !consistent_retry(rowset) || !consistent_retry(attached_changelog) ||
+                !column_mappings ||
+                (writer_mapping && writer_mapping->SerializeAsString() !=
+                                           column_mappings->SerializeAsString())) {
+                return Status::Aborted("Inconsistent grouped changelog publish request");
+            }
         }
     }
     std::shared_ptr<const changelog::ResolvedChangelogLayout> changelog_layout;
@@ -1345,9 +1368,21 @@ Status TxnManager::publish_txn(
 
     /// Step 4: save meta
     int64_t t5 = MonotonicMicros();
-    auto status = RowsetMetaManager::save(meta, tablet_uid, rowset->rowset_id(),
-                                          rowset->rowset_meta()->get_rowset_pb(), binlog_format,
-                                          attach_changelog_rowset_meta);
+    Status status;
+    if (record_publish) {
+        // Persist exactly the transaction snapshot resolved above, including on recovery.
+        PendingPublishInfoPB info;
+        info.set_partition_id(partition_id);
+        info.set_transaction_id(transaction_id);
+        info.set_commit_tso(commit_tso);
+        *info.mutable_changelog_column_mappings() = *column_mappings;
+        status = changelog_pair::save_visible_publish(meta, rowset->rowset_meta()->get_rowset_pb(),
+                                                     *attach_changelog_rowset_meta, info);
+    } else {
+        status = RowsetMetaManager::save(meta, tablet_uid, rowset->rowset_id(),
+                                         rowset->rowset_meta()->get_rowset_pb(), binlog_format,
+                                         attach_changelog_rowset_meta);
+    }
     stats->save_meta_time_us += MonotonicMicros() - t5;
     if (!status.ok()) {
         status.append(fmt::format(", txn id: {}", transaction_id));
