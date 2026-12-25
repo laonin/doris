@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndexMeta;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.cloud.catalog.CloudPartition;
@@ -31,6 +32,8 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.ChangelogSwitchInfo;
+import org.apache.doris.planner.OlapScanNode;
+import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.transaction.ChangelogWritePlan.ActivityCheck;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.transaction.TransactionState.LoadJobSourceType;
@@ -235,6 +238,7 @@ public final class ChangelogDisableCheck {
         ChangelogDisableCheck snapshot = inspect(db.getId(), table, leaderTso(env), catalogCheck);
         verifyTransactions(env, db.getId(), table.getId());
         ChangelogDependencies.checkInternal(db.getId(), table.getId(), env.getInternalCatalog().getDbs());
+        verifyNoLocalReaders(table.getId());
         catalogCheck.verify(env);
         requireDetached(consumers);
         return snapshot;
@@ -249,12 +253,39 @@ public final class ChangelogDisableCheck {
         }
     }
 
+    // A restored JDBC reader can be active without a Table Stream or any output rows.
+    // A local scan vetoes even a previous detachment observation. Its absence cannot
+    // establish retirement of a checkpoint, or rule out a reader on another FE.
+    private static void verifyNoLocalReaders(long tableId) throws AnalysisException {
+        for (var query : QeProcessorImpl.INSTANCE.getQueryInfoMap().entrySet()) {
+            var coordinator = query.getValue().getCoord();
+            var context = coordinator == null ? null : coordinator.getCoordinatorContext();
+            if (context == null || context.scanNodes == null) {
+                throw new AnalysisException("Cannot verify changelog reads for query " + query.getKey());
+            }
+            for (var node : context.scanNodes) {
+                if (!(node instanceof OlapScanNode scan)) {
+                    continue;
+                }
+                OlapTable source = scan.getOlapTable();
+                if (source == null) {
+                    throw new AnalysisException("Cannot verify changelog reads for query " + query.getKey());
+                }
+                if (source instanceof OlapChangelogTableWrapper && source.getId() == tableId) {
+                    throw new AnalysisException("Changelog reader " + query.getKey()
+                            + " still depends on table " + tableId);
+                }
+            }
+        }
+    }
+
     private static void requireDetached(ExternalConsumers consumers) throws AnalysisException {
         if (consumers == ExternalConsumers.ACTIVE) {
             throw new AnalysisException("An external consumer still depends on the changelog");
         }
         if (consumers != ExternalConsumers.DETACHED) {
-            throw new AnalysisException("Cannot verify that external changelog consumers have detached");
+            throw new AnalysisException("Cannot verify that external changelog consumers have detached"
+                    + " and retired their restorable checkpoints");
         }
     }
 
@@ -439,6 +470,7 @@ public final class ChangelogDisableCheck {
         // Never walk the catalog while holding the source lock.
         long changes = Database.getConsumerChangeSequence();
         registrations.verify(catalogCheck.catalog.getDbs());
+        verifyNoLocalReaders(tableId);
         if (!sourceTable.tryReadLock(0, TimeUnit.MILLISECONDS)) {
             throw new AnalysisException("Cannot verify final changelog retention for table " + tableId);
         }

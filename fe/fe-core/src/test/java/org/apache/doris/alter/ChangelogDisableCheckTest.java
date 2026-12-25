@@ -26,6 +26,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
@@ -37,6 +38,8 @@ import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.TableStreamBaseTableInfo;
 import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.journal.JournalBatch;
 import org.apache.doris.journal.JournalEntity;
@@ -49,7 +52,13 @@ import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.planner.OlapScanNode;
+import org.apache.doris.qe.Coordinator;
+import org.apache.doris.qe.CoordinatorContext;
+import org.apache.doris.qe.QeProcessorImpl;
+import org.apache.doris.thrift.TQueryOptions;
 import org.apache.doris.thrift.TStorageType;
+import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.ChangelogWritePlan;
 import org.apache.doris.transaction.DatabaseTransactionMgr;
 import org.apache.doris.transaction.GlobalTransactionMgr;
@@ -307,6 +316,84 @@ class ChangelogDisableCheckTest {
                 ChangelogWritePlan.observeGroupPlan(1);
             }
         }, ExternalConsumers.DETACHED, "transaction activity");
+    }
+
+    // A restored reader has a new query ID and need not be a registered Table Stream.
+    private static QeProcessorImpl.QueryInfo reader(long tableId) {
+        OlapChangelogTableWrapper wrapper = Mockito.mock(OlapChangelogTableWrapper.class);
+        Mockito.when(wrapper.getId()).thenReturn(tableId);
+        return scanQuery(wrapper);
+    }
+
+    private static QeProcessorImpl.QueryInfo scanQuery(OlapTable source) {
+        OlapScanNode scan = Mockito.mock(OlapScanNode.class);
+        Mockito.when(scan.getOlapTable()).thenReturn(source);
+        CoordinatorContext context = Mockito.mock(CoordinatorContext.class);
+        Deencapsulation.setField(context, "scanNodes", List.of(scan));
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        Mockito.when(coordinator.getCoordinatorContext()).thenReturn(context);
+        Mockito.when(coordinator.getQueryOptions()).thenReturn(new TQueryOptions());
+        return new QeProcessorImpl.QueryInfo(coordinator);
+    }
+
+    @Test
+    void localReadVetoesDetachmentButCompletionCannotRetireACheckpoint() throws Exception {
+        commit(4, 2, EXPIRED);
+        TUniqueId query = new TUniqueId(5601L, 1L);
+        QeProcessorImpl.INSTANCE.registerQuery(query, reader(table.getId()));
+        try {
+            AnalysisException active = Assertions.assertThrows(AnalysisException.class, this::check);
+            Assertions.assertTrue(active.getMessage().contains(DebugUtil.printId(query)), active.getMessage());
+            AnalysisException actual = Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogDisableCheck.preflight(env, db, table));
+            Assertions.assertTrue(actual.getMessage().contains("Changelog reader"), actual.getMessage());
+        } finally {
+            QeProcessorImpl.INSTANCE.unregisterQuery(query);
+        }
+        AnalysisException unknown = Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogDisableCheck.preflight(env, db, table));
+        Assertions.assertTrue(unknown.getMessage().contains("external changelog consumers"), unknown.getMessage());
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void ordinaryBaseScanDoesNotConsumeChangelog() throws Exception {
+        TUniqueId query = new TUniqueId(5603L, 3L);
+        QeProcessorImpl.INSTANCE.registerQuery(query, scanQuery(table));
+        try {
+            check().recheck(env, db, table, ExternalConsumers.DETACHED);
+        } finally {
+            QeProcessorImpl.INSTANCE.unregisterQuery(query);
+        }
+    }
+
+    @Test
+    void missingReaderPlanCannotProveDetachment() throws Exception {
+        TUniqueId query = new TUniqueId(5604L, 4L);
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        Mockito.when(coordinator.getQueryOptions()).thenReturn(new TQueryOptions());
+        QeProcessorImpl.INSTANCE.registerQuery(query, new QeProcessorImpl.QueryInfo(coordinator));
+        try {
+            AnalysisException missing = Assertions.assertThrows(AnalysisException.class, this::check);
+            Assertions.assertTrue(missing.getMessage().contains("Cannot verify changelog reads"), missing.getMessage());
+        } finally {
+            QeProcessorImpl.INSTANCE.unregisterQuery(query);
+        }
+    }
+
+    @Test
+    void restoredReadAfterEncodingVetoesAnEarlierDetachment() throws Exception {
+        commit(4, 2, EXPIRED);
+        TUniqueId query = new TUniqueId(5602L, 2L);
+        var restored = reader(table.getId());
+        try {
+            rejectDuringEncoding(() -> QeProcessorImpl.INSTANCE.registerQuery(query, restored),
+                    ExternalConsumers.DETACHED, DebugUtil.printId(query));
+        } finally {
+            if (QeProcessorImpl.INSTANCE.getCoordinator(query) == restored.getCoord()) {
+                QeProcessorImpl.INSTANCE.unregisterQuery(query);
+            }
+        }
     }
 
     @Test
