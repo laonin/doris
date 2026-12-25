@@ -2102,7 +2102,59 @@ struct TChangelogPreparationGrant {
     12: optional i64 catch_up_version
 }
 
+// Read-only. Keep this separate from all actions that mutate a tablet or its ownership.
+struct TChangelogInspectRequest {
+    1: optional Descriptors.TStagedChangelogWrite plan
+    2: optional i64 backend_id
+    3: optional i64 partition_id
+    4: optional i64 base_tablet_id
+    5: optional i64 base_replica_id
+    6: optional i64 companion_tablet_id
+    7: optional i64 companion_replica_id
+    8: optional i64 path_hash
+    9: optional i32 schema_hash
+    10: optional i64 start_version
+    11: optional i32 base_schema_hash
+    // Version is absent for pending writes. A published source carries either an
+    // exact commit TSO or the explicit pre-activation history marker, never both.
+    12: optional i64 visible_version
+    13: optional i64 commit_tso
+    14: optional bool base_only
+    // Present only on the outbound RPC. Never store it in source evidence.
+    15: optional TChangelogReplicaLookup dispatch
+}
+
+// Evidence of one local source snapshot only. No publication or event acknowledgement.
+struct TChangelogInspectResult {
+    1: optional Status.TStatus status
+    2: optional TChangelogInspectRequest observed
+    3: optional Types.TUniqueId base_uid
+    4: optional Types.TUniqueId companion_uid
+    5: optional Types.TUniqueId load_id
+    6: optional string rowset_id
+}
+
+// Private derivation only. Echo a complete, previously observed local
+// source and the independently journaled FE commit-order decision.
+// An empty-history request alone can never authorize event creation.
+struct TChangelogDeriveRequest {
+    1: optional TChangelogInspectResult source
+    2: optional i64 prefix_version
+    3: optional i64 lower_bound
+    4: optional i64 event_tso
+    // Separate from the earlier inspection. A read cannot authorize derivation.
+    5: optional TChangelogReplicaLookup dispatch
+}
+
+// Exactly one request is present on success, including its one-use dispatch.
+struct TChangelogEvidenceGrant {
+    1: optional TChangelogInspectRequest inspection
+    2: optional TChangelogDeriveRequest derivation
+}
+
 service FrontendService {
+    TChangelogEvidenceGrant lookupChangelogEvidence(1: TChangelogReplicaLookup request)
+
     TChangelogPreparationGrant lookupChangelogPreparation(1: TChangelogReplicaLookup request)
 
     // Empty on failure. A BE must independently validate all fields.

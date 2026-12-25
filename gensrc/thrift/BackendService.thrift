@@ -434,56 +434,16 @@ struct TChangelogPairRequest {
     10: optional i64 dispatch_db_id
 }
 
-// Read-only. Keep this separate from all actions that mutate a tablet or its ownership.
-struct TChangelogInspectRequest {
-    1: optional Descriptors.TStagedChangelogWrite plan
-    2: optional i64 backend_id
-    3: optional i64 partition_id
-    4: optional i64 base_tablet_id
-    5: optional i64 base_replica_id
-    6: optional i64 companion_tablet_id
-    7: optional i64 companion_replica_id
-    8: optional i64 path_hash
-    9: optional i32 schema_hash
-    10: optional i64 start_version
-    11: optional i32 base_schema_hash
-    // Version is absent for pending writes. A published source carries either an
-    // exact commit TSO or the explicit pre-activation history marker, never both.
-    12: optional i64 visible_version
-    13: optional i64 commit_tso
-    14: optional bool base_only
-}
-
-// Evidence of one local source snapshot only. No publication or event acknowledgement.
-struct TChangelogInspectResult {
-    1: optional Status.TStatus status
-    2: optional TChangelogInspectRequest observed
-    3: optional Types.TUniqueId base_uid
-    4: optional Types.TUniqueId companion_uid
-    5: optional Types.TUniqueId load_id
-    6: optional string rowset_id
-}
-
-// Private derivation only. Echo a complete, previously observed local
-// source and the independently journaled FE commit-order decision.
-// An empty-history request alone can never authorize event creation.
-struct TChangelogDeriveRequest {
-    1: optional TChangelogInspectResult source
-    2: optional i64 prefix_version
-    3: optional i64 lower_bound
-    4: optional i64 event_tso
-}
-
 struct TChangelogDeriveResult {
     1: optional Status.TStatus status
-    2: optional TChangelogDeriveRequest observed
+    2: optional FrontendService.TChangelogDeriveRequest observed
     3: optional string event_rowset_id
     4: optional i64 event_rows
 }
 
 service BackendService {
-    TChangelogDeriveResult derive_changelog_events(1:TChangelogDeriveRequest request);
-    TChangelogInspectResult inspect_changelog_write(1:TChangelogInspectRequest request);
+    TChangelogDeriveResult derive_changelog_events(1:FrontendService.TChangelogDeriveRequest request);
+    FrontendService.TChangelogInspectResult inspect_changelog_write(1:FrontendService.TChangelogInspectRequest request);
     Status.TStatus switch_changelog_pair(1:TChangelogPairRequest request);
 
     AgentService.TAgentResult submit_tasks(1:list<AgentService.TAgentTaskRequest> tasks);
