@@ -29,6 +29,7 @@ import org.apache.doris.catalog.LocalReplica;
 import org.apache.doris.catalog.LocalTablet;
 import org.apache.doris.catalog.LocalTabletInvertedIndex;
 import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.MetaIdGenerator;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
@@ -59,6 +60,7 @@ import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.thrift.TTabletInfo;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.gson.JsonElement;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -66,6 +68,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
+import java.util.AbstractList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -203,6 +206,55 @@ class ChangelogTabletRegistryTest {
         Assertions.assertSame(job, table.getChangelogSwitchIntent());
         Assertions.assertFalse(table.hasChangelog());
         Assertions.assertNull(table.getPartition(4).getIndex(20));
+    }
+
+    @Test
+    void activationDraftDoesNotRescanTheOriginalColumns() throws Exception {
+        var indexes = staged.buildCompanions(preparedTable, activation.getPrepared(), activation);
+        var original = preparedTable.getBaseIndexMeta();
+        var columns = original.getSchema(true);
+        var reads = new AtomicLong();
+        var field = MaterializedIndexMeta.class.getDeclaredField("schema");
+        field.setAccessible(true);
+        field.set(original, new AbstractList<Column>() {
+            @Override
+            public Column get(int index) {
+                reads.incrementAndGet();
+                return columns.get(index);
+            }
+
+            @Override
+            public int size() {
+                return columns.size();
+            }
+        });
+        OlapTable.ActivationDraft draft;
+        try {
+            draft = preparedTable.prepareChangelogDraft(activation, staged, indexes);
+        } finally {
+            field.set(original, columns);
+        }
+        Assertions.assertNotNull(draft);
+        Assertions.assertEquals(0, reads.get(), "activation serialized the superseded schema");
+        var baseField = draft.getClass().getDeclaredField("base");
+        baseField.setAccessible(true);
+        var base = (MaterializedIndexMeta) baseField.get(draft);
+        Assertions.assertNotSame(original, base);
+        Assertions.assertNotSame(original.getIndexes(), base.getIndexes());
+        Assertions.assertEquals(0, base.getChangelogIndexId());
+        MaterializedIndexMeta prior = Deencapsulation.invoke(OlapTable.class, "newActivationBase",
+                staged, GsonUtils.GSON.toJson(original));
+        Assertions.assertEquals(GsonUtils.GSON.toJsonTree(prior), GsonUtils.GSON.toJsonTree(base));
+        base.setChangelogIndexId(activation.getCompanionIndexId());
+        // Image loading initializes missing column session variables to an empty map.
+        Assertions.assertEquals(reloadMeta(restored.getBaseIndexMeta()), reloadMeta(base));
+        Assertions.assertSame(original, preparedTable.getBaseIndexMeta());
+        Assertions.assertEquals(0, original.getChangelogIndexId());
+    }
+
+    private static JsonElement reloadMeta(MaterializedIndexMeta meta) {
+        return GsonUtils.GSON.toJsonTree(GsonUtils.GSON.fromJson(
+                GsonUtils.GSON.toJson(meta), MaterializedIndexMeta.class));
     }
 
     @Test

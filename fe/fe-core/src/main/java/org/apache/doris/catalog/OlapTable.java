@@ -881,7 +881,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 return null;
             }
             original = getBaseIndexMeta();
-            snapshot = GsonUtils.GSON.toJson(original);
+            snapshot = original.snapshotForChangelog();
         } finally {
             readUnlock();
         }

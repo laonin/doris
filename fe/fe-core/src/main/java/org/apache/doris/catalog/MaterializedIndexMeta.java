@@ -24,6 +24,7 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.CreateMaterializedViewCommand;
 import org.apache.doris.persist.gson.GsonPostProcessable;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.AutoCloseSessionVariable;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContextUtil;
@@ -108,6 +109,29 @@ public class MaterializedIndexMeta implements GsonPostProcessable {
         initColumnNameMap();
         this.dbName = dbName;
         this.sessionVariables = sessionVariables;
+    }
+
+    // The frozen descriptor already owns the replacement columns. Never traverse
+    // the old schema under the table lock just to discard it on the next line.
+    String snapshotForChangelog() {
+        return GsonUtils.GSON.toJson(new MaterializedIndexMeta(this));
+    }
+
+    // Only for the immediate snapshot above. Mutable metadata is detached by
+    // serialization before the read lock is released. No partial index escapes.
+    private MaterializedIndexMeta(MaterializedIndexMeta source) {
+        indexId = source.indexId;
+        schemaVersion = source.schemaVersion;
+        schemaHash = source.schemaHash;
+        shortKeyColumnCount = source.shortKeyColumnCount;
+        storageType = source.storageType;
+        keysType = source.keysType;
+        defineStmt = source.defineStmt;
+        maxColUniqueId = source.maxColUniqueId;
+        indexes = source.indexes;
+        sessionVariables = source.sessionVariables;
+        dbName = source.dbName;
+        changelogIndexId = source.changelogIndexId;
     }
 
     public void setWhereClause(Expr whereClause) {
