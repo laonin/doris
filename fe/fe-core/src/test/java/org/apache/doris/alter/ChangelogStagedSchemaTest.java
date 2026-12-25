@@ -3111,19 +3111,67 @@ class ChangelogStagedSchemaTest {
                         ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
         Mockito.when(manager.inspectChangelogCommits(pass.job))
                 .thenAnswer(call -> pass.manifests.containsKey(1172L) ? next : pass.check);
+        pass.appendCommitted = () -> {
+            Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                pass.manifests.put(1172L, extra);
+                commitBase(pass.table, 4, 172);
+                pass.table.getPartition(4).setVisibleVersionAndTime(172, 123465);
+            } finally {
+                pass.table.writeUnlock();
+            }
+        };
         pass.change = reply -> {
             if (pass.calls.size() == 3) {
-                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
-                try {
-                    pass.manifests.put(1172L, extra);
-                    commitBase(pass.table, 4, 172);
-                    pass.table.getPartition(4).setVisibleVersionAndTime(172, 123465);
-                } finally {
-                    pass.table.writeUnlock();
+                pass.appendCommitted.run();
+            }
+        };
+        return pass;
+    }
+
+    private EventPass writeBetweenReverseReads(boolean revokeHead) throws Exception {
+        EventPass pass = extendingPass();
+        pass.change = reply -> {};
+        pass.afterWindow = () -> {
+            // First collect both pages, then reread the tail before the head.
+            if (pass.starts.size() == 3) {
+                pass.appendCommitted.run();
+                if (revokeHead) {
+                    pass.manifests.remove(73L);
                 }
             }
         };
         return pass;
+    }
+
+    @Test
+    void multiPageWriterBetweenReverseReadsOnlyNeedsFreshTailReceipts() throws Exception {
+        EventPass pass = writeBetweenReverseReads(false);
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(172, pass.table.getPartition(4).getCommittedVersion());
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 172L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 630L, 5L, 500L), result.activation.getLastCommits());
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertEquals(630, pass.calls.get(263).getEventTso());
+        Assertions.assertEquals(8, pass.starts.size());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void reverseReadWriterCannotMaskMissingHeadOrLostTailReceipt() throws Exception {
+        EventPass revoked = writeBetweenReverseReads(true);
+        revoked.run(0);
+        Assertions.assertNull(revoked.recovery.lastObservation(revoked.job).activation);
+        Assertions.assertEquals(262, revoked.calls.size());
+
+        EventPass lost = writeBetweenReverseReads(false);
+        lost.loseReplyAt = 264;
+        lost.run(0);
+        Assertions.assertEquals(264, lost.calls.size());
+        Assertions.assertNull(lost.recovery.lastObservation(lost.job).activation);
+        Assertions.assertFalse(lost.table.hasChangelog());
     }
 
     @Test

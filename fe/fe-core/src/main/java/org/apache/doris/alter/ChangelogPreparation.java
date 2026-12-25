@@ -1848,7 +1848,10 @@ public final class ChangelogPreparation {
             List<Long> ids = new ArrayList<>(ordered.keySet());
             ChangelogSourceWindow expected = end;
             for (int n = windows.size() - 1; n >= 0; --n) {
-                if (!stableSample(env, table, job, epoch, check)) {
+                // Revalidate the frozen pages even if a writer appended a new tail.
+                // The caller checks stability after the last read and must obtain a
+                // fresh commit check and replica receipts before extending the cut.
+                if (!currentSample(env, table, job, epoch, check)) {
                     return null;
                 }
                 var page = readWindow(env, job, windows.get(n));
