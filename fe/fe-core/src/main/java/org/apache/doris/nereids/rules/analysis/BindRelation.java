@@ -34,6 +34,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.SchemaTable;
 import org.apache.doris.catalog.SchemaTable.SchemaColumn;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.stream.BaseTableStream;
@@ -349,6 +350,10 @@ public class BindRelation extends OneAnalysisRuleFactory {
             }
         }
         if (!tabletIds.isEmpty()) {
+            if (table instanceof OlapChangelogTableWrapper changelog
+                    && changelog.getScanBinding().hasRecordingPeriod()) {
+                validateChangelogTablets(scan, tabletIds);
+            }
             // This tabletIds is set manually, so need to set specifiedTabletIds
             scan = scan.withManuallySpecifiedTabletIds(tabletIds);
         }
@@ -797,6 +802,24 @@ public class BindRelation extends OneAnalysisRuleFactory {
         // TVF path: create table-valued function and return LogicalTVFRelation
         TableValuedFunction tvf = sysTablePlan.getTvf();
         return Optional.of(new LogicalTVFRelation(unboundRelation.getRelationId(), tvf, ImmutableList.of()));
+    }
+
+    // Pruning intersects TABLET with the current index. After a reopen that would silently
+    // discard retired tablets, even when the SQL carries a valid new period and TSO range.
+    private static void validateChangelogTablets(LogicalOlapScan scan, List<Long> tabletIds) {
+        OlapTable table = scan.getTable();
+        Set<Long> missing = new HashSet<>(tabletIds);
+        for (long id : scan.getSelectedPartitionIds()) {
+            Partition partition = table.getPartition(id);
+            for (Tablet tablet : table.getPartitionIndex(partition, scan.getSelectedIndexId()).getTablets()) {
+                missing.remove(tablet.getId());
+            }
+            if (missing.isEmpty()) {
+                return;
+            }
+        }
+        throw new AnalysisException("INCR tablet " + missing.iterator().next()
+                + " does not belong to the selected partitions of the current changelog period");
     }
 
     // INCR and Table Stream scans return before buildTimeTravelPlan. Never silently discard

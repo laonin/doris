@@ -299,6 +299,10 @@ class ChangelogPeriodTest {
     private static UnboundRelation partitionRead(long partition, long period, long start, long end) {
         String sql = "SELECT k,v FROM t@incr('incrementType'='DETAIL', 'periodId'='" + period
                 + "', 'startTso'='" + start + "', 'endTso'='" + end + "') PARTITION (p" + partition + ") ORDER BY k";
+        return parseRelation(sql);
+    }
+
+    private static UnboundRelation parseRelation(String sql) {
         Plan plan = new NereidsParser().parseSingle(sql);
         while (plan.arity() == 1) {
             plan = plan.child(0);
@@ -483,6 +487,34 @@ class ChangelogPeriodTest {
             table.writeUnlock();
         }
         assertStale(() -> planned.getPartitionOffset(4));
+    }
+
+    @Test
+    void reopenedRangeRejectsRetiredTabletsBeforePruning() throws Exception {
+        OlapTable table = closed();
+        long retired = table.getRetiredChangelogTabletIds(101, 4).get(1);
+        for (var base : table.getPartition(4).getBaseIndex().getTablets()) {
+            base.getReplicaByBackendId(9).setPathHash(309);
+            base.getReplicaByBackendId(9).setSchemaHash(42);
+        }
+        activate(table, Map.of(4L, 40L), Map.of(204L, 40L, 205L, 40L));
+        long current = table.getPartition(4).getIndex(21).getTablets().get(0).getId();
+        String sql = "SELECT k,v FROM t@incr('incrementType'='DETAIL', 'periodId'='103', 'startTso'='"
+                + REOPEN + "', 'endTso'='" + FOLLOWING + "') TABLET (";
+
+        LogicalOlapScan scan = bindScan(table, parseRelation(sql + current + ")"), FOLLOWING);
+        Assertions.assertEquals(List.of(current), scan.getSelectedTabletIds());
+        Assertions.assertEquals(21L, scan.getSelectedIndexId());
+        Assertions.assertEquals(Pair.of(REOPEN, FOLLOWING),
+                ((OlapChangelogTableWrapper) scan.getTable()).getPartitionOffset(4));
+
+        // A valid tablet alongside an old one must not turn an incomplete range into a success.
+        for (String ids : List.of(Long.toString(retired), current + ", " + retired)) {
+            UnboundRelation relation = parseRelation(sql + ids + ")");
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> bindScan(table, relation, FOLLOWING));
+            Assertions.assertTrue(error.getMessage().contains("INCR tablet " + retired), error.getMessage());
+        }
     }
 
     @Test
