@@ -2055,6 +2055,36 @@ Status TabletManager::check_changelog_replacement(Tablet* old_tablet) {
     return Status::OK();
 }
 
+// CANCELLED is saved before the companion is retired. Moving the owner at
+// that point would leave the original CANCEL retry on the wrong disk. The
+// transition registration excludes new pair operations throughout migration.
+Status TabletManager::check_cancelled_changelog_migration(Tablet* base) {
+    ChangelogPairPB pair;
+    {
+        std::shared_lock lock(base->get_header_lock(), std::try_to_lock);
+        if (!lock) {
+            return Status::Aborted("Busy tablet before changelog migration check");
+        }
+        const auto& meta = base->tablet_meta();
+        const auto& tag = meta->changelog_pair();
+        if (!tag || tag->phase() != ChangelogPairPB::CANCELLED) {
+            return Status::OK();
+        }
+        if (!changelog_pair::valid(*tag) || tag->has_activation() || meta->is_changelog_tablet() ||
+            meta->changelog_tablet_id() != 0 || tag->base_tablet_id() != base->tablet_id() ||
+            tag->base_replica_id() != base->replica_id() || !base->is_used()) {
+            return Status::Aborted("Invalid cancelled changelog owner before migration");
+        }
+        pair = *tag;
+    }
+    if (check_tablet_id_exist(pair.companion_tablet_id())) {
+        return Status::Aborted("Changelog companion cleanup pending before migration");
+    }
+    // The companion may not have loaded yet. Even SHUTDOWN can have unresolved
+    // rowsets, so require the same on-disk absence as the owner trash sweep.
+    return check_changelog_companion_absent(base, pair, false);
+}
+
 Status TabletManager::check_migration_rowsets(Tablet* tablet) {
     if (!tablet->is_changelog_tablet()) {
         return check_changelog_replacement(tablet);

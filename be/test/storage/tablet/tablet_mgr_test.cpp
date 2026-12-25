@@ -3715,6 +3715,41 @@ TEST_F(ChangelogPairManagerTest, PreparePutFailureLeavesOnlyDurableBaseIntent) {
     EXPECT_EQ(uid, mgr->get_tablet(101)->tablet_uid());
 }
 
+TEST_F(ChangelogPairManagerTest, MigrationWaitsForInterruptedCancellationAndCompanionSweep) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto request = op;
+    request.__set_action(Action::CANCEL);
+    const auto uid = mgr->get_tablet(101)->tablet_uid();
+    ASSERT_TRUE(fail_pair_put(request, 2).is<ErrorCode::IO_ERROR>());
+    ASSERT_EQ(ChangelogPairPB::CANCELLED, mgr->get_tablet(101)->tablet_meta()->changelog_pair()->phase());
+    ASSERT_EQ(TabletState::TABLET_RUNNING, mgr->get_tablet(102)->tablet_state());
+    ASSERT_TRUE(open_second_dir().ok());
+    {
+        auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+        EngineStorageMigrationTask task(engine, mgr->get_tablet(101), second_dir.get());
+        auto status = task.execute();
+        ASSERT_FALSE(status.ok());
+        EXPECT_NE(std::string::npos, status.to_string().find("companion cleanup pending")) << status;
+    }
+    EXPECT_EQ(dir.get(), mgr->get_tablet(101)->data_dir());
+    EXPECT_EQ(uid, mgr->get_tablet(101)->tablet_uid());
+    ASSERT_TRUE(advance(101, 6).ok());
+
+    // The base can load first. The missing map entry alone proves nothing.
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(load(101, 3333).ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102));
+    EXPECT_FALSE(mgr->check_cancelled_changelog_migration(mgr->get_tablet(101).get()).ok());
+    ASSERT_TRUE(load(102, 4444).ok());
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102));
+    EXPECT_FALSE(mgr->check_cancelled_changelog_migration(mgr->get_tablet(101).get()).ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102, true));
+    EXPECT_TRUE(mgr->check_cancelled_changelog_migration(mgr->get_tablet(101).get()).ok());
+    EXPECT_EQ(uid, mgr->get_tablet(101)->tablet_uid());
+}
+
 TEST_F(ChangelogPairManagerTest, FailedCancelAndShutdownPutsRetrySameCompanionAfterReload) {
     ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
     const auto uid = mgr->get_tablet(102)->tablet_uid();

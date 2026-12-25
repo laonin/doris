@@ -123,6 +123,9 @@ public:
     Status switch_changelog_pair(const TChangelogPairRequest& request,
                                  const ActivationLookup& lookup);
 
+    // Caller owns the base transition registration, before taking migration or push locks.
+    Status check_cancelled_changelog_migration(Tablet* base);
+
     // Caller holds the exclusive migration lock, without a tablet shard or header lock.
     static Status check_migration_rowsets(Tablet* tablet);
 

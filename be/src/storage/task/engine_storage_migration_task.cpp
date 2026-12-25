@@ -213,6 +213,8 @@ Status EngineStorageMigrationTask::_migrate() {
     }};
 
     DorisMetrics::instance()->storage_migrate_requests_total->increment(1);
+    // Do not hold up a writer while checking a cancelled companion on the source disk.
+    RETURN_IF_ERROR(_engine.tablet_manager()->check_cancelled_changelog_migration(_tablet.get()));
     int64_t start_version = 0;
     int64_t end_version = 0;
     std::vector<RowsetSharedPtr> consistent_rowsets;
