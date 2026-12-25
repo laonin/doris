@@ -239,7 +239,7 @@ public final class TxnWriteSchemaSnapshot implements GsonPostProcessable {
         if (stagedPlan == null || partialUpdate || !changelogMappings.isEmpty() || table.hasChangelog()) {
             return this;
         }
-        ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+        ChangelogSwitchInfo job = ChangelogWritePlan.writeIntent(table);
         if (job != null && job.getState() == ChangelogSwitchInfo.State.PREPARED
                 && job.getDbId() == schema.getDbId() && job.getTableId() == schema.getTableId()
                 && job.getSchemaVersion() == schema.getVersion() && table.getId() == tableId

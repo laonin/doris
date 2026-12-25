@@ -376,7 +376,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
             return sharedTime;
         }
         TxnWriteSchemaSnapshot snapshot = writeSchemas.getOrDefault(transactionId, Map.of()).get(info.getTableId());
-        ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+        ChangelogSwitchInfo job = ChangelogWritePlan.writeIntent(table);
         if (snapshot == null || !snapshot.hasStagedReports() || snapshot.isPartialUpdate()
                 || !snapshot.getChangelogMappings().isEmpty() || job == null
                 || job.getState() != ChangelogSwitchInfo.State.PREPARED || job.getDbId() != dbId
@@ -460,7 +460,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
                 || snapshot.isPartialUpdate() || !snapshot.getChangelogMappings().isEmpty()) {
             return null;
         }
-        ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+        ChangelogSwitchInfo job = ChangelogWritePlan.writeIntent(table);
         if (job == null || job.getState() != ChangelogSwitchInfo.State.PREPARED || job.getDbId() != dbId
                 || !job.matchesSource(table.getChangelogPeriodId(), table.getBaseSchemaVersion(),
                         table.getChangelogConfig())

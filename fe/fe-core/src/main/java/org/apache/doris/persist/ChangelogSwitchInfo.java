@@ -17,6 +17,7 @@
 
 package org.apache.doris.persist;
 
+import org.apache.doris.alter.ChangelogInspection;
 import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.io.Text;
@@ -193,7 +194,7 @@ public final class ChangelogSwitchInfo implements Writable {
      * The caller must independently prove continuous coverage in commit order. This format only
      * checks that the supplied watermarks describe the entire frozen placement at that instant.
      */
-    static final class ActivationDecision {
+    public static final class ActivationDecision {
         @SerializedName("activationVersion")
         private final int version;
         @SerializedName("prepared")
@@ -230,8 +231,19 @@ public final class ChangelogSwitchInfo implements Writable {
             Preconditions.checkArgument(valid(), "Incomplete changelog activation decision");
         }
 
-        Map<Long, Long> getCommitted() {
+        // The alter path cannot submit an arbitrary map of high watermarks.
+        public static ActivationDecision fromCoverage(ChangelogInspection.Coverage coverage) {
+            ChangelogSwitchInfo job = coverage.getJob();
+            return new ActivationDecision(job, job.placement.sourceIndexId, job.placement.indexId,
+                    coverage.getCommitted(), coverage.getContinuousThrough());
+        }
+
+        public Map<Long, Long> getCommitted() {
             return Collections.unmodifiableMap(committed);
+        }
+
+        public Map<Long, Long> getContinuousThrough() {
+            return Collections.unmodifiableMap(continuousThrough);
         }
 
         Placement getPlacement() {
@@ -306,6 +318,10 @@ public final class ChangelogSwitchInfo implements Writable {
                 partitions.add(pair.partitionId);
             }
             return partitions.equals(committed.keySet());
+        }
+
+        public boolean confirms(ChangelogSwitchInfo current) {
+            return valid() && matches(current);
         }
 
         private boolean matches(ChangelogSwitchInfo current) {

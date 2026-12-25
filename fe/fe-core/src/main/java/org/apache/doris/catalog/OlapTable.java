@@ -400,6 +400,23 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return pendingChangelogIntent == null ? changelogSwitchIntent : null;
     }
 
+    // Writer only, under the table lock. reserveChangelogIntent already checked follows(),
+    // including the full placement, source, target and partition versions. Never repeat that
+    // scan during commit. Only freezing the cut preserves an already durable PREPARED plan.
+    public ChangelogSwitchInfo getChangelogWriteIntentDuringFreeze() {
+        ChangelogSwitchInfo previous = changelogSwitchIntent;
+        ChangelogSwitchInfo pending = pendingChangelogIntent;
+        if (pending == null || pending.getState() != ChangelogSwitchInfo.State.PREPARED
+                || pending.getFrozenCut() == null || previous == null || !previous.isAwaitingCut()
+                || pending.getJobId() != previous.getJobId() || isDropped || hasChangelog()
+                || previous.getPlacement() == null || previous.getPlacement().getMapping() == null
+                || previous.getPlacement().getSourceIndexId() != getBaseIndexId()
+                || !previous.matchesSource(changelogPeriodId, getBaseSchemaVersion(), getChangelogConfig())) {
+            return null;
+        }
+        return previous;
+    }
+
     public boolean hasPendingChangelogIntent() {
         return pendingChangelogIntent != null;
     }

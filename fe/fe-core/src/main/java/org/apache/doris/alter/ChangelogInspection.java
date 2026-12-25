@@ -35,6 +35,7 @@ import org.apache.doris.transaction.ChangelogWritePlan.Probe;
 import org.apache.doris.transaction.ChangelogWritePlan.Published;
 import org.apache.doris.transaction.ChangelogWritePlan.Status;
 
+import lombok.Getter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
@@ -48,7 +49,7 @@ import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 /** Pass-local inspection and private derivation. Neither authorizes publication. */
-final class ChangelogInspection {
+public final class ChangelogInspection {
     private static final Logger LOG = LogManager.getLogger(ChangelogInspection.class);
 
     private ChangelogInspection() {
@@ -85,12 +86,117 @@ final class ChangelogInspection {
         return observed;
     }
 
+    /** Only a complete, independently checked set of receipts can cross into the decision format. */
+    @Getter
+    public static final class Coverage {
+        private final ChangelogSwitchInfo job;
+        private final Map<Long, Long> committed;
+        private final Map<Long, Long> continuousThrough;
+
+        private Coverage(ChangelogSwitchInfo job, Map<Long, Long> committed, Map<Long, Long> continuousThrough) {
+            this.job = job;
+            this.committed = Map.copyOf(committed);
+            this.continuousThrough = Map.copyOf(continuousThrough);
+        }
+    }
+
+    // Never stored in the cursor or shared between passes. Keep only private copies of the
+    // first reads and the exact requests whose receipts were checked, including zero-row events.
+    static final class Evidence {
+        private final Map<Long, Map<Long, TChangelogInspectResult>> reads = new HashMap<>();
+        private final Map<Long, Map<Long, TChangelogDeriveRequest>> receipts = new HashMap<>();
+        private final Map<Long, Long> prefixes = new HashMap<>();
+        private final List<Long> order = new ArrayList<>();
+        private final Set<String> eventIds = new HashSet<>();
+
+        void prefix(long replica, long version) {
+            prefixes.put(replica, version);
+        }
+
+        Coverage verify(ChangelogSwitchInfo job, ChangelogPreparation.CommitCut cut,
+                Map<Long, Long> committed, Map<Long, Published> retained) {
+            if (!job.hasValidFrozenCut() || !cut.completeOrder || !cut.prefixDebt.isEmpty() || order.isEmpty()
+                    || !cut.committed.equals(job.getFrozenCut().getCommitted())
+                    || cut.lowerBound != job.getFrozenCut().getLowerBound()
+                    || !order.equals(new ArrayList<>(cut.ordered.keySet()))
+                    || !order.equals(new ArrayList<>(retained.keySet()))) {
+                return null;
+            }
+            Map<Long, Long> through = new HashMap<>();
+            Set<TUniqueId> tablets = new HashSet<>();
+            Set<String> rowsets = new HashSet<>(eventIds);
+            long lastTso = cut.lowerBound - 1;
+            for (long txn : order) {
+                Published original = cut.ordered.get(txn);
+                Published source = retained.get(txn);
+                Map<Long, TChangelogDeriveRequest> legs = receipts.get(txn);
+                Map<Long, TChangelogInspectResult> observed = reads.get(txn);
+                if (observed == null || legs == null || source == null || source.getProbe() == null
+                        || !source.isBaseOnly() || !original.isBaseOnly()
+                        || !original.getVersions().equals(source.getVersions())
+                        || source.getEventTso() != original.getEventTso() || source.getEventTso() <= lastTso
+                        || !legs.keySet().equals(observed.keySet())
+                        || !legs.keySet().equals(source.getProbe().getTargets().keySet())
+                        || !original.getProbe().getTargets().equals(source.getProbe().getTargets())) {
+                    return null;
+                }
+                lastTso = source.getEventTso();
+                TStagedChangelogWrite plan = source.getProbe().toThrift();
+                for (var leg : legs.entrySet()) {
+                    long replica = leg.getKey();
+                    TChangelogDeriveRequest event = leg.getValue();
+                    TChangelogInspectResult snapshot = event.getSource();
+                    TChangelogInspectRequest read = snapshot.getObserved();
+                    long partition = read.getPartitionId();
+                    long prefix = cut.committed.get(partition);
+                    long version = read.getVisibleVersion();
+                    if (!snapshot.equals(observed.get(replica)) || !plan.equals(read.getPlan())
+                            || read.getBaseReplicaId() != replica || plan.getWriteTxnId() != txn
+                            || read.getStartVersion() != job.getPartitionVersions().get(partition)
+                            || !job.getPlacement().getPairs().get(replica)
+                                    .equals(source.getProbe().getTargets().get(replica))
+                            || source.getVersion(partition) != version || event.getEventTso() != lastTso
+                            || event.getLowerBound() != cut.lowerBound || event.getPrefixVersion() != prefix
+                            || !rowsets.add(snapshot.getRowsetId())) {
+                        return null;
+                    }
+                    if (!through.containsKey(replica)) {
+                        // Filling any part of the prefix requires this replica's own acknowledgement.
+                        if ((prefix != read.getStartVersion() && prefixes.getOrDefault(replica, -1L) != prefix)
+                                || !tablets.add(snapshot.getBaseUid()) || !tablets.add(snapshot.getCompanionUid())) {
+                            return null;
+                        }
+                    }
+                    if (version != through.getOrDefault(replica, prefix) + 1) {
+                        return null;
+                    }
+                    through.put(replica, version);
+                }
+            }
+            // A bare PREPARE or CATCH_UP status cannot identify the two tablet incarnations.
+            for (var pair : job.getPlacement().getPairs().entrySet()) {
+                Long end = through.get(pair.getKey());
+                if (end == null || !end.equals(committed.get(pair.getValue().getPartitionId()))) {
+                    return null;
+                }
+            }
+            return new Coverage(job, committed, through);
+        }
+    }
+
     // Compare retained transactions against the frozen per-partition prefix. A late
     // publication or a rowset already lost to compaction is never an event receipt.
     static int inspectPublished(Env env, OlapTable table, ChangelogSwitchInfo job, CommitCheck check,
             Map<Long, ChangelogPreparation.CatchUpTarget> targets, ChangelogStagedSchema.PairSender sender)
             throws AnalysisException {
+        return inspectPublished(env, table, job, check, targets, sender, new Evidence());
+    }
+
+    static int inspectPublished(Env env, OlapTable table, ChangelogSwitchInfo job, CommitCheck check,
+            Map<Long, ChangelogPreparation.CatchUpTarget> targets, ChangelogStagedSchema.PairSender sender,
+            Evidence evidence) throws AnalysisException {
         int observed = 0;
+        Map<Long, Long> frozen = job.hasValidFrozenCut() ? job.getFrozenCut().getCommitted() : Map.of();
         for (Map.Entry<Long, Published> entry : check.getPublished().entrySet()) {
             long txnId = entry.getKey();
             Published published = entry.getValue();
@@ -120,7 +226,13 @@ final class ChangelogInspection {
                     request.setCommitTso(published.getCommitTso());
                 }
                 try {
-                    if (matches(request, sender.inspect(request.deepCopy()))) {
+                    TChangelogInspectResult reply = sender.inspect(request.deepCopy());
+                    TChangelogInspectResult snapshot = reply == null ? null : reply.deepCopy();
+                    if (matches(request, snapshot)) {
+                        if (version > frozen.getOrDefault(partition, Long.MAX_VALUE)) {
+                            evidence.reads.computeIfAbsent(txnId, ignored -> new HashMap<>())
+                                    .put(target.getKey(), snapshot);
+                        }
                         observed++;
                     }
                 } catch (TException e) {
@@ -156,7 +268,7 @@ final class ChangelogInspection {
     static boolean derive(ChangelogSwitchInfo job, ChangelogPreparation.CommitCut cut,
             Map<Long, Published> ordered,
             ChangelogStagedSchema.PairSender sender, Map<Long, BooleanSupplier> endpoints,
-            BooleanSupplier current) throws AnalysisException {
+            BooleanSupplier current, Evidence evidence) throws AnalysisException {
         Map<Long, Integer> counts = new HashMap<>();
         job.getPlacement().getPairs().values().forEach(pair -> counts.merge(pair.getPartitionId(), 1, Integer::sum));
         if (!endpoints.keySet().equals(job.getPlacement().getPairs().keySet())
@@ -166,7 +278,6 @@ final class ChangelogInspection {
         }
         Map<Long, TUniqueId> baseUids = new HashMap<>();
         Map<Long, TUniqueId> companionUids = new HashMap<>();
-        Set<String> events = new HashSet<>();
         for (Map.Entry<Long, Published> entry : ordered.entrySet()) {
             Published source = entry.getValue();
             Probe probe = source.getProbe();
@@ -205,15 +316,19 @@ final class ChangelogInspection {
                     if (!current.getAsBoolean() || !endpoints.get(read.getBaseReplicaId()).getAsBoolean()) {
                         return false;
                     }
-                    TChangelogDeriveResult receipt = sender.derive(expected.deepCopy());
-                    if (!matches(expected, receipt) || !events.add(receipt.getEventRowsetId())) {
+                    TChangelogDeriveResult result = sender.derive(expected.deepCopy());
+                    TChangelogDeriveResult receipt = result == null ? null : result.deepCopy();
+                    if (!matches(expected, receipt) || !evidence.eventIds.add(receipt.getEventRowsetId())) {
                         return false;
                     }
+                    evidence.receipts.computeIfAbsent(entry.getKey(), ignored -> new HashMap<>())
+                            .put(read.getBaseReplicaId(), expected);
                     Long previous = rows.putIfAbsent(read.getBaseTabletId(), receipt.getEventRows());
                     if (previous != null && previous != receipt.getEventRows()) {
                         return false;
                     }
                 }
+                evidence.order.add(entry.getKey());
             } catch (TException e) {
                 LOG.debug("Unconfirmed private changelog events for transaction {}", entry.getKey(), e);
                 return false;

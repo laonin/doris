@@ -30,6 +30,7 @@ import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.persist.ChangelogSwitchInfo;
+import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
 import org.apache.doris.persist.ChangelogSwitchInfo.CancelReason;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.persist.ChangelogSwitchInfo.State;
@@ -234,6 +235,7 @@ final class ChangelogPreparation {
                     observations.remove(hint.getTableId());
                 }
             } catch (UserException | TException | RuntimeException e) {
+                observations.remove(hint.getTableId());
                 LOG.warn("Changelog job {} recovery deferred", hint.getJobId(), e);
             } finally {
                 // Erasure may remove a CLEANED table before the next scheduler pass.
@@ -686,6 +688,8 @@ final class ChangelogPreparation {
         final int publishedSources;
         final int derivedTransactions;
         final CommitCut cut;
+        // Detached evidence for this observation only. Never submitted to the intent journal.
+        final ActivationDecision activation;
         // Scheduling hints only. Never infer publishability from a completed window.
         final ChangelogSourceWindow cursor;
         final Map<Long, BooleanSupplier> pinned;
@@ -693,7 +697,7 @@ final class ChangelogPreparation {
         CatchUpPass(ChangelogSwitchInfo job, int requested, int acknowledged, Map<Long, Long> confirmedVersions,
                 CommitStatus commitStatus, boolean prefixAdvanced, int unverifiedTransactions,
                 int observedSources, int publishedSources, int derivedTransactions, CommitCut cut,
-                ChangelogSourceWindow cursor, Map<Long, BooleanSupplier> pinned) {
+                ChangelogSourceWindow cursor, Map<Long, BooleanSupplier> pinned, ActivationDecision activation) {
             this.job = job;
             this.requested = requested;
             this.acknowledged = acknowledged;
@@ -707,6 +711,7 @@ final class ChangelogPreparation {
             this.cut = cut;
             this.cursor = cursor;
             this.pinned = Map.copyOf(pinned);
+            this.activation = activation;
         }
     }
 
@@ -722,8 +727,7 @@ final class ChangelogPreparation {
         }
         // Never hold a writer or table lock during inspection. A positive observation
         // cannot remove a pending transaction or establish durable event coverage.
-        int sources = ChangelogInspection.inspect(env, table, job, check, sender);
-        int published = ChangelogInspection.inspectPublished(env, table, job, check, sample, sender);
+        ChangelogInspection.Evidence evidence = new ChangelogInspection.Evidence();
         int requested = 0;
         int acknowledged = 0;
         // A newly elected leader may already see a suffix on its first pass.
@@ -749,17 +753,23 @@ final class ChangelogPreparation {
                 confirmed.put(entry.getKey(), entry.getValue().visible);
             }
         }
-        for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
-            ReplicaPair pair = entry.getValue();
-            CatchUpTarget target = targets.get(pair.getPartitionId());
-            if (candidate) {
+        if (candidate) {
+            for (var entry : job.getPlacement().getPairs().entrySet()) {
+                ReplicaPair pair = entry.getValue();
                 try {
                     endpoints.put(entry.getKey(), sender.pin(pair.getBackendId(), pair.getPathHash()));
                 } catch (TException e) {
                     candidate = false;
                     LOG.debug("Cannot verify changelog endpoint for replica {}", entry.getKey(), e);
+                    break;
                 }
             }
+        }
+        int sources = ChangelogInspection.inspect(env, table, job, check, sender);
+        int published = ChangelogInspection.inspectPublished(env, table, job, check, sample, sender, evidence);
+        for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
+            ReplicaPair pair = entry.getValue();
+            CatchUpTarget target = targets.get(pair.getPartitionId());
             if (target.visible == target.start) {
                 continue;
             }
@@ -771,8 +781,10 @@ final class ChangelogPreparation {
             TChangelogPairRequest op = ChangelogStagedSchema.catchUpRequest(job, entry.getKey(), target.visible);
             requested++;
             try {
-                TStatus result = sender.send(pair.getBackendId(), op);
-                if (result != null && result.getStatusCode() == TStatusCode.OK) {
+                TChangelogPairRequest sent = op.deepCopy();
+                TStatus result = sender.send(pair.getBackendId(), sent);
+                if (result != null && result.getStatusCode() == TStatusCode.OK && op.equals(sent)) {
+                    evidence.prefix(entry.getKey(), op.getCatchUpVersion());
                     acknowledged++;
                     continue;
                 }
@@ -817,6 +829,7 @@ final class ChangelogPreparation {
         }
         CommitCut cut = new CommitCut(epoch, job.getFrozenCut().getLowerBound(), targets, confirmed, current, check);
         int derived = 0;
+        ActivationDecision activation = null;
         Map<Long, BooleanSupplier> pins = prior == null ? Map.of() : prior.pinned;
         if (!pins.values().stream().allMatch(BooleanSupplier::getAsBoolean)) {
             // An endpoint changed during this pass. Restart from the journal next time.
@@ -835,7 +848,7 @@ final class ChangelogPreparation {
             if (page != null && !page.getOrdered().isEmpty()
                     && page.getOrdered().keySet().stream().noneMatch(check.getPendingWrites()::containsKey)) {
                 boolean complete = ChangelogInspection.derive(job, cut, page.getOrdered(), sender, endpoints,
-                        () -> currentSample(env, table, job, epoch, check));
+                        () -> currentSample(env, table, job, epoch, check), evidence);
                 if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
                     return null;
                 }
@@ -843,6 +856,13 @@ final class ChangelogPreparation {
                         && pins.values().stream().allMatch(BooleanSupplier::getAsBoolean)
                         && endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
                         && currentSample(env, table, job, epoch, check)) {
+                    // The cursor schedules private work. Only a full set of current, independently
+                    // checked receipts can form a candidate, even when the last page completed.
+                    if (status == CommitStatus.BE_UNVERIFIED && check.getPendingWrites().isEmpty()
+                            && cut.completeOrder && !advanced && cut.ordered.size() == page.getOrdered().size()) {
+                        activation = activationCandidate(env, table, job, staged, epoch, check, cut,
+                                cursor, upper, evidence, endpoints);
+                    }
                     cursor = page.getNext();
                     derived = page.getOrdered().size();
                     pins = endpoints;
@@ -851,7 +871,53 @@ final class ChangelogPreparation {
         }
         return new CatchUpPass(job, requested, acknowledged, confirmed, status, advanced,
                 status == CommitStatus.PENDING_WRITES ? check.getProbes().size() : 0,
-                status == CommitStatus.PENDING_WRITES ? sources : 0, published, derived, cut, cursor, pins);
+                status == CommitStatus.PENDING_WRITES ? sources : 0, published, derived, cut, cursor, pins, activation);
+    }
+
+    private static ActivationDecision activationCandidate(Env env, OlapTable table, ChangelogSwitchInfo job,
+            ChangelogStagedSchema staged, long epoch, CommitCheck check, CommitCut cut,
+            ChangelogSourceWindow window, Map<Long, Long> committed, ChangelogInspection.Evidence evidence,
+            Map<Long, BooleanSupplier> endpoints) {
+        try {
+            // A source can be revoked while the RPC is outstanding. Re-read the same window
+            // outside the table lock and compare the actual manifests, not the next cursor.
+            var retained = env.getGlobalTransactionMgr().readChangelogWindow(job, window);
+            if (retained == null) {
+                return null;
+            }
+            var coverage = evidence.verify(job, cut, committed, retained.getOrdered());
+            if (coverage == null || !staged.checkRollingPlacement(table, job)
+                    || !endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
+                    || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+                return null;
+            }
+            table.readLock();
+            try {
+                if (table.getChangelogSwitchIntent() != job || env.getEpoch() != epoch
+                        || table.getBaseIndexId() != job.getPlacement().getSourceIndexId()
+                        || env.getGlobalTransactionMgr().recheckChangelogCommits(table, check)
+                                != CommitStatus.BE_UNVERIFIED) {
+                    return null;
+                }
+                for (var entry : catchUpTargets(table, job).entrySet()) {
+                    CatchUpTarget target = entry.getValue();
+                    if (target.visible != target.committed || target.committed != committed.get(entry.getKey())) {
+                        return null;
+                    }
+                }
+            } finally {
+                table.readUnlock();
+            }
+            if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)
+                    || !endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
+                    || job.expiredAt(System.currentTimeMillis())) {
+                return null;
+            }
+            return ActivationDecision.fromCoverage(coverage);
+        } catch (AnalysisException | IllegalArgumentException unavailable) {
+            LOG.debug("No activation evidence for changelog job {}", job.getJobId(), unavailable);
+            return null;
+        }
     }
 
     private static boolean visibleThrough(ChangelogSourceWindow cursor, Map<Long, CatchUpTarget> current) {

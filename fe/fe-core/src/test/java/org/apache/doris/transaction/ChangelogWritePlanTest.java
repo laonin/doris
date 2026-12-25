@@ -32,6 +32,8 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.journal.Journal;
+import org.apache.doris.journal.JournalBatch;
 import org.apache.doris.persist.BatchRemoveTransactionsOperationV2;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.Placement;
@@ -53,6 +55,7 @@ import org.apache.doris.tso.TSOService;
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TCompactProtocol;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -71,7 +74,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 class ChangelogWritePlanTest {
     private final OlapTable table = Mockito.mock(OlapTable.class);
@@ -893,6 +899,142 @@ class ChangelogWritePlanTest {
                 Assertions.assertFalse(dup.hasChangelog());
             }
             Mockito.verify(clock, Mockito.times(4)).tryAllocateStagedCommitTso(env);
+        }
+    }
+
+    @Test
+    void frozenCutAwaitKeepsOnlyTheDurablePlanForWriters() throws Exception {
+        try (FakeEditLog commits = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            EditLog log = env.getEditLog();
+            global.setEditLog(log);
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable dup = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            Partition part = dup.getPartition(CatalogTestUtil.testPartitionId2);
+            long tablet = CatalogTestUtil.testTabletId2;
+            long backend = CatalogTestUtil.testBackendId1;
+            long replica = CatalogTestUtil.testReplicaId4;
+            part.getBaseIndex().getTablet(tablet).getReplicaByBackendId(backend).setPathHash(14);
+            ReplicaPair pair = new ReplicaPair(part.getId(), tablet, backend, 14, 42, 43);
+            long start = part.getCommittedVersion();
+            ChangelogSwitchInfo intent = new ChangelogSwitchInfo(db.getId(), dup.getId(), 40, 0,
+                    dup.getBaseSchemaVersion(), Map.of(part.getId(), start), dup.getChangelogConfig(),
+                    new ChangelogConfig(true, 86400, false))
+                    .withPlacement(new Placement(41, Map.of(part.getId(), "template"), Map.of(replica, pair),
+                            dup.getBaseIndexId(), mappedJob().getPlacement().getMapping()));
+            ChangelogSwitchInfo prepared = intent.prepared();
+            env.replayChangelogSwitchIntent(intent);
+            env.replayChangelogSwitchIntent(prepared);
+            ChangelogSwitchInfo frozen = prepared.withFrozenCut(700, Map.of(part.getId(), start));
+            TSOService clock = Mockito.mock(TSOService.class);
+            Deencapsulation.setField(env, "tsoService", clock);
+            Mockito.when(clock.tryAllocateStagedCommitTso(env)).thenReturn(701L, 702L);
+
+            // Drive the real switch queue and EditLogItem.await with a test-controlled flush.
+            // Transaction persistence stays on FakeEditLog. A stalled shared disk would also
+            // delay the transactions' own journal confirmations.
+            Deencapsulation.setField(env, "startupInitialized", true);
+            Deencapsulation.setField(env, "isReady", new AtomicBoolean(true));
+            Journal journal = Mockito.mock(Journal.class);
+            Mockito.when(journal.write(Mockito.any(JournalBatch.class))).thenReturn(42L);
+            LinkedBlockingQueue<EditLog.EditLogItem> queue = new LinkedBlockingQueue<>();
+            Deencapsulation.setField(log, "logEditQueue", queue);
+            Deencapsulation.setField(log, "flushThread", Thread.currentThread());
+            Deencapsulation.setField(log, "journal", journal);
+            Deencapsulation.setField(log, "lastEditLogRollTimeMs", System.currentTimeMillis());
+            Mockito.doCallRealMethod().when(log).prepareChangelogSwitchIntent(frozen);
+            FutureTask<Void> record = new FutureTask<>(() -> {
+                env.recordChangelogSwitchIntent(frozen);
+                return null;
+            });
+            Thread owner = new Thread(record, "freeze-journal-waiter");
+            owner.setDaemon(true);
+            owner.start();
+            try {
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> record.isDone()
+                        || (queue.size() == 1 && owner.getState() == Thread.State.WAITING));
+                if (record.isDone()) {
+                    record.get();
+                    Assertions.fail("Freeze returned before its journal acknowledgement");
+                }
+                Assertions.assertTrue(dup.tryWriteLock(1, TimeUnit.SECONDS));
+                try {
+                    ChangelogConfig config = dup.getChangelogConfig();
+                    long version = config.getConfigVersion();
+                    try {
+                        config.setConfigVersion(version + 1);
+                        Assertions.assertNull(ChangelogWritePlan.writeIntent(dup));
+                    } finally {
+                        config.setConfigVersion(version);
+                    }
+                } finally {
+                    dup.writeUnlock();
+                }
+                TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
+                        TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+                for (boolean twoPhase : List.of(false, true)) {
+                    long id = global.beginTransaction(db.getId(), List.of(dup.getId()), "freeze_" + twoPhase,
+                            coordinator, LoadJobSourceType.BACKEND_STREAMING, 600);
+                    OlapTableSink sink = new OlapTableSink(dup, new TupleDescriptor(new TupleId(1)), List.of());
+                    sink.init(new TUniqueId(1, id), id, db.getId(), 60, 1, false, false, 60);
+                    Assertions.assertTrue(dup.tryReadLock(1, TimeUnit.SECONDS));
+                    try {
+                        Assertions.assertTrue(dup.hasPendingChangelogIntent());
+                        Assertions.assertNull(dup.getChangelogSwitchIntent());
+                        Assertions.assertSame(prepared, ChangelogWritePlan.writeIntent(dup));
+                        Assertions.assertNull(prepared.getFrozenCut());
+                        Assertions.assertFalse(dup.hasChangelog());
+                        TOlapTableSchemaParam wire = Deencapsulation.invoke(sink, "createSchema", db.getId(), dup);
+                        Assertions.assertTrue(wire.isSetStagedChangelogWrite());
+                        Assertions.assertEquals(prepared.getJobId(), wire.getStagedChangelogWrite().getJobId());
+                    } finally {
+                        dup.readUnlock();
+                    }
+                    TxnWriteSchemaSnapshot attached = Deencapsulation.getField(sink, "writeSchemaSnapshot");
+                    global.registerWriteSchema(db.getId(), id, attached);
+                    List<TabletCommitInfo> reports = List.of(new TabletCommitInfo(tablet, backend));
+                    if (twoPhase) {
+                        global.preCommitTransaction2PC(db, List.of(dup), id, reports, 1000, null);
+                        global.commitTransaction2PC(db, List.of(dup), id, 1000);
+                    } else {
+                        global.commitTransaction(db, List.of(dup), id, reports, 1000, null);
+                    }
+                    TransactionState committed = commits.getTransaction(id);
+                    Assertions.assertEquals(TransactionStatus.COMMITTED, committed.getTransactionStatus());
+                    TransactionState replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(committed),
+                            TransactionState.class);
+                    TableCommitInfo info = replay.getTableCommitInfo(dup.getId());
+                    Assertions.assertEquals(prepared.getJobId(), info.getBaseOnlyJob());
+                    Assertions.assertEquals(-1L, info.getCommitTSO());
+                    Assertions.assertEquals(twoPhase ? 702L : 701L, info.getStagedCommitTso());
+                    Assertions.assertEquals(Map.of(replica, pair), replay.getChangelogProbe(frozen).getTargets());
+                    Assertions.assertEquals(start + (twoPhase ? 2 : 1), part.getCommittedVersion());
+                    Assertions.assertFalse(record.isDone());
+                }
+            } finally {
+                // Never interrupt EditLogItem.await, which treats interruption as a fatal log error.
+                Deencapsulation.invoke(log, "flushEditLog");
+                record.get(10, TimeUnit.SECONDS);
+            }
+            Assertions.assertSame(frozen, dup.getChangelogSwitchIntent());
+            Assertions.assertFalse(dup.hasPendingChangelogIntent());
+            Assertions.assertFalse(dup.hasChangelog());
+            Mockito.verify(journal).write(Mockito.any(JournalBatch.class));
+            dup.writeLock();
+            try {
+                ChangelogSwitchInfo cancel = frozen.cancelled();
+                Deencapsulation.invoke(dup, "reserveChangelogIntent", cancel);
+                try {
+                    Assertions.assertNull(ChangelogWritePlan.writeIntent(dup));
+                    Assertions.assertNull(dup.getChangelogSwitchIntent());
+                } finally {
+                    Deencapsulation.invoke(dup, "releaseChangelogIntent", cancel);
+                }
+            } finally {
+                dup.writeUnlock();
+            }
         }
     }
 

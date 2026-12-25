@@ -1352,6 +1352,7 @@ class ChangelogStagedSchemaTest {
         int reads;
         int prefixes;
         Consumer<TChangelogDeriveResult> change = reply -> {};
+        Consumer<TChangelogInspectResult> firstRead = reply -> {};
 
         EventPass() throws Exception {
             this(List.of());
@@ -1442,8 +1443,14 @@ class ChangelogStagedSchemaTest {
             if (prefixes == 2 && corruptRead) {
                 request.getPlan().setJobId(-1);
             }
-            return sourceReply(request).setBaseUid(new TUniqueId(1, id)).setCompanionUid(new TUniqueId(2, id))
-                    .setRowsetId("source-" + (++reads));
+            reads++;
+            long txn = request.getPlan().getWriteTxnId();
+            var result = sourceReply(request).setBaseUid(new TUniqueId(1, id)).setCompanionUid(new TUniqueId(2, id))
+                    .setLoadId(new TUniqueId(5, txn)).setRowsetId("source-" + txn + "-" + id);
+            if (prefixes == 0) {
+                firstRead.accept(result);
+            }
+            return result;
         }
 
         @Override
@@ -1456,6 +1463,17 @@ class ChangelogStagedSchemaTest {
                     .setObserved(request).setEventRowsetId("event-" + calls.size()).setEventRows(3);
             change.accept(reply);
             return reply;
+        }
+
+        ChangelogPreparation.CatchUpPass observe() throws Exception {
+            calls.clear();
+            prefixes = 0;
+            reads = 0;
+            var pass = ChangelogPreparation.resume(env, table, this);
+            Assertions.assertEquals(3, journal.size());
+            Assertions.assertSame(job, table.getChangelogSwitchIntent());
+            Assertions.assertFalse(table.hasChangelog());
+            return pass;
         }
 
         void run(int expected) {
@@ -1474,6 +1492,136 @@ class ChangelogStagedSchemaTest {
             Assertions.assertSame(job, table.getChangelogSwitchIntent());
             Assertions.assertFalse(table.hasChangelog());
         }
+    }
+
+    @Test
+    void reconstructCompanionsFromCoverageWithoutChangingAnyBaseTablet() throws Exception {
+        EventPass events = new EventPass();
+        var decision = events.observe().activation;
+        Assertions.assertNotNull(decision);
+        var staged = ChangelogStagedSchema.restoreDescriptor(events.table, events.job);
+        var indexes = staged.buildCompanions(events.table, events.job, decision);
+        Assertions.assertEquals(Set.of(4L, 5L), indexes.keySet());
+        for (long partition : indexes.keySet()) {
+            var index = indexes.get(partition);
+            Assertions.assertTrue(index.isChangelog());
+            Assertions.assertEquals(events.job.getPlacement().getIndexId(), index.getId());
+            Assertions.assertEquals(1, index.getTablets().size());
+            var companion = index.getTablets().get(0);
+            Assertions.assertEquals(100 + partition, companion.getChangelogBaseTabletId());
+            Assertions.assertEquals(2, companion.getReplicas().size());
+            for (var replica : companion.getReplicas()) {
+                long backend = replica.getBackendIdWithoutException();
+                var pair = events.job.getPlacement().getPairs().get(partition * 100 + backend);
+                Assertions.assertEquals(pair.getCompanionId(), companion.getId());
+                Assertions.assertEquals(pair.getReplicaId(), replica.getId());
+                Assertions.assertEquals(pair.getPathHash(), replica.getPathHash());
+                Assertions.assertEquals(staged.getChangelogIndex().getSchemaHash(), replica.getSchemaHash());
+                Assertions.assertEquals(decision.getCommitted().get(partition).longValue(), replica.getVersion());
+            }
+            Partition base = events.table.getPartition(partition);
+            Assertions.assertNull(base.getIndex(index.getId()));
+            Assertions.assertFalse(base.getBaseIndex().getTablets().get(0).hasChangelogTabletId());
+        }
+        Assertions.assertFalse(events.table.hasChangelog());
+        events.table.getPartition(5).setNextVersion(53);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> staged.buildCompanions(events.table, events.job, decision));
+        Assertions.assertNull(events.table.getPartition(4).getIndex(decision.getCompanionIndexId()));
+    }
+
+    @Test
+    void activationCandidateUsesEveryFreshReplicaReceiptAndNeverPublishes() throws Exception {
+        EventPass events = new EventPass();
+        events.change = reply -> reply.setEventRows(0);
+        var pass = events.observe();
+        Assertions.assertEquals(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED, pass.commitStatus);
+        Assertions.assertEquals(2, pass.derivedTransactions);
+        Assertions.assertEquals(12, events.reads);
+        Assertions.assertEquals(6, events.calls.size());
+        Assertions.assertNotNull(pass.activation);
+        Assertions.assertEquals(events.job.getJobId(), pass.activation.getPeriodId());
+        Assertions.assertEquals(500, pass.activation.getStartTso());
+        Assertions.assertEquals(3, pass.activation.getBaseIndexId());
+        Assertions.assertEquals(events.job.getPlacement().getIndexId(), pass.activation.getCompanionIndexId());
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), pass.activation.getCommitted());
+        Assertions.assertEquals(Map.of(409L, 43L, 410L, 43L, 509L, 51L, 510L, 51L),
+                pass.activation.getContinuousThrough());
+        Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> pass.activation.getContinuousThrough().clear());
+        EventPass replay = new EventPass(events.journal);
+        replay.change = reply -> reply.unsetEventRows();
+        Assertions.assertNull(replay.observe().activation);
+        replay.change = reply -> {};
+        Assertions.assertEquals(pass.activation.getContinuousThrough(),
+                replay.observe().activation.getContinuousThrough());
+    }
+
+    @Test
+    void completedCursorOrMixedSourceSnapshotsAreNotActivationEvidence() throws Exception {
+        EventPass events = new EventPass();
+        events.manifests = events.check.getPublished();
+        Mockito.when(events.check.getPublished()).thenReturn(Map.of());
+        var page = events.observe();
+        Assertions.assertTrue(page.cursor.isComplete());
+        Assertions.assertEquals(2, page.derivedTransactions);
+        Assertions.assertNull(page.activation);
+        Mockito.when(events.check.getPublished()).thenReturn(events.manifests);
+        events.firstRead = reply -> reply.setRowsetId("replaced-" + reply.getRowsetId());
+        Assertions.assertNull(events.observe().activation);
+        events.firstRead = reply -> reply.setLoadId(new TUniqueId(6, 73));
+        Assertions.assertNull(events.observe().activation);
+        events.firstRead = reply -> reply.setCompanionUid(new TUniqueId(3, 409));
+        Assertions.assertNull(events.observe().activation);
+        events.firstRead = reply -> {};
+        events.change = reply -> {
+            if (events.calls.size() == 6) {
+                reply.setEventRowsetId(events.calls.get(0).getSource().getRowsetId());
+            }
+        };
+        Assertions.assertNull(events.observe().activation);
+        events.change = reply -> {};
+        events.rejectPrefix = true;
+        Assertions.assertNull(events.observe().activation);
+        events.rejectPrefix = false;
+        events.change = reply -> {
+            if (events.calls.size() == 6) {
+                reply.getObserved().setLowerBound(501);
+            }
+        };
+        Assertions.assertNull(events.observe().activation);
+        events.change = reply -> {
+            if (events.calls.size() == 1) {
+                reply.getObserved().getSource().getObserved().setVisibleVersion(43);
+            }
+        };
+        Assertions.assertNull(events.observe().activation);
+    }
+
+    @Test
+    void activationRechecksRetainedSourcesAndLiveCommitsAfterDerivation() throws Exception {
+        EventPass revoked = new EventPass();
+        revoked.change = reply -> {
+            if (revoked.calls.size() == 6) {
+                revoked.manifests = Map.of(12L, revoked.second);
+            }
+        };
+        var pass = revoked.observe();
+        Assertions.assertEquals(2, pass.derivedTransactions);
+        Assertions.assertNull(pass.activation);
+        EventPass changed = new EventPass();
+        Mockito.when(changed.env.getGlobalTransactionMgr().recheckChangelogCommits(changed.table, changed.check))
+                .thenAnswer(invocation -> changed.calls.size() == 6 ? ChangelogWritePlan.CommitStatus.CHANGED
+                        : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Assertions.assertNull(changed.observe().activation);
+        EventPass moving = new EventPass();
+        moving.change = reply -> {
+            if (moving.calls.size() == 6) {
+                commitBase(moving.table, 4, 44);
+                moving.table.getPartition(4).setVisibleVersionAndTime(44, 123460);
+            }
+        };
+        Assertions.assertNull(moving.observe().activation);
     }
 
     @Test
@@ -1585,7 +1733,8 @@ class ChangelogStagedSchemaTest {
             Assertions.assertEquals(500, request.getLowerBound());
             Assertions.assertEquals(read.getPartitionId() == 4 ? 41 : 50, request.getPrefixVersion());
             Assertions.assertEquals(read.getPartitionId() == 5 ? 51 : (i < 4 ? 42 : 43), read.getVisibleVersion());
-            Assertions.assertEquals("source-" + (7 + i), request.getSource().getRowsetId());
+            Assertions.assertEquals("source-" + read.getPlan().getWriteTxnId() + "-" + read.getBaseReplicaId(),
+                    request.getSource().getRowsetId());
             (i < 4 ? firstReplicas : secondReplicas).add(read.getBaseReplicaId());
         }
         Assertions.assertEquals(Set.of(409L, 410L, 509L, 510L), firstReplicas);

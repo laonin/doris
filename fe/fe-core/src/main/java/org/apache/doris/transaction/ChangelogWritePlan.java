@@ -286,8 +286,14 @@ public final class ChangelogWritePlan {
                 && job.getTargetPeriodId() > 0 && job.getPlacement() != null;
     }
 
+    // CommitCheck and recovery must continue to see a pending journal as unavailable.
+    static ChangelogSwitchInfo writeIntent(OlapTable table) {
+        return table.hasPendingChangelogIntent()
+                ? table.getChangelogWriteIntentDuringFreeze() : table.getChangelogSwitchIntent();
+    }
+
     static ChangelogWritePlan capture(long dbId, long writeTxnId, OlapTable table) {
-        ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+        ChangelogSwitchInfo job = writeIntent(table);
         if (!isPreparingEnable(job) || writeTxnId <= 0 || dbId != job.getDbId()
                 || table.getId() != job.getTableId() || table.hasChangelog()
                 || !job.matchesSource(table.getChangelogPeriodId(), table.getBaseSchemaVersion(),

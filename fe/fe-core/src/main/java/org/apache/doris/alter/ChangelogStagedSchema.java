@@ -22,6 +22,8 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.ColumnToThrift;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.LocalReplica;
+import org.apache.doris.catalog.LocalTablet;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
@@ -36,6 +38,7 @@ import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo;
+import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
 import org.apache.doris.persist.ChangelogSwitchInfo.Placement;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.thrift.TChangelogDeriveRequest;
@@ -322,6 +325,62 @@ final class ChangelogStagedSchema {
     // this local map. The original locations are rechecked again before dispatch.
     private Placement scanPlacement(OlapTable table, ChangelogSwitchInfo job, LongSupplier reservedIds)
             throws AnalysisException {
+        return scanPlacement(table, job, reservedIds, null, null);
+    }
+
+    // Build the exact partition indexes needed for replay. Do not register tablets or
+    // mutate the base while the leader can still abandon a rolling observation.
+    Map<Long, MaterializedIndex> buildCompanions(OlapTable table, ChangelogSwitchInfo job,
+            ActivationDecision decision) throws AnalysisException {
+        if (decision == null || !decision.confirms(job)) {
+            throw new AnalysisException("Unrelated changelog activation");
+        }
+        Map<Long, List<Long>> buckets = new HashMap<>();
+        Placement current = scanPlacement(table, job, null, decision.getCommitted(), buckets);
+        if (current == null || !job.getPlacement().equals(current)) {
+            throw new AnalysisException("Changelog placement or version changed before activation");
+        }
+        // Placement is keyed by replica, not by bucket. Iterating it directly would
+        // scramble bucket order across FEs and duplicate multi-replica tablets.
+        Map<Long, LocalTablet> tablets = new HashMap<>();
+        int hash = changelogIndex.getSchemaHash();
+        for (var entry : current.getPairs().entrySet()) {
+            ReplicaPair pair = entry.getValue();
+            LocalTablet tablet = tablets.computeIfAbsent(pair.getBaseTabletId(), id -> {
+                LocalTablet companion = new LocalTablet(pair.getCompanionId());
+                companion.setChangelogBaseTabletId(id);
+                return companion;
+            });
+            long covered = decision.getContinuousThrough().get(entry.getKey());
+            LocalReplica replica = new LocalReplica(pair.getReplicaId(), pair.getBackendId(),
+                    Replica.ReplicaState.NORMAL, covered, hash);
+            replica.setPathHash(pair.getPathHash());
+            tablet.addReplica(replica, true);
+        }
+        Map<Long, MaterializedIndex> result = new HashMap<>();
+        for (var entry : buckets.entrySet()) {
+            MaterializedIndex index = new MaterializedIndex(changelogIndex.getIndexId(),
+                    MaterializedIndex.IndexState.NORMAL);
+            index.setIsChangelog(true);
+            List<Tablet> ordered = new ArrayList<>(entry.getValue().size());
+            for (long id : entry.getValue()) {
+                Tablet next = tablets.remove(id);
+                if (next == null) {
+                    throw new AnalysisException("Missing changelog companion for bucket " + id);
+                }
+                ordered.add(next);
+            }
+            index.appendTablets(ordered);
+            result.put(entry.getKey(), index);
+        }
+        if (!tablets.isEmpty() || !result.keySet().equals(decision.getCommitted().keySet())) {
+            throw new AnalysisException("Incomplete changelog catalog");
+        }
+        return Map.copyOf(result);
+    }
+
+    private Placement scanPlacement(OlapTable table, ChangelogSwitchInfo job, LongSupplier reservedIds,
+            Map<Long, Long> committed, Map<Long, List<Long>> buckets) throws AnalysisException {
         if (partitionVersions.isEmpty()) {
             throw new AnalysisException("No changelog partitions to scan");
         }
@@ -347,6 +406,16 @@ final class ChangelogStagedSchema {
                     verifySource(table, job);
                 }
                 template = capturePartition(table, job, partitionId, reservedIds, scan);
+                if (committed != null) {
+                    Partition partition = table.getPartition(partitionId);
+                    long expected = committed.get(partitionId);
+                    if (partition.getCommittedVersion() != expected || partition.getVisibleVersion() != expected
+                            || partition.getIndex(changelogIndex.getIndexId()) != null) {
+                        return null;
+                    }
+                    buckets.put(partitionId, partition.getBaseIndex().getTablets().stream()
+                            .map(Tablet::getId).collect(java.util.stream.Collectors.toList()));
+                }
             } finally {
                 table.readUnlock();
             }
