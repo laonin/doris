@@ -2073,7 +2073,7 @@ struct TChangelogReplicaActivation {
     25: optional i64 start_version
 }
 
-// This is a callback during one outstanding PUBLISH. The FE derives the
+// This is a callback during one outstanding replica operation. The FE derives the
 // catalog coordinates from its pending dispatch, never from caller input.
 struct TChangelogReplicaLookup {
     1: optional Types.TUniqueId dispatch_id
@@ -2084,7 +2084,27 @@ struct TChangelogReplicaLookup {
     6: optional i64 path_hash
 }
 
+// Reconstructed by the serving leader for one outstanding PREPARE, CANCEL or
+// CATCH_UP. Never interpret this reply as an installed activation.
+struct TChangelogPreparationGrant {
+    1: optional Types.TUniqueId dispatch_id
+    2: optional i64 leader_epoch
+    3: optional i64 backend_id
+    4: optional i64 process_epoch
+    5: optional i64 path_hash
+    6: optional i64 db_id
+    7: optional i64 job_id
+    8: optional i64 period_id
+    9: optional i64 base_replica_id
+    // TChangelogPairAction value. BackendService already includes FrontendService.
+    10: optional i32 action
+    11: optional AgentService.TCreateTabletReq companion
+    12: optional i64 catch_up_version
+}
+
 service FrontendService {
+    TChangelogPreparationGrant lookupChangelogPreparation(1: TChangelogReplicaLookup request)
+
     // Empty on failure. A BE must independently validate all fields.
     TChangelogReplicaActivation lookupChangelogReplica(1: TChangelogReplicaLookup request)
 

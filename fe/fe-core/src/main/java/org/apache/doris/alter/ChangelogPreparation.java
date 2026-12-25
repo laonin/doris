@@ -46,9 +46,12 @@ import org.apache.doris.thrift.TChangelogInspectRequest;
 import org.apache.doris.thrift.TChangelogInspectResult;
 import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogPairRequest;
+import org.apache.doris.thrift.TChangelogPreparationGrant;
+import org.apache.doris.thrift.TChangelogReplicaLookup;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.ChangelogSourceWindow;
 import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
 import org.apache.doris.transaction.ChangelogWritePlan.CommitStatus;
@@ -68,6 +71,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.PrimitiveIterator;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
@@ -414,21 +418,35 @@ public final class ChangelogPreparation {
     }
 
     static ChangelogStagedSchema.PairSender client(Env env, GenericPool<BackendService.Client> pool) {
+        return client(env, pool, null, null);
+    }
+
+    private static ChangelogStagedSchema.PairSender client(Env env, GenericPool<BackendService.Client> pool,
+            OlapTable table, ChangelogSwitchInfo job) {
+        long epoch = env.getEpoch();
         return new ChangelogStagedSchema.PairSender() {
             @Override
+            public ChangelogStagedSchema.PairSender bind(OlapTable subject, ChangelogSwitchInfo intent) {
+                return client(env, pool, subject, intent);
+            }
+
+            @Override
             public TStatus send(long backendId, TChangelogPairRequest request) throws TException {
-                return ChangelogPreparation.send(env, pool, backendId, request);
+                if (request.getAction() == TChangelogPairAction.PUBLISH || !request.isSetPathHash()) {
+                    throw new TException("Missing frozen preparation destination");
+                }
+                return withClient(env, pool, backendId, request.getPathHash(), (client, current) ->
+                        dispatch(env, table, job, epoch, backendId, request, client, current));
             }
 
             @Override
             public BooleanSupplier cancel(long backendId, TChangelogPairRequest request) throws TException {
-                if (request.getAction() != TChangelogPairAction.CANCEL || !request.isSetPathHash()
-                        || request.isSetDispatchId() || request.isSetLeaderEpoch() || request.isSetDispatchDbId()) {
+                if (request.getAction() != TChangelogPairAction.CANCEL || !request.isSetPathHash()) {
                     throw new TException("Missing frozen changelog cancellation destination");
                 }
                 return withClient(env, pool, backendId, request.getPathHash(), (client, current) -> {
-                    TStatus status = client.switchChangelogPair(request);
-                    return status != null && status.getStatusCode() == TStatusCode.OK ? current : () -> false;
+                    TStatus status = dispatch(env, table, job, epoch, backendId, request, client, current);
+                    return status.getStatusCode() == TStatusCode.OK ? current : () -> false;
                 });
             }
 
@@ -457,22 +475,139 @@ public final class ChangelogPreparation {
         T invoke(BackendService.Client client, BooleanSupplier current) throws TException;
     }
 
-    static TStatus send(Env env, GenericPool<BackendService.Client> pool, long backendId,
-            TChangelogPairRequest request) throws TException {
-        if (request.isSetDispatchId() || request.isSetLeaderEpoch() || request.isSetDispatchDbId()) {
-            throw new TException("Unexpected changelog publication fields");
+    // A grant is valid only while its originating synchronous RPC is outstanding.
+    // Recovery always rebuilds the request from the current, journaled intent.
+    private static final Map<UUID, PendingPair> PAIRS = new ConcurrentHashMap<>();
+
+    private record PendingPair(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
+            long backend, long process, String host, TChangelogPairRequest request,
+            BooleanSupplier endpoint, AtomicBoolean answered) {
+        boolean current() {
+            if (env.getEpoch() != epoch || !endpoint.getAsBoolean() || !table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                return false;
+            }
+            try {
+                if (job.isReleased() || table.hasPendingChangelogIntent() || env.getEpoch() != epoch) {
+                    return false;
+                }
+                if (request.getAction() == TChangelogPairAction.CANCEL) {
+                    // A recycled or relocated table still owes cleanup on the original disk.
+                    return job.getState() == State.CANCELLED && ChangelogStagedSchema.canCleanup(env, table, job);
+                }
+                if (!ChangelogStagedSchema.isCurrent(env, table, job) || job.expiredAt(System.currentTimeMillis())
+                        || table.getBaseIndexId() != job.getPlacement().getSourceIndexId()) {
+                    return false;
+                }
+                var pair = job.getPlacement().getPairs().get(request.getBaseReplicaId());
+                Partition part = table.getPartition(pair.getPartitionId());
+                if (part == null || part.getState() != Partition.PartitionState.NORMAL) {
+                    return false;
+                }
+                var tablet = part.getBaseIndex().getTablet(pair.getBaseTabletId());
+                var replica = tablet == null ? null : tablet.getReplicaByBackendId(backend);
+                if (replica == null || replica.getId() != request.getBaseReplicaId()
+                        || replica.getPathHash() != request.getPathHash()) {
+                    return false;
+                }
+                long start = request.getCompanion().getVersion();
+                if (request.getAction() == TChangelogPairAction.PREPARE) {
+                    return job.getState() == State.PREPARING && part.getVisibleVersion() >= start;
+                }
+                long target = request.getCatchUpVersion();
+                return job.getState() == State.PREPARED && job.getFrozenCut() != null
+                        && target >= start && target < Long.MAX_VALUE && target <= part.getVisibleVersion()
+                        && target <= job.getFrozenCut().getCommitted().getOrDefault(pair.getPartitionId(), -1L);
+            } finally {
+                table.readUnlock();
+            }
         }
-        if (request.getAction() != TChangelogPairAction.PREPARE
-                && request.getAction() != TChangelogPairAction.CANCEL
-                && request.getAction() != TChangelogPairAction.CATCH_UP) {
-            throw new TException("Invalid action for changelog preparation");
-        }
-        Long cancelPath = request.getAction() == TChangelogPairAction.CANCEL ? request.getPathHash() : null;
-        if (cancelPath != null && !request.isSetPathHash()) {
-            throw new TException("Missing frozen changelog cancellation path");
-        }
-        return withClient(env, pool, backendId, cancelPath, (client, current) -> client.switchChangelogPair(request));
     }
+
+    public static TChangelogPreparationGrant lookupPreparation(TNetworkAddress peer, TChangelogReplicaLookup ask) {
+        TChangelogPreparationGrant empty = new TChangelogPreparationGrant();
+        if (peer == null || ask == null || !ask.isSetDispatchId() || !ask.isSetLeaderEpoch()
+                || !ask.isSetBackendId() || !ask.isSetProcessEpoch() || !ask.isSetPathHash()
+                || !ask.isSetBaseReplicaId()) {
+            return empty;
+        }
+        UUID id = new UUID(ask.getDispatchId().getHi(), ask.getDispatchId().getLo());
+        PendingPair pending = PAIRS.get(id);
+        if (pending == null || pending.answered.get() || ask.getLeaderEpoch() != pending.epoch
+                || ask.getBackendId() != pending.backend || ask.getProcessEpoch() != pending.process
+                || ask.getPathHash() != pending.request.getPathHash()
+                || ask.getBaseReplicaId() != pending.request.getBaseReplicaId()
+                || !ChangelogPublish.samePeer(pending.host, peer.getHostname()) || !pending.current()) {
+            return empty;
+        }
+        TChangelogPairRequest request = pending.request;
+        var grant = new TChangelogPreparationGrant().setDispatchId(ask.getDispatchId().deepCopy())
+                .setLeaderEpoch(pending.epoch).setBackendId(pending.backend).setProcessEpoch(pending.process)
+                .setDbId(pending.job.getDbId()).setJobId(request.getJobId()).setPeriodId(request.getPeriodId())
+                .setBaseReplicaId(request.getBaseReplicaId()).setPathHash(request.getPathHash())
+                .setAction(request.getAction().getValue()).setCompanion(request.getCompanion().deepCopy());
+        if (request.isSetCatchUpVersion()) {
+            grant.setCatchUpVersion(request.getCatchUpVersion());
+        }
+        if (!pending.current() || !PAIRS.remove(id, pending)) {
+            return empty;
+        }
+        pending.answered.set(true);
+        return grant;
+    }
+
+    private static TStatus dispatch(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
+            long backendId, TChangelogPairRequest op, BackendService.Client client, BooleanSupplier current)
+            throws TException {
+        if (table == null || job == null || job.getPlacement() == null || !op.isSetBaseReplicaId()
+                || job.getDbId() <= 0 || env.getEpoch() != epoch || !current.getAsBoolean()) {
+            throw new TException("Missing current changelog placement");
+        }
+        var pair = job.getPlacement().getPairs().get(op.getBaseReplicaId());
+        if (pair == null || pair.getBackendId() != backendId) {
+            throw new TException("Mismatched changelog backend");
+        }
+        TChangelogPairRequest expected;
+        try {
+            if (op.getAction() == TChangelogPairAction.CATCH_UP && op.isSetCatchUpVersion()) {
+                expected = new TChangelogPairRequest().setAction(TChangelogPairAction.CATCH_UP)
+                        .setJobId(job.getJobId()).setPeriodId(job.getTargetPeriodId())
+                        .setBaseReplicaId(op.getBaseReplicaId()).setPathHash(pair.getPathHash())
+                        .setCompanion(ChangelogStagedSchema.readCompanion(job, op.getBaseReplicaId()))
+                        .setCatchUpVersion(op.getCatchUpVersion());
+            } else {
+                expected = ChangelogStagedSchema.requestFor(job, op.getBaseReplicaId());
+            }
+        } catch (AnalysisException invalid) {
+            throw new TException("Cannot reconstruct frozen changelog request", invalid);
+        }
+        if (!expected.equals(op)) {
+            throw new TException("Changed changelog operation or placement");
+        }
+        Backend node = env.getClusterInfo().getBackend(backendId);
+        if (node == null || !current.getAsBoolean()) {
+            throw new TException("Lost changelog endpoint");
+        }
+        PendingPair pending = new PendingPair(env, table, job, epoch, backendId, node.getProcessEpoch(),
+                node.getHost(), expected, current, new AtomicBoolean());
+        UUID id = UUID.randomUUID();
+        var wire = expected.deepCopy().setLeaderEpoch(epoch).setDispatchDbId(job.getDbId())
+                .setDispatchId(new TUniqueId(id.getMostSignificantBits(), id.getLeastSignificantBits()));
+        if (!pending.current() || PAIRS.putIfAbsent(id, pending) != null) {
+            throw new TException("Changelog dispatch deferred");
+        }
+        try {
+            TStatus status = client.switchChangelogPair(wire);
+            if (!pending.answered.get() || !pending.current() || status == null || !status.isSetStatusCode()
+                    || status.getStatusCode() == TStatusCode.THRIFT_RPC_ERROR
+                    || status.getStatusCode() == TStatusCode.TIMEOUT) {
+                throw new TException("Unconfirmed changelog dispatch");
+            }
+            return status;
+        } finally {
+            PAIRS.remove(id, pending);
+        }
+    }
+
 
     // Called only by the retry owner for its currently dispatched replica. The BE
     // independently resolves the installed decision through the active FE.
@@ -1057,6 +1192,7 @@ public final class ChangelogPreparation {
     private static CatchUpPass catchUp(Env env, OlapTable table, ChangelogSwitchInfo job,
             ChangelogStagedSchema staged, Map<Long, CatchUpTarget> sample, CatchUpPass prior,
             long epoch, CommitCheck check, ChangelogStagedSchema.PairSender sender) throws AnalysisException {
+        sender = sender.bind(table, job);
         CommitCut previous = prior == null ? null : prior.cut;
         Map<Long, CatchUpTarget> targets = CommitCut.prefix(sample, job.getFrozenCut().getCommitted(),
                 previous == null ? Map.of() : previous.advancedThrough);

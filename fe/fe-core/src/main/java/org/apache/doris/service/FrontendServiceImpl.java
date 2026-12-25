@@ -17,6 +17,7 @@
 
 package org.apache.doris.service;
 
+import org.apache.doris.alter.ChangelogPreparation;
 import org.apache.doris.alter.ChangelogPublish;
 import org.apache.doris.analysis.PartitionExprUtil;
 import org.apache.doris.analysis.SetType;
@@ -171,6 +172,7 @@ import org.apache.doris.thrift.TBeginTxnRequest;
 import org.apache.doris.thrift.TBeginTxnResult;
 import org.apache.doris.thrift.TBinlog;
 import org.apache.doris.thrift.TCertBasedAuth;
+import org.apache.doris.thrift.TChangelogPreparationGrant;
 import org.apache.doris.thrift.TChangelogReplicaActivation;
 import org.apache.doris.thrift.TChangelogReplicaLookup;
 import org.apache.doris.thrift.TCheckAuthRequest;
@@ -415,6 +417,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     public FrontendServiceImpl(ExecuteEnv exeEnv) {
         masterImpl = new MasterImpl();
         this.exeEnv = exeEnv;
+    }
+
+    @Override
+    public TChangelogPreparationGrant lookupChangelogPreparation(TChangelogReplicaLookup request) {
+        return ChangelogPreparation.lookupPreparation(getClientAddr(), request);
     }
 
     @Override

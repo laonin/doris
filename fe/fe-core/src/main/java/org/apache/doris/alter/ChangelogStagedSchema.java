@@ -681,6 +681,11 @@ public final class ChangelogStagedSchema {
     interface PairSender {
         TStatus send(long backendId, TChangelogPairRequest request) throws TException;
 
+        // The RPC sender must correlate callbacks with this exact durable intent.
+        default PairSender bind(OlapTable table, ChangelogSwitchInfo job) {
+            return this;
+        }
+
         // The returned check must be local and nonblocking: it also runs under the table
         // write lock immediately before enqueue. Only cancel itself may perform an RPC.
         default BooleanSupplier cancel(long backendId, TChangelogPairRequest request) throws TException {
@@ -749,6 +754,7 @@ public final class ChangelogStagedSchema {
                 || !checkRollingPlacement(table, job)) {
             return PrepareResult.DEFERRED;
         }
+        sender = sender.bind(table, job);
         for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
             if (!isCurrent(env, table, job)) {
                 return PrepareResult.DEFERRED;
@@ -811,6 +817,7 @@ public final class ChangelogStagedSchema {
             throw new AnalysisException("Missing cancelled changelog placement");
         }
         long epoch = env.getEpoch();
+        sender = sender.bind(table, job);
         List<BooleanSupplier> receipts = new ArrayList<>();
         Set<Long> destinationPartitions = new HashSet<>();
         AnalysisException firstFailure = null;

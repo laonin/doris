@@ -63,6 +63,7 @@ import org.apache.doris.thrift.TChangelogInspectRequest;
 import org.apache.doris.thrift.TChangelogInspectResult;
 import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogPairRequest;
+import org.apache.doris.thrift.TChangelogReplicaLookup;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStagedChangelogWrite;
 import org.apache.doris.thrift.TStatus;
@@ -586,39 +587,177 @@ class ChangelogStagedSchemaTest {
         Assertions.assertFalse(table.hasChangelog());
     }
 
+    private TChangelogReplicaLookup lookupFor(Backend node, TChangelogPairRequest wire) {
+        Assertions.assertTrue(wire.isSetDispatchId() && wire.isSetDispatchDbId() && wire.isSetLeaderEpoch());
+        return new TChangelogReplicaLookup().setDispatchId(wire.getDispatchId())
+                .setLeaderEpoch(wire.getLeaderEpoch()).setBackendId(node.getId())
+                .setProcessEpoch(node.getProcessEpoch()).setBaseReplicaId(wire.getBaseReplicaId())
+                .setPathHash(wire.getPathHash());
+    }
+
+    private TChangelogPairRequest acknowledge(Backend node, TChangelogPairRequest wire) {
+        var ask = lookupFor(node, wire);
+        var peer = new TNetworkAddress(node.getHost(), 50233);
+        var answer = ChangelogPreparation.lookupPreparation(peer, ask);
+        Assertions.assertEquals(ask.getDispatchId(), answer.getDispatchId());
+        Assertions.assertEquals(node.getId(), answer.getBackendId());
+        Assertions.assertEquals(node.getProcessEpoch(), answer.getProcessEpoch());
+        Assertions.assertEquals(ask.getLeaderEpoch(), answer.getLeaderEpoch());
+        Assertions.assertEquals(wire.getBaseReplicaId(), answer.getBaseReplicaId());
+        Assertions.assertEquals(wire.getPathHash(), answer.getPathHash());
+        Assertions.assertEquals(wire.getDispatchDbId(), answer.getDbId());
+        Assertions.assertEquals(wire.getJobId(), answer.getJobId());
+        Assertions.assertEquals(wire.getPeriodId(), answer.getPeriodId());
+        Assertions.assertEquals(wire.getAction().getValue(), answer.getAction());
+        Assertions.assertEquals(wire.getCompanion(), answer.getCompanion());
+        Assertions.assertEquals(wire.isSetCatchUpVersion(), answer.isSetCatchUpVersion());
+        Assertions.assertEquals(wire.getCatchUpVersion(), answer.getCatchUpVersion());
+        Assertions.assertFalse(ChangelogPreparation.lookupPreparation(peer, ask).isSetDispatchId());
+        TChangelogPairRequest original = wire.deepCopy();
+        original.unsetDispatchId();
+        original.unsetDispatchDbId();
+        original.unsetLeaderEpoch();
+        return original;
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void uncertainPreparationRetriesFrozenReplicaAndRejectsExpiredGrant() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        Backend node = cleanupBackend(9, 11);
+        var cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(node);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        var client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any())).thenReturn(client);
+        var peer = new TNetworkAddress(node.getHost(), 44000);
+        List<TChangelogReplicaLookup> callbacks = new ArrayList<>();
+        Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
+            TChangelogPairRequest wire = call.getArgument(0);
+            var ask = lookupFor(node, wire);
+            callbacks.add(ask);
+            if (callbacks.size() == 1) {
+                // A remote OK without an independent lookup cannot create evidence.
+                return new TStatus(TStatusCode.OK);
+            }
+            Assertions.assertFalse(ChangelogPreparation.lookupPreparation(peer, callbacks.get(0)).isSetAction());
+            Assertions.assertFalse(ChangelogPreparation.lookupPreparation(peer,
+                    ask.deepCopy().setPathHash(310L)).isSetAction());
+            Assertions.assertFalse(ChangelogPreparation.lookupPreparation(peer,
+                    ask.deepCopy().setProcessEpoch(12L)).isSetAction());
+            Assertions.assertFalse(ChangelogPreparation.lookupPreparation(peer,
+                    ask.deepCopy().setBaseReplicaId(509L)).isSetAction());
+            Assertions.assertFalse(ChangelogPreparation.lookupPreparation(peer,
+                    ask.deepCopy().setLeaderEpoch(ask.getLeaderEpoch() + 1)).isSetAction());
+            Assertions.assertFalse(ChangelogPreparation.lookupPreparation(
+                    new TNetworkAddress("127.0.0.10", 44000), ask).isSetAction());
+            Assertions.assertFalse(ChangelogPublish.lookupDispatched(peer, ask).isSetActivationVersion());
+            Assertions.assertEquals(ChangelogStagedSchema.requestFor(job, 409L), acknowledge(node, wire));
+            return new TStatus(callbacks.size() == 2 ? TStatusCode.TIMEOUT : TStatusCode.OK);
+        });
+        var sender = ChangelogPreparation.client(env, pool).bind(table, job);
+        var request = ChangelogStagedSchema.requestFor(job, 409L);
+        var altered = request.deepCopy();
+        altered.getCompanion().setVersion(101L);
+        Assertions.assertThrows(TException.class, () -> sender.send(9L, altered));
+        Assertions.assertThrows(TException.class, () -> sender.send(9L, request));
+        Assertions.assertFalse(ChangelogPreparation.lookupPreparation(peer, callbacks.get(0)).isSetAction());
+        Assertions.assertThrows(TException.class, () -> sender.send(9L, request));
+        Assertions.assertEquals(TStatusCode.OK, sender.send(9L, request).getStatusCode());
+        Assertions.assertEquals(3, callbacks.stream().map(TChangelogReplicaLookup::getDispatchId).distinct().count());
+        Assertions.assertEquals(1, journal.size());
+        Assertions.assertEquals(GsonUtils.GSON.toJsonTree(job), GsonUtils.GSON.toJsonTree(journal.get(0)));
+        Assertions.assertFalse(request.isSetDispatchId());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void grantRechecksCurrentTermAndFrozenCatchUpLimit() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        var job = startCleanupJob(env, table);
+        env.recordChangelogSwitchIntent(job.prepared());
+        var prepared = table.getChangelogSwitchIntent();
+        env.recordChangelogSwitchIntent(prepared.withFrozenCut(500L, job.getPartitionVersions()));
+        var frozen = table.getChangelogSwitchIntent();
+        Backend node = cleanupBackend(9, 11);
+        var cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(node);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        var client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any())).thenReturn(client);
+        var sender = ChangelogPreparation.client(env, pool).bind(table, frozen);
+        var request = ChangelogStagedSchema.requestFor(job, 409L).setAction(TChangelogPairAction.CATCH_UP);
+        long start = request.getCompanion().getVersion();
+        Assertions.assertThrows(TException.class, () -> sender.send(9L, request));
+        Assertions.assertThrows(TException.class, () -> sender.send(9L, request.setCatchUpVersion(start - 1)));
+        commitBase(table, request.getCompanion().getPartitionId(), start + 1);
+        table.getPartition(request.getCompanion().getPartitionId()).setVisibleVersionAndTime(start + 1, 123457);
+        Assertions.assertThrows(TException.class, () -> sender.send(9L, request.setCatchUpVersion(start + 1)));
+        Mockito.verifyNoInteractions(client);
+        AtomicLong attempts = new AtomicLong();
+        Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
+            TChangelogPairRequest wire = call.getArgument(0);
+            if (attempts.incrementAndGet() == 1) {
+                Assertions.assertEquals(request, acknowledge(node, wire));
+            } else {
+                var ask = lookupFor(node, wire);
+                Mockito.when(env.getEpoch()).thenReturn(ask.getLeaderEpoch() + 1);
+                var peer = new TNetworkAddress(node.getHost(), 45000);
+                Assertions.assertFalse(ChangelogPreparation.lookupPreparation(peer, ask).isSetDispatchId());
+            }
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(TStatusCode.OK, sender.send(9L, request.setCatchUpVersion(start)).getStatusCode());
+        Assertions.assertThrows(TException.class, () -> sender.send(9L, request));
+        Assertions.assertSame(frozen, table.getChangelogSwitchIntent());
+        Assertions.assertEquals(2, attempts.get());
+    }
+
+
     @Test
     @SuppressWarnings("unchecked")
     void transportRechecksCapabilityAfterBorrowAndRefusesPublish() throws Exception {
-        Env env = leader(existingTable());
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
         SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
-        Backend backend = Mockito.mock(Backend.class);
+        Backend backend = Mockito.spy(cleanupBackend(9L, 11L));
         Mockito.when(env.getClusterInfo()).thenReturn(cluster);
         Mockito.when(cluster.getBackend(9L)).thenReturn(backend);
-        Mockito.when(backend.getHost()).thenReturn("be9");
-        Mockito.when(backend.getBePort()).thenReturn(9060);
+        Mockito.doReturn(false).when(backend).supportsOnlineChangelog();
         GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
         BackendService.Client client = Mockito.mock(BackendService.Client.class);
-        TNetworkAddress address = new TNetworkAddress("be9", 9060);
-        TChangelogPairRequest op = new TChangelogPairRequest();
-        op.setAction(TChangelogPairAction.PREPARE);
-        Assertions.assertThrows(TException.class, () -> ChangelogPreparation.send(env, pool, 9, op));
+        TNetworkAddress address = new TNetworkAddress(backend.getHost(), 9060);
+        TChangelogPairRequest op = ChangelogStagedSchema.requestFor(job, 409L);
+        var sender = ChangelogPreparation.client(env, pool).bind(table, job);
+        Assertions.assertThrows(TException.class, () -> sender.send(9, op));
         Mockito.verifyNoInteractions(pool);
         Mockito.when(pool.borrowObject(address)).thenReturn(client);
         Mockito.when(backend.supportsOnlineChangelog()).thenReturn(true, false);
-        Assertions.assertThrows(TException.class, () -> ChangelogPreparation.send(env, pool, 9, op));
+        Assertions.assertThrows(TException.class, () -> sender.send(9, op));
         Mockito.verify(pool).invalidateObject(address, client);
         Mockito.verifyNoInteractions(client);
         Mockito.when(backend.supportsOnlineChangelog()).thenReturn(true);
-        Mockito.when(client.switchChangelogPair(op)).thenReturn(new TStatus(TStatusCode.OK));
-        Assertions.assertEquals(TStatusCode.OK, ChangelogPreparation.send(env, pool, 9, op).getStatusCode());
+        Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
+            Assertions.assertEquals(op, acknowledge(backend, call.getArgument(0)));
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(TStatusCode.OK, sender.send(9, op).getStatusCode());
         Mockito.verify(pool).returnObject(address, client);
         op.setAction(TChangelogPairAction.PUBLISH);
-        Assertions.assertThrows(TException.class, () -> ChangelogPreparation.send(env, pool, 9, op));
+        Assertions.assertThrows(TException.class, () -> sender.send(9, op));
         Mockito.verify(pool, Mockito.times(2)).borrowObject(address);
     }
 
     private Backend cleanupBackend(long id, long process) {
-        Backend backend = new Backend(id, "be" + id, 9050);
+        Backend backend = new Backend(id, "127.0.0." + id, 9050);
         backend.setBePort(9060);
         BackendHbResponse heartbeat = new BackendHbResponse(id, 9060, 8040, 8060, System.currentTimeMillis(),
                 process, "new", "mix", 0, 0, false, 0);
@@ -633,7 +772,10 @@ class ChangelogStagedSchemaTest {
     @Test
     @SuppressWarnings("unchecked")
     void cancellationRejectsOldClientAfterBackendReuseRestartAndDiskChange() throws Exception {
-        Env env = leader(existingTable());
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        ChangelogSwitchInfo job = startCleanupJob(env, table).cancelled();
+        env.recordChangelogSwitchIntent(job);
         SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
         Mockito.when(env.getClusterInfo()).thenReturn(cluster);
         Backend original = cleanupBackend(9L, 11L);
@@ -642,12 +784,13 @@ class ChangelogStagedSchemaTest {
         DiskInfo disk = replacement.getDisks().get("/data");
         GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
         BackendService.Client client = Mockito.mock(BackendService.Client.class);
-        TNetworkAddress address = new TNetworkAddress("be9", 9060);
+        TNetworkAddress address = new TNetworkAddress(original.getHost(), 9060);
         Mockito.when(pool.borrowObject(address)).thenReturn(client);
-        TChangelogPairRequest op = new TChangelogPairRequest().setAction(TChangelogPairAction.CANCEL)
-                .setPathHash(309L);
+        TChangelogPairRequest op = ChangelogStagedSchema.requestFor(job, 409L);
+        var sender = ChangelogPreparation.client(env, pool).bind(table, job);
         AtomicLong calls = new AtomicLong();
-        Mockito.when(client.switchChangelogPair(op)).thenAnswer(call -> {
+        Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
+            Assertions.assertEquals(op, acknowledge(cluster.getBackend(9L), call.getArgument(0)));
             long n = calls.incrementAndGet();
             if (n == 1) {
                 Mockito.when(cluster.getBackend(9L)).thenReturn(replacement);
@@ -661,15 +804,15 @@ class ChangelogStagedSchemaTest {
             return new TStatus(TStatusCode.OK);
         });
         for (int attempt = 0; attempt < 3; attempt++) {
-            Assertions.assertThrows(TException.class, () -> ChangelogPreparation.send(env, pool, 9L, op));
+            Assertions.assertThrows(TException.class, () -> sender.send(9L, op));
         }
-        Assertions.assertThrows(TException.class, () -> ChangelogPreparation.send(env, pool, 9L, op));
+        Assertions.assertThrows(TException.class, () -> sender.send(9L, op));
         Assertions.assertEquals(3, calls.get(), "a different disk must not receive the retry");
         disk.setPathHash(309L);
-        Assertions.assertThrows(TException.class, () -> ChangelogPreparation.send(env, pool, 9L, op));
+        Assertions.assertThrows(TException.class, () -> sender.send(9L, op));
         Mockito.verify(pool, Mockito.times(4)).invalidateObject(address, client);
         replacement.setBePort(9060);
-        Assertions.assertEquals(TStatusCode.OK, ChangelogPreparation.send(env, pool, 9L, op).getStatusCode());
+        Assertions.assertEquals(TStatusCode.OK, sender.send(9L, op).getStatusCode());
         Mockito.verify(pool).returnObject(address, client);
     }
 
@@ -694,7 +837,9 @@ class ChangelogStagedSchemaTest {
         List<Long> sent = new ArrayList<>();
         AtomicLong calls = new AtomicLong();
         Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
-            TChangelogPairRequest op = call.getArgument(0);
+            TChangelogPairRequest wire = call.getArgument(0);
+            long id = wire.getPathHash() - 300L;
+            TChangelogPairRequest op = acknowledge(cluster.getBackend(id), wire);
             var pair = job.getPlacement().getPairs().get(op.getBaseReplicaId());
             Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
             Assertions.assertEquals(job.getJobId(), op.getJobId());
@@ -756,7 +901,9 @@ class ChangelogStagedSchemaTest {
         AtomicLong failAt = new AtomicLong(1);
         IllegalStateException lost = new IllegalStateException("client return failed after OK");
         Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
-            TChangelogPairRequest op = call.getArgument(0);
+            TChangelogPairRequest wire = call.getArgument(0);
+            long id = wire.getPathHash() - 300L;
+            TChangelogPairRequest op = acknowledge(cluster.getBackend(id), wire);
             Assertions.assertEquals(ChangelogStagedSchema.requestFor(cancelled, op.getBaseReplicaId()), op);
             Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
             Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
@@ -886,7 +1033,9 @@ class ChangelogStagedSchemaTest {
         Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
         List<Long> sent = new ArrayList<>();
         Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
-            TChangelogPairRequest op = call.getArgument(0);
+            TChangelogPairRequest wire = call.getArgument(0);
+            long id = wire.getPathHash() - 300L;
+            TChangelogPairRequest op = acknowledge(cluster.getBackend(id), wire);
             Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
             sent.add(op.getBaseReplicaId());
             return new TStatus(TStatusCode.OK);
@@ -3308,7 +3457,7 @@ class ChangelogStagedSchemaTest {
         Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
         Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
             TChangelogPairRequest request = call.getArgument(0);
-            return pass.send(0, request);
+            return pass.send(0, acknowledge(cluster.getBackend(request.getPathHash() - 300L), request));
         });
         Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> pass.inspect(call.getArgument(0)));
         Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> pass.derive(call.getArgument(0)));
@@ -4071,7 +4220,7 @@ class ChangelogStagedSchemaTest {
             TNetworkAddress address = new TNetworkAddress(node.getHost(), node.getBePort());
             Mockito.when(pool.borrowObject(address)).thenReturn(client);
             Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call ->
-                    reply.send(node.getId(), call.getArgument(0)));
+                    reply.send(node.getId(), acknowledge(node, call.getArgument(0))));
         }
         return pool;
     }

@@ -244,7 +244,7 @@ public final class ChangelogPublish {
     // dispatch after failover or reuse its id for a retry after an ambiguous response.
     private static final ConcurrentMap<UUID, Dispatch> DISPATCHES = new ConcurrentHashMap<>();
 
-    private static boolean samePeer(String host, String client) {
+    static boolean samePeer(String host, String client) {
         if (client == null || !InetAddresses.isInetAddress(client)) {
             return false;
         }
