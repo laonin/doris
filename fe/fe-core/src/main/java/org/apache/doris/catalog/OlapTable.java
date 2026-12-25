@@ -672,6 +672,15 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return true;
     }
 
+    private static boolean hasChangelogLinks(MaterializedIndex index) {
+        for (Tablet tablet : index.getTablets()) {
+            if (tablet.hasChangelogTabletId() || tablet.hasChangelogBaseTabletId()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Only replay of a durable decision reaches here. Validate every partition before
     // detaching the first companion. No journal, clock, catalog lookup or BE call under this lock.
     private boolean retireChangelog(ChangelogSwitchInfo info) {
@@ -698,15 +707,50 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             return false;
         }
         RetiredChangelog retired = new RetiredChangelog(info);
+        // Images predating paired activation can have an index without any tablet
+        // links. Replay their durable close as before. A single link anywhere requires
+        // complete ownership checks for the whole table.
+        boolean paired = installedChangelogActivation != null;
         for (Partition partition : getPartitions()) {
-            if (!retired.capture(partition.getId(), partition.getIndex(indexId))) {
+            paired |= hasChangelogLinks(partition.getBaseIndex()) || hasChangelogLinks(partition.getIndex(indexId));
+        }
+        Set<Long> tabletIds = Sets.newHashSet();
+        List<Tablet> pairedBases = new ArrayList<>();
+        for (Partition partition : getPartitions()) {
+            MaterializedIndex index = partition.getIndex(indexId);
+            List<Tablet> bases = partition.getBaseIndex().getTablets();
+            List<Tablet> companions = index.getTablets();
+            if (!retired.capture(partition.getId(), index)) {
                 return false;
+            }
+            if (!paired) {
+                continue;
+            }
+            if (bases.size() != companions.size()) {
+                return false;
+            }
+            // A later activation must never inherit a stale forward link. Check both
+            // directions in bucket order before modifying any partition or its archive.
+            for (int i = 0; i < bases.size(); i++) {
+                Tablet base = bases.get(i);
+                Tablet companion = companions.get(i);
+                if (base.getId() <= 0 || !tabletIds.add(base.getId()) || !tabletIds.add(companion.getId())
+                        || base.hasChangelogBaseTabletId() || companion.hasChangelogTabletId()
+                        || !base.hasChangelogTabletId() || base.getChangelogTabletId() != companion.getId()
+                        || !companion.hasChangelogBaseTabletId()
+                        || companion.getChangelogBaseTabletId() != base.getId()) {
+                    return false;
+                }
+                pairedBases.add(base);
             }
         }
         if (retiredChangelogs == null) {
             retiredChangelogs = new TreeMap<>();
         }
         retiredChangelogs.put(changelogPeriodId, retired);
+        for (Tablet base : pairedBases) {
+            base.changelogTabletId = null;
+        }
         for (Partition partition : getPartitions()) {
             partition.deleteRollupIndex(indexId);
         }

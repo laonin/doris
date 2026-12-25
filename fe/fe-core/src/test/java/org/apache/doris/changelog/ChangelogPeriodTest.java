@@ -147,11 +147,14 @@ class ChangelogPeriodTest {
         Assertions.assertTrue((boolean) Deencapsulation.invoke(table, "applyChangelogSwitchIntent", job));
     }
 
-    private static OlapTable closed() throws Exception {
+    private static OlapTable recorded() throws Exception {
         Object fixture = Deencapsulation.newInstance(
                 Class.forName("org.apache.doris.alter.ChangelogTabletRegistryTest"));
         Deencapsulation.invoke(fixture, "restorePreparedImage");
-        OlapTable table = Deencapsulation.getField(fixture, "restored");
+        return Deencapsulation.getField(fixture, "restored");
+    }
+
+    private static boolean disable(OlapTable table) throws Exception {
         ChangelogConfig off = new ChangelogConfig(table.getChangelogConfig());
         off.mergeFromProperties(Map.of("changelog.enable", "false"));
         ChangelogSwitchInfo close = new ChangelogSwitchInfo(1, 2, 102, 101, table.getBaseSchemaVersion(),
@@ -161,18 +164,22 @@ class ChangelogPeriodTest {
             apply(table, close);
             var cut = Deencapsulation.newInstance(ChangelogSwitchInfo.ClosedPeriod.class,
                     table.getChangelogPeriodStartTso(), GAP - 1, 3L, 20L, table.getNextVersion(), Map.of());
-            apply(table, Deencapsulation.invoke(close, "disabled", cut));
+            return Deencapsulation.invoke(table, "applyChangelogSwitchIntent",
+                    (ChangelogSwitchInfo) Deencapsulation.invoke(close, "disabled", cut));
         } finally {
             table.writeUnlock();
         }
+    }
+
+    private static OlapTable closed() throws Exception {
+        OlapTable table = recorded();
+        Assertions.assertTrue(disable(table));
         Assertions.assertFalse(table.hasChangelog());
         Assertions.assertEquals(GAP - 1, table.getRetiredChangelogPeriod(101).getClosedPeriod().getEndTso());
         return table;
     }
 
     private static void reopen(OlapTable table) throws Exception {
-        // The retired base tablets still carry the previous pairing. Exercise a distinct,
-        // valid placement on the same table without clearing those pointers in the test.
         MaterializedIndex base = new MaterializedIndex(3, MaterializedIndex.IndexState.NORMAL);
         LocalTablet tablet = new LocalTablet(106);
         LocalReplica replica = new LocalReplica(206, 9, Replica.ReplicaState.NORMAL, 1, 42);
@@ -188,10 +195,14 @@ class ChangelogPeriodTest {
         } finally {
             table.writeUnlock();
         }
+        activate(table, Map.of(5L, 1L), Map.of(206L, 1L));
+    }
+
+    private static void activate(OlapTable table, Map<Long, Long> versions, Map<Long, Long> replicas)
+            throws Exception {
         Object plan = Deencapsulation.invoke(Class.forName("org.apache.doris.alter.ChangelogAlterPlan"),
                 "analyze", table.getName(), table.getChangelogConfig(),
                 Map.of("changelog.enable", "true", "changelog.ttl_seconds", "10"));
-        Map<Long, Long> versions = Map.of(5L, 1L);
         ChangelogSwitchInfo job = new ChangelogSwitchInfo(1, 2, 103, 0, table.getBaseSchemaVersion(),
                 versions, table.getChangelogConfig(), Deencapsulation.invoke(plan, "getTarget"));
         ChangelogStagedSchema schema;
@@ -206,7 +217,7 @@ class ChangelogPeriodTest {
         var prepared = intent.prepared();
         var frozen = prepared.withFrozenCut(REOPEN, versions);
         var decision = Deencapsulation.newInstance(ActivationDecision.class, frozen, 3L, 21L, versions,
-                Map.of(206L, 1L), Map.of());
+                replicas, Map.of());
         table.writeLock();
         try {
             for (var record : List.of(intent, prepared, frozen)) {
@@ -244,6 +255,71 @@ class ChangelogPeriodTest {
     private static void rejected(OlapTable table, Map<String, String> params, long reference, String reason) {
         AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> scan(table, params, reference));
         Assertions.assertTrue(error.getMessage().contains(reason), error.getMessage());
+    }
+
+    @Test
+    void reopenOriginalBucketsAfterImageAndIgnoreLateDisable() throws Exception {
+        OlapTable table = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(closed()), OlapTable.class);
+        var archived = table.getRetiredChangelogPeriod(101);
+        var oldIds = table.getRetiredChangelogTabletIds(101, 4);
+        Assertions.assertEquals(2, oldIds.size());
+        var bases = table.getPartition(4).getBaseIndex().getTablets();
+        for (var base : bases) {
+            Assertions.assertFalse(base.hasChangelogTabletId());
+        }
+        // An image does not contain the live path report. Do not admit placement until the
+        // simulated BE report restores the original path and schema for each existing replica.
+        Assertions.assertThrows(org.apache.doris.common.AnalysisException.class,
+                () -> activate(table, Map.of(4L, 40L), Map.of(204L, 40L, 205L, 40L)));
+        for (var base : bases) {
+            var replica = base.getReplicas().get(0);
+            Assertions.assertEquals(-1, replica.getPathHash());
+            replica.setPathHash(309);
+            replica.setSchemaHash(42);
+        }
+        activate(table, Map.of(4L, 40L), Map.of(204L, 40L, 205L, 40L));
+        table.writeLock();
+        try {
+            Deencapsulation.invoke(table, "applyChangelogSwitchIntent", archived);
+        } finally {
+            table.writeUnlock();
+        }
+        Assertions.assertEquals(103, table.getChangelogPeriodId());
+        Assertions.assertEquals(oldIds, table.getRetiredChangelogTabletIds(101, 4));
+        var companions = table.getPartition(4).getIndex(21).getTablets();
+        for (int i = 0; i < bases.size(); i++) {
+            Assertions.assertFalse(oldIds.contains(bases.get(i).getChangelogTabletId()));
+            Assertions.assertEquals(companions.get(i).getId(), bases.get(i).getChangelogTabletId());
+            Assertions.assertEquals(bases.get(i).getId(), companions.get(i).getChangelogBaseTabletId());
+        }
+    }
+
+    @Test
+    void mismatchedLastBucketCannotDetachTheFirstBucket() throws Exception {
+        OlapTable table = recorded();
+        var bases = table.getPartition(4).getBaseIndex().getTablets();
+        long first = bases.get(0).getChangelogTabletId();
+        bases.get(1).setChangelogTabletId(9999);
+        Assertions.assertFalse(disable(table));
+        Assertions.assertEquals(first, bases.get(0).getChangelogTabletId());
+        Assertions.assertEquals(9999, bases.get(1).getChangelogTabletId());
+        Assertions.assertNull(table.getRetiredChangelogPeriod(101));
+        Assertions.assertNotNull(table.getPartition(4).getIndex(20));
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void reverseLinkToAnotherBaseCannotRetireThePeriod() throws Exception {
+        OlapTable table = recorded();
+        var bases = table.getPartition(4).getBaseIndex().getTablets();
+        var companions = table.getPartition(4).getIndex(20).getTablets();
+        companions.get(1).setChangelogBaseTabletId(bases.get(0).getId());
+        Assertions.assertFalse(disable(table));
+        Assertions.assertEquals(101, table.getChangelogPeriodId());
+        Assertions.assertNull(table.getRetiredChangelogPeriod(101));
+        for (int i = 0; i < bases.size(); i++) {
+            Assertions.assertEquals(companions.get(i).getId(), bases.get(i).getChangelogTabletId());
+        }
     }
 
     @Test
