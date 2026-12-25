@@ -30,6 +30,7 @@ import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TCreateTabletReq;
 import org.apache.doris.thrift.TStagedChangelogWrite;
+import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
@@ -146,7 +147,14 @@ public final class ChangelogInspection {
                 expected = ChangelogStagedSchema.catchUpRequest(owner, replica, version);
             }
             TChangelogPairRequest sent = expected.deepCopy();
-            var reply = sender.send(pair.getBackendId(), sent);
+            TStatus reply;
+            try {
+                reply = sender.send(pair.getBackendId(), sent);
+            } catch (RuntimeException e) {
+                // A pool failure after the RPC leaves this replica unconfirmed. Let the
+                // caller continue checking other partitions without certifying this one.
+                throw new TException("Missing changelog catch-up reply for replica " + replica, e);
+            }
             if (reply == null || reply.getStatusCode() != TStatusCode.OK || !expected.equals(sent)) {
                 return false;
             }

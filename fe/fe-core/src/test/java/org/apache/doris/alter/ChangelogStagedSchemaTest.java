@@ -2773,6 +2773,39 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void lostClientReturnDoesNotStarveOtherCatchUpReplicas() throws Exception {
+        QuietPass quiet = new QuietPass();
+        List<Long> sent = new ArrayList<>();
+        var pool = pairPool(quiet.env, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
+            sent.add(op.getBaseReplicaId());
+            return new TStatus(TStatusCode.OK);
+        });
+        Mockito.doAnswer(call -> {
+            if (sent.size() == 1) {
+                throw new IllegalStateException("failed to return the first catch-up client");
+            }
+            return null;
+        }).when(pool).returnObject(Mockito.any(TNetworkAddress.class), Mockito.any(BackendService.Client.class));
+        var sender = ChangelogPreparation.client(quiet.env, pool);
+        var partial = ChangelogPreparation.resume(quiet.env, quiet.table, sender);
+        Assertions.assertNotNull(partial);
+        Assertions.assertEquals(4, partial.requested);
+        Assertions.assertEquals(3, partial.acknowledged);
+        Assertions.assertEquals(4, sent.stream().distinct().count());
+        var pairs = quiet.table.getChangelogSwitchIntent().getPlacement().getPairs();
+        long missing = pairs.get(sent.get(0)).getPartitionId();
+        Assertions.assertFalse(partial.confirmedVersions.containsKey(missing));
+        Assertions.assertEquals(1, partial.confirmedVersions.size());
+        Assertions.assertNull(partial.prepareActivation());
+        Assertions.assertFalse(quiet.table.hasChangelog());
+        var complete = ChangelogPreparation.resume(quiet.env, quiet.table, sender);
+        Assertions.assertEquals(4, complete.acknowledged);
+        Assertions.assertEquals(sent.subList(0, 4), sent.subList(4, sent.size()));
+        Assertions.assertNotNull(complete.prepareActivation());
+    }
+
+    @Test
     void quietActivationRequiresFreshConfirmationEvenAtTheStartVersion() throws Exception {
         QuietPass quiet = new QuietPass();
         var pass = quiet.observe();
