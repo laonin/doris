@@ -1001,6 +1001,43 @@ class ChangelogDisableCheckTest {
         Assertions.assertTrue(table.hasChangelog());
     }
 
+    private void advanceDuringRegistration() throws Exception {
+        CompletableFuture.runAsync(() -> {
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                commit(4, 2, EXPIRED);
+            } finally {
+                table.writeUnlock();
+            }
+        }).get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void expiredPartitionAdvanceDuringFinalRegistrationVetoesDisable() throws Exception {
+        ChangelogDisableCheck before = check();
+        Mockito.when(db.getConsumerRegistrationVersion()).thenReturn(0L, 0L, 0L).thenAnswer(call -> {
+            advanceDuringRegistration();
+            return 0L;
+        }).thenReturn(0L);
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(stale.getMessage().contains("state changed since preflight"), stale.getMessage());
+        Assertions.assertEquals(2L, table.getPartition(4).getVisibleVersion());
+        Assertions.assertTrue(table.hasChangelog());
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
+    void expiredPartitionAdvanceAfterEncodingVetoesDisable() throws Exception {
+        rejectDuringEncoding(() -> {
+            Mockito.when(db.getConsumerRegistrationVersion()).thenReturn(0L, 0L).thenAnswer(call -> {
+                advanceDuringRegistration();
+                return 0L;
+            }).thenReturn(0L);
+        }, ExternalConsumers.DETACHED, "state changed since preflight");
+        Assertions.assertEquals(2L, table.getPartition(4).getVisibleVersion());
+    }
+
     @Test
     void businessVersionOrExpiredWriteDuringLastRegistrationReadInvalidatesCheck() throws Exception {
         ChangelogDisableCheck before = check();

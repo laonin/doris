@@ -440,8 +440,7 @@ public final class ChangelogDisableCheck {
             registrations.verify(catalogCheck.catalog.getDbs());
             catalogCheck.verify(env);
             // Reuse the encoded cutoff. Elapsed time must never make a stale decision admissible.
-            verifySourceAt(sourceTable, job, endTso);
-            verifyFinalState(env, job, intentEpoch, activity, registrations);
+            verifyFinalState(env, job, endTso, intentEpoch, activity, registrations);
         }
     }
 
@@ -493,22 +492,20 @@ public final class ChangelogDisableCheck {
         catalogCheck.verify(env);
         registrations.verify(env.getInternalCatalog().getDbs());
         catalogCheck.verify(env);
-        // Even an already-expired version advance or a TTL-only publication during
-        // registration verification invalidates the boundary. Re-read the whole source.
-        verifySourceAt(table, job, endTso);
-        // A later database read can race a registration in an already sampled database.
-        // Bracket the final source read too, without holding its lock across the catalog.
-        verifyFinalState(env, job, intentEpoch, activity, registrations);
+        verifyFinalState(env, job, endTso, intentEpoch, activity, registrations);
         return job == null ? null : new Boundary(env, job, endTso, intentEpoch, activity, registrations);
     }
 
-    private void verifyFinalState(Env env, ChangelogSwitchInfo job, long intentEpoch, ActivityCheck activity,
-            ChangelogDependencies.Registrations registrations) throws AnalysisException {
+    private void verifyFinalState(Env env, ChangelogSwitchInfo job, long endTso, long intentEpoch,
+            ActivityCheck activity, ChangelogDependencies.Registrations registrations) throws AnalysisException {
         // Extend the registration observation through the local policy and activity checks.
         // Never walk the catalog while holding the source lock.
         long changes = Database.getConsumerChangeSequence();
         registrations.verify(catalogCheck.catalog.getDbs());
         verifyNoLocalReaders(tableId);
+        // Sample the whole source after the final catalog walk, using the original
+        // cutoff. Even a version that already expired can invalidate the encoded cut.
+        verifySourceAt(sourceTable, job, endTso);
         if (!sourceTable.tryReadLock(0, TimeUnit.MILLISECONDS)) {
             throw new AnalysisException("Cannot verify final changelog retention for table " + tableId);
         }
