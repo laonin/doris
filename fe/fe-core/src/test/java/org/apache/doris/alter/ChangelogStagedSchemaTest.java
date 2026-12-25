@@ -3001,6 +3001,46 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void writerAtAStalledPartialPageDoesNotRewindVerifiedWork() throws Exception {
+        EventPass pass = new EventPass();
+        commitBase(pass.table, 5, 52);
+        pass.run(1);
+        var progress = pass.recovery.lastObservation(pass.job).cursor;
+        pass.run(0);
+        Assertions.assertSame(progress, pass.recovery.lastObservation(pass.job).cursor);
+        Assertions.assertEquals(0, pass.reads);
+        var manager = pass.env.getGlobalTransactionMgr();
+        AtomicLong samples = new AtomicLong();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (samples.incrementAndGet() == 1) {
+                    writer.begin(pass.table);
+                }
+                return pass.check;
+            }).when(manager).inspectChangelogCommits(pass.job);
+            CompletableFuture.runAsync(() -> pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE))
+                    .get(5, TimeUnit.SECONDS);
+            Assertions.assertEquals(1, samples.get());
+        }
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(saved);
+        Assertions.assertSame(progress, saved.cursor);
+        Assertions.assertNull(saved.prepareActivation());
+        pass.run(0);
+        Assertions.assertEquals(0, pass.reads);
+        pass.table.getPartition(5).setVisibleVersionAndTime(52, 123470);
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        pass.manifests.put(74L, pass.published(74, Map.of(5L, 52L), 502));
+        pass.run(2);
+        Assertions.assertEquals(List.of(501L, 501L, 502L, 502L),
+                pass.calls.stream().map(TChangelogDeriveRequest::getEventTso).toList());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertEquals(8, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void writerBetweenPagesKeepsOnlyTheLastPrivatePosition() throws Exception {
         interruptNextPage(false, false);
     }

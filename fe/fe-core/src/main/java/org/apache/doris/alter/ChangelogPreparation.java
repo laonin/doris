@@ -335,8 +335,17 @@ public final class ChangelogPreparation {
         }
 
         private static boolean hasPrivatePage(Env env, long epoch, ChangelogSwitchInfo hint, CatchUpPass pass) {
+            return pass != null && pass.derivedTransactions == Verification.PAGE_SIZE
+                    && hasPrivatePosition(env, epoch, hint, pass);
+        }
+
+        // A visibility gap can leave a short page, then several visits with no new receipts.
+        // Keep the verified scheduling position across writer contention without retrying
+        // a partial page in this visit or using the position as activation evidence.
+        private static boolean hasPrivatePosition(Env env, long epoch, ChangelogSwitchInfo hint, CatchUpPass pass) {
             return pass != null && pass.cut != null && pass.cut.epoch == epoch && pass.activation == null
-                    && pass.derivedTransactions == Verification.PAGE_SIZE && pass.cursor != null
+                    && pass.cursor != null && !pass.pinned.isEmpty()
+                    && !pass.cursor.getAfter().equals(pass.job.getFrozenCut().getCommitted())
                     && !pass.cursor.isComplete() && pass.requested == pass.acknowledged
                     && !Thread.currentThread().isInterrupted() && env.isReady() && env.isMaster()
                     && env.getEpoch() == epoch && pass.job.getJobId() == hint.getJobId()
@@ -436,7 +445,7 @@ public final class ChangelogPreparation {
                     // resumeAt checks the exact intent and term again before using its cursor.
                     CatchUpPass page = pass == null ? previous : pass;
                     if ((table.isWriteLocked() || table.hasChangelogLockWaiters())
-                            && hasPrivatePage(env, epoch, hint, page)) {
+                            && hasPrivatePosition(env, epoch, hint, page)) {
                         observations.put(hint.getTableId(), page);
                     } else {
                         observations.remove(hint.getTableId());
