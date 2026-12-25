@@ -986,6 +986,15 @@ public final class ChangelogPreparation {
     // Caller holds the table read lock. These live observations never extend the journaled prefix.
     static Map<Long, CatchUpTarget> catchUpTargets(OlapTable table, ChangelogSwitchInfo job)
             throws AnalysisException {
+        checkTargetSource(table, job);
+        Map<Long, CatchUpTarget> targets = new HashMap<>();
+        for (var entry : job.getPartitionVersions().entrySet()) {
+            targets.put(entry.getKey(), catchUpTarget(table, job, entry));
+        }
+        return targets;
+    }
+
+    private static void checkTargetSource(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
         if (table.getChangelogSwitchIntent() != job || job.getState() != State.PREPARED
                 || table.getId() != job.getTableId() || job.getPlacement() == null
                 || !job.matchesSource(table.getChangelogPeriodId(), table.getBaseSchemaVersion(),
@@ -993,27 +1002,45 @@ public final class ChangelogPreparation {
                 || table.getPartitions().size() != job.getPartitionVersions().size()) {
             throw new AnalysisException("Stale changelog catch-up target");
         }
-        Map<Long, CatchUpTarget> targets = new HashMap<>();
-        for (Map.Entry<Long, Long> entry : job.getPartitionVersions().entrySet()) {
-            Partition partition = table.getPartition(entry.getKey());
-            if (partition == null || partition.getState() != Partition.PartitionState.NORMAL) {
-                throw new AnalysisException("Changelog partition unavailable: " + entry.getKey());
-            }
-            long start = entry.getValue();
-            long visible = partition.getVisibleVersion();
-            long committed = partition.getCommittedVersion();
-            if (start < 1 || visible < start || committed < visible || partition.getNextVersion() <= 0) {
-                throw new AnalysisException("Inconsistent changelog versions for partition " + partition.getId());
-            }
-            long through = table.getBaseOnlyThrough(job.getJobId(), partition.getId());
-            if (through != committed) {
-                // Only cancel the preparation. Never ask a writer to retry an ambiguous version.
-                throw new AnalysisException("Unproven base-only history for partition " + partition.getId()
-                        + ", verified through " + through + ", committed " + committed);
-            }
-            targets.put(entry.getKey(), new CatchUpTarget(start, visible, committed));
+    }
+
+    private static CatchUpTarget catchUpTarget(OlapTable table, ChangelogSwitchInfo job, Map.Entry<Long, Long> entry)
+            throws AnalysisException {
+        Partition partition = table.getPartition(entry.getKey());
+        if (partition == null || partition.getState() != Partition.PartitionState.NORMAL) {
+            throw new AnalysisException("Changelog partition unavailable: " + entry.getKey());
         }
-        return targets;
+        long start = entry.getValue();
+        long visible = partition.getVisibleVersion();
+        long committed = partition.getCommittedVersion();
+        if (start < 1 || visible < start || committed < visible || partition.getNextVersion() <= 0) {
+            throw new AnalysisException("Inconsistent changelog versions for partition " + partition.getId());
+        }
+        long through = table.getBaseOnlyThrough(job.getJobId(), partition.getId());
+        if (through != committed) {
+            // Only cancel the preparation. Never ask a writer to retry an ambiguous version.
+            throw new AnalysisException("Unproven base-only history for partition " + partition.getId()
+                    + ", verified through " + through + ", committed " + committed);
+        }
+        return new CatchUpTarget(start, visible, committed);
+    }
+
+    // A final comparison needs no snapshot. Give up the observation, not the preparation,
+    // if a writer queues while a partition is being checked.
+    private static boolean matchesVisibleCut(OlapTable table, ChangelogSwitchInfo job, Map<Long, Long> committed)
+            throws AnalysisException {
+        checkTargetSource(table, job);
+        for (var entry : job.getPartitionVersions().entrySet()) {
+            if (table.hasChangelogLockWaiters()) {
+                return false;
+            }
+            CatchUpTarget target = catchUpTarget(table, job, entry);
+            Long expected = committed.get(entry.getKey());
+            if (expected == null || target.visible != target.committed || target.committed != expected) {
+                return false;
+            }
+        }
+        return !table.hasChangelogLockWaiters();
     }
 
     static String describeTargets(OlapTable table, ChangelogSwitchInfo job) {
@@ -1264,12 +1291,8 @@ public final class ChangelogPreparation {
             if (db == null || db.isDropped() || table.isDropped || db.getTableNullable(job.getTableId()) != table) {
                 return false;
             }
-            Map<Long, Long> expected = activation.getCommitted();
-            for (var entry : catchUpTargets(table, job).entrySet()) {
-                CatchUpTarget target = entry.getValue();
-                if (target.visible != target.committed || target.committed != expected.get(entry.getKey())) {
-                    return false;
-                }
+            if (!matchesVisibleCut(table, job, activation.getCommitted())) {
+                return false;
             }
             // A writer can queue during a backend identity check under either lock.
             // Discard this observation before visiting another replica or checking the writer generation.
@@ -2040,11 +2063,8 @@ public final class ChangelogPreparation {
                                 != CommitStatus.BE_UNVERIFIED) {
                     return null;
                 }
-                for (var entry : catchUpTargets(table, job).entrySet()) {
-                    CatchUpTarget target = entry.getValue();
-                    if (target.visible != target.committed || target.committed != committed.get(entry.getKey())) {
-                        return null;
-                    }
+                if (!matchesVisibleCut(table, job, committed)) {
+                    return null;
                 }
             } finally {
                 table.readUnlock();

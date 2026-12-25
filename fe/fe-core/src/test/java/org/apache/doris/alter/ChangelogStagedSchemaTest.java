@@ -1984,9 +1984,9 @@ class ChangelogStagedSchemaTest {
     }
 
     private final class QuietPass implements ChangelogStagedSchema.PairSender {
-        final OlapTable table = existingTable();
+        final OlapTable table;
         final List<ChangelogSwitchInfo> journal = new ArrayList<>();
-        final Env env = journalLeader(table, journal);
+        final Env env;
         final Map<Long, Long> replies = new HashMap<>();
         final ChangelogWritePlan.CommitCheck check;
         Consumer<TChangelogPairRequest> mutate = request -> {};
@@ -1997,6 +1997,12 @@ class ChangelogStagedSchemaTest {
         int windows;
 
         QuietPass() throws Exception {
+            this(existingTable());
+        }
+
+        QuietPass(OlapTable table) throws Exception {
+            this.table = table;
+            env = journalLeader(table, journal);
             startCleanupJob(env, table);
             ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
             var manager = env.getGlobalTransactionMgr();
@@ -2317,6 +2323,45 @@ class ChangelogStagedSchemaTest {
             quiet.table.writeUnlock();
         }
         Assertions.assertFalse(quiet.table.hasChangelog());
+    }
+
+    @Test
+    void activationStopsVersionChecksWhenAWriterQueues() throws Exception {
+        var table = Mockito.spy(existingTable());
+        var quiet = new QuietPass(table);
+        var prepared = quiet.observe().prepareActivation();
+        Assertions.assertNotNull(prepared);
+        AtomicLong checked = new AtomicLong();
+        var writer = new CompletableFuture<Void>();
+        Mockito.doAnswer(call -> {
+            Object through = call.callRealMethod();
+            if (checked.incrementAndGet() == 1) {
+                CompletableFuture.runAsync(() -> {
+                    table.writeLock();
+                    try {
+                        writer.complete(null);
+                    } finally {
+                        table.writeUnlock();
+                    }
+                });
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!table.hasChangelogLockWaiters() && System.nanoTime() < until) {
+                    Thread.yield();
+                }
+                Assertions.assertTrue(table.hasChangelogLockWaiters());
+            }
+            return through;
+        }).when(table).getBaseOnlyThrough(Mockito.anyLong(), Mockito.anyLong());
+        table.writeLock();
+        try {
+            Assertions.assertNull(prepared.takeForReplay());
+        } finally {
+            table.writeUnlock();
+        }
+        writer.get(5, TimeUnit.SECONDS);
+        Assertions.assertEquals(1, checked.get());
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertEquals(3, quiet.journal.size());
     }
 
     @Test
