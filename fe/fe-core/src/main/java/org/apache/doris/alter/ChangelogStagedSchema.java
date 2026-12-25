@@ -126,6 +126,11 @@ public final class ChangelogStagedSchema {
             this.slot = slot;
         }
 
+        // A hint for abandoning expensive checks. Only tryAccept can claim the slot.
+        public boolean isPending() {
+            return slot.isPending();
+        }
+
         public boolean matches(ActivationDecision expected) {
             return expected == decision;
         }

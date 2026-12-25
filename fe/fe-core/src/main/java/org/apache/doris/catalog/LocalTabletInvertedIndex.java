@@ -17,6 +17,7 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.alter.ChangelogStagedSchema.WriteOrder;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.clone.PartitionRebalancer.TabletMove;
 import org.apache.doris.common.AnalysisException;
@@ -792,11 +793,12 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
 
     // Caller holds the index write stamp. A leader can only install fresh destinations.
     // Unlike replay, a pre-existing matching destination is not evidence of ownership.
-    // Give up before the next lookup if a writer arrived during a large scan.
+    // Stop before the next lookup if a writer arrived or the flusher discarded the slot.
     // Once the slot is accepted the installation must instead run to completion.
-    boolean isRegistrationFree(OlapTable table, long baseIndexId, Registration plan) throws AnalysisException {
+    boolean isRegistrationFree(OlapTable table, long baseIndexId, Registration plan, WriteOrder order)
+            throws AnalysisException {
         for (var entry : plan.bases.entrySet()) {
-            if (table.hasChangelogLockWaiters()) {
+            if (!order.isPending() || table.hasChangelogLockWaiters()) {
                 return false;
             }
             long id = entry.getKey();
@@ -809,7 +811,7 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
             }
         }
         for (var cell : plan.originals.cellSet()) {
-            if (table.hasChangelogLockWaiters()) {
+            if (!order.isPending() || table.hasChangelogLockWaiters()) {
                 return false;
             }
             if (replicaMetaTable.get(cell.getRowKey(), cell.getColumnKey()) != cell.getValue()) {
@@ -817,7 +819,7 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
             }
         }
         for (long id : plan.tablets.keySet()) {
-            if (table.hasChangelogLockWaiters()) {
+            if (!order.isPending() || table.hasChangelogLockWaiters()) {
                 return false;
             }
             if (tabletMetaMap.containsKey(id) || replicaMetaTable.containsRow(id) || replicaIdCounts.containsKey(id)) {
@@ -825,7 +827,7 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
             }
         }
         for (var cell : plan.replicas.cellSet()) {
-            if (table.hasChangelogLockWaiters()) {
+            if (!order.isPending() || table.hasChangelogLockWaiters()) {
                 return false;
             }
             long id = cell.getValue().getId();

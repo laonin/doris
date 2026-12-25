@@ -828,8 +828,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             this.layout = new ActivationColumns(base);
         }
 
-        private boolean current() {
-            if (!isWriteLockHeldByCurrentThread() || isDropped || hasPendingChangelogIntent()
+        private boolean current(ChangelogStagedSchema.WriteOrder order) {
+            if (!order.isPending() || !isWriteLockHeldByCurrentThread() || isDropped
+                    || hasPendingChangelogIntent()
                     || installedChangelogActivation != null || indexIdToMeta.size() != 1
                     || original != getBaseIndexMeta()
                     || changelogSwitchIntent != decision.getPrepared() || !canInstallChangelog(decision)
@@ -842,7 +843,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 return false;
             }
             for (Partition part : getPartitions()) {
-                if (hasChangelogLockWaiters()
+                if (!order.isPending() || hasChangelogLockWaiters()
                         || !matchesActivationVersion(part, committed.get(part.getId()), decision.getStartTso())) {
                     return false;
                 }
@@ -855,25 +856,27 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 for (int n = 0; n < sources.size(); n++) {
                     var source = sources.get(n);
                     var target = targets.get(n);
-                    if (hasChangelogLockWaiters() || target.getChangelogBaseTabletId() != source.getId()
+                    if (!order.isPending() || hasChangelogLockWaiters()
+                            || target.getChangelogBaseTabletId() != source.getId()
                             || registration.tablets.get(target.getId()).getStorageMedium()
                                     != property.getStorageMedium()) {
                         return false;
                     }
                     for (Replica replica : source.getReplicas()) {
-                        if (registration.originals.get(source.getId(), replica.getBackendIdWithoutException())
-                                != replica) {
+                        if (!order.isPending() || hasChangelogLockWaiters()
+                                || registration.originals.get(source.getId(),
+                                        replica.getBackendIdWithoutException()) != replica) {
                             return false;
                         }
                     }
                 }
             }
-            return true;
+            return order.isPending();
         }
 
         public EditLog.EditLogItem tryInstall(TabletInvertedIndex registry, ChangelogStagedSchema.WriteOrder order)
                 throws AnalysisException {
-            if (registry == null || !order.matches(decision) || !current()) {
+            if (registry == null || !order.matches(decision) || !current(order)) {
                 return null;
             }
             var accepted = registry.tryOrderRegistration(OlapTable.this, registration, order,

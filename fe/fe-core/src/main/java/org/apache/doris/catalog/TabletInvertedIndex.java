@@ -306,8 +306,8 @@ public abstract class TabletInvertedIndex {
 
     final EditLog.EditLogItem tryOrderRegistration(OlapTable table, Registration plan,
             WriteOrder order, long dbId, long period, long start, long indexId) throws AnalysisException {
-        if (!(this instanceof LocalTabletInvertedIndex) || !table.isWriteLockHeldByCurrentThread()
-                || Env.isCheckpointThread() || !ownerLock.tryLock()) {
+        if (!order.isPending() || !(this instanceof LocalTabletInvertedIndex)
+                || !table.isWriteLockHeldByCurrentThread() || Env.isCheckpointThread() || !ownerLock.tryLock()) {
             return null;
         }
         try {
@@ -319,7 +319,7 @@ public abstract class TabletInvertedIndex {
             }
             try {
                 var local = (LocalTabletInvertedIndex) this;
-                if (!local.isRegistrationFree(table, table.getBaseIndexId(), plan)
+                if (!local.isRegistrationFree(table, table.getBaseIndexId(), plan, order)
                         || table.hasChangelogLockWaiters()) {
                     return null;
                 }

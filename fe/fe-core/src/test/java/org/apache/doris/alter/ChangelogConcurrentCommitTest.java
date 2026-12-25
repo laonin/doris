@@ -525,6 +525,16 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void discardedJournalSlotStopsDraftAtFirstPartition() throws Exception {
+        handoff("journalDrainDraft");
+    }
+
+    @Test
+    void discardedJournalSlotStopsRegistryAtFirstTablet() throws Exception {
+        handoff("journalDrainRegistry");
+    }
+
+    @Test
     void flusherWinsLiveOfferWithoutHoldingUpNextCommit() throws Exception {
         handoff("journalDrained");
     }
@@ -1023,7 +1033,9 @@ class ChangelogConcurrentCommitTest {
             }
             List<Column> previousColumns = table.getFullSchema();
             boolean queueOnDraft = "queuedDraft".equals(mode);
-            if (queueOnDraft) {
+            boolean drainDraft = "journalDrainDraft".equals(mode);
+            boolean drainRegistry = "journalDrainRegistry".equals(mode);
+            if (queueOnDraft || drainDraft) {
                 // Keep the transaction assertions and the catalog on the same partitions.
                 Map<Long, Partition> partitions = Deencapsulation.getField(table, "idToPartition");
                 partitions.replaceAll((id, part) -> Mockito.spy(part));
@@ -1152,17 +1164,19 @@ class ChangelogConcurrentCommitTest {
                     return registry;
                 });
             }
-            if (queueOnDraft) {
+            Runnable interruptScan = drainDraft || drainRegistry
+                    ? () -> ChangelogActivationDecisionTest.drain(queue, null) : enqueue;
+            if (queueOnDraft || drainDraft) {
                 for (Partition observed : table.getPartitions()) {
                     Mockito.doAnswer(call -> {
                         if (table.isWriteLockHeldByCurrentThread() && examined.incrementAndGet() == 1) {
-                            enqueue.run();
+                            interruptScan.run();
                         }
                         return call.callRealMethod();
                     }).when(observed).getTso();
                 }
             }
-            if ("queued".equals(mode)) {
+            if ("queued".equals(mode) || drainRegistry) {
                 Map<Long, TabletMeta> metas = Deencapsulation.getField(registry, "tabletMetaMap");
                 for (var part : table.getPartitions()) {
                     for (var tablet : part.getBaseIndex().getTablets()) {
@@ -1170,7 +1184,7 @@ class ChangelogConcurrentCommitTest {
                         Mockito.doAnswer(call -> {
                             if (table.isWriteLockHeldByCurrentThread() && examined.incrementAndGet() == 1) {
                                 // Arrive after the last placement check, during the first registry lookup.
-                                enqueue.run();
+                                interruptScan.run();
                             }
                             return call.callRealMethod();
                         }).when(meta).getStorageMedium();
@@ -1188,6 +1202,10 @@ class ChangelogConcurrentCommitTest {
                 if (stamp != 0) {
                     indexLock.unlockRead(stamp);
                 }
+            }
+            if (drainDraft || drainRegistry) {
+                Assertions.assertEquals(1, examined.get(), "discarded slot scanned another destination");
+                Assertions.assertTrue(queue.isEmpty());
             }
             if (drain.get() != null) {
                 Assertions.assertEquals("journalDrainPin".equals(mode) ? 1 : 0, examined.get(),
