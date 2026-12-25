@@ -714,7 +714,9 @@ class ChangelogConcurrentCommitTest {
             if ("journalMissing".equals(mode)) {
                 Assertions.assertThrows(org.apache.doris.common.AnalysisException.class,
                         () -> ChangelogPreparation.Recovery.tryActivate(leader, pass));
-                Mockito.verifyNoInteractions(journal);
+                Mockito.verify(journal).open();
+                Mockito.verifyNoMoreInteractions(journal);
+                Assertions.assertTrue(queue.isEmpty());
                 return null;
             }
             if ("journalLostFe".equals(mode) || "journalNewBe".equals(mode)) {
