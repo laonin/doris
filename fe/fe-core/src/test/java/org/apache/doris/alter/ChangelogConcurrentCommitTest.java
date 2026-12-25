@@ -758,6 +758,21 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void delayedPublicationAndJoiningStreamShareOneCatchUpVisit() throws Exception {
+        handoff("journalPublishedDelayedJoining");
+    }
+
+    @Test
+    void delayedPublicationAndCollectingStreamShareOneCatchUpVisit() throws Exception {
+        handoff("journalPublishedDelayedCollecting");
+    }
+
+    @Test
+    void delayedPublicationAndJoiningStreamRequireEveryTailReceipt() throws Exception {
+        handoff("journalPublishedDelayedJoiningLost");
+    }
+
+    @Test
     void delayedPublicationNeedsTheLastReceiptBeforeHandoff() throws Exception {
         handoff("journalPublishedDelayedLost");
     }
@@ -920,18 +935,31 @@ class ChangelogConcurrentCommitTest {
         boolean loseReceipt = "journalPublishedLost".equals(mode);
         boolean delayed = mode.startsWith("journalPublishedDelayed");
         boolean partial = "journalPublishedDelayedPartial".equals(mode);
-        boolean lostFinal = "journalPublishedDelayedLost".equals(mode);
-        boolean publishBoth = lostFinal || "journalPublishedDelayedFinish".equals(mode);
+        boolean collecting = "journalPublishedDelayedCollecting".equals(mode);
+        boolean overlap = collecting || mode.startsWith("journalPublishedDelayedJoining");
+        boolean lostFinal = delayed && mode.endsWith("Lost");
+        boolean publishBoth = overlap || lostFinal || "journalPublishedDelayedFinish".equals(mode);
         long first = commitBase(global, db, table, "base_before_inspection");
         finishBase(global, db, table, first);
         long pending = delayed ? commitBase(global, db, table, "base_waiting_to_publish") : -1;
         boolean precommitted = mode.startsWith("journalPublishedPrecommit");
         boolean open = "journalPublishedOpen".equals(mode) || "journalPublishedPrecommitOpen".equals(mode);
-        boolean joining = open || precommitted || "journalPublishedJoining".equals(mode);
+        boolean joining = overlap || open || precommitted || "journalPublishedJoining".equals(mode);
         long stream = joining ? beginStream(global, db, table, "stream_before_registration") : -1;
         if (joining) {
             Assertions.assertEquals(ChangelogWritePlan.Status.MAY_JOIN, global.getTransactionState(db.getId(), stream)
                     .getChangelogWriteStatus(table.getChangelogSwitchIntent()));
+        }
+        if (collecting) {
+            registerBase(global, db, table, stream);
+            Assertions.assertEquals(ChangelogWritePlan.Status.COLLECTING, global.getTransactionState(db.getId(), stream)
+                    .getChangelogWriteStatus(table.getChangelogSwitchIntent()));
+        }
+        if (overlap) {
+            Assertions.assertEquals(TransactionStatus.COMMITTED,
+                    global.getTransactionState(db.getId(), pending).getTransactionStatus());
+            Assertions.assertEquals(TransactionStatus.PREPARE,
+                    global.getTransactionState(db.getId(), stream).getTransactionStatus());
         }
         if (precommitted) {
             registerBase(global, db, table, stream);
@@ -1003,6 +1031,8 @@ class ChangelogConcurrentCommitTest {
                 long writer = joining ? stream : commitBase(global, db, table, "base_during_derivation_" + i);
                 if (precommitted && !open) {
                     global.commitTransaction2PC(db, List.of(table), stream, 1000);
+                } else if (collecting) {
+                    commit(global, db, table, stream);
                 } else if (joining && !open) {
                     commitBase(global, db, table, stream);
                 }

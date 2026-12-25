@@ -1919,6 +1919,11 @@ public final class ChangelogPreparation {
             // The original sample stays pending. It cannot activate: extend() must observe
             // a new generation, re-read the entire ordered range and derive the remaining legs.
             for (var pending : check.getPendingWrites().entrySet()) {
+                // An uncommitted stream has no visible version in this head. As in
+                // canVerifyPrefix, keep it pending while verifying older publications.
+                if (pending.getValue() == Status.MAY_JOIN || pending.getValue() == Status.COLLECTING) {
+                    continue;
+                }
                 if (pending.getValue() != Status.BE_UNVERIFIED || !check.getProbes().containsKey(pending.getKey())) {
                     return null;
                 }
