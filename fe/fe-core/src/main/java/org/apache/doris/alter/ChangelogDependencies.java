@@ -102,11 +102,17 @@ final class ChangelogDependencies {
         if (databases == null) {
             throw new AnalysisException("Cannot verify changelog dependencies without the internal catalog");
         }
+        // getTables() copies each database independently. A CREATE can finish
+        // after that copy and release its write lock before we check the lock.
+        long changes = Database.getConsumerChangeSequence();
         Map<String, Database> databasesByName = new HashMap<>();
         for (Database db : databases) {
             if (db == null || db.isDropped()) {
                 throw new AnalysisException("Cannot verify changelog dependencies with a missing database");
             }
+            // A writer already active at the first sequence sample may have
+            // advanced it before publishing the new table in the map.
+            verifyDatabaseIdle(db);
             if (databasesByName.put(db.getFullName(), db) != null) {
                 throw new AnalysisException("Ambiguous internal database " + db.getFullName());
             }
@@ -124,14 +130,21 @@ final class ChangelogDependencies {
                 }
             }
             // Sample after reading the map: a DROP can remove a Stream during enumeration.
-            if (db.isWriteLocked()) {
-                throw new AnalysisException("Cannot verify changelog dependencies during a database write in "
-                        + db.getFullName());
-            }
+            verifyDatabaseIdle(db);
+        }
+        if (changes != Database.getConsumerChangeSequence()) {
+            throw new AnalysisException("Consumer registration changed or IVM relation updated during dependency scan");
         }
         if (!foundTarget) {
             throw new AnalysisException("Cannot verify changelog dependencies for missing table "
                     + dbId + "." + tableId);
+        }
+    }
+
+    private static void verifyDatabaseIdle(Database db) throws AnalysisException {
+        if (db.isWriteLocked()) {
+            throw new AnalysisException("Cannot verify changelog dependencies during a database write in "
+                    + db.getFullName());
         }
     }
 

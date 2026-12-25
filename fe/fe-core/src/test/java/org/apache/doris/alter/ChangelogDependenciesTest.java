@@ -18,8 +18,10 @@
 package org.apache.doris.alter;
 
 import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.common.AnalysisException;
@@ -87,6 +89,55 @@ class ChangelogDependenciesTest {
         assertBlocked("Table Stream");
         consumers.unregisterTable(21L);
         check();
+    }
+
+    @Test
+    void streamCreatedAfterTableSnapshotInvalidatesScan() throws Exception {
+        checkCreateAfterSnapshot(new OlapTableStream(21, "changes", base(10, 11, "orders")));
+    }
+
+    @Test
+    void incrementalViewCreatedAfterTableSnapshotInvalidatesScan() throws Exception {
+        MTMV mv = Mockito.spy(new MTMV());
+        mv.setId(23);
+        // The deserialization constructor has no base index to rename.
+        Mockito.doReturn("new_ivm").when(mv).getName();
+        mv.getIvmInfo().setEnableIvm(true);
+        BaseTableInfo target = new BaseTableInfo(base(10, 11, "orders"));
+        mv.setRelation(new MTMVRelation(Set.of(target), null, null, null, null));
+        checkCreateAfterSnapshot(mv);
+    }
+
+    private void checkCreateAfterSnapshot(Table consumer) throws Exception {
+        Database target = Mockito.spy(consumers);
+        List<Database> catalog = List.of(source, target);
+        Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+        // Finish a real registration after getTables has copied the old map.
+        // By the time the scan checks the database lock, the writer is gone.
+        Mockito.doAnswer(call -> {
+            Object snapshot = call.callRealMethod();
+            try (var current = Mockito.mockStatic(Env.class)) {
+                current.when(Env::getCurrentEnv).thenReturn(env);
+                Assertions.assertTrue(target.createTableWithLock(consumer, false, false).first);
+            }
+            Assertions.assertFalse(target.isWriteLocked());
+            return snapshot;
+        }).doCallRealMethod().when(target).getTables();
+
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogDependencies.checkInternal(10, 11, catalog));
+        Assertions.assertTrue(stale.getMessage().contains("Consumer registration changed"), stale.getMessage());
+        Assertions.assertSame(consumer, target.getTableNullable(consumer.getId()));
+        Mockito.verify(env.getEditLog()).logCreateTable(Mockito.argThat(info -> info.getTable() == consumer));
+        AnalysisException active = Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogDependencies.checkInternal(10, 11, catalog));
+        Assertions.assertTrue(active.getMessage().contains("consumers." + consumer.getName()), active.getMessage());
+
+        try (var current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            target.unregisterTable(consumer.getId());
+        }
+        ChangelogDependencies.checkInternal(10, 11, catalog);
     }
 
     @Test
