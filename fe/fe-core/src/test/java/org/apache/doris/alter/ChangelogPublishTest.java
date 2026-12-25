@@ -525,4 +525,56 @@ class ChangelogPublishTest {
         Assertions.assertEquals(0, f.calls);
         Assertions.assertThrows(AnalysisException.class, f::begin);
     }
+
+    @Test
+    void independentLookupReturnsOnlyTheInstalledRecordWithoutDispatch() throws Exception {
+        Fixture f = new Fixture();
+        JsonObject other = f.journal.deepCopy();
+        other.getAsJsonObject("lastCommits").addProperty("456", 511);
+        f.proof = decode(other);
+        Endpoint peer = new Endpoint(91, "be-91", 9060, 5001, 987, "/store");
+        Authorization result = ChangelogPublish.lookupInstalled(f.env, peer, 31, 7, 123, 11);
+        Assertions.assertEquals(peer, result.endpoint());
+        Assertions.assertEquals(31, result.epoch());
+        Assertions.assertNotSame(f.installed.getDecision(), result.record().getDecision());
+        Assertions.assertTrue(f.installed.getDecision().sameActivation(result.record().getDecision()));
+        Assertions.assertFalse(f.proof.getDecision().sameActivation(result.record().getDecision()));
+        Assertions.assertEquals(Map.of(456L, 510L), result.record().getDecision().getLastCommits());
+        Assertions.assertEquals(0, f.lookups);
+        Assertions.assertEquals(0, f.calls);
+        Mockito.when(f.table.captureChangelogActivation(11)).thenReturn(null);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogPublish.lookupInstalled(f.env, peer, 31, 7, 123, 11));
+    }
+
+    @Test
+    void independentLookupRejectsForeignTermJobAndUnassignedOnlineDisk() throws Exception {
+        Fixture f = new Fixture();
+        Endpoint peer = new Endpoint(91, "be-91", 9060, 5001, 987, "/store");
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogPublish.lookupInstalled(f.env, peer, 30, 7, 123, 11));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogPublish.lookupInstalled(f.env, peer, 31, 7, 123, 12));
+        f.first.getDisks().get("/store").setPathHash(999);
+        Endpoint unassigned = new Endpoint(91, "be-91", 9060, 5001, 999, "/store");
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogPublish.lookupInstalled(f.env, unassigned, 31, 7, 123, 11));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogPublish.lookupInstalled(f.env, peer, 31, 7, 123, 11));
+    }
+
+    @Test
+    void independentLookupRechecksProcessAndCatalogAfterEncoding() throws Exception {
+        Fixture f = new Fixture();
+        Endpoint peer = new Endpoint(92, "be-92", 9060, 5001, 988, "/store");
+        Mockito.when(f.second.getProcessEpoch()).thenReturn(5001L, 5002L);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogPublish.lookupInstalled(f.env, peer, 31, 7, 123, 11));
+        Mockito.when(f.second.getProcessEpoch()).thenReturn(5001L);
+        Mockito.when(f.table.captureChangelogActivation(11)).thenReturn(
+                f.installed.getDecision(), f.installed.getDecision(), f.proof.getDecision());
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogPublish.lookupInstalled(f.env, peer, 31, 7, 123, 11));
+        Assertions.assertEquals(0, f.calls);
+    }
 }

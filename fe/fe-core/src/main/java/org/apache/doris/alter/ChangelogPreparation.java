@@ -90,6 +90,8 @@ final class ChangelogPreparation {
         private final Map<Long, CatchUpPass> observations = new ConcurrentHashMap<>();
         private final AtomicBoolean busy = new AtomicBoolean();
         private volatile long discoveredEpoch = Long.MIN_VALUE;
+        // Hints only. Visit always resolves the current table again before any work.
+        private volatile List<OlapTable> deferred = List.of();
 
         CatchUpPass lastObservation(ChangelogSwitchInfo job) {
             CatchUpPass pass = observations.get(job.getTableId());
@@ -126,11 +128,13 @@ final class ChangelogPreparation {
         void schedule(Env env, Executor executor, ChangelogStagedSchema.PairSender sender) {
             if (!env.isReady() || !env.isMaster()) {
                 discoveredEpoch = Long.MIN_VALUE;
+                deferred = List.of();
                 observations.clear();
                 return;
             }
             long epoch = env.getEpoch();
-            if ((discoveredEpoch == epoch && tracked.isEmpty()) || !busy.compareAndSet(false, true)) {
+            if ((discoveredEpoch == epoch && tracked.isEmpty() && deferred.isEmpty())
+                    || !busy.compareAndSet(false, true)) {
                 return;
             }
             try {
@@ -139,6 +143,12 @@ final class ChangelogPreparation {
                         if (discoveredEpoch != epoch) {
                             observations.clear();
                             discover(env, epoch);
+                        } else if (!deferred.isEmpty()) {
+                            List<OlapTable> retry = new ArrayList<>();
+                            for (OlapTable table : deferred) {
+                                discoverTable(table, retry);
+                            }
+                            deferred = retry;
                         }
                         tracked.forEach((id, hint) -> {
                             if (env.getEpoch() == epoch) {
@@ -156,6 +166,7 @@ final class ChangelogPreparation {
         }
 
         private void discover(Env env, long epoch) {
+            List<OlapTable> retry = new ArrayList<>();
             for (long id : env.getInternalCatalog().getDbIds()) {
                 if (!env.isMaster() || !env.isReady()) {
                     return;
@@ -166,22 +177,30 @@ final class ChangelogPreparation {
                 }
                 for (Table entry : db.getTables()) {
                     if (entry instanceof OlapTable && ((OlapTable) entry).hasChangelogSwitchHistory()) {
-                        discoverTable((OlapTable) entry);
+                        discoverTable((OlapTable) entry, retry);
                     }
                 }
             }
             for (OlapTable table : env.getRecycleBin().getRecycledChangelogTables()) {
-                discoverTable(table);
+                discoverTable(table, retry);
             }
             if (env.isMaster() && env.isReady() && env.getEpoch() == epoch) {
+                deferred = retry;
                 discoveredEpoch = epoch;
             }
         }
 
-        private void discoverTable(OlapTable table) {
-            table.readLock();
+        private void discoverTable(OlapTable table, List<OlapTable> retry) {
+            if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                retry.add(table);
+                return;
+            }
             try {
-                track(table.getChangelogSwitchIntent());
+                if (table.hasPendingChangelogIntent()) {
+                    retry.add(table);
+                } else {
+                    track(table.getChangelogSwitchIntent());
+                }
             } finally {
                 table.readUnlock();
             }
@@ -210,7 +229,9 @@ final class ChangelogPreparation {
                 return;
             }
             OlapTable table = (OlapTable) entry;
-            table.readLock();
+            if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                return;
+            }
             try {
                 if (table.hasPendingChangelogIntent()) {
                     return;
@@ -250,15 +271,16 @@ final class ChangelogPreparation {
                 observations.remove(hint.getTableId());
                 LOG.warn("Changelog job {} recovery deferred", hint.getJobId(), e);
             } finally {
-                // Erasure may remove a CLEANED table before the next scheduler pass.
-                table.readLock();
-                try {
-                    ChangelogSwitchInfo current = table.getChangelogSwitchIntent();
-                    if (current != null && current.isReleased() && current.getJobId() == hint.getJobId()) {
-                        tracked.remove(hint.getTableId(), hint);
+                // Retire released hints eagerly when possible. Never queue behind a writer.
+                if (table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                    try {
+                        ChangelogSwitchInfo current = table.getChangelogSwitchIntent();
+                        if (current != null && current.isReleased() && current.getJobId() == hint.getJobId()) {
+                            tracked.remove(hint.getTableId(), hint);
+                        }
+                    } finally {
+                        table.readUnlock();
                     }
-                } finally {
-                    table.readUnlock();
                 }
             }
         }

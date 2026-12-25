@@ -2020,6 +2020,17 @@ public class DatabaseTransactionMgr {
      * @param isReplay true if this is a replay operation (edit log already contains this state)
      */
     protected void unprotectUpdateInMemoryState(TransactionState transactionState, boolean isReplay) {
+        // Cover both running and retained indexes, including admission before the first
+        // put and finalization between removal and insertion. Never wait for an observer.
+        changelogActivity.enter();
+        try {
+            updateTransactionIndexes(transactionState, isReplay);
+        } finally {
+            changelogActivity.leave();
+        }
+    }
+
+    private void updateTransactionIndexes(TransactionState transactionState, boolean isReplay) {
         if (!transactionState.getTransactionStatus().isFinalStatus()) {
             transactionState.trackChangelogActivity(changelogActivity);
             if (idToRunningTransactionState.put(transactionState.getTransactionId(), transactionState) == null) {
@@ -2072,9 +2083,6 @@ public class DatabaseTransactionMgr {
                 }
             }
         }
-        // Covers admission, 2PC, both commit paths, visibility, abort and replay. A load
-        // can disappear from the running index before the next scan visits its bucket.
-        changelogActivity.changed();
         if (isReplay) {
             updateTxnLabels(transactionState);
         }

@@ -210,6 +210,82 @@ class ChangelogCommitCheckTest {
     }
 
     @Test
+    void lateTableAppendIsVisibleBeforeTheMutatorReturns() throws Exception {
+        TransactionState load = admit(23, LoadJobSourceType.BATCH_LOAD_JOB, 99);
+        List<Long> tables = Mockito.spy(new ArrayList<>(List.of(99L)));
+        load.setTableIdList(tables);
+        CommitCheck before = manager.inspectChangelogCommits(job);
+        Assertions.assertTrue(before.getPendingWrites().isEmpty());
+        Mockito.doAnswer(call -> {
+            Object added = call.callRealMethod();
+            Assertions.assertTrue(tables.contains(2L));
+            Assertions.assertEquals(CommitStatus.CHANGED, manager.recheckChangelogCommits(table, before));
+            return added;
+        }).when(tables).add(2L);
+        load.addTableId(2);
+        Assertions.assertEquals(Map.of(23L, Status.UNKNOWN), manager.inspectChangelogCommits(job).getPendingWrites());
+    }
+
+    @Test
+    void failedLateAppendCannotLeaveAnUnobservedChangeOrAnActiveWriter() throws Exception {
+        TransactionState load = admit(24, LoadJobSourceType.BATCH_LOAD_JOB, 99);
+        List<Long> tables = Mockito.spy(new ArrayList<>(List.of(99L)));
+        load.setTableIdList(tables);
+        CommitCheck before = manager.inspectChangelogCommits(job);
+        Mockito.doAnswer(call -> {
+            call.callRealMethod();
+            throw new IllegalStateException("list changed before writer failed");
+        }).when(tables).add(2L);
+        Assertions.assertThrows(IllegalStateException.class, () -> load.addTableId(2));
+        Assertions.assertTrue(tables.contains(2L));
+        Assertions.assertEquals(CommitStatus.CHANGED, manager.recheckChangelogCommits(table, before));
+        CommitCheck after = manager.inspectChangelogCommits(job);
+        Assertions.assertEquals(CommitStatus.PENDING_WRITES, manager.recheckChangelogCommits(table, after));
+    }
+
+    @Test
+    void admissionCannotBeCertifiedWhileTheRunningIndexIsBeingUpdated() throws Exception {
+        TransactionState load = Mockito.spy(new TransactionState(1, new ArrayList<>(List.of(2L)), 25,
+                "load_25", null, LoadJobSourceType.BATCH_LOAD_JOB,
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1),
+                -1, 60000));
+        CommitCheck before = manager.inspectChangelogCommits(job);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Mockito.doAnswer(call -> {
+            entered.countDown();
+            Assertions.assertTrue(release.await(10, TimeUnit.SECONDS));
+            return call.callRealMethod();
+        }).when(load).getTransactionId();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> writer = executor.submit(() -> {
+                Deencapsulation.invoke(manager, "writeLock");
+                try {
+                    manager.unprotectUpdateInMemoryState(load, false);
+                } finally {
+                    Deencapsulation.invoke(manager, "writeUnlock");
+                }
+            });
+            try {
+                Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+                CommitCheck during = manager.inspectChangelogCommits(job);
+                Assertions.assertTrue(during.getPendingWrites().isEmpty());
+                Assertions.assertEquals(CommitStatus.CHANGED, manager.recheckChangelogCommits(table, before));
+                Assertions.assertEquals(CommitStatus.CHANGED, manager.recheckChangelogCommits(table, during));
+            } finally {
+                release.countDown();
+            }
+            writer.get(5, TimeUnit.SECONDS);
+            CommitCheck after = manager.inspectChangelogCommits(job);
+            Assertions.assertEquals(Map.of(25L, Status.UNKNOWN), after.getPendingWrites());
+            Assertions.assertEquals(CommitStatus.PENDING_WRITES, manager.recheckChangelogCommits(table, after));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     void writersCanEnterAndLeaveDuringInspectionWithoutAppearingInEitherSample() throws Exception {
         TransactionState fixed = admit(32, LoadJobSourceType.BATCH_LOAD_JOB, 99);
         CountDownLatch entered = new CountDownLatch(1);

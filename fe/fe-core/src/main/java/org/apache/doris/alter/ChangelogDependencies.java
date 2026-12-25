@@ -71,6 +71,7 @@ final class ChangelogDependencies {
         }
 
         void verify(Collection<Database> databases) throws AnalysisException {
+            long changes = Database.getConsumerChangeSequence();
             if (databases == null || databases.size() != versions.size()) {
                 throw new AnalysisException("Database membership changed during changelog disable");
             }
@@ -86,6 +87,11 @@ final class ChangelogDependencies {
                 if (mv.isDropped || mv.getChangelogRelationVersion() != entry.getValue()) {
                     throw new AnalysisException("IVM relation changed or unavailable for view " + mv.getId());
                 }
+            }
+            // Reading a later DB or view may overlap a mutation in an earlier one.
+            // Another walk of the same maps would only move that race.
+            if (changes != Database.getConsumerChangeSequence()) {
+                throw new AnalysisException("Consumer registration changed or IVM relation updated during verification");
             }
         }
     }

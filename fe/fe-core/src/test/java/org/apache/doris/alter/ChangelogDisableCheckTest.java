@@ -80,6 +80,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 class ChangelogDisableCheckTest {
@@ -819,6 +820,20 @@ class ChangelogDisableCheckTest {
 
     @Test
     void streamAddedToAnAlreadyVerifiedDatabaseInvalidatesDisable() throws Exception {
+        rejectStreamDuringRegistrationRead(2);
+    }
+
+    @Test
+    void streamAddedWhileFinishingLastDatabaseCheckInvalidatesDisable() throws Exception {
+        rejectStreamDuringRegistrationRead(3);
+    }
+
+    @Test
+    void streamCreatedBehindLastConsumerSampleInvalidatesDisable() throws Exception {
+        rejectStreamDuringRegistrationRead(4);
+    }
+
+    private void rejectStreamDuringRegistrationRead(int sample) throws Exception {
         Database other = new Database(8, "consumers");
         Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(other, db));
         OlapTableStream stream = sourceStream();
@@ -827,15 +842,19 @@ class ChangelogDisableCheckTest {
         Mockito.when(env.getEditLog()).thenReturn(log);
         TableStreamManager streams = Mockito.mock(TableStreamManager.class);
         Mockito.when(env.getTableStreamManager()).thenReturn(streams);
-        // Verify the consumer DB first. Its version has already been read when the
-        // source DB is sampled for the second time, before the locked source snapshot.
-        Mockito.when(db.getConsumerRegistrationVersion()).thenReturn(0L).thenAnswer(call -> {
+        // The consumer DB precedes the source in each pass. Sample 1 captures the
+        // baseline, 2 and 3 bracket the source check. Register after the consumer read.
+        AtomicInteger reads = new AtomicInteger();
+        Mockito.when(db.getConsumerRegistrationVersion()).thenAnswer(call -> {
+            if (reads.incrementAndGet() != sample) {
+                return 0L;
+            }
             try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
                 current.when(Env::getCurrentEnv).thenReturn(env);
                 Assertions.assertTrue(other.createTableWithLock(stream, false, false).first);
             }
             return 0L;
-        }).thenReturn(0L);
+        });
 
         AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
                 () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));

@@ -721,6 +721,69 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void recycledCleanupRejectsRestartDuringFinalCatalogLookup() throws Exception {
+        checkRecycledCleanupRetry(backend -> backend.setLastStartTime(99L));
+    }
+
+    @Test
+    void recycledCleanupRejectsDiskReplacementDuringFinalCatalogLookup() throws Exception {
+        checkRecycledCleanupRetry(backend -> {
+            DiskInfo replacement = new DiskInfo("/data");
+            replacement.setPathHash(309L);
+            backend.setDisks(ImmutableMap.of("/data", replacement));
+        });
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkRecycledCleanupRetry(Consumer<Backend> change) throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        env.recordChangelogSwitchIntent(job.cancelled());
+        recycleForCleanup(env, table);
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        Backend nine = cleanupBackend(9L, 11L);
+        Backend ten = cleanupBackend(10L, 12L);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(nine);
+        Mockito.when(cluster.getBackend(10L)).thenReturn(ten);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        List<Long> sent = new ArrayList<>();
+        Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
+            TChangelogPairRequest op = call.getArgument(0);
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            sent.add(op.getBaseReplicaId());
+            return new TStatus(TStatusCode.OK);
+        });
+        // All RPCs have returned when the final ownership check looks up the dropped table.
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        AtomicLong changes = new AtomicLong();
+        Mockito.when(db.getTableNullable(2L)).thenAnswer(call -> {
+            if (sent.size() == 4 && changes.compareAndSet(0, 1)) {
+                change.accept(nine);
+            }
+            return null;
+        });
+        var sender = ChangelogPreparation.client(env, pool);
+        var recovery = new ChangelogPreparation.Recovery();
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertEquals(1, changes.get());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, table.getChangelogSwitchIntent().getState());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertThrows(DdlException.class,
+                () -> env.getInternalCatalog().beforeEraseTable(1L, table, false));
+
+        sent.clear();
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertEquals(job.getPlacement().getPairs().keySet(), Set.copyOf(sent));
+        Assertions.assertEquals(3, journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(2).getState());
+    }
+
+    @Test
     void independentlyTracksVisibleAndPendingCommitsWithoutPublishing() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
@@ -1596,6 +1659,34 @@ class ChangelogStagedSchemaTest {
             Assertions.assertSame(table.getChangelogSwitchIntent(), pass.job);
             return pass;
         }
+    }
+
+    @Test
+    void recoverySkipsBusyTablesAtDiscoveryAndVisitWithoutLosingTheJob() throws Exception {
+        QuietPass quiet = new QuietPass();
+        var recovery = new ChangelogPreparation.Recovery();
+        ChangelogSwitchInfo job = quiet.table.getChangelogSwitchIntent();
+        for (int pass = 0; pass < 2; pass++) {
+            quiet.replies.clear();
+            quiet.windows = 0;
+            quiet.table.writeLock();
+            try {
+                CompletableFuture.runAsync(() -> recovery.schedule(quiet.env, Runnable::run, quiet))
+                        .get(3, TimeUnit.SECONDS);
+                Assertions.assertTrue(quiet.replies.isEmpty());
+            } finally {
+                quiet.table.writeUnlock();
+            }
+            recovery.schedule(quiet.env, Runnable::run, quiet);
+            Assertions.assertEquals(4, quiet.replies.size());
+            ChangelogSwitchInfo frozen = quiet.table.getChangelogSwitchIntent();
+            Assertions.assertEquals(job.getJobId(), frozen.getJobId());
+            Assertions.assertTrue(frozen.hasValidFrozenCut());
+            var observed = recovery.lastObservation(frozen);
+            Assertions.assertNotNull(observed);
+            Assertions.assertNotNull(observed.activation);
+        }
+        Mockito.verify(quiet.env.getInternalCatalog(), Mockito.times(1)).getDbIds();
     }
 
     @Test

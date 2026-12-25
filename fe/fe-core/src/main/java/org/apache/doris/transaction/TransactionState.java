@@ -336,10 +336,19 @@ public class TransactionState implements Writable, GsonPostProcessable {
         changelogActivity = activity;
     }
 
-    private void changelogWriteChanged() {
+    // A reader can finish while a mutable table list is changing, even when the
+    // writer eventually throws. Pair both samples with the same manager instance.
+    private void changeTrackedWrite(Runnable update) {
         ChangelogWritePlan.Activity activity = changelogActivity;
-        if (activity != null) {
-            activity.changed();
+        if (activity == null) {
+            update.run();
+            return;
+        }
+        activity.enter();
+        try {
+            update.run();
+        } finally {
+            activity.leave();
         }
     }
 
@@ -550,8 +559,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
         tables.put(snapshot.getTableId(), snapshot);
         Map<Long, Map<Long, TxnWriteSchemaSnapshot>> all = new TreeMap<>(writeSchemas);
         all.put(writeTxnId, ImmutableMap.copyOf(tables));
-        writeSchemas = ImmutableMap.copyOf(all);
-        changelogWriteChanged();
+        changeTrackedWrite(() -> writeSchemas = ImmutableMap.copyOf(all));
     }
 
     // Read a single immutable schema map without taking the writer's monitor. A PREPARE can
@@ -943,8 +951,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
 
     // TODO should we add a lock between addTableId, removeTableId and getTableIdList?
     public void addTableId(long tableId) {
-        this.tableIdList.add(tableId);
-        changelogWriteChanged();
+        changeTrackedWrite(() -> this.tableIdList.add(tableId));
     }
 
     public void removeTableId(long tableId) {
@@ -952,13 +959,11 @@ public class TransactionState implements Writable, GsonPostProcessable {
         Preconditions.checkState(this.tableIdList.get(this.tableIdList.size() - 1) == tableId,
                 "table id is not match, expect: %s, actual: %s", tableId,
                 this.tableIdList.get(this.tableIdList.size() - 1));
-        this.tableIdList.remove(this.tableIdList.size() - 1);
-        changelogWriteChanged();
+        changeTrackedWrite(() -> this.tableIdList.remove(this.tableIdList.size() - 1));
     }
 
     public void setTableIdList(List<Long> tableIdList) {
-        this.tableIdList = tableIdList;
-        changelogWriteChanged();
+        changeTrackedWrite(() -> this.tableIdList = tableIdList);
     }
 
     public List<Long> getTableIdList() {
@@ -1138,8 +1143,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
     }
 
     public void setSubTxnIds(List<Long> subTxnIds) {
-        this.subTxnIds = subTxnIds;
-        changelogWriteChanged();
+        changeTrackedWrite(() -> this.subTxnIds = subTxnIds);
     }
 
     public TableCommitInfo getTableCommitInfoBySubTxnId(long subTxnId) {

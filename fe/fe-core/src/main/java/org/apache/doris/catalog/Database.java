@@ -87,6 +87,11 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
     private static final String TRANSACTION_QUOTA_SIZE = "transactionQuotaSize";
     private static final ThreadLocal<Boolean> SKIP_REGISTER_NEREIDS_FUNCTIONS = new ThreadLocal<>();
 
+    // A registration can begin behind a scan of another database. This local
+    // sequence only invalidates overlapping scans; the per-database counters
+    // still identify changes between scans and mutations already in progress.
+    private static final AtomicLong CONSUMER_CHANGES = new AtomicLong();
+
     @SerializedName(value = "id")
     private long id;
     @SerializedName(value = "fullQualifiedName")
@@ -490,6 +495,14 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
         return rwLock.isWriteLocked();
     }
 
+    public static long getConsumerChangeSequence() {
+        return CONSUMER_CHANGES.get();
+    }
+
+    static void changingConsumer() {
+        CONSUMER_CHANGES.incrementAndGet();
+    }
+
     /** Returns a local observation, or -1 during registration or a database write. */
     public long getConsumerRegistrationVersion() {
         long finished = consumerRegistrationsFinished.get();
@@ -511,6 +524,7 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
             boolean consumer = olapTable instanceof BaseTableStream || olapTable instanceof MTMV;
             if (consumer) {
                 consumerRegistrationsStarted.incrementAndGet();
+                changingConsumer();
             }
             try {
                 idToTable.put(olapTable.getId(), olapTable);
@@ -548,6 +562,7 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
             boolean consumer = table instanceof BaseTableStream || table instanceof MTMV;
             if (consumer) {
                 consumerRegistrationsStarted.incrementAndGet();
+                changingConsumer();
             }
             this.nameToTable.remove(table.getName());
             this.lowerCaseToTableName.remove(table.getName().toLowerCase());

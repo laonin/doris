@@ -116,6 +116,26 @@ class ChangelogDependenciesTest {
     }
 
     @Test
+    void refreshAfterReadingTheLastViewInvalidatesTheWholeScan() throws Exception {
+        MTMV mv = Mockito.spy(new MTMV());
+        mv.setId(24);
+        mv.getIvmInfo().setEnableIvm(true);
+        consumers.getIdToTableRef().put(mv.getId(), mv);
+        var before = new ChangelogDependencies.Registrations(databases);
+        BaseTableInfo orders = new BaseTableInfo(new TableNameInfo("internal", "source", "orders"));
+        MTMVRelation updated = new MTMVRelation(Set.of(orders), null, null, null, null);
+        Mockito.doAnswer(call -> {
+            Object version = call.callRealMethod();
+            mv.setRelation(updated);
+            return version;
+        }).doCallRealMethod().when(mv).getChangelogRelationVersion();
+        AnalysisException failure = Assertions.assertThrows(AnalysisException.class, () -> before.verify(databases));
+        Assertions.assertTrue(failure.getMessage().contains("IVM relation"), failure.getMessage());
+        Assertions.assertSame(updated, mv.getRelation());
+        new ChangelogDependencies.Registrations(databases).verify(databases);
+    }
+
+    @Test
     void ignoresStreamsWithDifferentBaseIdsDespiteMatchingNames() throws AnalysisException {
         consumers.registerTable(new OlapTableStream(21, "other_table", base(10, 12, "orders")));
         consumers.registerTable(new OlapTableStream(22, "other_db", base(30, 11, "orders")));

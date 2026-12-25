@@ -372,6 +372,7 @@ public final class ChangelogDisableCheck {
             catalogCheck.verify(env);
             // Reuse the encoded cutoff. Elapsed time must never make a stale decision admissible.
             verifySourceAt(sourceTable, job, endTso);
+            registrations.verify(catalogCheck.catalog.getDbs());
             verifyActivity(env, sourceTable, job, intentEpoch, activity);
         }
     }
@@ -427,6 +428,9 @@ public final class ChangelogDisableCheck {
         // Even an already-expired version advance or a TTL-only publication during
         // registration verification invalidates the boundary. Re-read the whole source.
         verifySourceAt(table, job, endTso);
+        // A later database read can race a registration in an already sampled database.
+        // Bracket the final source read too, without holding its lock across the catalog.
+        registrations.verify(catalogCheck.catalog.getDbs());
         verifyActivity(env, table, job, intentEpoch, activity);
         return job == null ? null : new Boundary(env, job, endTso, intentEpoch, activity, registrations);
     }

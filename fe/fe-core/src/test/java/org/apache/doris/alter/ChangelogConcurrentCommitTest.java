@@ -283,6 +283,59 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void newWriterInvalidatesDetachedJournalBeforeItsFirstPartitionVersion() throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
+            Partition second = table.getPartition(SECOND_PARTITION);
+            ChangelogSwitchInfo job = replayPreparation(env, db, table);
+            long a = first.getCommittedVersion();
+            long b = second.getCommittedVersion();
+            env.replayChangelogSwitchIntent(job.withFrozenCut(500, Map.of(first.getId(), a, second.getId(), b)));
+            Env leader = Mockito.mock(Env.class);
+            Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
+            Mockito.when(leader.isReady()).thenReturn(true);
+            Mockito.when(leader.isMaster()).thenReturn(true);
+            Mockito.when(leader.getInternalCatalog()).thenReturn(env.getInternalCatalog());
+            ChangelogPreparation.CatchUpPass pass = ChangelogPreparation.resume(leader, table, (be, op) -> {
+                Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
+                return new TStatus(TStatusCode.OK);
+            });
+            Assertions.assertNotNull(pass);
+            Assertions.assertNotNull(pass.activation);
+            var detached = pass.prepareActivation();
+            Assertions.assertNotNull(detached);
+            TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
+                    TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+            long writer = global.beginTransaction(db.getId(), List.of(table.getId()), "after_encoding", coordinator,
+                    LoadJobSourceType.BACKEND_STREAMING, 600);
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                Assertions.assertEquals(a, first.getCommittedVersion());
+                Assertions.assertEquals(b, second.getCommittedVersion());
+                Assertions.assertNull(detached.takeForReplay());
+                Assertions.assertFalse(table.hasChangelog());
+                Assertions.assertSame(pass.job, table.getChangelogSwitchIntent());
+            } finally {
+                table.writeUnlock();
+            }
+            global.registerWriteSchema(db.getId(), writer, plan(db, table, writer));
+            commit(global, db, table, writer);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, log.getTransaction(writer).getTransactionStatus());
+            Assertions.assertEquals(a + 1, first.getCommittedVersion());
+            Assertions.assertEquals(b + 1, second.getCommittedVersion());
+            Assertions.assertEquals(a + 1, table.getBaseOnlyThrough(job.getJobId(), first.getId()));
+            Assertions.assertEquals(b + 1, table.getBaseOnlyThrough(job.getJobId(), second.getId()));
+        }
+    }
+
+    @Test
     void bothPartitionsAcceptActualCommitsWhileReplicaResponseIsDelayed() throws Exception {
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {

@@ -714,10 +714,12 @@ public final class ChangelogStagedSchema {
         if (firstFailure != null) {
             throw firstFailure;
         }
-        // A backend that already replied may have changed during a later replica's RPC.
+        // The ownership check can wait for the table lock. Recheck every
+        // endpoint afterwards so a restart or disk change during that wait invalidates the pass.
         if (receipts.size() != job.getPlacement().getPairs().size()
+                || !canCleanup(env, table, job)
                 || !receipts.stream().allMatch(BooleanSupplier::getAsBoolean)
-                || !canCleanup(env, table, job) || env.getEpoch() != epoch) {
+                || env.getEpoch() != epoch) {
             return false;
         }
         env.recordChangelogSwitchIntent(job.cleaned());

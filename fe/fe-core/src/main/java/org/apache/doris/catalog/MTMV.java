@@ -443,6 +443,7 @@ public class MTMV extends OlapTable {
             if (isReplay) {
                 if (alterMTMV.getIvmInfo() != null) {
                     // Replay the final IVM state; ADD_TASK does not change schemaChangeVersion.
+                    Database.changingConsumer();
                     ivmInfo = new IvmInfo(alterMTMV.getIvmInfo());
                 }
                 if (alterMTMV.getPartitionStates() != null) {
@@ -475,6 +476,9 @@ public class MTMV extends OlapTable {
                 this.status.setState(MTMVState.NORMAL);
                 this.status.setSchemaChangeDetail(null);
                 this.status.setRefreshState(MTMVRefreshState.SUCCESS);
+                if (ivmInfo != null && ivmInfo.isEnableIvm()) {
+                    Database.changingConsumer();
+                }
                 this.relation = relation;
                 if (!isReplay && ivmInfo.isEnableIvm() && refreshedIvmPlanSignature != null) {
                     updateIvmPlanSignature(refreshedIvmPlanSignature, task.getTaskId(), IvmRefreshMethod.COMPLETE);
@@ -906,6 +910,7 @@ public class MTMV extends OlapTable {
     public void alterIvmInfo(IvmInfo ivmInfo) {
         writeMvLock();
         try {
+            Database.changingConsumer();
             this.ivmInfo = new IvmInfo(ivmInfo);
         } finally {
             writeMvUnlock();
@@ -1855,6 +1860,9 @@ public class MTMV extends OlapTable {
         try {
             // Mirror the successful refresh generation change without a global cache in tests.
             rewriteCacheGeneration++;
+            if (ivmInfo != null && ivmInfo.isEnableIvm()) {
+                Database.changingConsumer();
+            }
             this.relation = relation;
         } finally {
             writeMvUnlock();

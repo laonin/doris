@@ -22,6 +22,7 @@ import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
 import org.apache.doris.persist.ChangelogSwitchInfo.ActivationRecord;
@@ -37,6 +38,9 @@ import org.apache.doris.transaction.ChangelogWriteMapping;
 
 import org.apache.thrift.TException;
 
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.OptionalLong;
@@ -139,6 +143,39 @@ final class ChangelogPublish {
     }
 
     record Authorization(Endpoint endpoint, long epoch, ActivationRecord record) {
+    }
+
+    // Read-only half of the independent BE check. The caller must bind the
+    // requester to its authenticated peer. No decision comes from the request.
+    static Authorization lookupInstalled(Env env, Endpoint requester, long epoch,
+            long dbId, long tableId, long jobId) throws AnalysisException {
+        if (requester == null || env.getEpoch() != epoch) {
+            throw new AnalysisException("Missing changelog requester or stale leader term");
+        }
+        Retry snapshot = retryFromCatalog(env, dbId, tableId, jobId);
+        Replica replica = snapshot.projection.baseReplicas.values().stream()
+                .filter(r -> r.backendId == requester.backendId() && r.pair.getPathHash() == requester.pathHash())
+                .findFirst().orElse(null);
+        if (snapshot.epoch != epoch || replica == null || !requester.equals(snapshot.endpoint(replica))) {
+            throw new AnalysisException("Unrelated changelog activation requester");
+        }
+
+        // Detach the installed value with the existing journal codec, outside
+        // the table lock. No journal append, replay side effects or RPC.
+        JournalEntity entity = new JournalEntity();
+        try {
+            byte[] bytes = snapshot.installed.serializeForReplay().getBinaryData();
+            entity.readFields(new DataInputStream(new ByteArrayInputStream(bytes)));
+        } catch (IOException e) {
+            throw new AnalysisException("Cannot decode installed changelog activation", e);
+        }
+        Endpoint current = snapshot.endpoint(replica);
+        if (!(entity.getData() instanceof ActivationRecord record)
+                || !snapshot.installed.sameActivation(record.getDecision())
+                || !requester.equals(current) || !snapshot.current()) {
+            throw new AnalysisException("Changelog activation changed during verification");
+        }
+        return new Authorization(current, snapshot.epoch, record);
     }
 
     record Reply(Endpoint endpoint, long epoch, TChangelogPairRequest pair, TStatus status) {
