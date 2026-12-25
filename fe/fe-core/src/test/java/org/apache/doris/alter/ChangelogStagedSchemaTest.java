@@ -1365,6 +1365,66 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void widePartitionYieldsBeforeSendingPrepare() throws Exception {
+        checkWidePartitionYield(false);
+    }
+
+    @Test
+    void widePartitionYieldsAfterPrepareAndReusesAllDestinations() throws Exception {
+        checkWidePartitionYield(true);
+    }
+
+    private void checkWidePartitionYield(boolean afterRpc) throws Exception {
+        var table = existingTable();
+        var partition = table.getPartition(4);
+        partition.getDistributionInfo().setBucketNum(3);
+        List<LocalTablet> extra = new ArrayList<>();
+        for (long id : List.of(114L, 124L)) {
+            LocalTablet base = Mockito.spy(new LocalTablet(id));
+            for (long be : List.of(9L, 10L)) {
+                LocalReplica replica = new LocalReplica(id * 100 + be, be, Replica.ReplicaState.NORMAL, 40, 42);
+                replica.setPathHash(300 + be);
+                base.addReplica(replica, true);
+            }
+            partition.getBaseIndex().addTablet(base, null, true);
+            extra.add(base);
+        }
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        var pairs = job.getPlacement().getPairs();
+        Assertions.assertEquals(8, pairs.size());
+        var writer = new CompletableFuture<Void>();
+        Set<Long> sent = new HashSet<>();
+        AtomicLong touched = new AtomicLong();
+        for (var base : extra) {
+            Mockito.doAnswer(call -> {
+                if ((!afterRpc || !sent.isEmpty()) && touched.incrementAndGet() == 1) {
+                    queueWriter(table, writer);
+                }
+                return call.callRealMethod();
+            }).when(base).getReplicas();
+        }
+        ChangelogStagedSchema.PairSender sender = (be, op) -> {
+            Assertions.assertTrue(sent.add(op.getBaseReplicaId()));
+            Assertions.assertEquals(pairs.get(op.getBaseReplicaId()).getCompanionId(), op.getCompanion().getTabletId());
+            return new TStatus(TStatusCode.OK);
+        };
+        ChangelogPreparation.resume(env, table, sender);
+        writer.get(5, TimeUnit.SECONDS);
+        Assertions.assertEquals(1, touched.get());
+        Assertions.assertEquals(afterRpc ? 8 : 0, sent.size());
+        Assertions.assertEquals(1, journal.size());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        sent.clear();
+        ChangelogPreparation.resume(env, table, sender);
+        Assertions.assertEquals(pairs.keySet(), sent);
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARED, table.getChangelogSwitchIntent().getState());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
     void preparationYieldsToWritersWithoutCancellingOrChangingIds() throws Exception {
         OlapTable table = Mockito.spy(existingTable());
         List<ChangelogSwitchInfo> journal = new ArrayList<>();

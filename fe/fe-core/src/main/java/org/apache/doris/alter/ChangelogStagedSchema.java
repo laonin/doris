@@ -375,7 +375,7 @@ public final class ChangelogStagedSchema {
         verifySource(table, job);
         PlacementScan scan = new PlacementScan();
         for (long partitionId : partitionVersions.keySet()) {
-            TCreateTabletReq template = capturePartition(table, job, partitionId, null, scan);
+            TCreateTabletReq template = capturePartition(table, job, partitionId, null, scan, null, false);
             scan.templates.put(partitionId, encodeTemplate(template));
         }
         return scan.finish();
@@ -403,7 +403,7 @@ public final class ChangelogStagedSchema {
     }
 
     // A rolling observation, never an atomic snapshot for publication. Yield to a queued
-    // writer between partitions and do serialization and map comparisons outside the lock.
+    // writer between buckets and do serialization and map comparisons outside the lock.
     boolean checkRollingPlacement(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
         Placement current = scanPlacement(table, job, null);
         if (current == null) {
@@ -514,7 +514,11 @@ public final class ChangelogStagedSchema {
                 if (scan.templates.isEmpty() || scan.templates.size() + 1 == partitionVersions.size()) {
                     verifySource(table, job);
                 }
-                template = capturePartition(table, job, partitionId, reservedIds, scan);
+                List<Long> order = buckets == null ? null : new ArrayList<>();
+                template = capturePartition(table, job, partitionId, reservedIds, scan, order, !replay);
+                if (template == null || (!replay && table.hasChangelogLockWaiters())) {
+                    return null;
+                }
                 if (committed != null) {
                     Partition partition = table.getPartition(partitionId);
                     long expected = committed.get(partitionId);
@@ -522,8 +526,7 @@ public final class ChangelogStagedSchema {
                             || partition.getIndex(changelogIndex.getIndexId()) != null) {
                         return null;
                     }
-                    buckets.put(partitionId, partition.getBaseIndex().getTablets().stream()
-                            .map(Tablet::getId).collect(java.util.stream.Collectors.toList()));
+                    buckets.put(partitionId, order);
                 }
             } finally {
                 table.readUnlock();
@@ -534,7 +537,8 @@ public final class ChangelogStagedSchema {
     }
 
     private TCreateTabletReq capturePartition(OlapTable table, ChangelogSwitchInfo job, long partitionId,
-            LongSupplier reservedIds, PlacementScan scan) throws AnalysisException {
+            LongSupplier reservedIds, PlacementScan scan, List<Long> order, boolean yieldToWriters)
+            throws AnalysisException {
         Set<Long> ids = scan.ids;
         Map<Long, ReplicaPair> pairs = scan.pairs;
         TCreateTabletReq template = null;
@@ -550,6 +554,14 @@ public final class ChangelogStagedSchema {
             throw new AnalysisException("Incomplete changelog buckets for partition " + partitionId);
         }
         for (Tablet base : tablets) {
+            // A wide partition can monopolize the read lock even with one lock per partition.
+            // Replay must finish an accepted decision. Only a rolling draft can be abandoned.
+            if (yieldToWriters && table.hasChangelogLockWaiters()) {
+                return null;
+            }
+            if (order != null) {
+                order.add(base.getId());
+            }
             List<Replica> replicas = base.getReplicas();
             if (base.hasChangelogTabletId() || base.hasChangelogBaseTabletId() || !ids.add(base.getId())
                     || base.getId() <= 0 || replicas.size() != expected) {
