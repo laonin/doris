@@ -57,6 +57,7 @@ import org.apache.doris.transaction.ChangelogSourceWindow;
 import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
 import org.apache.doris.transaction.ChangelogWritePlan.CommitStatus;
 import org.apache.doris.transaction.ChangelogWritePlan.Published;
+import org.apache.doris.transaction.ChangelogWritePlan.Status;
 import org.apache.doris.tso.TSOService;
 import org.apache.doris.tso.TSOTimestamp;
 
@@ -1390,11 +1391,15 @@ public final class ChangelogPreparation {
         // Give a completed range a separate verification turn. Writers may already have
         // moved beyond that range. Sample a finite new upper bound and never chase it in a loop.
         // If verification failed and writers advanced, give ordinary paging the next turn.
+        // A still-collecting writer has no published version in this prefix. It can
+        // finish while we verify older, visible rows. Keep this work private until
+        // a different, stable sample covers its independently verified suffix.
+        boolean canVerifyPrefix = check.getProbes().isEmpty()
+                && check.getPendingWrites().values().stream().allMatch(value -> value == Status.COLLECTING);
         Verification verification = null;
         if (cursor != null && cursor.isComplete() && !cursor.getAfter().equals(job.getFrozenCut().getCommitted())
                 && (cursor.getAfter().equals(upper) || prior.derivedTransactions > 0)
-                && check.getPendingWrites().isEmpty() && check.getProbes().isEmpty()
-                && sample.values().stream().allMatch(part -> part.committed == part.visible)) {
+                && canVerifyPrefix && sample.values().stream().allMatch(part -> part.committed == part.visible)) {
             verification = Verification.collect(env, table, job, epoch, check, cursor.getAfter(), upper);
         }
         if (cursor == null) {
@@ -1515,8 +1520,7 @@ public final class ChangelogPreparation {
             // Private work may finish its finite range during a commit. Only a fresh,
             // stable check can certify a later upper bound, never the old cursor.
             CommitCut head = new CommitCut(epoch, cut.lowerBound, targets, confirmed, sample, check, manifest);
-            if (candidate && (status == CommitStatus.BE_UNVERIFIED || status == CommitStatus.CHANGED)
-                    && head.completeOrder && head.prefixDebt.isEmpty() && requested == acknowledged
+            if (candidate && head.completeOrder && head.prefixDebt.isEmpty() && requested == acknowledged
                     && published == verification.legs && staged.checkRollingPlacement(table, job)
                     && ChangelogInspection.derive(job, head, manifest, sender, endpoints,
                             () -> currentSample(env, table, job, epoch, check), evidence)) {
@@ -1554,8 +1558,7 @@ public final class ChangelogPreparation {
                         && currentSample(env, table, job, epoch, check)) {
                     // The cursor schedules private work. Only a full set of current, independently
                     // checked receipts can form a candidate, even when the last page completed.
-                    if ((status == CommitStatus.CHANGED || (status == CommitStatus.BE_UNVERIFIED && !advanced))
-                            && check.getPendingWrites().isEmpty() && check.getProbes().isEmpty()
+                    if (canVerifyPrefix && (status == CommitStatus.CHANGED || !advanced)
                             && page.getNext().isComplete()
                             && cursor.getAfter().equals(job.getFrozenCut().getCommitted())) {
                         // The first RPC can already overlap a commit. Validate the original
@@ -1595,7 +1598,9 @@ public final class ChangelogPreparation {
             Map<Long, Published> retained = null;
             int refreshes = 0;
             while (true) {
-                boolean moved = status == CommitStatus.CHANGED
+                // Pending writers always require extend() to see a changed generation,
+                // a fresh empty pending set and a strictly longer visible range.
+                boolean moved = status != CommitStatus.BE_UNVERIFIED || !finalCheck.getPendingWrites().isEmpty()
                         || !stableSample(env, table, job, epoch, finalCheck);
                 if (!moved || ready.ordered.isEmpty()) {
                     // An empty first window must be checked even if a commit just arrived.

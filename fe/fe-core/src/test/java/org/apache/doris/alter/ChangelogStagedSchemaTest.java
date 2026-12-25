@@ -2958,6 +2958,74 @@ class ChangelogStagedSchemaTest {
         }
     }
 
+    private void collectingWriter(EventPass pass) throws Exception {
+        Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of(1172L, ChangelogWritePlan.Status.COLLECTING));
+        Mockito.when(pass.env.getGlobalTransactionMgr().recheckChangelogCommits(pass.table, pass.check))
+                .thenAnswer(call -> pass.manifests.containsKey(1172L)
+                        ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+    }
+
+    @Test
+    void collectingWriterFinishingDuringDerivationNeedsIndependentTailReceipts() throws Exception {
+        EventPass pass = singlePageWithConcurrentCommit(true);
+        collectingWriter(pass);
+        var result = pass.observe();
+        Assertions.assertEquals(44, pass.table.getPartition(4).getCommittedVersion());
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 44L, 5L, 52L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 502L, 5L, 502L), result.activation.getLastCommits());
+        Assertions.assertEquals(10, pass.calls.size());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void collectingWriterCanFinishDuringMultiPageVerification() throws Exception {
+        EventPass pass = extendingPass();
+        collectingWriter(pass);
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 172L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 630L, 5L, 500L), result.activation.getLastCommits());
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void collectingWriterCannotAuthorizeAnOldCutOrSkipTailVerification() throws Exception {
+        EventPass running = singlePageWithConcurrentCommit(true);
+        collectingWriter(running);
+        running.change = reply -> {};
+        var pending = running.observe();
+        Assertions.assertNull(pending.activation);
+        Assertions.assertEquals(ChangelogWritePlan.CommitStatus.PENDING_WRITES, pending.commitStatus);
+        Assertions.assertEquals(6, running.calls.size());
+
+        EventPass hidden = singlePageWithConcurrentCommit(false);
+        collectingWriter(hidden);
+        Assertions.assertNull(hidden.observe().activation);
+        Assertions.assertEquals(6, hidden.calls.size());
+
+        EventPass lost = singlePageWithConcurrentCommit(true);
+        collectingWriter(lost);
+        lost.loseReplyAt = 10;
+        Assertions.assertNull(lost.observe().activation);
+        Assertions.assertEquals(10, lost.calls.size());
+
+        EventPass revoked = extendingPass();
+        collectingWriter(revoked);
+        Consumer<TChangelogDeriveResult> append = revoked.change;
+        revoked.change = reply -> {
+            append.accept(reply);
+            if (revoked.calls.size() == 264) {
+                revoked.manifests.remove(73L);
+            }
+        };
+        revoked.run(0, ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Assertions.assertEquals(264, revoked.calls.size());
+        Assertions.assertNull(revoked.recovery.lastObservation(revoked.job).activation);
+    }
+
     private EventPass singlePageWithConcurrentCommit(boolean visible) throws Exception {
         EventPass pass = new EventPass();
         pass.manifests = new HashMap<>(pass.check.getPublished());
