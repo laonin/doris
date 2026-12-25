@@ -354,6 +354,13 @@ public final class ChangelogPreparation {
                     && pass.pinned.values().stream().allMatch(BooleanSupplier::getAsBoolean);
         }
 
+        // The writer may already have released the table by the time visit checks the lock.
+        // Preserve only an unfinished position from this exact intent. Returning the same
+        // object also stops this visit from immediately retrying a page that yielded.
+        private static CatchUpPass deferredPage(Env env, long epoch, ChangelogSwitchInfo job, CatchUpPass prior) {
+            return prior != null && prior.job == job && hasPrivatePosition(env, epoch, job, prior) ? prior : null;
+        }
+
         private void visit(Env env, long epoch, ChangelogSwitchInfo hint,
                 ChangelogStagedSchema.PairSender sender, long pageBudgetNanos) {
             if (!env.isMaster() || !env.isReady()) {
@@ -411,7 +418,7 @@ public final class ChangelogPreparation {
                 // Admit only whole new pages. Never chase a moving upper bound, retry a lost
                 // acknowledgement or reuse these receipts for the separate verification pass.
                 for (int pages = 1; pages < MAX_PAGES_PER_VISIT && System.nanoTime() - start < pageBudgetNanos
-                        && hasPrivatePage(env, epoch, hint, pass)
+                        && pass != previous && hasPrivatePage(env, epoch, hint, pass)
                         && ChangelogStagedSchema.isCurrent(env, table, pass.job); pages++) {
                     previous = pass;
                     pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous, this, true);
@@ -2372,32 +2379,42 @@ public final class ChangelogPreparation {
                 check = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
             }
             ChangelogStagedSchema staged = ChangelogStagedSchema.resumeDescriptor(table, job);
-            if (staged == null || env.getEpoch() != epoch) {
+            if (env.getEpoch() != epoch) {
                 return null;
+            }
+            if (staged == null) {
+                return Recovery.deferredPage(env, epoch, job, prior);
             }
             Map<Long, CatchUpTarget> targets = null;
             CatchUpPass previous = prior != null && prior.job == job && prior.cut != null
                     && prior.cut.epoch == epoch ? prior : null;
             if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-                return null;
+                return Recovery.deferredPage(env, epoch, job, previous);
             }
             try {
                 // Index generation ran outside the lock. Revalidate the same intent
                 // and sample fresh versions before any replica request.
-                if (table.getChangelogSwitchIntent() != job || table.hasChangelogLockWaiters()) {
+                if (table.getChangelogSwitchIntent() != job) {
                     return null;
                 }
-                staged.verifyTableSource(table, job);
-                if (job.getState() == State.PREPARED) {
-                    targets = catchUpTargets(table, job);
-                    if (targets == null) {
+                if (table.hasChangelogLockWaiters()) {
+                    if (job.getState() != State.PREPARED) {
                         return null;
+                    }
+                } else {
+                    staged.verifyTableSource(table, job);
+                    if (job.getState() == State.PREPARED) {
+                        targets = catchUpTargets(table, job);
                     }
                 }
             } finally {
                 table.readUnlock();
             }
-            if (targets != null) {
+            if (job.getState() == State.PREPARED) {
+                // Revalidate endpoint pins only after releasing the table.
+                if (targets == null) {
+                    return Recovery.deferredPage(env, epoch, job, previous);
+                }
                 return catchUp(env, table, job, staged, targets, previous, epoch, check, sender);
             }
             prepared = staged.prepareAll(env, table, job, sender);

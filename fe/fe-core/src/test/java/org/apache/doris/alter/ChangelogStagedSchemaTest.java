@@ -2290,12 +2290,12 @@ class ChangelogStagedSchemaTest {
     }
 
     private final class EventPass implements ChangelogStagedSchema.PairSender {
-        final OlapTable table = existingTable();
+        final OlapTable table;
         final List<ChangelogSwitchInfo> journal = new ArrayList<>();
         // EventPass checks the requests, responses and journal directly. Recording
         // every catalog lookup as well retains hundreds of thousands of invocations
         // across chunk retries in the 1 GiB FE test JVM.
-        final Env env = journalLeader(table, journal, () -> { }, leader(table, Mockito.withSettings().stubOnly()));
+        final Env env;
         final ChangelogPreparation.Recovery recovery = new ChangelogPreparation.Recovery();
         final ChangelogSwitchInfo job;
         final ChangelogWritePlan.CommitCheck check;
@@ -2332,6 +2332,13 @@ class ChangelogStagedSchemaTest {
         }
 
         EventPass(List<ChangelogSwitchInfo> replay, boolean quietSecond, boolean idle) throws Exception {
+            this(replay, quietSecond, idle, existingTable());
+        }
+
+        EventPass(List<ChangelogSwitchInfo> replay, boolean quietSecond, boolean idle, OlapTable table)
+                throws Exception {
+            this.table = table;
+            env = journalLeader(table, journal, () -> { }, leader(table, Mockito.withSettings().stubOnly()));
             if (replay.isEmpty()) {
                 startCleanupJob(env, table);
                 ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
@@ -3506,6 +3513,50 @@ class ChangelogStagedSchemaTest {
         Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
         pass.run(0);
         Assertions.assertEquals(8, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void shortWriterFinishingBeforeRecoveryChecksTheLockDoesNotRewindThePage() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        populateTwoPages(pass);
+        pass.starts.clear();
+        AtomicLong samples = new AtomicLong();
+        AtomicLong misses = new AtomicLong();
+        var manager = pass.env.getGlobalTransactionMgr();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (samples.incrementAndGet() == 2) {
+                    writer.begin(table);
+                }
+                return pass.check;
+            }).when(manager).inspectChangelogCommits(pass.job);
+            Mockito.doAnswer(call -> {
+                boolean acquired = (boolean) call.callRealMethod();
+                if (!acquired) {
+                    misses.incrementAndGet();
+                    // Complete the actual writer before the caller sees its failed try-lock.
+                    writer.close();
+                }
+                return acquired;
+            }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+            Assertions.assertEquals(1, misses.get());
+            Assertions.assertEquals(2, samples.get());
+            Assertions.assertFalse(table.isWriteLocked());
+        }
+        Assertions.assertEquals(258, pass.calls.size());
+        var retained = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(retained);
+        Assertions.assertNull(retained.prepareActivation());
+        Assertions.assertEquals(Map.of(4L, 169L, 5L, 51L), retained.cursor.getAfter());
+        pass.run(2);
+        Assertions.assertEquals(4, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertEquals(524, pass.reads);
+        Assertions.assertEquals(262, pass.calls.size());
         Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
     }
 
