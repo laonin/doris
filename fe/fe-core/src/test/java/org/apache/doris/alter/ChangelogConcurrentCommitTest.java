@@ -409,6 +409,34 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void rolledBackWriterGetsAFreshCheckInTheSameRecoveryVisit() throws Exception {
+        handoff("journalScheduleAbort");
+    }
+
+    @Test
+    void recurringRollbacksDoNotSpinOrActivateOnStaleEvidence() throws Exception {
+        handoff("journalScheduleChurn");
+    }
+
+    private static void abortDuringPrefix(Env catalog, Env leader, ChangelogSwitchInfo job, int wave) {
+        FakeEnv.setEnv(catalog);
+        try {
+            Assertions.assertDoesNotThrow(() -> {
+                var global = catalog.getGlobalTransactionMgr();
+                var coordinator = new TransactionState.TxnCoordinator(
+                        TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+                long id = global.beginTransaction(job.getDbId(), List.of(job.getTableId()), "rollback_" + wave,
+                        coordinator, LoadJobSourceType.BACKEND_STREAMING, 600);
+                global.abortTransaction(job.getDbId(), id, "writer rolled back");
+                Assertions.assertEquals(TransactionStatus.ABORTED,
+                        global.getTransactionState(job.getDbId(), id).getTransactionStatus());
+            });
+        } finally {
+            FakeEnv.setEnv(leader);
+        }
+    }
+
+    @Test
     void liveQueueInstallsTheMappingBeforeDurableConfirmation() throws Exception {
         handoff("journalReady");
     }
@@ -488,19 +516,31 @@ class ChangelogConcurrentCommitTest {
             }
             FakeEnv.setEnv(leader);
             FakeEnv.setSystemInfo(cluster);
-            if ("journalSchedule".equals(mode)) {
+            if (mode.startsWith("journalSchedule")) {
                 var bin = Mockito.mock(org.apache.doris.catalog.CatalogRecycleBin.class);
                 Mockito.when(leader.getRecycleBin()).thenReturn(bin);
                 var recovery = new ChangelogPreparation.Recovery();
                 var calls = new java.util.concurrent.atomic.AtomicInteger();
+                int count = pass.job.getPlacement().getPairs().size();
+                boolean churn = "journalScheduleChurn".equals(mode);
+                boolean rollback = churn || "journalScheduleAbort".equals(mode);
+                int expected = rollback ? 2 * count : count;
                 ChangelogStagedSchema.PairSender sender = (backend, request) -> {
                     Assertions.assertEquals(TChangelogPairAction.CATCH_UP, request.getAction());
                     Assertions.assertEquals(pass.job.getJobId(), request.getJobId());
-                    calls.incrementAndGet();
+                    int call = calls.getAndIncrement();
+                    if ((rollback && call == 0) || (churn && call == count)) {
+                        abortDuringPrefix(old, leader, pass.job, call);
+                    }
                     return new TStatus(TStatusCode.OK);
                 };
                 recovery.schedule(leader, Runnable::run, sender);
-                Assertions.assertEquals(pass.job.getPlacement().getPairs().size(), calls.get());
+                Assertions.assertEquals(expected, calls.get());
+                if (churn) {
+                    Assertions.assertTrue(queue.isEmpty());
+                    Mockito.verify(journal, Mockito.never()).tryChangelogActivation(Mockito.any());
+                    return null;
+                }
                 Assertions.assertEquals(1, queue.size());
                 EditLog.EditLogItem entry = queue.peek();
                 // The decision has been installed, but the flusher still owns its confirmation.
@@ -508,7 +548,7 @@ class ChangelogConcurrentCommitTest {
                 Mockito.verify(journal).tryChangelogActivation(Mockito.any());
                 Assertions.assertSame(entry, queue.peek());
                 Assertions.assertEquals(1, queue.size());
-                Assertions.assertEquals(pass.job.getPlacement().getPairs().size(), calls.get());
+                Assertions.assertEquals(expected, calls.get());
                 return entry;
             }
             if ("journalMissing".equals(mode)) {
@@ -627,7 +667,8 @@ class ChangelogConcurrentCommitTest {
                 }
             }
             boolean successful = "delayed".equals(mode) || "confirmed".equals(mode) || "removed".equals(mode)
-                    || "journalReady".equals(mode) || "journalSchedule".equals(mode);
+                    || "journalReady".equals(mode) || "journalSchedule".equals(mode)
+                    || "journalScheduleAbort".equals(mode);
             Assertions.assertEquals("lastWriter".equals(mode), admitted.get() > 0);
             if (!successful) {
                 Assertions.assertNull(accepted);
@@ -688,7 +729,7 @@ class ChangelogConcurrentCommitTest {
                     ChangelogActivationDecisionTest.confirm(accepted);
                 }
                 Assertions.assertFalse(table.hasPendingChangelogIntent());
-                if ("journalSchedule".equals(mode)) {
+                if (mode.startsWith("journalSchedule")) {
                     Assertions.assertTrue(pass.activation.sameActivation(table.captureChangelogActivation(job.getJobId())));
                 } else {
                     Assertions.assertSame(pass.activation, table.captureChangelogActivation(job.getJobId()));

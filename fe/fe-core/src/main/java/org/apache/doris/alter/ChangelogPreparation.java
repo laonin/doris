@@ -379,10 +379,13 @@ public final class ChangelogPreparation {
             try {
                 CatchUpPass previous = observations.get(hint.getTableId());
                 CatchUpPass pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous, this);
-                // A complete pass may already trail the writers. Take one fresh
-                // observation now, without combining receipts or waiting for quiet.
-                // Bound this work so one hot table cannot monopolize recovery.
-                if (pass != null && pass.prefixAdvanced && pass.requested == pass.acknowledged
+                // A writer can also roll back during a prefix RPC. The generation
+                // then changes without advancing a version. Observe the table once
+                // more with a fresh transaction check and fresh replica receipts.
+                // Never wait for a writer or loop if the second sample also changes.
+                if (pass != null && pass.activation == null
+                        && (pass.prefixAdvanced || pass.commitStatus == CommitStatus.CHANGED)
+                        && pass.requested == pass.acknowledged
                         && pass.derivedTransactions == 0 && pass.cursor.isComplete()
                         && pass.cursor.getAfter().equals(pass.cut.committed)
                         && ChangelogStagedSchema.isCurrent(env, table, pass.job)) {
