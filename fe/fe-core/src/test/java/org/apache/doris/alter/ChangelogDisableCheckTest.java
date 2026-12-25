@@ -540,6 +540,46 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void readerCannotAppearBeforeItsRegistrationInvalidatesTheDisableSample() throws Exception {
+        TUniqueId query = new TUniqueId(9301L, 2L);
+        var last = Mockito.mock(OlapScanNode.class);
+        var inspectingLast = new CompletableFuture<Void>();
+        var resume = new CompletableFuture<Void>();
+        Mockito.when(last.getOlapTable()).thenAnswer(call -> {
+            inspectingLast.complete(null);
+            resume.get(5, TimeUnit.SECONDS);
+            return table;
+        });
+        var info = scanQuery(indexScan(16), last);
+        long before = QeProcessorImpl.getChangelogReaderVersion(table.getId());
+        var registration = CompletableFuture.runAsync(() -> {
+            try {
+                QeProcessorImpl.INSTANCE.registerQuery(query, info);
+            } catch (UserException e) {
+                throw new AssertionError(e);
+            }
+        });
+        try {
+            inspectingLast.get(5, TimeUnit.SECONDS);
+            // A closing operation may already have finished its last map scan.
+            Assertions.assertFalse(QeProcessorImpl.INSTANCE.getCoordinator(query) != null
+                    && QeProcessorImpl.unchangedChangelogReaders(table.getId(), before));
+            resume.complete(null);
+            registration.get(5, TimeUnit.SECONDS);
+            Assertions.assertSame(info.getCoord(), QeProcessorImpl.INSTANCE.getCoordinator(query));
+            Assertions.assertFalse(QeProcessorImpl.unchangedChangelogReaders(table.getId(), before));
+            Assertions.assertEquals(ExternalConsumers.ACTIVE, ChangelogDisableCheck.externalConsumers(env, db, table));
+            Assertions.assertThrows(UserException.class, () -> QeProcessorImpl.INSTANCE.registerQuery(query, info));
+        } finally {
+            resume.complete(null);
+            registration.get(5, TimeUnit.SECONDS);
+            QeProcessorImpl.INSTANCE.unregisterQuery(query);
+        }
+        Assertions.assertEquals(ExternalConsumers.UNKNOWN, ChangelogDisableCheck.externalConsumers(env, db, table));
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
     void preflightBetweenUnregisterScansCannotMissFirstReader() throws Exception {
         TUniqueId query = new TUniqueId(9301L, 1L);
         var last = Mockito.mock(OlapScanNode.class);

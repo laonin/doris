@@ -207,13 +207,17 @@ public final class QeProcessorImpl implements QeProcessor {
         if (LOG.isDebugEnabled()) {
             LOG.debug("register query id = " + DebugUtil.printId(queryId) + ", job: " + info.getCoord().getJobId());
         }
-        final QueryInfo result = coordinatorMap.putIfAbsent(queryId, info);
-        if (result != null) {
-            throw new UserException("queryId " + queryId + " already exists");
-        }
+        // Collect every scan first. Once the query is visible a concurrent disable
+        // may already be past its last map scan and rely solely on the activity counters.
         BitSet slots = readerSlots(info);
         advanceReaders(READER_STARTED, slots);
-        advanceReaders(READER_FINISHED, slots);
+        try {
+            if (coordinatorMap.putIfAbsent(queryId, info) != null) {
+                throw new UserException("queryId " + queryId + " already exists");
+            }
+        } finally {
+            advanceReaders(READER_FINISHED, slots);
+        }
         // Should add the execution profile to profile manager, BE will report the profile to FE and FE
         // will update it in ProfileManager
         if (info.coord.getQueryOptions().enable_profile) {
