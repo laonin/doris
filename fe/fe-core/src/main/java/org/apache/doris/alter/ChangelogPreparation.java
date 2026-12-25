@@ -1247,31 +1247,40 @@ final class ChangelogPreparation {
         }
         if (ready != null) {
             CommitCheck finalCheck = check;
-            // Verify the original empty window even when its generation changed. An
-            // unreadable window must not become evidence just because a commit arrived.
-            boolean moved = !ready.ordered.isEmpty()
-                    && (status == CommitStatus.CHANGED || !stableSample(env, table, job, epoch, check));
-            Map<Long, Published> retained = moved ? null : ready.reread(env, table, job, epoch, check);
-            // An unreadable or revoked head stays rejected. A successful final read
-            // can itself overlap the first new commit, so check its generation again.
-            if (moved || (retained != null && (status == CommitStatus.CHANGED
-                    || !stableSample(env, table, job, epoch, check)))) {
-                retained = null;
-                // One extension only. Never chase an unbounded stream of new commits.
-                CommitCheck fresh = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
-                Verification extension = ready.extend(env, table, job, epoch, check, fresh, upper,
-                        targets, confirmed, evidence, endpoints, sender);
-                if (extension != null) {
-                    ready = extension;
-                    finalCheck = fresh;
-                    cut = extension.extendedCut;
-                    status = CommitStatus.BE_UNVERIFIED;
-                    advanced = true;
-                    published = extension.legs;
-                    if (derived > 0) {
-                        derived = extension.ordered.size();
-                    }
+            // Bound both the number of refreshes and their combined version span.
+            // Every refresh needs a new FE observation and an independently verified
+            // extension. Only private work can overlap another commit. Never reuse an
+            // older candidate when a new source, receipt or endpoint cannot be verified.
+            Map<Long, Published> retained = null;
+            int refreshes = 0;
+            while (true) {
+                boolean moved = status == CommitStatus.CHANGED
+                        || !stableSample(env, table, job, epoch, finalCheck);
+                if (!moved || ready.ordered.isEmpty()) {
+                    // An empty first window must be checked even if a commit just arrived.
                     retained = ready.reread(env, table, job, epoch, finalCheck);
+                    if (retained == null || (!moved && stableSample(env, table, job, epoch, finalCheck))) {
+                        break;
+                    }
+                    retained = null;
+                }
+                if (++refreshes > Verification.MAX_REFRESHES) {
+                    break;
+                }
+                CommitCheck fresh = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
+                Verification extension = ready.extend(env, table, job, epoch, finalCheck, fresh, upper,
+                        targets, confirmed, evidence, endpoints, sender);
+                if (extension == null) {
+                    break;
+                }
+                ready = extension;
+                finalCheck = fresh;
+                cut = extension.extendedCut;
+                status = CommitStatus.BE_UNVERIFIED;
+                advanced = true;
+                published = extension.legs;
+                if (derived > 0) {
+                    derived = extension.ordered.size();
                 }
             }
             if (retained != null) {
@@ -1299,6 +1308,7 @@ final class ChangelogPreparation {
     private static final class Verification {
         private static final int PAGE_SIZE = 128;
         private static final int MAX_REPLICA_LEGS = 4096;
+        private static final int MAX_REFRESHES = 4;
 
         private final List<ChangelogSourceWindow> windows = new ArrayList<>();
         private final Map<Long, Published> ordered = new LinkedHashMap<>();
@@ -1455,7 +1465,7 @@ final class ChangelogPreparation {
             }
             Map<Long, Long> upper = new HashMap<>();
             latest.forEach((id, target) -> upper.put(id, target.committed));
-            if (previous.equals(upper)) {
+            if (end.getUpper().equals(upper)) {
                 return null;
             }
             Verification next = collect(env, table, job, epoch, fresh, previous, upper);
@@ -1478,9 +1488,9 @@ final class ChangelogPreparation {
                     latest, fresh, next.ordered);
             if (!cut.completeOrder || !cut.prefixDebt.isEmpty()
                     || next.legs - legs != ChangelogInspection.inspectPublished(env, table, job, fresh,
-                            latest, sender, evidence, tail, () -> stableSample(env, table, job, epoch, fresh))
+                            latest, sender, evidence, tail, () -> currentSample(env, table, job, epoch, fresh))
                     || !ChangelogInspection.derive(job, cut, tail, sender, endpoints,
-                            () -> stableSample(env, table, job, epoch, fresh), evidence)) {
+                            () -> currentSample(env, table, job, epoch, fresh), evidence)) {
                 return null;
             }
             next.extendedCut = cut;

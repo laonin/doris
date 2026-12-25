@@ -2884,6 +2884,84 @@ class ChangelogStagedSchemaTest {
         Assertions.assertNull(moved.recovery.lastObservation(moved.job).activation);
     }
 
+    // Each arrival has a distinct transaction observation. A repeated observation
+    // is deliberately covered separately and must not authorize more work.
+    private EventPass movingHead(int arrivals) throws Exception {
+        EventPass pass = completedTwoPages();
+        var manager = pass.env.getGlobalTransactionMgr();
+        List<ChangelogWritePlan.CommitCheck> samples = new ArrayList<>();
+        samples.add(pass.check);
+        for (int i = 1; i <= arrivals; ++i) {
+            samples.add(Mockito.mock(ChangelogWritePlan.CommitCheck.class));
+        }
+        int[] generation = {0};
+        for (int i = 0; i <= arrivals; ++i) {
+            int sampled = i;
+            Mockito.when(manager.recheckChangelogCommits(pass.table, samples.get(i)))
+                    .thenAnswer(call -> generation[0] == sampled
+                            ? ChangelogWritePlan.CommitStatus.BE_UNVERIFIED
+                            : ChangelogWritePlan.CommitStatus.CHANGED);
+        }
+        Mockito.when(manager.inspectChangelogCommits(pass.job)).thenAnswer(call -> samples.get(generation[0]));
+        pass.change = reply -> {
+            int index = generation[0];
+            if (index >= arrivals || pass.calls.size() != (index == 0 ? 3 : 261 + index * 2)) {
+                return;
+            }
+            long next = 172L + index;
+            var extra = pass.published(1000 + next, Map.of(4L, next), next + 458);
+            Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                pass.manifests.put(1000 + next, extra);
+                commitBase(pass.table, 4, next);
+                pass.table.getPartition(4).setVisibleVersionAndTime(next, 123470 + next);
+                generation[0]++;
+            } finally {
+                pass.table.writeUnlock();
+            }
+        };
+        return pass;
+    }
+
+    @Test
+    void severalAdvancesDuringReplicaWorkRetainEverySourceAndTheLatestCheck() throws Exception {
+        EventPass pass = movingHead(3);
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 174L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 632L, 5L, 500L), result.activation.getLastCommits());
+        Assertions.assertEquals(268, pass.calls.size());
+        var candidate = result.prepareActivation();
+        Assertions.assertNotNull(candidate);
+        pass.table.writeLock();
+        try {
+            Assertions.assertNotNull(candidate.takeForReplay());
+        } finally {
+            pass.table.writeUnlock();
+        }
+    }
+
+    @Test
+    void aLostLaterReceiptCannotUseAnEarlierCompleteRange() throws Exception {
+        EventPass pass = movingHead(3);
+        pass.loseReplyAt = 266;
+        pass.run(0);
+        Assertions.assertEquals(266, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        Assertions.assertFalse(pass.table.hasChangelog());
+    }
+
+    @Test
+    void constantArrivalsExhaustTheRefreshBudgetWithoutStoppingWriters() throws Exception {
+        EventPass pass = movingHead(8);
+        pass.run(0);
+        Assertions.assertEquals(270, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        Assertions.assertEquals(176, pass.table.getPartition(4).getCommittedVersion());
+        Assertions.assertFalse(pass.table.hasChangelog());
+    }
+
     @Test
     void extensionStopsAtOneFreshRangeAndLeavesNextCommitForOrdinaryPaging() throws Exception {
         EventPass pass = extendingPass();
