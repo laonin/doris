@@ -2387,6 +2387,45 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void cutSamplingYieldsToWritersBeforeFreezingOrSending() throws Exception {
+        checkSamplingYields(false);
+    }
+
+    @Test
+    void postRpcSamplingYieldsToWritersAndRequiresFreshReceipts() throws Exception {
+        checkSamplingYields(true);
+    }
+
+    private void checkSamplingYields(boolean afterRpc) throws Exception {
+        var table = Mockito.spy(existingTable());
+        var quiet = new QuietPass(table);
+        List<ChangelogSwitchInfo> observed = new ArrayList<>();
+        AtomicLong checked = new AtomicLong();
+        var writer = new CompletableFuture<Void>();
+        Mockito.doAnswer(call -> {
+            Object through = call.callRealMethod();
+            if ((!afterRpc || !quiet.replies.isEmpty()) && checked.incrementAndGet() == 1) {
+                observed.add(table.getChangelogSwitchIntent());
+                queueWriter(table, writer);
+            }
+            return through;
+        }).when(table).getBaseOnlyThrough(Mockito.anyLong(), Mockito.anyLong());
+        var interrupted = ChangelogPreparation.resume(quiet.env, table, quiet);
+        writer.get(5, TimeUnit.SECONDS);
+        Assertions.assertEquals(1, checked.get());
+        Assertions.assertNull(interrupted);
+        Assertions.assertEquals(afterRpc ? 3 : 2, quiet.journal.size());
+        Assertions.assertEquals(afterRpc ? 4 : 0, quiet.replies.size());
+        Assertions.assertSame(observed.get(0), table.getChangelogSwitchIntent());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARED, observed.get(0).getState());
+        Assertions.assertEquals(quiet.journal.get(1).getJobId(), observed.get(0).getJobId());
+        Assertions.assertEquals(!afterRpc, table.getChangelogSwitchIntent().isAwaitingCut());
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertNotNull(quiet.observe().prepareActivation());
+        Assertions.assertEquals(4, quiet.replies.size());
+    }
+
+    @Test
     void activationStopsVersionChecksWhenAWriterQueues() throws Exception {
         var table = Mockito.spy(existingTable());
         var quiet = new QuietPass(table);

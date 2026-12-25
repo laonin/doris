@@ -984,14 +984,18 @@ public final class ChangelogPreparation {
     }
 
     // Caller holds the table read lock. These live observations never extend the journaled prefix.
+    // A queued writer invalidates only this sample. Never return a partial partition map.
     static Map<Long, CatchUpTarget> catchUpTargets(OlapTable table, ChangelogSwitchInfo job)
             throws AnalysisException {
         checkTargetSource(table, job);
         Map<Long, CatchUpTarget> targets = new HashMap<>();
         for (var entry : job.getPartitionVersions().entrySet()) {
+            if (table.hasChangelogLockWaiters()) {
+                return null;
+            }
             targets.put(entry.getKey(), catchUpTarget(table, job, entry));
         }
-        return targets;
+        return table.hasChangelogLockWaiters() ? null : targets;
     }
 
     private static void checkTargetSource(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
@@ -1046,6 +1050,9 @@ public final class ChangelogPreparation {
     static String describeTargets(OlapTable table, ChangelogSwitchInfo job) {
         try {
             Map<Long, CatchUpTarget> targets = catchUpTargets(table, job);
+            if (targets == null) {
+                return "Changelog partition sampling deferred";
+            }
             long advanced = targets.values().stream().filter(t -> t.committed > t.start).count();
             long publishing = targets.values().stream().filter(t -> t.committed > t.visible).count();
             return advanced + "/" + targets.size() + " partitions advanced, " + publishing + " awaiting visibility";
@@ -1068,6 +1075,9 @@ public final class ChangelogPreparation {
                 return null;
             }
             targets = catchUpTargets(table, job);
+            if (targets == null) {
+                return null;
+            }
             TSOService clock = env.getTSOService();
             lowerBound = clock == null ? -1 : clock.tryChangelogLowerBound(env);
         } finally {
@@ -1542,7 +1552,6 @@ public final class ChangelogPreparation {
         }
         CommitStatus status;
         Map<Long, CatchUpTarget> current;
-        boolean advanced = false;
         if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
             return null;
         }
@@ -1555,15 +1564,19 @@ public final class ChangelogPreparation {
                 return null;
             }
             current = catchUpTargets(table, job);
-            for (Map.Entry<Long, CatchUpTarget> entry : sample.entrySet()) {
-                CatchUpTarget now = current.get(entry.getKey());
-                advanced |= now.visible > entry.getValue().visible;
-                if (now.visible < entry.getValue().visible || now.committed < entry.getValue().committed) {
-                    throw new AnalysisException("Base version regressed during changelog catch-up");
-                }
+            if (current == null) {
+                return null;
             }
         } finally {
             table.readUnlock();
+        }
+        boolean advanced = false;
+        for (Map.Entry<Long, CatchUpTarget> entry : sample.entrySet()) {
+            CatchUpTarget now = current.get(entry.getKey());
+            advanced |= now.visible > entry.getValue().visible;
+            if (now.visible < entry.getValue().visible || now.committed < entry.getValue().committed) {
+                throw new AnalysisException("Base version regressed during changelog catch-up");
+            }
         }
         // Construct the immutable ranges outside the table lock. Even a fully
         // acknowledged prefix cannot establish event coverage for the new suffix.
@@ -1957,6 +1970,9 @@ public final class ChangelogPreparation {
                     return null;
                 }
                 latest = catchUpTargets(table, job);
+                if (latest == null) {
+                    return null;
+                }
             } finally {
                 table.readUnlock();
             }
@@ -2251,6 +2267,9 @@ public final class ChangelogPreparation {
                 staged = ChangelogStagedSchema.restoreDescriptor(table, job);
                 if (job.getState() == State.PREPARED) {
                     targets = catchUpTargets(table, job);
+                    if (targets == null) {
+                        return null;
+                    }
                 }
             } finally {
                 table.readUnlock();
