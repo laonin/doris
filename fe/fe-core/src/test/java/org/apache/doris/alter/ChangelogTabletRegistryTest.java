@@ -227,4 +227,91 @@ class ChangelogTabletRegistryTest {
         Assertions.assertTrue(registry.getReplicaMetaTable().isEmpty());
         Assertions.assertTrue(registry.getBackingReplicaMetaTable().isEmpty());
     }
+
+    private void reopenOriginalBuckets() throws Exception {
+        Class<?> periods = Class.forName("org.apache.doris.changelog.ChangelogPeriodTest");
+        Assertions.assertTrue((boolean) Deencapsulation.invoke(periods, "disable", restored));
+        Assertions.assertFalse(restored.hasChangelog());
+        restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(restored), OlapTable.class);
+        for (Tablet base : restored.getPartition(4).getBaseIndex().getTablets()) {
+            Assertions.assertFalse(base.hasChangelogTabletId());
+            Replica replica = base.getReplicaByBackendId(9);
+            replica.setPathHash(309);
+            replica.setSchemaHash(42);
+        }
+        Deencapsulation.invoke(periods, "activate", restored, Map.of(4L, 40L), Map.of(204L, 40L, 205L, 40L));
+        Assertions.assertEquals(103, restored.getChangelogPeriodId());
+    }
+
+    @Test
+    void coldReplayRejectsRetiredReplicaInSecondNewBucket() throws Exception {
+        long oldTablet = companion(1).getId();
+        Replica old = companion(1).getReplicaByBackendId(9);
+        reopenOriginalBuckets();
+        Assertions.assertEquals(Map.of(old.getId(), 9L), restored.getRetiredChangelogReplicas(101, oldTablet));
+        // Image replicas can lack schema/path reports. Matching BE and version do not prove ownership.
+        Tablet current = restored.getPartition(4).getIndex(21).getTablets().get(1);
+        old.setSchemaHash(-1);
+        current.addReplica(old, true);
+        Assertions.assertSame(old, current.getReplicaByBackendId(9));
+        Assertions.assertThrows(AnalysisException.class, this::register);
+        Assertions.assertTrue(registry.getTabletMetaMap().isEmpty());
+        Assertions.assertTrue(registry.getReplicaMetaTable().isEmpty());
+        Assertions.assertTrue(registry.getBackingReplicaMetaTable().isEmpty());
+    }
+
+    @Test
+    void coldReplayRejectsRetiredCompanionEvenWithConsistentLinks() throws Exception {
+        Tablet old = companion(1);
+        reopenOriginalBuckets();
+        Partition partition = restored.getPartition(4);
+        MaterializedIndex current = partition.getIndex(21);
+        Tablet second = current.getTablets().get(1);
+        LocalTablet stale = new LocalTablet(old.getId());
+        stale.setChangelogBaseTabletId(second.getChangelogBaseTabletId());
+        stale.addReplica(second.getReplicaByBackendId(9), true);
+        partition.getBaseIndex().getTablets().get(1).setChangelogTabletId(stale.getId());
+        MaterializedIndex mixed = new MaterializedIndex(21, MaterializedIndex.IndexState.NORMAL);
+        mixed.setIsChangelog(true);
+        mixed.appendTablets(List.of(current.getTablets().get(0), stale));
+        partition.deleteRollupIndex(21);
+        partition.createRollupIndex(mixed);
+        Assertions.assertThrows(AnalysisException.class, this::register);
+        Assertions.assertTrue(registry.getTabletMetaMap().isEmpty());
+        Assertions.assertEquals(0, registry.getTabletNumByBackendId(9));
+    }
+
+    @Test
+    void retiredRegistrationCannotRefillOldSlotsAfterReopen() throws Exception {
+        register();
+        OlapTable oldImage = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(restored), OlapTable.class);
+        Tablet old = companion(0);
+        reopenOriginalBuckets();
+        register();
+        Tablet current = restored.getPartition(4).getIndex(21).getTablets().get(0);
+        Replica live = current.getReplicaByBackendId(9);
+        Assertions.assertNotEquals(old.getId(), current.getId());
+        // A late update keyed by the old tablet must not redirect to the new one.
+        Replica late = new LocalReplica(old.getReplicaByBackendId(9).getId(), 9,
+                Replica.ReplicaState.NORMAL, 41, 1234);
+        registry.addReplica(old.getId(), late);
+        Assertions.assertEquals(20, registry.getTabletMeta(old.getId()).getIndexId());
+        Assertions.assertEquals(21, registry.getTabletMeta(current.getId()).getIndexId());
+        Assertions.assertSame(late, registry.getBackingReplicaMetaTable().get(9L, old.getId()));
+        Assertions.assertSame(live, registry.getReplica(current.getId(), 9));
+        for (long id : restored.getRetiredChangelogTabletIds(101, 4)) {
+            registry.deleteTablet(id);
+        }
+        oldImage.writeLock();
+        try {
+            Assertions.assertThrows(AnalysisException.class, () -> registry.registerReplayedChangelog(1, oldImage));
+        } finally {
+            oldImage.writeUnlock();
+        }
+        register();
+        Assertions.assertEquals(2, registry.getTabletNumByBackendId(9));
+        Assertions.assertNull(registry.getTabletMeta(old.getId()));
+        Assertions.assertSame(live, registry.getReplica(current.getId(), 9));
+        Assertions.assertSame(live, registry.getBackingReplicaMetaTable().get(9L, current.getId()));
+    }
 }

@@ -2882,7 +2882,14 @@ public class Env {
         OlapTable table = changelogTable(info);
         EditLog.ChangelogSubmission submission = editLog.prepareChangelogSwitchIntent(info);
         EditLog.EditLogItem item;
-        table.writeLock();
+        // An already committed entry must be installed, but before enqueue a busy
+        // writer can simply win. Retry cleanup with new receipts on the next pass.
+        if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+            if (cleanup != null) {
+                return false;
+            }
+            throw new DdlException("Changelog preparation deferred while the table is busy");
+        }
         try {
             if (!isMaster() || !isReady() || changelogTable(info) != table
                     || (info.isPreparing() && table.isDropped)) {

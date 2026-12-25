@@ -562,7 +562,9 @@ final class ChangelogPreparation {
             throws UserException {
         Map<Long, CatchUpTarget> targets;
         long lowerBound;
-        table.readLock();
+        if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            return null;
+        }
         try {
             if (table.getChangelogSwitchIntent() != job || env.getEpoch() != epoch) {
                 return null;
@@ -952,7 +954,9 @@ final class ChangelogPreparation {
         CommitStatus status;
         Map<Long, CatchUpTarget> current;
         boolean advanced = false;
-        table.readLock();
+        if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            return null;
+        }
         try {
             if (table.getChangelogSwitchIntent() != job) {
                 return null;
@@ -1002,12 +1006,19 @@ final class ChangelogPreparation {
             if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
                 return null;
             }
-        } else if (quiet && candidate && status == CommitStatus.BE_UNVERIFIED && !advanced && cut.completeOrder
-                && cut.ordered.isEmpty() && cut.advancedThrough.isEmpty() && cut.prefixDebt.isEmpty()
-                && requested == acknowledged && requested == job.getPlacement().getPairs().size()
-                && endpoints.keySet().equals(job.getPlacement().getPairs().keySet())) {
-            activation = activationCandidate(env, table, job, staged, epoch, check, cut,
-                    cursor, upper, evidence, endpoints, sender);
+        } else if (quiet && candidate && requested == acknowledged
+                && requested == job.getPlacement().getPairs().size()
+                && endpoints.keySet().equals(job.getPlacement().getPairs().keySet())
+                && (status == CommitStatus.CHANGED || (status == CommitStatus.BE_UNVERIFIED && !advanced))) {
+            // A commit can become visible during the first prefix RPC. Acknowledge only
+            // the frozen range here. Any later version needs independent event receipts.
+            CommitCut head = status == CommitStatus.CHANGED
+                    ? new CommitCut(epoch, cut.lowerBound, targets, confirmed, sample, check, manifest) : cut;
+            if (head.completeOrder && head.ordered.isEmpty() && head.advancedThrough.isEmpty()
+                    && head.prefixDebt.isEmpty()) {
+                ready = new Verification();
+                ready.end = cursor;
+            }
         } else if (!quiet && candidate && cut.prefixDebt.isEmpty() && requested == acknowledged
                 && visibleThrough(cursor, current) && staged.checkRollingPlacement(table, job)) {
             ChangelogSourceWindow.Batch page = readWindow(env, job, cursor);
@@ -1043,15 +1054,30 @@ final class ChangelogPreparation {
                 }
             }
         }
-        // A writer may commit during the first page too. Reuse the exact receipts
-        // from this pass and the same finite extension and source checks as a long range.
+        // Complete the RPCs before the final source read. This includes the first write
+        // to a previously idle partition, which may arrive during its prefix confirmation.
+        if (ready != null) {
+            try {
+                if (!evidence.confirmIdlePartitions(ready.end.getUpper(), sender, endpoints,
+                        () -> currentSample(env, table, job, epoch, check))) {
+                    ready = null;
+                }
+            } catch (TException | AnalysisException unavailable) {
+                LOG.debug("Cannot verify idle replicas for changelog job {}", job.getJobId(), unavailable);
+                ready = null;
+            }
+        }
         if (ready != null) {
             CommitCheck finalCheck = check;
-            boolean moved = status == CommitStatus.CHANGED || !stableSample(env, table, job, epoch, check);
+            // Verify the original empty window even when its generation changed. An
+            // unreadable window must not become evidence just because a commit arrived.
+            boolean moved = !ready.ordered.isEmpty()
+                    && (status == CommitStatus.CHANGED || !stableSample(env, table, job, epoch, check));
             Map<Long, Published> retained = moved ? null : ready.reread(env, table, job, epoch, check);
             // An unreadable or revoked head stays rejected. A successful final read
             // can itself overlap the first new commit, so check its generation again.
-            if (moved || (retained != null && !stableSample(env, table, job, epoch, check))) {
+            if (moved || (retained != null && (status == CommitStatus.CHANGED
+                    || !stableSample(env, table, job, epoch, check)))) {
                 retained = null;
                 // One extension only. Never chase an unbounded stream of new commits.
                 CommitCheck fresh = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
@@ -1072,7 +1098,7 @@ final class ChangelogPreparation {
             }
             if (retained != null) {
                 activation = finishActivation(env, table, job, staged, epoch, finalCheck, cut,
-                        ready.end.getUpper(), evidence, endpoints, retained, sender);
+                        ready.end.getUpper(), evidence, endpoints, retained);
             }
             if (activation != null) {
                 verifiedBy = finalCheck;
@@ -1286,6 +1312,9 @@ final class ChangelogPreparation {
         Map<Long, Published> reread(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch, CommitCheck check) {
             // Read the earliest page last so revocation during later work cannot hide behind
             // a successful tail receipt. Compare all sources again before issuing coverage.
+            if (ordered.isEmpty()) {
+                return end.isComplete() && unchangedEmptyWindow(end, readWindow(env, job, end)) ? Map.of() : null;
+            }
             Map<Long, Published> retained = new HashMap<>();
             List<Long> ids = new ArrayList<>(ordered.keySet());
             ChangelogSourceWindow expected = end;
@@ -1331,35 +1360,20 @@ final class ChangelogPreparation {
                 && page.getNext().isComplete() && page.getNext().getAfter().equals(window.getAfter());
     }
 
-    private static ActivationDecision activationCandidate(Env env, OlapTable table, ChangelogSwitchInfo job,
-            ChangelogStagedSchema staged, long epoch, CommitCheck check, CommitCut cut,
-            ChangelogSourceWindow window, Map<Long, Long> committed, ChangelogInspection.Evidence evidence,
-            Map<Long, BooleanSupplier> endpoints, ChangelogStagedSchema.PairSender sender) {
-        var retained = readWindow(env, job, window);
-        if (retained == null || (window.isComplete() && !unchangedEmptyWindow(window, retained))) {
-            return null;
-        }
-        return finishActivation(env, table, job, staged, epoch, check, cut, committed,
-                evidence, endpoints, retained.getOrdered(), sender);
-    }
-
     private static ActivationDecision finishActivation(Env env, OlapTable table, ChangelogSwitchInfo job,
             ChangelogStagedSchema staged, long epoch, CommitCheck check, CommitCut cut,
             Map<Long, Long> committed, ChangelogInspection.Evidence evidence,
-            Map<Long, BooleanSupplier> endpoints, Map<Long, Published> retained,
-            ChangelogStagedSchema.PairSender sender) {
+            Map<Long, BooleanSupplier> endpoints, Map<Long, Published> retained) {
         try {
-            if (!evidence.confirmIdlePartitions(committed, sender, endpoints,
-                    () -> stableSample(env, table, job, epoch, check))) {
-                return null;
-            }
             var coverage = evidence.verify(job, cut, committed, retained);
             if (coverage == null || !staged.checkRollingPlacement(table, job)
                     || !endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
                     || !ChangelogStagedSchema.isCurrent(env, table, job)) {
                 return null;
             }
-            table.readLock();
+            if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                return null;
+            }
             try {
                 if (table.getChangelogSwitchIntent() != job || env.getEpoch() != epoch
                         || table.getBaseIndexId() != job.getPlacement().getSourceIndexId()
@@ -1382,7 +1396,7 @@ final class ChangelogPreparation {
                 return null;
             }
             return ActivationDecision.fromCoverage(coverage);
-        } catch (AnalysisException | TException | IllegalArgumentException unavailable) {
+        } catch (AnalysisException | IllegalArgumentException unavailable) {
             LOG.debug("No activation evidence for changelog job {}", job.getJobId(), unavailable);
             return null;
         }
@@ -1409,7 +1423,9 @@ final class ChangelogPreparation {
                 || !ChangelogStagedSchema.isCurrent(env, table, job)) {
             return false;
         }
-        table.readLock();
+        if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            return false;
+        }
         try {
             // A later writer cannot invalidate an already visible, bounded page.
             // Keep CHANGED and PENDING_WRITES in the report. Neither allows activation.
@@ -1441,7 +1457,9 @@ final class ChangelogPreparation {
             long nowMs, CatchUpPass prior) throws UserException, TException {
         long epoch = env.getEpoch();
         ChangelogSwitchInfo job;
-        table.readLock();
+        if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            return null;
+        }
         try {
             job = table.getChangelogSwitchIntent();
         } finally {
@@ -1500,7 +1518,9 @@ final class ChangelogPreparation {
             Map<Long, CatchUpTarget> targets = null;
             CatchUpPass previous = prior != null && prior.job == job && prior.cut != null
                     && prior.cut.epoch == epoch ? prior : null;
-            table.readLock();
+            if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                return null;
+            }
             try {
                 if (table.getChangelogSwitchIntent() != job) {
                     return null;

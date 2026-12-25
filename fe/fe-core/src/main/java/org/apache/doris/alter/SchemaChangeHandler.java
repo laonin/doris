@@ -2322,7 +2322,8 @@ public class SchemaChangeHandler extends AlterHandler {
         return schemaChangeJobInfos;
     }
 
-    // Only the latest intent is stored on each table. A prepared replica set is not a published period.
+    // A durable activation replaces its preparation intent. Report the installed boundary
+    // even after image restore, never the timestamp of a provisional catch-up observation.
     private void getChangelogJobInfos(Database db, List<List<Comparable>> rows) {
         ConnectContext ctx = ConnectContext.get();
         for (Table entry : db.getTables()) {
@@ -2331,19 +2332,26 @@ public class SchemaChangeHandler extends AlterHandler {
             }
             OlapTable table = (OlapTable) entry;
             ChangelogSwitchInfo job;
+            ChangelogSwitchInfo.ActivationDecision installed = null;
             String name;
             long baseIndexId;
             String targets;
             table.readLock();
             try {
                 job = table.getChangelogSwitchIntent();
+                if (job == null) {
+                    installed = table.captureChangelogActivation(table.getChangelogPeriodId());
+                    if (installed != null) {
+                        job = installed.getPrepared();
+                    }
+                }
                 if (job == null || job.getDbId() != db.getId() || job.getTableId() != table.getId()
                         || table.isDropped) {
                     continue;
                 }
                 name = table.getName();
                 baseIndexId = table.getBaseIndexId();
-                targets = job.getState() == ChangelogSwitchInfo.State.PREPARED
+                targets = installed == null && job.getState() == ChangelogSwitchInfo.State.PREPARED
                         ? ChangelogPreparation.describeTargets(table, job) : "";
             } finally {
                 table.readUnlock();
@@ -2352,8 +2360,8 @@ public class SchemaChangeHandler extends AlterHandler {
                     InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), name, PrivPredicate.ALTER)) {
                 continue;
             }
-            boolean prepared = job.getState() == ChangelogSwitchInfo.State.PREPARED;
-            String progress = "N/A";
+            boolean prepared = installed == null && job.getState() == ChangelogSwitchInfo.State.PREPARED;
+            String progress = installed == null ? "N/A" : "100%";
             if (prepared) {
                 int count = job.getPlacement().getPairs().size();
                 progress = count + "/" + count + " replicas prepared" + changelogRecovery.lastPass(job);
@@ -2362,18 +2370,24 @@ public class SchemaChangeHandler extends AlterHandler {
             info.add(job.getJobId());
             info.add(name);
             info.add(TimeUtils.longToTimeStringWithms(job.getCreateTimeMs()));
+            // The start TSO is the recording boundary, not the journal flush time.
             info.add(TimeUtils.longToTimeStringWithms(job.getFinishTimeMs()));
             info.add("CHANGELOG");
             info.add(job.getPlacement() == null ? -1L : job.getPlacement().getIndexId());
             info.add(baseIndexId);
             info.add(Integer.toString(job.getSchemaVersion()));
             info.add(-1L);
-            info.add(job.getState() == ChangelogSwitchInfo.State.DISABLED ? "FINISHED"
-                    : (job.isReleased() ? "CANCELLED" : "RUNNING"));
-            info.add(job.getState().name() + " target period " + job.getTargetPeriodId()
-                    + (prepared ? " awaiting catch-up, not recording. " + targets : "")
-                    + (job.getCancelReason() == null ? "" : " reason " + job.getCancelReason())
-                    + (!job.isPreparing() && !job.isReleased() ? " cleanup pending" : ""));
+            if (installed != null) {
+                info.add("FINISHED");
+                info.add("ACTIVE period " + installed.getPeriodId() + " start TSO " + installed.getStartTso());
+            } else {
+                info.add(job.getState() == ChangelogSwitchInfo.State.DISABLED ? "FINISHED"
+                        : (job.isReleased() ? "CANCELLED" : "RUNNING"));
+                info.add(job.getState().name() + " target period " + job.getTargetPeriodId()
+                        + (prepared ? " awaiting catch-up, not recording. " + targets : "")
+                        + (job.getCancelReason() == null ? "" : " reason " + job.getCancelReason())
+                        + (!job.isPreparing() && !job.isReleased() ? " cleanup pending" : ""));
+            }
             info.add(progress);
             info.add((long) job.getTimeoutSeconds());
             rows.add(info);

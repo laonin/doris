@@ -634,7 +634,9 @@ public final class ChangelogStagedSchema {
     }
 
     private static boolean matchesIntent(Env env, OlapTable table, ChangelogSwitchInfo job, boolean allowRecycled) {
-        table.readLock();
+        if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            return false;
+        }
         try {
             if (!env.isMaster() || !env.isReady() || table.getId() != job.getTableId()
                     || table.getChangelogSwitchIntent() != job

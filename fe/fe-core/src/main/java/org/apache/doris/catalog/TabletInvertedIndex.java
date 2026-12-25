@@ -22,6 +22,7 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.cooldown.CooldownConf;
 import org.apache.doris.master.PartitionInfoCollector.PartitionCollectInfo;
+import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.task.PublishVersionTask.RepublishInfo;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TTablet;
@@ -64,6 +65,13 @@ public abstract class TabletInvertedIndex {
 
     // tablet id -> tablet meta
     protected Long2ObjectOpenHashMap<TabletMeta> tabletMetaMap = new Long2ObjectOpenHashMap<>();
+
+    // A detached image has a different table lock. Remember only successful replay owners,
+    // not mutable catalog objects. Removing a tablet must not allow an older replay to refill it.
+    private record ReplayOwner(long dbId, long period, long start, long indexId) {
+    }
+
+    private final Map<Long, ReplayOwner> replayOwners = new HashMap<>();
 
     public TabletInvertedIndex() {
     }
@@ -164,6 +172,15 @@ public abstract class TabletInvertedIndex {
             throw new AnalysisException("Invalid restored changelog index on table " + table.getId());
         }
 
+        var activation = table.captureChangelogActivation(table.getChangelogPeriodId());
+        if (activation == null || table.conflictsWithRetiredChangelog()
+                || !activation.confirms(activation.getPrepared())
+                || activation.getPrepared().getDbId() != dbId
+                || activation.getPrepared().getTableId() != table.getId()) {
+            throw new AnalysisException("Missing or conflicting changelog activation for table " + table.getId());
+        }
+        Map<Long, ReplicaPair> remaining = new HashMap<>(activation.getPrepared().getPlacement().getPairs());
+
         // Snapshot only this table. No catalog calls while holding the global index stamp.
         Map<Long, TabletMeta> tablets = new HashMap<>();
         Table<Long, Long, Replica> replicas = HashBasedTable.create();
@@ -205,14 +222,35 @@ public abstract class TabletInvertedIndex {
                         property.getStorageMedium(), true);
                 pairs.put(source.getId(), expected);
                 tablets.put(target.getId(), expected);
-                collectChangelogReplicas(source, target, expected.getOldSchemaHash(), ids, replicas);
+                collectChangelogReplicas(source, target, expected, ids, replicas, remaining);
             }
         }
-        installReplayedChangelog(table.getBaseIndexId(), pairs, tablets, replicas);
+        if (!remaining.isEmpty()) {
+            throw new AnalysisException("Incomplete changelog placement for table " + table.getId());
+        }
+        var owner = new ReplayOwner(dbId, activation.getPeriodId(), activation.getStartTso(), meta.getIndexId());
+        // Keep the period check and installation ordered even across distinct restored table instances.
+        // Never delete archived entries here. Their physical retirement needs separate proof.
+        synchronized (replayOwners) {
+            ReplayOwner prior = replayOwners.get(table.getId());
+            if (prior != null && !prior.equals(owner)) {
+                var retired = table.getRetiredChangelogPeriod(prior.period());
+                if (prior.dbId() != dbId || prior.period() >= owner.period() || prior.indexId() == owner.indexId()
+                        || retired == null || retired.getClosedPeriod() == null
+                        || retired.getDbId() != dbId || retired.getTableId() != table.getId()
+                        || retired.getSourcePeriodId() != prior.period()
+                        || retired.getClosedPeriod().getIndexId() != prior.indexId()
+                        || retired.getClosedPeriod().getStartTso() != prior.start()) {
+                    throw new AnalysisException("Stale changelog registration for table " + table.getId());
+                }
+            }
+            installReplayedChangelog(table.getBaseIndexId(), pairs, tablets, replicas);
+            replayOwners.put(table.getId(), owner);
+        }
     }
 
-    private static void collectChangelogReplicas(Tablet source, Tablet target, int hash, Set<Long> ids,
-            Table<Long, Long, Replica> replicas) throws AnalysisException {
+    private static void collectChangelogReplicas(Tablet source, Tablet target, TabletMeta expected, Set<Long> ids,
+            Table<Long, Long, Replica> replicas, Map<Long, ReplicaPair> remaining) throws AnalysisException {
         Map<Long, Replica> backends = new HashMap<>();
         for (Replica base : source.getReplicas()) {
             if (!(base instanceof LocalReplica) || base.getId() <= 0 || !ids.add(base.getId())
@@ -231,8 +269,14 @@ public abstract class TabletInvertedIndex {
                     || (base.getPathHash() != -1 && replica.getPathHash() != -1
                             && base.getPathHash() != replica.getPathHash())
                     || replica.getId() <= 0 || !ids.add(replica.getId())
-                    || (replica.getSchemaHash() != -1 && replica.getSchemaHash() != hash)) {
+                    || (replica.getSchemaHash() != -1 && replica.getSchemaHash() != expected.getOldSchemaHash())) {
                 throw new AnalysisException("Invalid changelog replica for tablet " + target.getId());
+            }
+            ReplicaPair pair = remaining.remove(base.getId());
+            if (pair == null || pair.getPartitionId() != expected.getPartitionId()
+                    || pair.getBaseTabletId() != source.getId() || pair.getBackendId() != backend
+                    || pair.getCompanionId() != target.getId() || pair.getReplicaId() != replica.getId()) {
+                throw new AnalysisException("Changelog placement mismatch for tablet " + target.getId());
             }
             replicas.put(target.getId(), backend, replica);
         }
@@ -289,12 +333,15 @@ public abstract class TabletInvertedIndex {
 
     // just for test
     public void clear() {
-        long stamp = writeLock();
-        try {
-            tabletMetaMap.clear();
-            innerClear();
-        } finally {
-            writeUnlock(stamp);
+        synchronized (replayOwners) {
+            long stamp = writeLock();
+            try {
+                tabletMetaMap.clear();
+                innerClear();
+                replayOwners.clear();
+            } finally {
+                writeUnlock(stamp);
+            }
         }
     }
 
