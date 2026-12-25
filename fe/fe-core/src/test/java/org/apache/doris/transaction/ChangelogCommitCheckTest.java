@@ -27,6 +27,9 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.load.GroupCommitManager;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.Placement;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
@@ -35,6 +38,7 @@ import org.apache.doris.planner.GroupCommitBlockSink;
 import org.apache.doris.planner.GroupCommitPlanner;
 import org.apache.doris.proto.InternalService.PGroupCommitInsertResponse;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.PreparedStatementContext;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TPipelineFragmentParamsList;
@@ -53,6 +57,7 @@ import org.mockito.Mockito;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -199,6 +204,47 @@ class ChangelogCommitCheckTest {
             CommitCheck serialized = global.inspectChangelogCommits(job);
             Deencapsulation.invoke(sink, "toThrift");
             Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, serialized));
+        }
+    }
+
+    @Test
+    void preparedGroupCacheHitIsTrackedBeforeConvertingParameters() throws Exception {
+        Database db = new Database(1, "group_db");
+        Mockito.when(table.getDatabase()).thenReturn(db);
+        GroupCommitManager groups = Mockito.mock(GroupCommitManager.class);
+        Mockito.when(env.getGroupCommitManager()).thenReturn(groups);
+        ConnectContext ctx = new ConnectContext();
+        InsertIntoTableCommand insert = Mockito.mock(InsertIntoTableCommand.class);
+        Mockito.when(insert.getTable(ctx)).thenReturn(table);
+        PrepareCommand command = Mockito.mock(PrepareCommand.class);
+        Mockito.when(command.getLogicalPlan()).thenReturn(insert);
+        StatementContext statement = Mockito.mock(StatementContext.class);
+        PreparedStatementContext prepared = new PreparedStatementContext(command, ctx, statement, "insert");
+        GroupCommitPlanner cached = Mockito.mock(GroupCommitPlanner.class, Mockito.CALLS_REAL_METHODS);
+        Deencapsulation.setField(cached, "db", db);
+        Deencapsulation.setField(cached, "table", table);
+        Deencapsulation.setField(cached, "targetColumnSize", 1);
+        cached.baseSchemaVersion = table.getBaseSchemaVersion();
+        prepared.groupCommitPlanner = Optional.of(cached);
+
+        IllegalStateException stop = new IllegalStateException("stop before backend selection");
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(global);
+            CommitCheck before = global.inspectChangelogCommits(job);
+            Assertions.assertTrue(before.stillClearFor(job));
+            Mockito.when(statement.getIdToPlaceholderRealExpr()).thenAnswer(call -> {
+                // The old fragment has already been selected. No backend RPC or batch txn yet.
+                CommitCheck during = global.inspectChangelogCommits(job);
+                Assertions.assertTrue(during.getPendingWrites().isEmpty());
+                Assertions.assertFalse(during.stillClearFor(job));
+                Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, during));
+                throw stop;
+            });
+            Assertions.assertSame(stop, Assertions.assertThrows(IllegalStateException.class,
+                    () -> GroupCommitPlanner.executeGroupCommitInsert(ctx, prepared, statement)));
+            Assertions.assertFalse(before.stillClearFor(job));
+            Assertions.assertTrue(global.inspectChangelogCommits(job).stillClearFor(job));
         }
     }
 

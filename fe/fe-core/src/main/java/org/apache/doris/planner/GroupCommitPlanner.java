@@ -214,7 +214,12 @@ public class GroupCommitPlanner {
 
     boolean canReuse(OlapTable current) {
         // Epochs are local to a catalog object and may restart on image reload.
-        return table == current && baseSchemaVersion == current.getBaseSchemaVersion()
+        // Dispatch is already counted. A switch that passed its last activity
+        // check before we entered still owns the table write lock until install.
+        // Treat that overlap as a cache miss, without taking a lock here.
+        return table == current && !current.isDropped
+                && !(current.isWriteLocked() && current.hasChangelogSwitchHistory())
+                && baseSchemaVersion == current.getBaseSchemaVersion()
                 && changelogPlanEpoch == current.getChangelogPlanEpoch();
     }
 
@@ -223,6 +228,15 @@ public class GroupCommitPlanner {
         PrepareCommand prepareCommand = preparedStmtCtx.command;
         InsertIntoTableCommand command = (InsertIntoTableCommand) (prepareCommand.getLogicalPlan());
         OlapTable table = (OlapTable) command.getTable(ctx);
+        // Cover cache selection, planning and parameter conversion as well as
+        // the send. A queued batch may not have a transaction at this point.
+        try (GroupDispatch ignored = new GroupDispatch(table.getDatabase().getId(), table.getId())) {
+            executePreparedInsert(ctx, preparedStmtCtx, statementContext, command, table);
+        }
+    }
+
+    private static void executePreparedInsert(ConnectContext ctx, PreparedStatementContext preparedStmtCtx,
+            StatementContext statementContext, InsertIntoTableCommand command, OlapTable table) throws Exception {
         for (int retry = 0; retry < MAX_RETRY; retry++) {
             if (Env.getCurrentEnv().getGroupCommitManager().isBlock(table.getId())) {
                 String msg = "insert table " + table.getId() + SCHEMA_CHANGE;

@@ -51,6 +51,24 @@ class GroupCommitPlannerTest {
     }
 
     @Test
+    void overlappingSwitchCannotReuseFragmentBeforeEpochAdvances() {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        GroupCommitPlanner cached = Mockito.mock(GroupCommitPlanner.class, Mockito.CALLS_REAL_METHODS);
+        Deencapsulation.setField(cached, "table", table);
+        cached.baseSchemaVersion = 3;
+        Mockito.when(table.getBaseSchemaVersion()).thenReturn(3);
+        Mockito.when(table.isWriteLocked()).thenReturn(true);
+        Assertions.assertTrue(cached.canReuse(table));
+        Mockito.when(table.hasChangelogSwitchHistory()).thenReturn(true);
+        Assertions.assertFalse(cached.canReuse(table));
+        Mockito.when(table.isWriteLocked()).thenReturn(false);
+        Assertions.assertTrue(cached.canReuse(table));
+        Mockito.when(table.getChangelogPlanEpoch()).thenReturn(1L);
+        Assertions.assertFalse(cached.canReuse(table));
+        Mockito.verify(table, Mockito.never()).readLock();
+    }
+
+    @Test
     void testRefreshExecPlanFragmentParamsUsesCurrentSessionGlobals() {
         TQueryGlobals templateGlobals = new TQueryGlobals();
         templateGlobals.setNowString("1970-01-01 00:00:00");
