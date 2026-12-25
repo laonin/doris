@@ -210,6 +210,9 @@ public final class QeProcessorImpl implements QeProcessor {
         // Collect every scan first. Once the query is visible a concurrent disable
         // may already be past its last map scan and rely solely on the activity counters.
         BitSet slots = readerSlots(info);
+        if (slots != null) {
+            info.rememberReaders(slots);
+        }
         advanceReaders(READER_STARTED, slots);
         try {
             if (coordinatorMap.putIfAbsent(queryId, info) != null) {
@@ -267,7 +270,9 @@ public final class QeProcessorImpl implements QeProcessor {
         }
         // Publish completion only after conditional removal. The same slots bracket the
         // operation even if the coordinator changes or another query takes over this ID.
-        BitSet slots = readerSlots(queryInfo);
+        // Teardown can clear the scan list before removal. Account for both the
+        // original reader and any additional scans known only at completion.
+        BitSet slots = queryInfo.includeRegisteredReaders(readerSlots(queryInfo));
         advanceReaders(READER_STARTED, slots);
         boolean removed;
         try {
@@ -490,6 +495,29 @@ public final class QeProcessorImpl implements QeProcessor {
         private final Coordinator coord;
         private final String sql;
         private long registerTimeMs = 0L;
+        // Publish a bounded snapshot before the map entry. Never retain a scan or
+        // mutate a published bit set, even when the caller reuses the same QueryInfo.
+        private volatile BitSet registeredReaders;
+
+        private synchronized void rememberReaders(BitSet slots) {
+            registeredReaders = includeRegisteredReaders(slots);
+        }
+
+        private BitSet includeRegisteredReaders(BitSet current) {
+            BitSet registered = registeredReaders;
+            if (current == null) {
+                return registered;
+            }
+            if (registered != null) {
+                current.or(registered);
+            }
+            return current;
+        }
+
+        public boolean mayHaveReadChangelog(long tableId) {
+            BitSet registered = registeredReaders;
+            return registered != null && (registered.get(0) || registered.get(readerSlot(tableId)));
+        }
 
         // from Export, Pull load, Insert
         public QueryInfo(Coordinator coord) {

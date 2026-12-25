@@ -517,6 +517,42 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void readerWithReleasedPlanStillPreventsDisable() throws Exception {
+        var query = new TUniqueId(9302L, 1L);
+        var active = scanQuery(indexScan(16));
+        QeProcessorImpl.INSTANCE.registerQuery(query, active);
+        try {
+            Deencapsulation.setField(active.getCoord().getCoordinatorContext(), "scanNodes", List.of());
+            var denied = Assertions.assertThrows(AnalysisException.class, this::check);
+            Assertions.assertTrue(denied.getMessage().contains(DebugUtil.printId(query)), denied.getMessage());
+            Assertions.assertTrue(table.hasChangelog());
+        } finally {
+            QeProcessorImpl.INSTANCE.unregisterQuery(query);
+        }
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
+    void readerRemovalAfterPlanReleaseInvalidatesTheEarlierSample() throws Exception {
+        var query = new TUniqueId(9302L, 2L);
+        var active = scanQuery(indexScan(16));
+        QeProcessorImpl.INSTANCE.registerQuery(query, active);
+        try {
+            Mockito.when(clock.getTSO()).thenAnswer(call -> {
+                Deencapsulation.setField(active.getCoord().getCoordinatorContext(), "scanNodes", List.of());
+                QeProcessorImpl.INSTANCE.unregisterQuery(query);
+                return NOW;
+            }).thenReturn(NOW);
+            var stale = Assertions.assertThrows(AnalysisException.class, this::check);
+            Assertions.assertTrue(stale.getMessage().contains("Changelog reader activity"), stale.getMessage());
+            Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(query));
+        } finally {
+            QeProcessorImpl.INSTANCE.unregisterQuery(query);
+        }
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
     void existingReaderFinishingBeforeTheFirstQueryScanInvalidatesDetachment() throws Exception {
         TUniqueId query = new TUniqueId(5807L, 7L);
         var active = reader(table.getId());

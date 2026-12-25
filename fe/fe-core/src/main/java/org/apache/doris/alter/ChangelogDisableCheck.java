@@ -302,6 +302,11 @@ public final class ChangelogDisableCheck {
                         return query.getKey();
                     }
                 }
+                // A released plan no longer names the original table. A slot match
+                // can also be a collision, so report uncertainty rather than activity.
+                if (query.getValue().mayHaveReadChangelog(tableId)) {
+                    throw new AnalysisException("Cannot verify changelog reads for query " + query.getKey());
+                }
             } catch (RuntimeException unavailable) {
                 // The reader may predate this preflight. Its registration sequence
                 // alone cannot rule out a dependency when the plan is unavailable.
