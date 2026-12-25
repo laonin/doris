@@ -622,11 +622,30 @@ class ChangelogConcurrentCommitTest {
         handoff("journalPublishedDelayed");
     }
 
-    private long commitBase(GlobalTransactionMgr global, Database db, OlapTable table, String label)
+    @Test
+    void streamJoiningDuringDerivationRequiresItsOwnVisibleTail() throws Exception {
+        handoff("journalPublishedJoining");
+    }
+
+    @Test
+    void unfinishedStreamKeepsTheCutPrivateUntilItRegistersAndPublishes() throws Exception {
+        handoff("journalPublishedOpen");
+    }
+
+    private long beginStream(GlobalTransactionMgr global, Database db, OlapTable table, String label)
             throws Exception {
         var coordinator = new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1);
-        long id = global.beginTransaction(db.getId(), List.of(table.getId()), label, coordinator,
+        return global.beginTransaction(db.getId(), List.of(table.getId()), label, coordinator,
                 LoadJobSourceType.BACKEND_STREAMING, 600);
+    }
+
+    private long commitBase(GlobalTransactionMgr global, Database db, OlapTable table, String label)
+            throws Exception {
+        return commitBase(global, db, table, beginStream(global, db, table, label));
+    }
+
+    private long commitBase(GlobalTransactionMgr global, Database db, OlapTable table, long id)
+            throws Exception {
         var wire = new TOlapTableSchemaParam().setDbId(db.getId()).setTableId(table.getId())
                 .setVersion(table.getBaseSchemaVersion());
         TxnWriteSchemaSnapshot snapshot;
@@ -672,6 +691,13 @@ class ChangelogConcurrentCommitTest {
         long first = commitBase(global, db, table, "base_before_inspection");
         finishBase(global, db, table, first);
         long pending = delayed ? commitBase(global, db, table, "base_waiting_to_publish") : -1;
+        boolean open = "journalPublishedOpen".equals(mode);
+        boolean joining = open || "journalPublishedJoining".equals(mode);
+        long stream = joining ? beginStream(global, db, table, "stream_before_registration") : -1;
+        if (joining) {
+            Assertions.assertEquals(ChangelogWritePlan.Status.MAY_JOIN, global.getTransactionState(db.getId(), stream)
+                    .getChangelogWriteStatus(table.getChangelogSwitchIntent()));
+        }
         List<Long> derived = new ArrayList<>();
         List<TChangelogDeriveRequest> attempts = new ArrayList<>();
         var entered = new CountDownLatch(1);
@@ -723,8 +749,11 @@ class ChangelogConcurrentCommitTest {
                     attempt.get(1, TimeUnit.SECONDS);
                     Assertions.fail("No derivation request reached the transport");
                 }
-                second = commitBase(global, db, table, "base_during_derivation");
-                if (!delayed) {
+                second = joining ? stream : commitBase(global, db, table, "base_during_derivation");
+                if (joining && !open) {
+                    commitBase(global, db, table, stream);
+                }
+                if (!delayed && !open) {
                     finishBase(global, db, table, second);
                 }
                 Assertions.assertFalse(attempt.isDone());
@@ -733,7 +762,17 @@ class ChangelogConcurrentCommitTest {
             }
             var pass = attempt.get(10, TimeUnit.SECONDS);
             Assertions.assertNotEquals(first, second);
-            if (delayed) {
+            if (open) {
+                Assertions.assertNull(pass.activation);
+                Assertions.assertFalse(table.hasChangelog());
+                Assertions.assertEquals(List.of(first, first), derived);
+                Assertions.assertEquals(TransactionStatus.PREPARE,
+                        global.getTransactionState(db.getId(), stream).getTransactionStatus());
+                commitBase(global, db, table, stream);
+                finishBase(global, db, table, stream);
+                pass = ChangelogPreparation.resume(leader, table, sender);
+                Assertions.assertEquals(List.of(first, first, first, first, stream, stream), derived);
+            } else if (delayed) {
                 Assertions.assertEquals(List.of(first, first), derived);
                 Assertions.assertNull(pass.activation);
                 Assertions.assertFalse(table.hasChangelog());

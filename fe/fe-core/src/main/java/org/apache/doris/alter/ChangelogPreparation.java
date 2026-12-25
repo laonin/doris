@@ -1913,8 +1913,11 @@ public final class ChangelogPreparation {
         private CommitCut extendedCut;
 
         private static boolean canVerifyPrefix(CommitCheck check) {
-            return check.getProbes().isEmpty()
-                    && check.getPendingWrites().values().stream().allMatch(value -> value == Status.COLLECTING);
+            // A stream without a registered sink may still join this table. It cannot
+            // contribute to the visible prefix yet. Keep its id pending: a fresh sample
+            // must exclude it and independently verify any new tail before activation.
+            return check.getProbes().isEmpty() && check.getPendingWrites().values().stream()
+                    .allMatch(value -> value == Status.COLLECTING || value == Status.MAY_JOIN);
         }
 
         private static CommitStatus expectedStatus(CommitCheck check) {
