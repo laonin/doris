@@ -802,12 +802,14 @@ public final class ChangelogStagedSchema {
 
         // Called under the table write lock. Receipt checks only read local FE metadata.
         public boolean stillCurrent(Env env) {
+            // A large placement can take many local checks. Before enqueue we can still
+            // drop the reservation and retry with fresh receipts rather than hold up a writer.
             for (BooleanSupplier receipt : receipts) {
-                if (!receipt.getAsBoolean()) {
+                if (table.hasChangelogLockWaiters() || !receipt.getAsBoolean()) {
                     return false;
                 }
             }
-            return env.isMaster() && env.isReady() && env.getEpoch() == epoch;
+            return !table.hasChangelogLockWaiters() && env.isMaster() && env.isReady() && env.getEpoch() == epoch;
         }
     }
 

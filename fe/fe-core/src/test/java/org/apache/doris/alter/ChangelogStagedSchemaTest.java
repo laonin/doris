@@ -2121,6 +2121,67 @@ class ChangelogStagedSchemaTest {
         Assertions.assertTrue(ChangelogStagedSchema.canCleanup(env, table, cancelled));
     }
 
+    private static void queueWriter(OlapTable table, CompletableFuture<Void> writer) {
+        CompletableFuture.runAsync(() -> {
+            table.writeLock();
+            try {
+                writer.complete(null);
+            } finally {
+                table.writeUnlock();
+            }
+        });
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!table.hasChangelogLockWaiters() && System.nanoTime() < until) {
+            Thread.yield();
+        }
+        Assertions.assertTrue(table.hasChangelogLockWaiters());
+    }
+
+    @Test
+    void cleanupYieldsOnFirstOrLastReceiptAndRechecksEveryReplica() throws Exception {
+        for (int at : List.of(1, 4)) {
+            OlapTable table = existingTable();
+            List<ChangelogSwitchInfo> journal = new ArrayList<>();
+            Env env = journalLeader(table, journal, Mockito.mock(Runnable.class));
+            ChangelogSwitchInfo cancelled = startCleanupJob(env, table).cancelled();
+            env.recordChangelogSwitchIntent(cancelled);
+            List<Long> calls = new ArrayList<>();
+            AtomicLong checked = new AtomicLong();
+            var writer = new CompletableFuture<Void>();
+            var sender = new ChangelogStagedSchema.PairSender() {
+                @Override
+                public TStatus send(long backendId, TChangelogPairRequest request) {
+                    throw new AssertionError("Expected cancellation only");
+                }
+
+                @Override
+                public BooleanSupplier cancel(long backendId, TChangelogPairRequest request) {
+                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                    calls.add(request.getBaseReplicaId());
+                    return () -> {
+                        if (table.isWriteLockHeldByCurrentThread() && checked.incrementAndGet() == at) {
+                            queueWriter(table, writer);
+                        }
+                        return true;
+                    };
+                }
+            };
+            boolean released = ChangelogStagedSchema.cleanup(env, table, cancelled, sender);
+            writer.get(5, TimeUnit.SECONDS);
+            Assertions.assertEquals(at, checked.get());
+            Assertions.assertFalse(released);
+            Assertions.assertFalse(table.hasPendingChangelogIntent());
+            Assertions.assertSame(cancelled, table.getChangelogSwitchIntent());
+            Assertions.assertEquals(2, journal.size());
+            Assertions.assertEquals(4, calls.size());
+            Assertions.assertTrue(ChangelogStagedSchema.cleanup(env, table, cancelled, sender));
+            Assertions.assertEquals(8, calls.size());
+            Assertions.assertEquals(calls.subList(0, 4), calls.subList(4, 8));
+            Assertions.assertEquals(at + 4, checked.get());
+            Assertions.assertEquals(3, journal.size());
+        }
+    }
+
     @Test
     void writerWinsAfterCleanupSerializationBeforeEnqueue() throws Exception {
         OlapTable table = existingTable();
@@ -2336,19 +2397,7 @@ class ChangelogStagedSchemaTest {
         Mockito.doAnswer(call -> {
             Object through = call.callRealMethod();
             if (checked.incrementAndGet() == 1) {
-                CompletableFuture.runAsync(() -> {
-                    table.writeLock();
-                    try {
-                        writer.complete(null);
-                    } finally {
-                        table.writeUnlock();
-                    }
-                });
-                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (!table.hasChangelogLockWaiters() && System.nanoTime() < until) {
-                    Thread.yield();
-                }
-                Assertions.assertTrue(table.hasChangelogLockWaiters());
+                queueWriter(table, writer);
             }
             return through;
         }).when(table).getBaseOnlyThrough(Mockito.anyLong(), Mockito.anyLong());
