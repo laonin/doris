@@ -1497,9 +1497,14 @@ public final class ChangelogPreparation {
         }
     }
 
+    private static final class VerificationLimitExceeded extends Exception {
+        private static final long serialVersionUID = 1L;
+    }
+
     private static CatchUpPass catchUp(Env env, OlapTable table, ChangelogSwitchInfo job,
             ChangelogStagedSchema staged, Map<Long, CatchUpTarget> sample, CatchUpPass prior,
-            long epoch, CommitCheck check, ChangelogStagedSchema.PairSender sender) throws AnalysisException {
+            long epoch, CommitCheck check, ChangelogStagedSchema.PairSender sender)
+            throws AnalysisException, VerificationLimitExceeded {
         sender = sender.bind(table, job);
         CommitCut previous = prior == null ? null : prior.cut;
         Map<Long, CatchUpTarget> targets = CommitCut.prefix(sample, job.getFrozenCut().getCommitted(),
@@ -1517,7 +1522,20 @@ public final class ChangelogPreparation {
         // Freeze a finite range before the first RPC. Later commits cannot move the
         // finish line. Wait only in the background if visibility trails this range.
         Map<Long, Long> upper = new HashMap<>();
-        sample.forEach((id, part) -> upper.put(id, part.committed));
+        long largestDelta = 0;
+        for (var part : sample.entrySet()) {
+            long id = part.getKey();
+            long committed = part.getValue().committed;
+            upper.put(id, committed);
+            largestDelta = Math.max(largestDelta, committed - job.getFrozenCut().getCommitted().get(id));
+        }
+        // Unlike a per-visit paging limit, the minimum final verification cost
+        // cannot shrink: the cut and placement are durable and commits only advance.
+        // Check outside the source lock, before any further private work.
+        if (largestDelta > Verification.MAX_REPLICA_LEGS / job.getPlacement().getPairs().size()
+                && Verification.requiredLegs(job, upper) > Verification.MAX_REPLICA_LEGS) {
+            throw new VerificationLimitExceeded();
+        }
         ChangelogSourceWindow cursor = prior == null ? null : prior.cursor;
         if (cursor != null && !prior.pinned.values().stream().allMatch(BooleanSupplier::getAsBoolean)) {
             cursor = null;
@@ -1913,24 +1931,46 @@ public final class ChangelogPreparation {
             return bounded == null ? null : completePage(job, start, bounded, head, through, published);
         }
 
-        static Verification collect(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
-                CommitCheck check, Map<Long, Long> scheduledThrough, Map<Long, Long> upper) throws AnalysisException {
-            var frozen = job.getFrozenCut();
-            // Budget the actual work, including every replica of every changed partition.
-            // A single transaction may change many partitions, and one small partition can
-            // span many pages. Reject an oversized range before reading any of its pages.
+        // Count replica observations from the durable cut, not from a scheduling
+        // cursor. An inconsistent sample is not evidence that the limit was exceeded.
+        private static int requiredLegs(ChangelogSwitchInfo job, Map<Long, Long> upper) {
+            Map<Long, Long> frozen = job.getFrozenCut().getCommitted();
+            if (!frozen.keySet().equals(upper.keySet())) {
+                return -1;
+            }
             Map<Long, Integer> replicas = new HashMap<>();
             job.getPlacement().getPairs().values().forEach(pair ->
                     replicas.merge(pair.getPartitionId(), 1, Integer::sum));
-            long remaining = MAX_REPLICA_LEGS;
+            int total = 0;
+            for (var entry : upper.entrySet()) {
+                long start = frozen.get(entry.getKey());
+                int count = replicas.getOrDefault(entry.getKey(), 0);
+                if (entry.getValue() < start || count == 0) {
+                    return -1;
+                }
+                long delta = entry.getValue() - start;
+                if (total > MAX_REPLICA_LEGS) {
+                    continue;
+                }
+                if (delta > (MAX_REPLICA_LEGS - total) / count) {
+                    total = MAX_REPLICA_LEGS + 1;
+                } else {
+                    total += (int) delta * count;
+                }
+            }
+            return total;
+        }
+
+        static Verification collect(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
+                CommitCheck check, Map<Long, Long> scheduledThrough, Map<Long, Long> upper) throws AnalysisException {
+            var frozen = job.getFrozenCut();
+            int required = requiredLegs(job, upper);
+            if (required <= 0 || required > MAX_REPLICA_LEGS) {
+                return null;
+            }
             long changes = 0;
             for (var entry : upper.entrySet()) {
                 long delta = entry.getValue() - frozen.getCommitted().get(entry.getKey());
-                int count = replicas.getOrDefault(entry.getKey(), 0);
-                if (delta < 0 || count == 0 || delta > remaining / count) {
-                    return null;
-                }
-                remaining -= delta * count;
                 // Each transaction advances a given partition at most once. One partition
                 // alone can rule out a refresh, but summing deltas can count a cross-partition write twice.
                 long extra = entry.getValue() - scheduledThrough.get(entry.getKey());
@@ -1938,9 +1978,6 @@ public final class ChangelogPreparation {
                     return null;
                 }
                 changes += delta;
-            }
-            if (changes == 0) {
-                return null;
             }
             Verification result = new Verification();
             result.end = ChangelogSourceWindow.freeze(job, frozen.getCommitted(), upper, frozen.getLowerBound());
@@ -1999,8 +2036,7 @@ public final class ChangelogPreparation {
                     return null;
                 }
             }
-            if (result.windows.isEmpty() || !through.equals(upper)
-                    || result.legs != MAX_REPLICA_LEGS - remaining) {
+            if (result.windows.isEmpty() || !through.equals(upper) || result.legs != required) {
                 return null;
             }
             // The rolling scan may be incomplete. Any contradictory report still vetoes the pass.
@@ -2429,6 +2465,9 @@ public final class ChangelogPreparation {
                 return catchUp(env, table, job, staged, targets, previous, epoch, check, sender);
             }
             prepared = staged.prepareAll(env, table, job, sender);
+        } catch (VerificationLimitExceeded e) {
+            cancel(env, table, job, epoch, sender, CancelReason.VERIFICATION_LIMIT);
+            return null;
         } catch (AnalysisException e) {
             cancel(env, table, job, epoch, sender, CancelReason.PREPARATION_FAILED);
             throw e;

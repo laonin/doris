@@ -94,7 +94,7 @@ public final class ChangelogSwitchInfo implements Writable {
     private final ClosedPeriod closedPeriod;
 
     public enum CancelReason {
-        PREPARATION_FAILED, TIMEOUT
+        PREPARATION_FAILED, TIMEOUT, VERIFICATION_LIMIT
     }
 
     /** The base replica id is the key. Never redirect a retry to the current replica owner. */

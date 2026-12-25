@@ -5394,6 +5394,68 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void irreversibleVerificationOverflowCancelsOnlyTheSwitchAndRetriesCleanup() throws Exception {
+        EventPass pass = new EventPass();
+        // The durable prefix ends at 41 and 50. Both partitions have two replicas.
+        // Exactly 16384 mandatory observations must still allow ordinary paging.
+        commitBase(pass.table, 4, 4137);
+        commitBase(pass.table, 5, 4146);
+        pass.table.getPartition(4).setVisibleVersionAndTime(4137, 123471);
+        pass.table.getPartition(5).setVisibleVersionAndTime(4146, 123472);
+        pass.run(0);
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertSame(pass.job, pass.table.getChangelogSwitchIntent());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+
+        // The next commit already makes the minimum full verification too large.
+        // Its publication need not wait for the cancellation or its missing reply.
+        commitBase(pass.table, 5, 4147);
+        Map<Long, TChangelogPairRequest> sent = new HashMap<>();
+        pass.recovery.schedule(pass.env, Runnable::run, (backend, request) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, request.getAction());
+            Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, pass.journal.get(3).getState());
+            Assertions.assertEquals("VERIFICATION_LIMIT", pass.journal.get(3).getCancelReason().name());
+            Assertions.assertNull(sent.put(request.getBaseReplicaId(), request.deepCopy()));
+            if (sent.size() == 1) {
+                Assertions.assertFalse(pass.table.isWriteLockHeldByCurrentThread());
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    pass.table.getPartition(5).setVisibleVersionAndTime(4147, 123473);
+                    commitBase(pass.table, 4, 4138);
+                    pass.table.getPartition(4).setVisibleVersionAndTime(4138, 123474);
+                } finally {
+                    pass.table.writeUnlock();
+                }
+                throw new TException("lost cancellation reply");
+            }
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(4, pass.journal.size());
+        Assertions.assertEquals(pass.job.getPlacement().getPairs().keySet(), sent.keySet());
+        Assertions.assertFalse(pass.table.getChangelogSwitchIntent().isReleased());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job));
+        Assertions.assertFalse(pass.table.hasChangelog());
+        Assertions.assertEquals(4138, pass.table.getPartition(4).getVisibleVersion());
+        Assertions.assertEquals(4147, pass.table.getPartition(5).getVisibleVersion());
+
+        OlapTable restored = existingTable();
+        Env leader = journalLeader(restored, pass.journal);
+        for (var entry : pass.journal) {
+            leader.replayChangelogSwitchIntent(reload(entry));
+        }
+        ChangelogPreparation.resume(leader, restored, (backend, request) -> {
+            Assertions.assertEquals(sent.remove(request.getBaseReplicaId()), request);
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertTrue(sent.isEmpty());
+        Assertions.assertEquals(5, pass.journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, pass.journal.get(4).getState());
+        Assertions.assertEquals("VERIFICATION_LIMIT", pass.journal.get(4).getCancelReason().name());
+        Assertions.assertEquals(pass.job.getFrozenCut(), pass.journal.get(4).getFrozenCut());
+        Assertions.assertFalse(restored.hasChangelog());
+    }
+
+    @Test
     void timeoutAfterDeferredVerificationKeepsWritersAndRetriesEveryCancellation() throws Exception {
         EventPass pass = completedTwoPages();
         collectingWriter(pass);
