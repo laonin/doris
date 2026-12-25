@@ -911,40 +911,47 @@ public final class ChangelogPreparation {
                 || db.getTableNullable(table.getId()) != table) {
             throw new DdlException("Cannot start changelog preparation for this table");
         }
-        long size;
-        table.readLock();
-        try {
-            ChangelogSwitchInfo existing = existing(table, plan);
-            if (existing != null) {
-                return existing;
-            }
-            plan.validateTable(db, table);
-            size = reservationSize(table);
-        } finally {
-            table.readUnlock();
-        }
-        IdGeneratorBuffer ids = env.getIdGeneratorBuffer(size);
-        long jobId = ids.getNextId();
-        long indexId = ids.getNextId();
+        IdGeneratorBuffer ids = null;
+        long size = 0;
+        long indexId;
         int hash = Util.generateSchemaHash();
         ChangelogStagedSchema staged;
         ChangelogSwitchInfo draft;
-        table.readLock();
-        try {
-            ChangelogSwitchInfo existing = existing(table, plan);
-            if (existing != null) {
-                return existing;
+        // On either pass, drop the fair read lock for queued writers and discard partial counts.
+        // Never reserve a second range or carry a layout across a handoff without rechecking it.
+        int yields = 0;
+        while (true) {
+            table.readLock();
+            try {
+                ChangelogSwitchInfo existing = existing(table, plan);
+                if (existing != null) {
+                    return existing;
+                }
+                plan.validateTable(db, table);
+                long required = reservationSize(table);
+                if (required < 0) {
+                    if (++yields > 2) {
+                        throw new DdlException("Changelog id reservation yielded to concurrent table operations");
+                    }
+                    continue;
+                }
+                if (ids != null) {
+                    if (size != required) {
+                        throw new DdlException("Changelog replica layout changed during id reservation");
+                    }
+                    long jobId = ids.getNextId();
+                    indexId = ids.getNextId();
+                    staged = ChangelogStagedSchema.prepare(table, plan, indexId, hash);
+                    draft = new ChangelogSwitchInfo(db.getId(), table.getId(), jobId,
+                            table.getChangelogPeriodId(), table.getBaseSchemaVersion(), staged.getPartitionVersions(),
+                            table.getChangelogConfig(), plan.getTarget());
+                    break;
+                }
+                size = required;
+            } finally {
+                table.readUnlock();
             }
-            plan.validateTable(db, table);
-            if (size != reservationSize(table)) {
-                throw new DdlException("Changelog replica layout changed during id reservation");
-            }
-            staged = ChangelogStagedSchema.prepare(table, plan, indexId, hash);
-            draft = new ChangelogSwitchInfo(db.getId(), table.getId(), jobId,
-                    table.getChangelogPeriodId(), table.getBaseSchemaVersion(), staged.getPartitionVersions(),
-                    table.getChangelogConfig(), plan.getTarget());
-        } finally {
-            table.readUnlock();
+            ids = env.getIdGeneratorBuffer(size);
         }
         // A concurrent layout change must never exhaust the buffer or borrow another job's IDs.
         PrimitiveIterator.OfLong reserved = LongStream.rangeClosed(indexId + 1, ids.getBatchEndId()).iterator();
@@ -961,6 +968,9 @@ public final class ChangelogPreparation {
     private static long reservationSize(OlapTable table) throws DdlException {
         long size = 2;
         for (Partition partition : table.getPartitions()) {
+            if (table.hasChangelogLockWaiters()) {
+                return -1;
+            }
             long buckets = partition.getDistributionInfo().getBucketNum();
             long replicas = table.getPartitionInfo().getReplicaAllocation(partition.getId()).getTotalReplicaNum();
             if (buckets <= 0 || replicas <= 0) {
@@ -968,7 +978,7 @@ public final class ChangelogPreparation {
             }
             size = Math.addExact(size, Math.multiplyExact(buckets, 1L + replicas));
         }
-        return size;
+        return table.hasChangelogLockWaiters() ? -1 : size;
     }
 
     private static ChangelogSwitchInfo existing(OlapTable table, ChangelogAlterPlan plan) throws DdlException {

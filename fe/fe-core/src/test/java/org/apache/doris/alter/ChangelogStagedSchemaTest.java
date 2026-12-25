@@ -1401,6 +1401,69 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void initialReservationYieldsBeforeCountingAnotherPartition() throws Exception {
+        verifyReservationHandoff(1);
+    }
+
+    @Test
+    void reservationRecheckYieldsWithoutAllocatingAnotherRange() throws Exception {
+        verifyReservationHandoff(3);
+    }
+
+    private void verifyReservationHandoff(long interruptAt) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        var placement = Mockito.spy(table.getPartitionInfo());
+        Mockito.doReturn(placement).when(table).getPartitionInfo();
+        var writer = new CompletableFuture<Void>();
+        var scanned = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            long current = scanned.incrementAndGet();
+            if (current == interruptAt) {
+                queueWriter(table, writer, () -> commitBase(table, 4, 41));
+            } else if (current == interruptAt + 1) {
+                Assertions.assertTrue(writer.isDone(), "reservation kept scanning past a queued writer");
+            }
+            return call.callRealMethod();
+        }).when(placement).getReplicaAllocation(Mockito.anyLong());
+        ChangelogSwitchInfo job = ChangelogPreparation.begin(env, db, table, plan);
+        writer.get(5, TimeUnit.SECONDS);
+        Assertions.assertEquals(41, table.getPartition(4).getCommittedVersion());
+        Assertions.assertEquals(4, job.getPlacement().getPairs().size());
+        Assertions.assertEquals(1, journal.size());
+        Assertions.assertEquals(job.getJobId(), journal.get(0).getJobId());
+        Assertions.assertEquals(job.getPartitionVersions(), journal.get(0).getPartitionVersions());
+        Assertions.assertEquals(job.getPlacement(), journal.get(0).getPlacement());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Mockito.verify(env).getIdGeneratorBuffer(8L);
+    }
+
+    @Test
+    void sustainedReservationContentionStopsOnlyTheAlter() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        Mockito.doReturn(true).when(table).hasChangelogLockWaiters();
+        DdlException busy = Assertions.assertThrows(DdlException.class,
+                () -> ChangelogPreparation.begin(env, db, table, plan));
+        Assertions.assertTrue(busy.getMessage().contains("yielded"));
+        Mockito.verify(env, Mockito.never()).getIdGeneratorBuffer(Mockito.anyLong());
+        Assertions.assertTrue(journal.isEmpty());
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+        Mockito.doCallRealMethod().when(table).hasChangelogLockWaiters();
+        Assertions.assertNotNull(ChangelogPreparation.begin(env, db, table, plan));
+        Mockito.verify(env).getIdGeneratorBuffer(8L);
+        Assertions.assertEquals(1, journal.size());
+    }
+
+    @Test
     void initialPlacementContentionCannotJournalAPartialMap() throws Exception {
         OlapTable table = Mockito.spy(existingTable());
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
@@ -2238,9 +2301,14 @@ class ChangelogStagedSchemaTest {
     }
 
     private static void queueWriter(OlapTable table, CompletableFuture<Void> writer) {
+        queueWriter(table, writer, () -> { });
+    }
+
+    private static void queueWriter(OlapTable table, CompletableFuture<Void> writer, Runnable update) {
         CompletableFuture.runAsync(() -> {
             table.writeLock();
             try {
+                update.run();
                 writer.complete(null);
             } finally {
                 table.writeUnlock();
