@@ -291,7 +291,7 @@ public class EditLog {
     private final BlockingQueue<EditLogItem> logEditQueue = new LinkedBlockingQueue<>();
     private final Thread flushThread;
     // The same EditLog and queue can survive a close/open cycle. A provisional
-    // activation belongs only to the session in which it reserved its position.
+    // activation or prepared switch edit must not cross that boundary.
     private volatile Object changelogSession;
 
     private EditLogOutputStream editStream = null;
@@ -2558,7 +2558,8 @@ public class EditLog {
         if (info.getState() == ChangelogSwitchInfo.State.DISABLED) {
             throw new DdlException("Cannot enqueue a disable decision as a preparation intent");
         }
-        if (!Config.enable_batch_editlog || getNumEditStreams() == 0 || !flushThread.isAlive()) {
+        Object session = changelogSession;
+        if (!canOrderChangelog(session) || getNumEditStreams() == 0) {
             throw new DdlException("Online changelog preparation requires an asynchronous edit log");
         }
         short op = OperationType.OP_CHANGELOG_SWITCH_INTENT;
@@ -2570,7 +2571,9 @@ public class EditLog {
         }
         EditLogItem item = new EditLogItem(op, entity);
         return () -> {
-            if (!Config.enable_batch_editlog || !flushThread.isAlive() || !logEditQueue.offer(item)) {
+            // Serialization ran outside the table lock. Reject stale work before offering,
+            // so the caller can release its reservation without waiting on a dead journal.
+            if (!canOrderChangelog(session) || !logEditQueue.offer(item)) {
                 throw new DdlException("Cannot enqueue changelog preparation");
             }
             return item;

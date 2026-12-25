@@ -35,6 +35,7 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.persist.ChangelogActivationDecisionTest;
 import org.apache.doris.persist.ChangelogSwitchInfo;
@@ -569,6 +570,56 @@ class ChangelogConcurrentCommitTest {
         handoff("journalEpoch");
     }
 
+    private EditLog openedJournal(LinkedBlockingQueue<EditLog.EditLogItem> queue, Thread flusher) throws Exception {
+        var journal = Mockito.mock(EditLog.class);
+        Deencapsulation.setField(journal, "logEditQueue", queue);
+        Deencapsulation.setField(journal, "flushThread", flusher);
+        Deencapsulation.setField(journal, "journal", Mockito.mock(org.apache.doris.journal.Journal.class));
+        Mockito.doCallRealMethod().when(journal).getNumEditStreams();
+        Mockito.doCallRealMethod().when(journal).open();
+        Mockito.doCallRealMethod().when(journal).close();
+        journal.open();
+        return journal;
+    }
+
+    @Test
+    void stalePreparationCannotReleaseCleanupInAnotherJournalSession() throws Exception {
+        boolean batch = Config.enable_batch_editlog;
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            ChangelogSwitchInfo initial = buildPreparation(db, table);
+            ChangelogSwitchInfo cancelled = initial.prepared().cancelled();
+            Config.enable_batch_editlog = true;
+            var queue = new LinkedBlockingQueue<EditLog.EditLogItem>();
+            EditLog journal = openedJournal(queue, Thread.currentThread());
+            Mockito.doCallRealMethod().when(journal).prepareChangelogSwitchIntent(Mockito.any());
+            for (var intent : List.of(cancelled.cleaned(), cancelled, initial.prepared(), initial)) {
+                var prior = journal.prepareChangelogSwitchIntent(intent);
+                journal.close();
+                journal.open();
+                Assertions.assertThrows(DdlException.class, prior::enqueue);
+                Assertions.assertTrue(queue.isEmpty());
+                var interrupted = journal.prepareChangelogSwitchIntent(intent);
+                journal.close();
+                Assertions.assertThrows(DdlException.class, interrupted::enqueue);
+                Assertions.assertThrows(DdlException.class,
+                        () -> journal.prepareChangelogSwitchIntent(intent));
+                Assertions.assertTrue(queue.isEmpty());
+                journal.open();
+                var retry = journal.prepareChangelogSwitchIntent(intent).enqueue();
+                Assertions.assertSame(retry, queue.poll());
+                Assertions.assertTrue(queue.isEmpty());
+                ChangelogActivationDecisionTest.confirm(retry);
+            }
+        } finally {
+            Config.enable_batch_editlog = batch;
+        }
+    }
+
     private EditLog.EditLogItem offerToJournal(String mode, Env leader, ChangelogPreparation.CatchUpPass pass,
             LinkedBlockingQueue<EditLog.EditLogItem> queue) throws Exception {
         boolean batch = Config.enable_batch_editlog;
@@ -578,15 +629,7 @@ class ChangelogConcurrentCommitTest {
         try {
             Config.enable_batch_editlog = !"journalSync".equals(mode);
             Config.forbid_running_alter_job = false;
-            var journal = Mockito.mock(EditLog.class);
-            Deencapsulation.setField(journal, "logEditQueue", queue);
-            Deencapsulation.setField(journal, "flushThread",
-                    "journalDead".equals(mode) ? new Thread() : Thread.currentThread());
-            Deencapsulation.setField(journal, "journal", Mockito.mock(org.apache.doris.journal.Journal.class));
-            Mockito.doCallRealMethod().when(journal).getNumEditStreams();
-            Mockito.doCallRealMethod().when(journal).open();
-            Mockito.doCallRealMethod().when(journal).close();
-            journal.open();
+            EditLog journal = openedJournal(queue, "journalDead".equals(mode) ? new Thread() : Thread.currentThread());
             Mockito.doCallRealMethod().when(journal).tryChangelogActivation(Mockito.any());
             Mockito.when(leader.getEditLog()).thenReturn(journal);
             var fe = Mockito.mock(org.apache.doris.system.Frontend.class);
