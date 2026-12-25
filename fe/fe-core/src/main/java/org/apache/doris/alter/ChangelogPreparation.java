@@ -1444,11 +1444,15 @@ public final class ChangelogPreparation {
         boolean quiet = cursor.isComplete() && cursor.getAfter().equals(upper)
                 && upper.equals(job.getFrozenCut().getCommitted()) && visibleThrough(cursor, sample)
                 && canVerifyPrefix && unchangedEmptyWindow(cursor, readWindow(env, job, cursor));
-        boolean candidate = !cursor.isComplete() || quiet || verification != null;
+        // A previously derived page cannot advance without every unfinished partition's next head.
+        // Keep checking the FE sample, but collect no replica receipts until a fresh page is possible.
+        boolean awaitingHead = prior != null && cursor == prior.cursor && !prior.pinned.isEmpty()
+                && !cursor.isComplete() && check.getPendingWrites().isEmpty() && awaitingPublication(cursor, sample);
+        boolean candidate = !awaitingHead && (!cursor.isComplete() || quiet || verification != null);
         Map<Long, BooleanSupplier> endpoints = new HashMap<>();
         Map<Long, Long> confirmed = new HashMap<>();
         for (Map.Entry<Long, CatchUpTarget> entry : targets.entrySet()) {
-            if (quiet || entry.getValue().visible > entry.getValue().start) {
+            if (!awaitingHead && (quiet || entry.getValue().visible > entry.getValue().start)) {
                 confirmed.put(entry.getKey(), entry.getValue().visible);
             }
         }
@@ -1472,13 +1476,13 @@ public final class ChangelogPreparation {
         int sources = ChangelogInspection.inspect(env, table, job, check, sender);
         Map<Long, Published> manifest = verification == null ? check.getPublished() : verification.ordered;
         boolean chunked = verification != null && verification.legs > Verification.CHUNK_LEGS;
-        int published = chunked ? 0 : ChangelogInspection.inspectPublished(env, table, job, check, sample,
-                sender, evidence, manifest,
+        int published = chunked || awaitingHead ? 0 : ChangelogInspection.inspectPublished(
+                env, table, job, check, sample, sender, evidence, manifest,
                 verification == null ? () -> true : () -> currentSample(env, table, job, epoch, check));
         for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
             ReplicaPair pair = entry.getValue();
             CatchUpTarget target = targets.get(pair.getPartitionId());
-            if (target.visible == target.start && !quiet) {
+            if (awaitingHead || (target.visible == target.start && !quiet)) {
                 continue;
             }
             if (quiet && (!candidate || !endpoints.get(entry.getKey()).getAsBoolean())) {
@@ -2049,6 +2053,17 @@ public final class ChangelogPreparation {
             LOG.debug("No activation evidence for changelog job {}", job.getJobId(), unavailable);
             return null;
         }
+    }
+
+    private static boolean awaitingPublication(ChangelogSourceWindow cursor, Map<Long, CatchUpTarget> sample) {
+        for (var entry : cursor.getAfter().entrySet()) {
+            long id = entry.getKey();
+            long after = entry.getValue();
+            if (after < cursor.getUpper().get(id) && sample.get(id).visible == after) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean visibleThrough(ChangelogSourceWindow cursor, Map<Long, CatchUpTarget> current) {

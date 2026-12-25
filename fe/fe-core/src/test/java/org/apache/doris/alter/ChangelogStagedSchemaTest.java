@@ -3810,6 +3810,40 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void unpublishedHeadDefersReplicaReadsUntilAWholePageCanAdvance() throws Exception {
+        EventPass pass = new EventPass();
+        commitBase(pass.table, 5, 52);
+        pass.run(1);
+        var cursor = pass.recovery.lastObservation(pass.job).cursor;
+        int pages = pass.starts.size();
+        for (int visit = 0; visit < 3; visit++) {
+            pass.run(0);
+            var stalled = pass.recovery.lastObservation(pass.job);
+            Assertions.assertSame(cursor, stalled.cursor);
+            Assertions.assertNull(stalled.activation);
+            Assertions.assertEquals(pages, pass.starts.size());
+            Assertions.assertEquals(List.of(0, 0, 0), List.of(pass.reads, pass.prefixes, pass.calls.size()));
+            Assertions.assertTrue(stalled.confirmedVersions.isEmpty());
+            Assertions.assertEquals(0, stalled.publishedSources);
+        }
+        // Visibility alone cannot supply the skipped replica evidence.
+        pass.table.getPartition(5).setVisibleVersionAndTime(52, 123470);
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        pass.manifests.put(74L, pass.published(74, Map.of(5L, 52L), 502));
+        pass.rejectPrefix = true;
+        pass.run(0);
+        Assertions.assertTrue(pass.reads > 0);
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        Assertions.assertSame(cursor, pass.recovery.lastObservation(pass.job).cursor);
+        pass.rejectPrefix = false;
+        pass.run(2);
+        Assertions.assertEquals(List.of(501L, 501L, 502L, 502L),
+                pass.calls.stream().map(TChangelogDeriveRequest::getEventTso).collect(Collectors.toList()));
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void delayedEarlierCommitStaysAheadOfAnAlreadyVisibleLaterPartition() throws Exception {
         EventPass pass = new EventPass();
         pass.manifests = new HashMap<>(pass.check.getPublished());
