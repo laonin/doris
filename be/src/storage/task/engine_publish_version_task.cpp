@@ -335,6 +335,16 @@ Status EnginePublishVersionTask::execute() {
                              << "transaction_id=" << transaction_id << ", tablet_id=" << tablet_id
                              << ", version=" << par_ver_info.version;
             } else {
+                // A private companion shares the partition but is not a participant
+                // in this base-only transaction. Do not report it as success or error.
+                if (tablet->is_changelog_tablet() && tablet->partition_id() == partition_id &&
+                    tablet->tablet_uid() == tablet_info.tablet_uid &&
+                    _publish_version_req.__isset.changelog_column_mappings && mappings.empty() &&
+                    _publish_version_req.__isset.base_tablet_ids &&
+                    _engine.tablet_manager()->is_private_changelog_for_publish(
+                            tablet, transaction_id, version, _publish_version_req.base_tablet_ids)) {
+                    continue;
+                }
                 // check if the version exist, if not exist, then set publish failed
                 if (_error_tablet_ids->find(tablet_id) == _error_tablet_ids->end()) {
                     if (tablet->check_version_exist(version)) {

@@ -95,6 +95,7 @@
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
+#include "util/threadpool.h"
 #include "util/uid_util.h"
 
 using ::testing::_;
@@ -3416,6 +3417,89 @@ TEST_F(ChangelogPairManagerTest, PendingAttachmentDefersCancel) {
     ASSERT_TRUE(rollback_writer().ok());
     EXPECT_TRUE(cancel(op).ok());
     EXPECT_EQ(nullptr, mgr->get_tablet(102));
+}
+
+static void check_base_republish(const TPublishVersionRequest& req, bool child_success,
+                                 bool child_error) {
+    auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+    if (!engine.tablet_publish_txn_thread_pool()) {
+        ASSERT_TRUE(ThreadPoolBuilder("BaseOnlyRepublish")
+                            .set_min_threads(0)
+                            .set_max_threads(1)
+                            .build(&engine._tablet_publish_txn_thread_pool)
+                            .ok());
+    }
+    std::set<TTabletId> errors;
+    std::map<TTabletId, TVersion> success;
+    std::vector<DiscontinuousVersionTablet> gaps;
+    std::map<TTableId, std::map<TTabletId, int64_t>> deltas;
+    EnginePublishVersionTask task(engine, req, &errors, &success, &gaps, &deltas);
+    ASSERT_TRUE(task.execute().ok());
+    EXPECT_TRUE(success.contains(101));
+    EXPECT_FALSE(errors.contains(101));
+    EXPECT_EQ(child_success, success.contains(102));
+    EXPECT_EQ(child_error, errors.contains(102));
+}
+
+static TPublishVersionRequest base_republish_request() {
+    TPartitionVersionInfo part;
+    part.__set_partition_id(456);
+    part.__set_version(6);
+    part.__set_version_hash(0);
+    part.__set_commit_tso(-1);
+    TPublishVersionRequest req;
+    req.__set_transaction_id(73);
+    req.__set_partition_version_infos({part});
+    req.__set_base_tablet_ids({101});
+    req.__set_changelog_column_mappings({});
+    return req;
+}
+
+TEST_F(ChangelogPairManagerTest, RepublishBaseOnlyVersionWhilePreparationOrCleanupIsPending) {
+    // Real staged source, published by TxnManager at version 6. The companion
+    // still has only [0,5]. A retry no longer has a transaction-map entry.
+    TChangelogInspectResult source;
+    ASSERT_NO_FATAL_FAILURE(check_published_source(true, false, false, true, false, false, nullptr,
+                                                   &source));
+    auto req = base_republish_request();
+    check_base_republish(req, false, false);
+    req.__set_transaction_id(74);
+    check_base_republish(req, false, true);
+    req.__set_transaction_id(73);
+    req.__isset.changelog_column_mappings = false;
+    check_base_republish(req, false, true);
+    TChangelogIndexWriteSnapshot snapshot;
+    snapshot.__set_source_index_id(81);
+    snapshot.__set_mappings(source.observed.plan.mapping);
+    req.__set_changelog_column_mappings({snapshot});
+    check_base_republish(req, false, true);
+    req.__set_changelog_column_mappings({});
+    auto stop = op;
+    stop.__set_action(Action::CANCEL);
+    ASSERT_TRUE(fail_pair_put(stop, 2).is<ErrorCode::IO_ERROR>());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    ASSERT_EQ(ChangelogPairPB::CANCELLED,
+              mgr->get_tablet(101)->tablet_meta()->changelog_pair()->phase());
+    check_base_republish(req, false, false);
+    EXPECT_EQ(Version(0, 5), mgr->get_tablet(102)->max_version());
+    ASSERT_TRUE(cancel(op).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, PublishedOwnerKeepsCompanionInVersionReport) {
+    Activation decision;
+    ASSERT_NO_FATAL_FAILURE(activation_fixture(&decision));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    const auto child = mgr->get_tablet(102);
+    ASSERT_TRUE(child);
+    check_base_republish(base_republish_request(), false, false);
+    auto publish = op;
+    publish.__set_action(Action::PUBLISH);
+    auto lookup = [&](int64_t, int64_t) { return std::make_shared<const Activation>(decision); };
+    ASSERT_TRUE(mgr->switch_changelog_pair(publish, lookup).ok());
+    ASSERT_EQ(ChangelogPairPB::PREPARED, child->tablet_meta()->changelog_pair()->phase());
+    check_base_republish(base_republish_request(), true, false);
 }
 
 TEST_F(ChangelogPairManagerTest, BaseOnlyTxnDoesNotBlockPreparation) {

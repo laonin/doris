@@ -3915,6 +3915,68 @@ void TabletManager::update_root_path_info(std::map<string, DataDirInfo>* path_ma
     for_each_tablet(handler, filter);
 }
 
+// PREPARE puts the private tablet in the partition map before any dual write.
+// Its PREPARED tag survives publication, so never classify it by that tag alone.
+// Only omit it for a proven, already visible base-only write. Contention or
+// missing evidence falls back to the normal version check.
+bool TabletManager::is_private_changelog_for_publish(const TabletSharedPtr& child, int64_t txn_id,
+                                                      const Version& version,
+                                                      const std::set<TTabletId>& base_ids) {
+    if (txn_id <= 0 || !child || !child->is_changelog_tablet() || version.first != version.second) {
+        return false;
+    }
+    auto& dest = _get_tablets_shard_lock(child->tablet_id());
+    std::shared_lock dest_lock(dest, std::try_to_lock);
+    if (!dest_lock || _get_tablet_unlocked(child->tablet_id()) != child || !child->is_used()) {
+        return false;
+    }
+    std::shared_lock child_header(child->get_header_lock(), std::try_to_lock);
+    if (!child_header) {
+        return false;
+    }
+    const auto& pair = child->tablet_meta()->changelog_pair();
+    if (!pair || pair->phase() != ChangelogPairPB::PREPARED || pair->has_activation() ||
+        !changelog_pair::valid(*pair) || !base_ids.contains(pair->base_tablet_id()) ||
+        pair->companion_tablet_id() != child->tablet_id() ||
+        pair->companion_replica_id() != child->replica_id() ||
+        pair->schema_hash() != child->schema_hash() ||
+        pair->path_hash() != static_cast<int64_t>(child->data_dir()->path_hash()) ||
+        child->tablet_state() != TabletState::TABLET_RUNNING ||
+        child->tablet_meta()->changelog_tablet_id() != 0 || version.first <= pair->start_version()) {
+        return false;
+    }
+    auto& origin = _get_tablets_shard_lock(pair->base_tablet_id());
+    std::shared_lock origin_lock(origin, std::defer_lock);
+    if (&origin != &dest && !origin_lock.try_lock()) {
+        return false;
+    }
+    auto base = _get_tablet_unlocked(pair->base_tablet_id());
+    if (!base || !base->is_used() || base->data_dir() != child->data_dir()) {
+        return false;
+    }
+    std::shared_lock base_header(base->get_header_lock(), std::try_to_lock);
+    if (!base_header || base->is_changelog_tablet() ||
+        base->tablet_meta()->changelog_tablet_id() != 0 ||
+        base->tablet_state() != TabletState::TABLET_RUNNING || base->table_id() != child->table_id() ||
+        base->partition_id() != child->partition_id() ||
+        base->replica_id() != pair->base_replica_id()) {
+        return false;
+    }
+    const auto& owner = base->tablet_meta()->changelog_pair();
+    if (!owner || owner->has_activation() || !changelog_pair::matches(*owner, *pair) ||
+        (owner->phase() != ChangelogPairPB::PREPARED &&
+         owner->phase() != ChangelogPairPB::CANCELLED)) {
+        return false;
+    }
+    // A retry can arrive after TxnManager has erased its entry. Do not infer
+    // the original transaction from a compacted version range.
+    auto rows = base->get_rowset_by_version(version);
+    return rows && rows->rowset_meta_state() == VISIBLE && rows->txn_id() == txn_id &&
+           rows->rowset_meta()->tablet_id() == base->tablet_id() &&
+           rows->rowset_meta()->tablet_uid() == base->tablet_uid() &&
+           !rows->rowset_meta()->changelog_group();
+}
+
 void TabletManager::get_partition_related_tablets(int64_t partition_id,
                                                   std::set<TabletInfo>* tablet_infos) {
     std::shared_lock rdlock(_partitions_lock);

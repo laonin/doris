@@ -216,6 +216,10 @@ public:
 
     void get_partition_related_tablets(int64_t partition_id, std::set<TabletInfo>* tablet_infos);
 
+    bool is_private_changelog_for_publish(const TabletSharedPtr& child, int64_t txn_id,
+                                          const Version& version,
+                                          const std::set<TTabletId>& base_ids);
+
     void get_partitions_visible_version(std::map<int64_t, int64_t>* partitions_version);
 
     void update_partitions_visible_version(const std::map<int64_t, int64_t>& partitions_version);
