@@ -3916,6 +3916,56 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void unchangedCollectingWriterDoesNotReplayACompletedRange() throws Exception {
+        EventPass pass = completedTwoPages();
+        collectingWriter(pass);
+        var manager = pass.env.getGlobalTransactionMgr();
+        var pending = ChangelogWritePlan.CommitStatus.PENDING_WRITES;
+        pass.run(0, pending);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.starts.clear();
+        for (int visit = 0; visit < 3; ++visit) {
+            pass.run(0, pending);
+            var held = pass.recovery.lastObservation(pass.job);
+            Assertions.assertNull(held.prepareActivation());
+            Assertions.assertNull(held.activation);
+            Assertions.assertEquals(List.of(0, 0, 0, 0),
+                    List.of(pass.reads, pass.prefixes, pass.calls.size(), pass.starts.size()));
+        }
+
+        // A different writer must get a fresh visit even if no partition version moved.
+        Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of(1173L, ChangelogWritePlan.Status.COLLECTING));
+        pass.run(0, pending);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+
+        // A second transaction may publish while that same writer is still collecting.
+        pass.manifests.put(2172L, pass.published(2172, Map.of(4L, 172L), 630));
+        commitBase(pass.table, 4, 172);
+        pass.table.getPartition(4).setVisibleVersionAndTime(172, 123471);
+        pass.run(1, pending);
+        Assertions.assertEquals(2, pass.calls.size());
+        Assertions.assertEquals(630, pass.calls.get(1).getEventTso());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+
+        // Finishing without a version change still requires the complete history.
+        Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of());
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        pass.loseReplyAt = 264;
+        pass.run(0);
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.loseReplyAt = 0;
+        pass.run(0);
+        Assertions.assertEquals(528, pass.reads);
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertEquals(Map.of(4L, 172L, 5L, 51L),
+                pass.recovery.lastObservation(pass.job).activation.getCommitted());
+    }
+
+    @Test
     void collectingFirstWriterMayFinishDuringFrozenPrefixConfirmation() throws Exception {
         EventPass pass = firstArrival(true, true);
         collectingWriter(pass);

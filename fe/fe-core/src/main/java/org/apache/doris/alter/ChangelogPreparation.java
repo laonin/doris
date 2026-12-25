@@ -1166,6 +1166,7 @@ public final class ChangelogPreparation {
         final Map<Long, Long> committed;
         final Map<Long, Long> prefixDebt;
         final Map<Long, Long> advancedThrough;
+        private final Map<Long, Status> pendingWrites;
 
         final boolean completeOrder;
         final Map<Long, Published> ordered;
@@ -1180,6 +1181,7 @@ public final class ChangelogPreparation {
                 Map<Long, CatchUpTarget> latest, CommitCheck check, Map<Long, Published> published) {
             this.epoch = epoch;
             this.lowerBound = lowerBound;
+            pendingWrites = Map.copyOf(check.getPendingWrites());
             Map<Long, Long> versions = new HashMap<>();
             Map<Long, Long> debt = new HashMap<>();
             Map<Long, Long> after = new HashMap<>();
@@ -1527,8 +1529,16 @@ public final class ChangelogPreparation {
         // finish while we verify older, visible rows. Keep this work private until
         // a different, stable sample covers its independently verified suffix.
         boolean canVerifyPrefix = Verification.canVerifyPrefix(check);
+        // A long-running writer can hold the same completed window for many visits.
+        // Defer historical RPCs only. A new writer set, version or endpoint requires
+        // a fresh pass, and this scheduling hint never contributes activation evidence.
+        boolean awaitingWriter = cursor != null && cursor.isComplete() && cursor.getAfter().equals(upper)
+                && !upper.equals(job.getFrozenCut().getCommitted()) && !prior.pinned.isEmpty()
+                && prior.commitStatus == CommitStatus.PENDING_WRITES && !check.getPendingWrites().isEmpty()
+                && prior.cut.pendingWrites.equals(check.getPendingWrites());
         Verification verification = null;
-        if (cursor != null && cursor.isComplete() && !cursor.getAfter().equals(job.getFrozenCut().getCommitted())
+        if (!awaitingWriter && cursor != null && cursor.isComplete()
+                && !cursor.getAfter().equals(job.getFrozenCut().getCommitted())
                 && (cursor.getAfter().equals(upper) || prior.derivedTransactions > 0)
                 && canVerifyPrefix && sample.values().stream().allMatch(part -> part.committed == part.visible)) {
             verification = Verification.collect(env, table, job, epoch, check, cursor.getAfter(), upper);
@@ -1550,11 +1560,12 @@ public final class ChangelogPreparation {
         // collected afresh once the missing head becomes visible.
         boolean awaitingHead = prior != null && cursor == prior.cursor && !prior.pinned.isEmpty()
                 && !cursor.isComplete() && awaitingPublication(cursor, sample);
-        boolean candidate = !awaitingHead && (!cursor.isComplete() || quiet || verification != null);
+        boolean deferHistory = awaitingHead || awaitingWriter;
+        boolean candidate = !deferHistory && (!cursor.isComplete() || quiet || verification != null);
         Map<Long, BooleanSupplier> endpoints = new HashMap<>();
         Map<Long, Long> confirmed = new HashMap<>();
         for (Map.Entry<Long, CatchUpTarget> entry : targets.entrySet()) {
-            if (!awaitingHead && (quiet || entry.getValue().visible > entry.getValue().start)) {
+            if (!deferHistory && (quiet || entry.getValue().visible > entry.getValue().start)) {
                 confirmed.put(entry.getKey(), entry.getValue().visible);
             }
         }
@@ -1578,13 +1589,13 @@ public final class ChangelogPreparation {
         int sources = ChangelogInspection.inspect(env, table, job, check, sender);
         Map<Long, Published> manifest = verification == null ? check.getPublished() : verification.ordered;
         boolean chunked = verification != null && verification.legs > Verification.CHUNK_LEGS;
-        int published = chunked || awaitingHead ? 0 : ChangelogInspection.inspectPublished(
+        int published = chunked || deferHistory ? 0 : ChangelogInspection.inspectPublished(
                 env, table, job, check, sample, sender, evidence, manifest,
                 verification == null ? () -> true : () -> currentSample(env, table, job, epoch, check));
         for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
             ReplicaPair pair = entry.getValue();
             CatchUpTarget target = targets.get(pair.getPartitionId());
-            if (awaitingHead || (target.visible == target.start && !quiet)) {
+            if (deferHistory || (target.visible == target.start && !quiet)) {
                 continue;
             }
             if (quiet && (!candidate || !endpoints.get(entry.getKey()).getAsBoolean())) {
