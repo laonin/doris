@@ -1811,7 +1811,6 @@ public final class ChangelogPreparation {
             // Every refresh needs a new FE observation and a complete source scan.
             // Only private work can overlap another commit. Never reuse an
             // older candidate when a new source, receipt or endpoint cannot be verified.
-            Map<Long, Published> retained = null;
             int refreshes = 0;
             // Charge every suffix transaction from the end actually inspected, including
             // versions already committed but not yet visible when this visit began.
@@ -1823,11 +1822,20 @@ public final class ChangelogPreparation {
                         || !stableSample(env, table, job, epoch, finalCheck);
                 if (!moved || ready.ordered.isEmpty()) {
                     // An empty first window must be checked even if a commit just arrived.
-                    retained = ready.reread(env, table, job, epoch, finalCheck);
-                    if (retained == null || (!moved && stableSample(env, table, job, epoch, finalCheck))) {
+                    var retained = ready.reread(env, table, job, epoch, finalCheck);
+                    if (retained == null) {
                         break;
                     }
-                    retained = null;
+                    if (!moved && stableSample(env, table, job, epoch, finalCheck)) {
+                        var attempt = finishActivation(env, table, job, staged, epoch, finalCheck, cut,
+                                ready.end.getUpper(), evidence, endpoints, retained);
+                        if (!attempt.changed()) {
+                            activation = attempt.decision();
+                            break;
+                        }
+                        // A writer finished during the last replica checks. Charge it against
+                        // this visit's existing refresh budget and reread the extended range.
+                    }
                 }
                 if (++refreshes > Verification.MAX_REFRESHES) {
                     // A later write exhausted this visit. Retain only the last fully checked
@@ -1871,10 +1879,6 @@ public final class ChangelogPreparation {
                 if (derived > 0) {
                     derived = extension.ordered.size();
                 }
-            }
-            if (retained != null) {
-                activation = finishActivation(env, table, job, staged, epoch, finalCheck, cut,
-                        ready.end.getUpper(), evidence, endpoints, retained);
             }
             if (activation != null) {
                 verifiedBy = finalCheck;
@@ -2320,7 +2324,12 @@ public final class ChangelogPreparation {
                 && page.getNext().isComplete() && page.getNext().getAfter().equals(window.getAfter());
     }
 
-    private static ActivationDecision finishActivation(Env env, OlapTable table, ChangelogSwitchInfo job,
+    private record ActivationAttempt(ActivationDecision decision, boolean changed) {
+        private static final ActivationAttempt REJECTED = new ActivationAttempt(null, false);
+        private static final ActivationAttempt CHANGED = new ActivationAttempt(null, true);
+    }
+
+    private static ActivationAttempt finishActivation(Env env, OlapTable table, ChangelogSwitchInfo job,
             ChangelogStagedSchema staged, long epoch, CommitCheck check, CommitCut cut,
             Map<Long, Long> committed, ChangelogInspection.Evidence evidence,
             Map<Long, BooleanSupplier> endpoints, Map<Long, Published> retained) {
@@ -2329,20 +2338,22 @@ public final class ChangelogPreparation {
             if (coverage == null || !staged.checkRollingPlacement(table, job)
                     || !endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
                     || !ChangelogStagedSchema.isCurrent(env, table, job)) {
-                return null;
+                return ActivationAttempt.REJECTED;
             }
             if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-                return null;
+                return ActivationAttempt.REJECTED;
             }
             try {
                 if (table.getChangelogSwitchIntent() != job || env.getEpoch() != epoch
-                        || table.getBaseIndexId() != job.getPlacement().getSourceIndexId()
-                        || env.getGlobalTransactionMgr().recheckChangelogCommits(table, check)
-                                != CommitStatus.BE_UNVERIFIED) {
-                    return null;
+                        || table.getBaseIndexId() != job.getPlacement().getSourceIndexId()) {
+                    return ActivationAttempt.REJECTED;
                 }
-                if (!matchesVisibleCut(table, job, committed, () -> true)) {
-                    return null;
+                CommitStatus status = env.getGlobalTransactionMgr().recheckChangelogCommits(table, check);
+                if (status == CommitStatus.CHANGED) {
+                    return ActivationAttempt.CHANGED;
+                }
+                if (status != CommitStatus.BE_UNVERIFIED || !matchesVisibleCut(table, job, committed, () -> true)) {
+                    return ActivationAttempt.REJECTED;
                 }
             } finally {
                 table.readUnlock();
@@ -2350,12 +2361,16 @@ public final class ChangelogPreparation {
             if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)
                     || !endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
                     || job.expiredAt(System.currentTimeMillis())) {
-                return null;
+                return ActivationAttempt.REJECTED;
             }
-            return ActivationDecision.fromCoverage(coverage);
+            var decision = ActivationDecision.fromCoverage(coverage);
+            // The last endpoint checks run outside the lock. Never hand out a stale
+            // candidate. An extension must independently prove CHANGED under the lock.
+            return stableSample(env, table, job, epoch, check)
+                    ? new ActivationAttempt(decision, false) : ActivationAttempt.CHANGED;
         } catch (AnalysisException | IllegalArgumentException unavailable) {
             LOG.debug("No activation evidence for changelog job {}", job.getJobId(), unavailable);
-            return null;
+            return ActivationAttempt.REJECTED;
         }
     }
 

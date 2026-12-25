@@ -263,7 +263,6 @@ public final class ChangelogInspection {
                         || !prefixes.keySet().equals(job.getPlacement().getPairs().keySet())) {
                     return null;
                 }
-                through.putAll(prefixes);
             }
             if (!fold(cut)) {
                 return null;
@@ -276,7 +275,10 @@ public final class ChangelogInspection {
                     return null;
                 }
             }
-            // A suffix still requires event receipts on every replica, even for zero rows.
+            // A first write to an idle partition can arrive during final validation.
+            // Keep prefix-only replicas out of the event ledger so fold() still checks
+            // both tablet identities when this pass extends to include that write.
+            Map<Long, Long> covered = through;
             for (var pair : job.getPlacement().getPairs().entrySet()) {
                 long partition = pair.getValue().getPartitionId();
                 Long end = through.get(pair.getKey());
@@ -284,14 +286,17 @@ public final class ChangelogInspection {
                         && cut.committed.get(partition).equals(committed.get(partition))) {
                     end = prefixes.get(pair.getKey());
                     if (end != null) {
-                        through.put(pair.getKey(), end);
+                        if (covered == through) {
+                            covered = new HashMap<>(through);
+                        }
+                        covered.put(pair.getKey(), end);
                     }
                 }
                 if (end == null || !end.equals(committed.get(pair.getValue().getPartitionId()))) {
                     return null;
                 }
             }
-            return new Coverage(job, committed, through, lastCommits);
+            return new Coverage(job, committed, covered, lastCommits);
         }
     }
 

@@ -2314,6 +2314,13 @@ class ChangelogStagedSchemaTest {
         Consumer<TChangelogInspectResult> firstRead = reply -> {};
         Runnable afterWindow = () -> {};
         Runnable appendCommitted = () -> {};
+        BooleanSupplier endpoint = () -> true;
+        boolean aliasFirstTablet;
+
+        @Override
+        public BooleanSupplier pin(long backend, long path) {
+            return () -> endpoint.getAsBoolean();
+        }
 
         EventPass() throws Exception {
             this(List.of());
@@ -2447,6 +2454,9 @@ class ChangelogStagedSchemaTest {
             long txn = request.getPlan().getWriteTxnId();
             var result = sourceReply(request).setBaseUid(new TUniqueId(1, id)).setCompanionUid(new TUniqueId(2, id))
                     .setLoadId(new TUniqueId(5, txn)).setRowsetId("source-" + txn + "-" + id);
+            if (aliasFirstTablet && id == 509) {
+                result.setBaseUid(new TUniqueId(1, 409));
+            }
             if (replaceTailUid && txn == 1172) {
                 result.setBaseUid(new TUniqueId(99, id));
             }
@@ -3885,9 +3895,11 @@ class ChangelogStagedSchemaTest {
         Mockito.when(manager.inspectChangelogCommits(pass.job))
                 .thenAnswer(call -> pass.manifests.containsKey(1172L) ? next : pass.check);
         pass.duringQuietCheck = () -> {
-            if (pass.quietReplies.size() != 1) {
-                return;
+            if (pass.quietReplies.size() == 1) {
+                pass.appendCommitted.run();
             }
+        };
+        pass.appendCommitted = () -> {
             Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
             try {
                 pass.manifests.put(1172L, extra);
@@ -4338,6 +4350,84 @@ class ChangelogStagedSchemaTest {
             }
         };
         return pass;
+    }
+
+    private EventPass writeDuringFinalPin(int pin, boolean invalidateEndpoint) throws Exception {
+        EventPass pass = extendingPass();
+        pass.change = reply -> {};
+        AtomicLong pins = new AtomicLong();
+        pass.endpoint = () -> {
+            // Two forward pages and two reverse reads. Fire outside the table lock,
+            // either before the last commit check or on the very last endpoint.
+            if (pass.starts.size() == 4 && pins.incrementAndGet() == pin) {
+                pass.appendCommitted.run();
+                return !invalidateEndpoint;
+            }
+            return true;
+        };
+        return pass;
+    }
+
+    @Test
+    void writeDuringFirstFinalPinExtendsTheVerifiedRange() throws Exception {
+        checkWriteDuringFinalPin(1);
+    }
+
+    @Test
+    void writeDuringLastFinalPinCannotLeaveAnOutdatedDecision() throws Exception {
+        checkWriteDuringFinalPin(8);
+    }
+
+    private void checkWriteDuringFinalPin(int pin) throws Exception {
+        EventPass pass = writeDuringFinalPin(pin, false);
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(172, pass.table.getPartition(4).getCommittedVersion());
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 172L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 630L, 5L, 500L), result.activation.getLastCommits());
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertEquals(8, pass.starts.size());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void lateWriterCannotMaskLostReceiptOrEndpointChange() throws Exception {
+        EventPass lost = writeDuringFinalPin(1, false);
+        lost.loseReplyAt = 264;
+        lost.run(0);
+        Assertions.assertNull(lost.recovery.lastObservation(lost.job).activation);
+        Assertions.assertEquals(264, lost.calls.size());
+        EventPass invalid = writeDuringFinalPin(8, true);
+        invalid.run(0);
+        Assertions.assertEquals(172, invalid.table.getPartition(4).getCommittedVersion());
+        Assertions.assertNull(invalid.recovery.lastObservation(invalid.job).activation);
+        Assertions.assertEquals(262, invalid.calls.size());
+    }
+
+    @Test
+    void firstWriteDuringFinalPinRequiresDistinctTabletIdentities() throws Exception {
+        for (boolean alias : List.of(false, true)) {
+            EventPass pass = firstArrival(true, true);
+            pass.duringQuietCheck = () -> {};
+            pass.aliasFirstTablet = alias;
+            pass.endpoint = () -> {
+                if (pass.starts.size() == 2 && !pass.manifests.containsKey(1172L)) {
+                    pass.appendCommitted.run();
+                }
+                return true;
+            };
+            var result = pass.observe();
+            Assertions.assertEquals(42, pass.table.getPartition(4).getCommittedVersion());
+            Assertions.assertEquals(4, pass.calls.size());
+            if (alias) {
+                Assertions.assertNull(result.activation);
+            } else {
+                Assertions.assertNotNull(result.activation);
+                Assertions.assertEquals(Map.of(4L, 42L, 5L, 51L), result.activation.getCommitted());
+                Assertions.assertNotNull(result.prepareActivation());
+            }
+        }
     }
 
     private EventPass writeBetweenReverseReads(boolean revokeHead) throws Exception {
