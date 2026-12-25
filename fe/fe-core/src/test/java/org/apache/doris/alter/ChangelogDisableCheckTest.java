@@ -19,6 +19,9 @@
 package org.apache.doris.alter;
 
 import org.apache.doris.alter.ChangelogDisableCheck.ExternalConsumers;
+import org.apache.doris.analysis.TableScanParams;
+import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
@@ -54,6 +57,8 @@ import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.OlapScanNode;
+import org.apache.doris.planner.PlanNodeId;
+import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.CoordinatorContext;
 import org.apache.doris.qe.QeProcessorImpl;
@@ -329,12 +334,71 @@ class ChangelogDisableCheckTest {
     private static QeProcessorImpl.QueryInfo scanQuery(OlapTable source) {
         OlapScanNode scan = Mockito.mock(OlapScanNode.class);
         Mockito.when(scan.getOlapTable()).thenReturn(source);
+        return scanQuery(scan);
+    }
+
+    private static QeProcessorImpl.QueryInfo scanQuery(OlapScanNode scan) {
         CoordinatorContext context = Mockito.mock(CoordinatorContext.class);
         Deencapsulation.setField(context, "scanNodes", List.of(scan));
         Coordinator coordinator = Mockito.mock(Coordinator.class);
         Mockito.when(coordinator.getCoordinatorContext()).thenReturn(context);
         Mockito.when(coordinator.getQueryOptions()).thenReturn(new TQueryOptions());
         return new QeProcessorImpl.QueryInfo(coordinator);
+    }
+
+    private OlapScanNode indexScan(long indexId) {
+        var tuple = new TupleDescriptor(new TupleId(1));
+        tuple.setTable(table);
+        var scan = new OlapScanNode(new PlanNodeId(1), tuple, "reader", ScanContext.EMPTY);
+        scan.setSelectedIndexInfo(indexId, false, "test");
+        return scan;
+    }
+
+    @Test
+    void scanEvidenceCanProveActivityButNeverRetirement() throws Exception {
+        commit(4, 2, EXPIRED);
+        var incremental = indexScan(3);
+        incremental.setScanParams(new TableScanParams("incr", Map.of("incrementType", "DETAIL"), List.of()));
+        TUniqueId query = new TUniqueId(6901L, 1L);
+        for (var scan : List.of(indexScan(16), incremental)) {
+            Assertions.assertSame(table, scan.getOlapTable());
+            Assertions.assertTrue(scan.isReadChangelog());
+            QeProcessorImpl.INSTANCE.registerQuery(query, scanQuery(scan));
+            try {
+                Assertions.assertEquals(ExternalConsumers.ACTIVE,
+                        ChangelogDisableCheck.externalConsumers(env, db, table));
+                AnalysisException active = Assertions.assertThrows(AnalysisException.class,
+                        () -> ChangelogDisableCheck.preflight(env, db, table));
+                Assertions.assertTrue(active.getMessage().contains(DebugUtil.printId(query)), active.getMessage());
+            } finally {
+                QeProcessorImpl.INSTANCE.unregisterQuery(query);
+            }
+            Assertions.assertEquals(ExternalConsumers.UNKNOWN, ChangelogDisableCheck.externalConsumers(env, db, table));
+            Assertions.assertThrows(AnalysisException.class, () -> ChangelogDisableCheck.preflight(env, db, table));
+        }
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+    }
+
+    @Test
+    void companionIndexReadDuringEncodingVetoesEvenSimulatedDetachment() throws Exception {
+        commit(4, 2, EXPIRED);
+        TUniqueId query = new TUniqueId(6902L, 2L);
+        var reader = scanQuery(indexScan(16));
+        try {
+            rejectDuringEncoding(() -> QeProcessorImpl.INSTANCE.registerQuery(query, reader),
+                    ExternalConsumers.DETACHED, DebugUtil.printId(query));
+        } finally {
+            if (QeProcessorImpl.INSTANCE.getCoordinator(query) == reader.getCoord()) {
+                QeProcessorImpl.INSTANCE.unregisterQuery(query);
+            }
+        }
+    }
+
+    @Test
+    void unavailableSelectedIndexCannotAuthorizeDisable() throws Exception {
+        TUniqueId query = new TUniqueId(6903L, 3L);
+        verifyUncertainReader(query, scanQuery(indexScan(999)).getCoord());
     }
 
     @Test
@@ -360,7 +424,7 @@ class ChangelogDisableCheckTest {
     @Test
     void ordinaryBaseScanDoesNotConsumeChangelog() throws Exception {
         TUniqueId query = new TUniqueId(5603L, 3L);
-        QeProcessorImpl.INSTANCE.registerQuery(query, scanQuery(table));
+        QeProcessorImpl.INSTANCE.registerQuery(query, scanQuery(indexScan(3)));
         try {
             check().recheck(env, db, table, ExternalConsumers.DETACHED);
         } finally {

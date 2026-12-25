@@ -227,10 +227,10 @@ public final class ChangelogDisableCheck {
         return check(env, db, table, externalConsumers(env, db, table));
     }
 
-    // No authoritative external checkpoint retirement proof exists yet. Neither the
-    // SQL preflight nor the decision builder accepts a caller-supplied override.
-    static ExternalConsumers externalConsumers(Env env, Database db, OlapTable table) {
-        return ExternalConsumers.UNKNOWN;
+    // Preserve a positive observation even if the query finishes before the next scan.
+    // An empty local query map cannot prove retirement of external checkpoints.
+    static ExternalConsumers externalConsumers(Env env, Database db, OlapTable table) throws AnalysisException {
+        return findLocalReader(table.getId()) == null ? ExternalConsumers.UNKNOWN : ExternalConsumers.ACTIVE;
     }
 
     static ChangelogDisableCheck check(Env env, Database db, OlapTable table, ExternalConsumers consumers)
@@ -260,6 +260,13 @@ public final class ChangelogDisableCheck {
     // A local scan vetoes even a previous detachment observation. Its absence cannot
     // establish retirement of a checkpoint, or rule out a reader on another FE.
     private static void verifyNoLocalReaders(long tableId) throws AnalysisException {
+        String reader = findLocalReader(tableId);
+        if (reader != null) {
+            throw new AnalysisException("Changelog reader " + reader + " still depends on table " + tableId);
+        }
+    }
+
+    private static String findLocalReader(long tableId) throws AnalysisException {
         for (var query : QeProcessorImpl.INSTANCE.getQueryInfoMap().entrySet()) {
             try {
                 var coordinator = query.getValue().getCoord();
@@ -278,9 +285,11 @@ public final class ChangelogDisableCheck {
                     if (source == null) {
                         throw new AnalysisException("Cannot verify changelog reads for query " + query.getKey());
                     }
-                    if (source instanceof OlapChangelogTableWrapper && source.getId() == tableId) {
-                        throw new AnalysisException("Changelog reader " + query.getKey()
-                                + " still depends on table " + tableId);
+                    // Match the planner's read flag even when the tuple still names the base
+                    // table. A selected companion index or INCR parameters also consume the log.
+                    if (source.getId() == tableId
+                            && (source instanceof OlapChangelogTableWrapper || scan.isReadChangelog())) {
+                        return query.getKey();
                     }
                 }
             } catch (RuntimeException unavailable) {
@@ -290,6 +299,7 @@ public final class ChangelogDisableCheck {
                         unavailable);
             }
         }
+        return null;
     }
 
     private static void requireDetached(ExternalConsumers consumers) throws AnalysisException {
