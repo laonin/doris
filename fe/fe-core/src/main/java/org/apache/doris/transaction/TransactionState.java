@@ -332,6 +332,45 @@ public class TransactionState implements Writable, GsonPostProcessable {
     // Installed before the transaction enters its manager's running index. Reattached on replay.
     private transient volatile ChangelogWritePlan.Activity changelogActivity;
 
+    // Used only at the writer's own index/registration/commit boundaries. Do not derive a
+    // scope for INSERT or Stream Load from their initial table lists. Child and list mutations
+    // use the database-wide path even if a previous observation had a known destination.
+    long fixedChangelogTarget() {
+        if ((sourceType != LoadJobSourceType.BATCH_LOAD_JOB && sourceType != LoadJobSourceType.ROUTINE_LOAD_TASK)
+                || transactionStatus == null || transactionStatus == TransactionStatus.UNKNOWN
+                || subTxnIds != null || subTxnIdToTableCommitInfo == null || !subTxnIdToTableCommitInfo.isEmpty()) {
+            return 0;
+        }
+        List<Long> ids = tableIdList;
+        if (ids == null || ids.size() != 1) {
+            return 0;
+        }
+        Long target;
+        try {
+            target = ids.get(0);
+        } catch (IndexOutOfBoundsException changed) {
+            return 0;
+        }
+        if (target == null || target <= 0 || idToTableCommitInfos == null) {
+            return 0;
+        }
+        if (!idToTableCommitInfos.isEmpty()) {
+            TableCommitInfo info = idToTableCommitInfos.get(target);
+            if (idToTableCommitInfos.size() != 1 || info == null || info.getTableId() != target) {
+                return 0;
+            }
+        }
+        var schemas = writeSchemas;
+        if (!schemas.isEmpty()) {
+            var root = schemas.get(transactionId);
+            TxnWriteSchemaSnapshot snapshot = root == null ? null : root.get(target);
+            if (schemas.size() != 1 || snapshot == null || root.size() != 1 || snapshot.getTableId() != target) {
+                return 0;
+            }
+        }
+        return target;
+    }
+
     void trackChangelogActivity(ChangelogWritePlan.Activity activity) {
         changelogActivity = activity;
     }
@@ -339,16 +378,20 @@ public class TransactionState implements Writable, GsonPostProcessable {
     // A reader can finish while a mutable table list is changing, even when the
     // writer eventually throws. Pair both samples with the same manager instance.
     private void changeTrackedWrite(Runnable update) {
+        changeTrackedWrite(0, update);
+    }
+
+    private void changeTrackedWrite(long target, Runnable update) {
         ChangelogWritePlan.Activity activity = changelogActivity;
         if (activity == null) {
             update.run();
             return;
         }
-        activity.enter();
+        activity.enter(target);
         try {
             update.run();
         } finally {
-            activity.leave();
+            activity.leave(target);
         }
     }
 
@@ -559,7 +602,9 @@ public class TransactionState implements Writable, GsonPostProcessable {
         tables.put(snapshot.getTableId(), snapshot);
         Map<Long, Map<Long, TxnWriteSchemaSnapshot>> all = new TreeMap<>(writeSchemas);
         all.put(writeTxnId, ImmutableMap.copyOf(tables));
-        changeTrackedWrite(() -> writeSchemas = ImmutableMap.copyOf(all));
+        long target = fixedChangelogTarget();
+        changeTrackedWrite(writeTxnId == transactionId && snapshot.getTableId() == target ? target : 0,
+                () -> writeSchemas = ImmutableMap.copyOf(all));
     }
 
     // Read a single immutable schema map without taking the writer's monitor. A PREPARE can

@@ -29,6 +29,7 @@ import lombok.EqualsAndHashCode;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 
 /**
  * Capture under the sink schema lock. Keep only the identity and immutable UID mapping,
@@ -50,23 +51,49 @@ public final class ChangelogWritePlan {
      * Database-local, in-memory observation. Sample completions before scanning and starts at
      * recheck. An operation spanning either read, or entirely between them, leaves those counts
      * unequal, even with several concurrent writers. No writer waits for a scan or a network call.
-     * Count the whole database because a transaction may acquire another table at commit.
+     * Disable always observes the whole database. Enable additionally separates known single-table
+     * activity from anything that could acquire another table at commit. Collisions only defer a cut.
      */
     static final class Activity {
         private final AtomicLong started = new AtomicLong();
         private final AtomicLong completed = new AtomicLong();
 
+        // Bounded per database, including after arbitrary table churn. Lane zero is shared
+        // by ambiguous writers and always participates in every activation observation.
+        private static final int LANES = 64;
+        private final AtomicLongArray entered = new AtomicLongArray(LANES + 1);
+        private final AtomicLongArray exited = new AtomicLongArray(LANES + 1);
+
+        private static int lane(long tableId) {
+            return tableId <= 0 ? 0 : 1 + (Long.hashCode(tableId) & (LANES - 1));
+        }
+
         void enter() {
-            started.incrementAndGet();
+            enter(0);
         }
 
         void leave() {
+            leave(0);
+        }
+
+        void enter(long tableId) {
+            started.incrementAndGet();
+            entered.incrementAndGet(lane(tableId));
+        }
+
+        void leave(long tableId) {
+            exited.incrementAndGet(lane(tableId));
             completed.incrementAndGet();
         }
 
-        void changed() {
-            enter();
-            leave();
+        // Both components are monotone. They bracket the same inspection, so even
+        // a write completed entirely inside the scan makes the later sum larger.
+        long completedFor(long tableId) {
+            return exited.get(0) + exited.get(lane(tableId));
+        }
+
+        long startedFor(long tableId) {
+            return entered.get(0) + entered.get(lane(tableId));
         }
 
         long completed() {
@@ -103,27 +130,38 @@ public final class ChangelogWritePlan {
     // GroupCommitBlockSink sends input to a BE queue. Its apparent txn id does not identify
     // the eventual batch, and both HTTP Stream Load and INSERT skip ordinary registration.
     public static void observeGroupPlan(long dbId) {
+        observeGroupPlan(dbId, 0);
+    }
+
+    public static void observeGroupPlan(long dbId, long tableId) {
         Activity activity = localActivity(dbId);
         if (activity != null) {
-            activity.changed();
+            activity.enter(tableId);
+            activity.leave(tableId);
         }
     }
 
     /** A prepared statement can send its cached fragment without constructing another sink. */
     public static final class GroupDispatch implements AutoCloseable {
         private Activity activity;
+        private final long tableId;
 
         public GroupDispatch(long dbId) {
+            this(dbId, 0);
+        }
+
+        public GroupDispatch(long dbId, long tableId) {
+            this.tableId = tableId;
             activity = localActivity(dbId);
             if (activity != null) {
-                activity.enter();
+                activity.enter(tableId);
             }
         }
 
         @Override
         public void close() {
             if (activity != null) {
-                activity.leave();
+                activity.leave(tableId);
                 activity = null;
             }
         }
@@ -231,7 +269,7 @@ public final class ChangelogWritePlan {
                             table.getBaseSchemaVersion(), table.getChangelogConfig())) {
                 return CommitStatus.STALE_JOB;
             }
-            if (activity.started.get() != before) {
+            if (activity.startedFor(job.getTableId()) != before) {
                 return CommitStatus.CHANGED;
             }
             return pendingWrites.isEmpty() ? CommitStatus.BE_UNVERIFIED : CommitStatus.PENDING_WRITES;

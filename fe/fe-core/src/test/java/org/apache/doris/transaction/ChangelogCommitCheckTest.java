@@ -98,6 +98,93 @@ class ChangelogCommitCheckTest {
     }
 
     @Test
+    void disjointGroupDispatchDoesNotInvalidateEnableButStillInvalidatesDisable() throws Exception {
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(global);
+            CommitCheck before = global.inspectChangelogCommits(job);
+            var disable = new ChangelogWritePlan.ActivityCheck(global, 1);
+            CommitCheck during;
+            try (var other = new ChangelogWritePlan.GroupDispatch(1, 99)) {
+                during = global.inspectChangelogCommits(job);
+                ChangelogWritePlan.observeGroupPlan(1, 99);
+                Assertions.assertEquals(CommitStatus.BE_UNVERIFIED, global.recheckChangelogCommits(table, before));
+                Assertions.assertEquals(CommitStatus.BE_UNVERIFIED, global.recheckChangelogCommits(table, during));
+                Assertions.assertFalse(disable.unchanged(global));
+                Assertions.assertFalse(new ChangelogWritePlan.ActivityCheck(global, 1).unchanged(global));
+            }
+            Assertions.assertFalse(disable.unchanged(global));
+            Assertions.assertTrue(new ChangelogWritePlan.ActivityCheck(global, 1).unchanged(global));
+            Assertions.assertEquals(CommitStatus.BE_UNVERIFIED, global.recheckChangelogCommits(table, during));
+            try (var currentTable = new ChangelogWritePlan.GroupDispatch(1, 2)) {
+                Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, during));
+                Assertions.assertEquals(CommitStatus.CHANGED,
+                        global.recheckChangelogCommits(table, global.inspectChangelogCommits(job)));
+            }
+            Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, before));
+        }
+    }
+
+    @Test
+    void unknownScopesAndHashCollisionsDeferOnlyTheActivation() throws Exception {
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(global);
+            for (long target : new long[] {0, -1, 66, 2}) {
+                var initial = global.inspectChangelogCommits(job);
+                try (var send = new ChangelogWritePlan.GroupDispatch(1, target);
+                        var disjoint = new ChangelogWritePlan.GroupDispatch(1, 99)) {
+                    Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, initial));
+                }
+                Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, initial));
+                Assertions.assertEquals(CommitStatus.BE_UNVERIFIED,
+                        global.recheckChangelogCommits(table, global.inspectChangelogCommits(job)));
+            }
+        }
+    }
+
+    @Test
+    void lateTableOrChildCannotHideBehindAnEarlierSingleTableScope() throws Exception {
+        var other = admit(121, LoadJobSourceType.BATCH_LOAD_JOB, 99);
+        Assertions.assertEquals(99L, other.fixedChangelogTarget());
+        CommitCheck first = global.inspectChangelogCommits(job);
+        Assertions.assertTrue(first.getPendingWrites().isEmpty());
+        other.addTableId(2);
+        Assertions.assertEquals(0, other.fixedChangelogTarget());
+        Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, first));
+        Assertions.assertEquals(Status.UNKNOWN, global.inspectChangelogCommits(job).getPendingWrites().get(121L));
+        other.removeTableId(2);
+        CommitCheck second = global.inspectChangelogCommits(job);
+        other.setSubTxnIds(List.of(121L, 122L));
+        Assertions.assertEquals(0, other.fixedChangelogTarget());
+        Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, second));
+        Assertions.assertEquals(Status.UNKNOWN, global.inspectChangelogCommits(job).getPendingWrites().get(121L));
+        var rout = admit(123, LoadJobSourceType.ROUTINE_LOAD_TASK, 99);
+        CommitCheck third = global.inspectChangelogCommits(job);
+        rout.registerWriteSchema(123, TxnWriteSchemaSnapshot.capture(table, false));
+        Assertions.assertEquals(0, rout.fixedChangelogTarget());
+        Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, third));
+        Assertions.assertEquals(Status.LEGACY_OR_STALE, global.inspectChangelogCommits(job)
+                .getPendingWrites().get(123L));
+        for (var kind : List.of(LoadJobSourceType.INSERT_STREAMING, LoadJobSourceType.BACKEND_STREAMING)) {
+            Assertions.assertEquals(0, admit(200 + kind.value(), kind, 99).fixedChangelogTarget());
+        }
+    }
+
+    @Test
+    void inconsistentCommitInfoOrReplayStaysDatabaseWide() throws Exception {
+        TransactionState state = admit(128, LoadJobSourceType.BATCH_LOAD_JOB, 99);
+        Assertions.assertEquals(99L, state.fixedChangelogTarget());
+        CommitCheck before = global.inspectChangelogCommits(job);
+        manager.replayUpsertTransactionState(state);
+        Assertions.assertEquals(CommitStatus.CHANGED, global.recheckChangelogCommits(table, before));
+        state.putIdToTableCommitInfo(99, new TableCommitInfo(2));
+        Assertions.assertEquals(0, state.fixedChangelogTarget());
+        state.putIdToTableCommitInfo(99, new TableCommitInfo(99));
+        Assertions.assertEquals(99L, state.fixedChangelogTarget());
+        state.putIdToTableCommitInfo(2, new TableCommitInfo(2));
+        Assertions.assertEquals(0, state.fixedChangelogTarget());
+    }
+
+    @Test
     void groupSinkNeverBindsAnApparentTransactionId() throws Exception {
         try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
             current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(global);

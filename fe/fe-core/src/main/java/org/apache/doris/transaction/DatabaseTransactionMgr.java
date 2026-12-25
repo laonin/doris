@@ -944,12 +944,22 @@ public class DatabaseTransactionMgr {
             throws UserException {
         // Cover TSO acquisition, callbacks, the in-memory transition, journal and version
         // advancement in the existing commit order. A failed attempt invalidates only the check.
-        changelogActivity.enter();
+        long activityTable = commitActivityTable(transactionId, tableList, is2PC);
+        changelogActivity.enter(activityTable);
         try {
             commitSingleTransaction(tableList, transactionId, tabletCommitInfos, txnCommitAttachment, is2PC);
         } finally {
-            changelogActivity.leave();
+            changelogActivity.leave(activityTable);
         }
+    }
+
+    private long commitActivityTable(long transactionId, List<Table> tables, Boolean twoPhase) {
+        if (!Boolean.FALSE.equals(twoPhase) || tables == null || tables.size() != 1 || tables.get(0) == null) {
+            return 0;
+        }
+        TransactionState state = idToRunningTransactionState.get(transactionId);
+        long target = state == null ? 0 : state.fixedChangelogTarget();
+        return target > 0 && tables.get(0).getId() == target ? target : 0;
     }
 
     private void commitSingleTransaction(List<Table> tableList, long transactionId,
@@ -1382,7 +1392,8 @@ public class DatabaseTransactionMgr {
         }
         PublishResult publishResult;
         // The running entry disappears before the catalog version becomes visible.
-        changelogActivity.enter();
+        long activityTable = transactionState.fixedChangelogTarget();
+        changelogActivity.enter(activityTable);
         try {
             // add all commit errors and publish errors to a single set
             Set<Long> errorReplicaIds = transactionState.getErrorReplicas();
@@ -1437,7 +1448,7 @@ public class DatabaseTransactionMgr {
             }
             updateCatalogAfterVisible(transactionState, db, partitionVisibleVersions, backendPartitions, false);
         } finally {
-            changelogActivity.leave();
+            changelogActivity.leave(activityTable);
             MetaLockUtils.writeUnlockTables(tableList);
         }
         // Here, we only wait for the EventProcessor to finish processing the event,
@@ -2022,17 +2033,22 @@ public class DatabaseTransactionMgr {
     protected void unprotectUpdateInMemoryState(TransactionState transactionState, boolean isReplay) {
         // Cover both running and retained indexes, including admission before the first
         // put and finalization between removal and insertion. Never wait for an observer.
-        changelogActivity.enter();
+        // Track any later scope expansion before looking at the initial destination.
+        // Replay can replace an older entry for another table and always stays global.
+        if (!transactionState.getTransactionStatus().isFinalStatus()) {
+            transactionState.trackChangelogActivity(changelogActivity);
+        }
+        long activityTable = isReplay ? 0 : transactionState.fixedChangelogTarget();
+        changelogActivity.enter(activityTable);
         try {
             updateTransactionIndexes(transactionState, isReplay);
         } finally {
-            changelogActivity.leave();
+            changelogActivity.leave(activityTable);
         }
     }
 
     private void updateTransactionIndexes(TransactionState transactionState, boolean isReplay) {
         if (!transactionState.getTransactionStatus().isFinalStatus()) {
-            transactionState.trackChangelogActivity(changelogActivity);
             if (idToRunningTransactionState.put(transactionState.getTransactionId(), transactionState) == null) {
                 runningTxnNums.incrementAndGet();
             }
@@ -2937,7 +2953,7 @@ public class DatabaseTransactionMgr {
         if (!ChangelogWritePlan.isPreparingEnable(job) || job.getDbId() != dbId) {
             throw new AnalysisException("Missing or stale changelog preparation for database " + dbId);
         }
-        long before = changelogActivity.completed();
+        long before = changelogActivity.completedFor(job.getTableId());
         Map<Long, ChangelogWritePlan.Status> pending = getPendingChangelogWrites(job);
         Map<Long, ChangelogWritePlan.Probe> probes = new HashMap<>();
         pending.forEach((id, status) -> {

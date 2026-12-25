@@ -64,7 +64,8 @@ public class GroupCommitBlockSink extends OlapTableSink {
         TGroupCommitMode groupCommitMode = parseGroupCommit(groupCommit);
         Preconditions.checkNotNull(groupCommitMode, "Group commit is: " + groupCommit);
         // Serialization can be delayed until after an inspection of the running transactions.
-        ChangelogWritePlan.observeGroupPlan(tDataSink.olap_table_sink.getDbId());
+        ChangelogWritePlan.observeGroupPlan(tDataSink.olap_table_sink.getDbId(),
+                tDataSink.olap_table_sink.getTableId());
         tDataSink.olap_table_sink.setGroupCommitMode(groupCommitMode);
         tDataSink.olap_table_sink.setMaxFilterRatio(maxFilterRatio);
         return tDataSink;

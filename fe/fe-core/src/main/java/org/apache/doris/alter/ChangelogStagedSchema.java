@@ -811,6 +811,26 @@ public final class ChangelogStagedSchema {
         if (!destinationPartitions.equals(job.getPartitionVersions().keySet())) {
             throw new AnalysisException("Incomplete partition coverage for cancelled job " + job.getJobId());
         }
+        // A surviving pair in each partition does not prove that every frozen replica replied.
+        if (!job.getPlacement().matchesReplicaCount()) {
+            throw new AnalysisException("Incomplete replica coverage for cancelled job " + job.getJobId());
+        }
+        // Legacy begin consumed a contiguous range after the job and index. An interior
+        // gap proves loss, but the old format has no independent upper bound for the tail.
+        Placement saved = job.getPlacement();
+        if (saved.getExpectedReplicaCount() == null && saved.getMapping() != null
+                && saved.getIndexId() == job.getJobId() + 1) {
+            Set<Long> ids = new HashSet<>();
+            long last = saved.getIndexId();
+            for (ReplicaPair pair : saved.getPairs().values()) {
+                ids.add(pair.getCompanionId());
+                ids.add(pair.getReplicaId());
+                last = Math.max(last, Math.max(pair.getCompanionId(), pair.getReplicaId()));
+            }
+            if (last - saved.getIndexId() != ids.size()) {
+                throw new AnalysisException("Missing legacy changelog destination for job " + job.getJobId());
+            }
+        }
         // The ownership check can wait for the table lock. Recheck every
         // endpoint afterwards so a restart or disk change during that wait invalidates the pass.
         if (receipts.size() != job.getPlacement().getPairs().size()

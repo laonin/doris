@@ -158,7 +158,7 @@ public class GroupCommitPlanner {
             throws DdlException, RpcException, ExecutionException, InterruptedException, LoadException, TException {
         // A cached fragment can be in flight before the RPC (backend selection or
         // serialization). Closing this observation never certifies a committed BE batch.
-        try (GroupDispatch ignored = new GroupDispatch(db.getId())) {
+        try (GroupDispatch ignored = new GroupDispatch(db.getId(), table.getId())) {
             Backend backend = Env.getCurrentEnv().getGroupCommitManager()
                     .selectBackendForGroupCommit(table.getId(), ctx);
             backendId = backend.getId();

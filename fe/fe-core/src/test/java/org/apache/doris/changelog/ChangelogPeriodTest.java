@@ -315,6 +315,57 @@ class ChangelogPeriodTest {
     }
 
     @Test
+    void reopenedCheckpointCannotOutliveRetentionChange() throws Exception {
+        OlapTable table = closed();
+        for (var base : table.getPartition(4).getBaseIndex().getTablets()) {
+            base.getReplicaByBackendId(9).setPathHash(309);
+            base.getReplicaByBackendId(9).setSchemaHash(42);
+        }
+        activate(table, Map.of(4L, 40L), Map.of(204L, 40L, 205L, 40L));
+        checkCheckpointRetention(GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class));
+    }
+
+    private static void checkCheckpointRetention(OlapTable table) {
+        Assertions.assertEquals(103, table.getChangelogPeriodId());
+        Assertions.assertEquals(REOPEN, table.getChangelogPeriodStartTso());
+        rejected(table, exact(101, REOPEN, FOLLOWING), FOLLOWING, "period mismatch");
+        rejected(table, exact(103, GAP, FOLLOWING), FOLLOWING, "outside the current recording period");
+        var args = new TableScanParams("incr", exact(103, REOPEN, FOLLOWING), List.of());
+        var planned = bind(table, args, FOLLOWING);
+        Assertions.assertEquals(Pair.of(REOPEN, FOLLOWING), planned.getPartitionOffset(4));
+
+        // The opening millisecond is retained for ten seconds, but not for four.
+        // Keep the statement TSO fixed so only the policy changes.
+        ChangelogConfig shorter = new ChangelogConfig(table.getChangelogConfig());
+        shorter.setConfigVersion(shorter.getConfigVersion() + 1);
+        shorter.setTtlSeconds(4);
+        table.writeLock();
+        try {
+            table.setChangelogConfig(shorter);
+        } finally {
+            table.writeUnlock();
+        }
+        rejected(table, exact(103, REOPEN, FOLLOWING), FOLLOWING, ChangelogUtils.CHANGELOG_OFFSET_EXPIRED);
+        rejected(table, exact(103, GAP, FOLLOWING), FOLLOWING, "outside the current recording period");
+        long retained = TSOTimestamp.nextTso(TSOTimestamp.calculateCutoff(FOLLOWING, 4));
+        var fresh = new TableScanParams("incr", exact(103, retained, FOLLOWING), List.of());
+        Assertions.assertEquals(Pair.of(retained, FOLLOWING), bind(table, fresh, FOLLOWING).getPartitionOffset(4));
+        assertStale(() -> planned.getPartitionOffset(4));
+
+        // Restoring the previous duration cannot restore evicted history.
+        ChangelogConfig restored = new ChangelogConfig(shorter);
+        restored.setConfigVersion(restored.getConfigVersion() + 1);
+        restored.setTtlSeconds(10);
+        table.writeLock();
+        try {
+            table.setChangelogConfig(restored);
+        } finally {
+            table.writeUnlock();
+        }
+        assertStale(() -> planned.getPartitionOffset(4));
+    }
+
+    @Test
     void retiredReplicaCannotServeAnAlreadyPlannedRangeAfterReopen() throws Exception {
         OlapTable table = recorded();
         table.setQualifiedDbName("db");

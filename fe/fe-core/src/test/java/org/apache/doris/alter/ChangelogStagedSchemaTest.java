@@ -4148,6 +4148,84 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void frozenCountRejectsLastDestinationLossEvenWhenEveryPartitionSurvives() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo initial = startCleanupJob(env, table);
+        env.recordChangelogSwitchIntent(initial.cancelled());
+        JsonObject image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        JsonObject placement = image.getAsJsonObject("changelogSwitchIntent").getAsJsonObject("placement");
+        long last = initial.getPlacement().getPairs().entrySet().stream()
+                .max(java.util.Comparator.comparingLong(e -> e.getValue().getReplicaId())).orElseThrow().getKey();
+        Assertions.assertNotNull(placement.getAsJsonObject("pairs").remove(Long.toString(last)));
+        OlapTable restored = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        List<ChangelogSwitchInfo> writes = new ArrayList<>();
+        Env successor = journalLeader(restored, writes);
+        ChangelogSwitchInfo cancelled = restored.getChangelogSwitchIntent();
+        List<Long> sent = new ArrayList<>();
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogPreparation.resume(successor, restored,
+                (be, op) -> {
+                    Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+                    sent.add(op.getBaseReplicaId());
+                    return new TStatus(TStatusCode.OK);
+                }));
+        Assertions.assertEquals(3, sent.size());
+        Assertions.assertFalse(sent.contains(last));
+        Assertions.assertEquals(cancelled.getPlacement().getPairs().keySet(), Set.copyOf(sent));
+        Assertions.assertEquals(4, placement.get("expectedReplicaCount").getAsInt());
+        Assertions.assertSame(cancelled, restored.getChangelogSwitchIntent());
+        Assertions.assertTrue(writes.isEmpty());
+        Assertions.assertThrows(IllegalStateException.class, cancelled::cleaned);
+    }
+
+    @Test
+    void legacyPlacementRevalidatesWithoutInventingAReplicaCount() throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        ChangelogSwitchInfo job = reload(startCleanupJob(env, table));
+        JsonObject image = GsonUtils.GSON.toJsonTree(job).getAsJsonObject();
+        JsonObject placement = image.getAsJsonObject("placement");
+        Assertions.assertEquals(4, placement.remove("expectedReplicaCount").getAsInt());
+        ChangelogSwitchInfo legacy = reload(GsonUtils.GSON.fromJson(image, ChangelogSwitchInfo.class));
+        Assertions.assertTrue(legacy.cancelled().follows(job));
+        Assertions.assertTrue(job.cancelled().follows(legacy));
+        table.readLock();
+        try {
+            ChangelogStagedSchema.restore(table, legacy);
+        } finally {
+            table.readUnlock();
+        }
+        OlapTable restored = existingTable();
+        List<ChangelogSwitchInfo> writes = new ArrayList<>();
+        Env successor = journalLeader(restored, writes);
+        successor.replayChangelogSwitchIntent(legacy);
+        successor.replayChangelogSwitchIntent(reload(legacy.cancelled()));
+        List<Long> sent = new ArrayList<>();
+        ChangelogPreparation.resume(successor, restored, (be, op) -> {
+            sent.add(op.getBaseReplicaId());
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(legacy.getPlacement().getPairs().keySet(), Set.copyOf(sent));
+        Assertions.assertEquals(1, writes.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, writes.get(0).getState());
+        Assertions.assertNull(writes.get(0).getPlacement().getExpectedReplicaCount());
+
+        // Removing an interior ID in the old contiguous reservation is independently detectable.
+        long first = legacy.getPlacement().getPairs().entrySet().stream()
+                .min(java.util.Comparator.comparingLong(e -> e.getValue().getReplicaId())).orElseThrow().getKey();
+        Assertions.assertNotNull(placement.getAsJsonObject("pairs").remove(Long.toString(first)));
+        ChangelogSwitchInfo damaged = GsonUtils.GSON.fromJson(image, ChangelogSwitchInfo.class);
+        OlapTable incomplete = existingTable();
+        Env retry = journalLeader(incomplete, new ArrayList<>());
+        retry.replayChangelogSwitchIntent(damaged);
+        retry.replayChangelogSwitchIntent(reload(damaged.cancelled()));
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogPreparation.resume(retry, incomplete,
+                (be, op) -> new TStatus(TStatusCode.OK)));
+        Mockito.verify(retry, Mockito.never()).recordChangelogCleanup(Mockito.any());
+    }
+
+    @Test
     void unreadableTemplateDoesNotBlockOtherCancellationsAfterReplay() throws Exception {
         // Exercise both partitions so the failure cannot hide at the end of the map.
         for (long bad : new long[] {4, 5}) {

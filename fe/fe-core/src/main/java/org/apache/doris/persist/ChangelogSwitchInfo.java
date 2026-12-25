@@ -127,6 +127,10 @@ public final class ChangelogSwitchInfo implements Writable {
         private final Map<Long, String> templates;
         @SerializedName("pairs")
         private final Map<Long, ReplicaPair> pairs;
+        // Absent in pre-upgrade images. Never derive this field from a deserialized pair map.
+        @Getter
+        @SerializedName("expectedReplicaCount")
+        private final Integer expectedReplicaCount;
 
         @Getter
         @SerializedName("sourceIndex")
@@ -149,6 +153,15 @@ public final class ChangelogSwitchInfo implements Writable {
             this.indexId = indexId;
             this.templates = Map.copyOf(templates);
             this.pairs = Map.copyOf(pairs);
+            this.expectedReplicaCount = this.pairs.size();
+        }
+
+        // The pair map itself participates in equality. For identical maps a legacy record
+        // without a count must match a complete new record, but never a count mismatch.
+        @EqualsAndHashCode.Include(replaces = "expectedReplicaCount")
+        public boolean matchesReplicaCount() {
+            return pairs != null && !pairs.isEmpty()
+                    && (expectedReplicaCount == null || expectedReplicaCount == pairs.size());
         }
 
         public String getTemplate(long partitionId) {
@@ -308,8 +321,9 @@ public final class ChangelogSwitchInfo implements Writable {
             Placement plan = prepared.placement;
             if (plan == null || baseIndexId <= 0 || companionIndexId <= 0 || baseIndexId == companionIndexId
                     || baseIndexId != plan.sourceIndexId || companionIndexId != plan.indexId || plan.mapping == null
-                    || plan.templates == null || plan.pairs == null || committed == null || continuousThrough == null
-                    || lastCommits == null || !committed.keySet().containsAll(lastCommits.keySet())
+                    || plan.templates == null || !plan.matchesReplicaCount() || committed == null
+                    || continuousThrough == null || lastCommits == null
+                    || !committed.keySet().containsAll(lastCommits.keySet())
                     || !committed.keySet().equals(prepared.partitionVersions.keySet())
                     || !committed.keySet().equals(plan.templates.keySet())
                     || !continuousThrough.keySet().equals(plan.pairs.keySet())) {
@@ -551,7 +565,7 @@ public final class ChangelogSwitchInfo implements Writable {
     }
 
     public ChangelogSwitchInfo cleaned() {
-        Preconditions.checkState(state == State.CANCELLED && placement != null);
+        Preconditions.checkState(state == State.CANCELLED && placement != null && placement.matchesReplicaCount());
         return new ChangelogSwitchInfo(dbId, tableId, jobId, sourcePeriodId, schemaVersion,
                 partitionVersions, source, target, State.CLEANED, placement, createTimeMs,
                 System.currentTimeMillis(), timeoutSeconds, cancelReason, null, false, frozenCut);
@@ -697,7 +711,8 @@ public final class ChangelogSwitchInfo implements Writable {
                 && createTimeMs == previous.createTimeMs)
                 || (previous.isPreparing() && state == State.CANCELLED)
                 || (previous.state == State.PREPARING && state == State.PREPARED && placement != null)
-                || (previous.state == State.CANCELLED && state == State.CLEANED && placement != null);
+                || (previous.state == State.CANCELLED && state == State.CLEANED
+                        && placement != null && placement.matchesReplicaCount());
         return advancing && timeoutSeconds == previous.timeoutSeconds
                 && (state != State.CLEANED || cancelReason == previous.cancelReason)
                 && dbId == previous.dbId && tableId == previous.tableId

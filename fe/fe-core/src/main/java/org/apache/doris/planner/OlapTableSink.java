@@ -416,7 +416,7 @@ public class OlapTableSink extends DataSink {
     private TOlapTableSchemaParam createSchema(long dbId, OlapTable table) throws AnalysisException {
         boolean partialUpdate = uniqueKeyUpdateMode != TUniqueKeyUpdateMode.UPSERT;
         if (getDataSinkType() == TDataSinkType.GROUP_COMMIT_BLOCK_SINK) {
-            ChangelogWritePlan.observeGroupPlan(dbId);
+            ChangelogWritePlan.observeGroupPlan(dbId, table.getId());
             writeSchemaSnapshot = TxnWriteSchemaSnapshot.capture(table, partialUpdate);
         } else {
             writeSchemaSnapshot = TxnWriteSchemaSnapshot.captureForSink(dbId, txnId, table, partialUpdate);

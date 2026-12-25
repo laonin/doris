@@ -285,6 +285,82 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void unrelatedBatchesDuringReplicaCatchUpStillAllowOneOrderedCandidate() throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
+            Partition second = table.getPartition(SECOND_PARTITION);
+            ChangelogSwitchInfo job = replayPreparation(env, db, table);
+            long a = first.getCommittedVersion();
+            long b = second.getCommittedVersion();
+            env.replayChangelogSwitchIntent(job.withFrozenCut(500, Map.of(first.getId(), a, second.getId(), b)));
+            Env leader = Mockito.mock(Env.class);
+            Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
+            Mockito.when(leader.isReady()).thenReturn(true);
+            Mockito.when(leader.isMaster()).thenReturn(true);
+            Mockito.when(leader.getInternalCatalog()).thenReturn(env.getInternalCatalog());
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            ExecutorService worker = Executors.newSingleThreadExecutor();
+            try {
+                var result = worker.submit(() -> ChangelogPreparation.resume(leader, table, (be, op) -> {
+                    entered.countDown();
+                    try {
+                        Assertions.assertTrue(release.await(10, TimeUnit.SECONDS));
+                    } catch (InterruptedException interrupted) {
+                        throw new AssertionError(interrupted);
+                    }
+                    return new TStatus(TStatusCode.OK);
+                }));
+                Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+                var coordinator = new TransactionState.TxnCoordinator(
+                        TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+                OlapTable other = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId1);
+                var partition = other.getPartition(CatalogTestUtil.testPartitionId1);
+                long original = partition.getCommittedVersion();
+                long tablet = CatalogTestUtil.testTabletId1;
+                var replicas = List.of(new TabletCommitInfo(tablet, CatalogTestUtil.testBackendId1),
+                        new TabletCommitInfo(tablet, CatalogTestUtil.testBackendId2),
+                        new TabletCommitInfo(tablet, CatalogTestUtil.testBackendId3));
+                for (int i = 0; i < 12; i++) {
+                    long id = global.beginTransaction(db.getId(), List.of(CatalogTestUtil.testTableId1),
+                            "other_" + i, coordinator, LoadJobSourceType.BATCH_LOAD_JOB, 600);
+                    Assertions.assertTrue(id > 0);
+                    global.registerWriteSchema(db.getId(), id, plan(db, other, id));
+                    global.commitTransaction(db, List.of(other), id, replicas, 1000, null);
+                    Assertions.assertEquals(TransactionStatus.COMMITTED, log.getTransaction(id).getTransactionStatus());
+                    Assertions.assertEquals(original + i + 1, partition.getCommittedVersion());
+                }
+                Assertions.assertFalse(result.isDone());
+                release.countDown();
+                var pass = result.get(10, TimeUnit.SECONDS);
+                Assertions.assertNotNull(pass);
+                Assertions.assertEquals(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED, pass.commitStatus);
+                var prepared = pass.prepareActivation();
+                Assertions.assertNotNull(prepared);
+                global.beginTransaction(db.getId(), List.of(CatalogTestUtil.testTableId1),
+                        "another", coordinator, LoadJobSourceType.ROUTINE_LOAD_TASK, 600);
+                var queue = new LinkedBlockingQueue<EditLog.EditLogItem>();
+                var accepted = prepared.tryOrder(queue);
+                Assertions.assertNotNull(accepted);
+                Assertions.assertSame(accepted, queue.remove());
+                Assertions.assertEquals(a, first.getCommittedVersion());
+                Assertions.assertEquals(b, second.getCommittedVersion());
+                Assertions.assertFalse(table.hasChangelog());
+            } finally {
+                release.countDown();
+                worker.shutdownNow();
+            }
+        }
+    }
+
+    @Test
     void newWriterInvalidatesDetachedJournalBeforeItsFirstPartitionVersion() throws Exception {
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -339,6 +415,15 @@ class ChangelogConcurrentCommitTest {
 
     @Test
     void writerBeginsInsideQueueOfferAndCommitsWithoutResubmission() throws Exception {
+        verifyWriterDuringOffer(LoadJobSourceType.BACKEND_STREAMING);
+    }
+
+    @Test
+    void targetBatchDuringOfferInvalidatesOnlyTheCandidate() throws Exception {
+        verifyWriterDuringOffer(LoadJobSourceType.BATCH_LOAD_JOB);
+    }
+
+    private void verifyWriterDuringOffer(LoadJobSourceType kind) throws Exception {
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
             Env env = CatalogTestUtil.createTestCatalog();
@@ -390,7 +475,7 @@ class ChangelogConcurrentCommitTest {
                 TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
                         TransactionState.TxnSourceType.FE, 0, "localhost", 1);
                 writer = global.beginTransaction(db.getId(), List.of(table.getId()), "after_encoding", coordinator,
-                        LoadJobSourceType.BACKEND_STREAMING, 600);
+                        kind, 600);
                 Assertions.assertEquals(a, first.getCommittedVersion());
                 Assertions.assertEquals(b, second.getCommittedVersion());
                 release.countDown();

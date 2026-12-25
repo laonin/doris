@@ -61,8 +61,13 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
         private final long start;
         private final long baseIndex;
         private final long companionId;
+        private final ChangelogConfig retention;
 
         public ScanBinding(OlapTable origin) {
+            this(origin, false);
+        }
+
+        private ScanBinding(OlapTable origin, boolean readsChangelog) {
             ChangelogUtils.validateReadPeriod(origin);
             this.origin = origin;
             tableId = origin.getId();
@@ -70,6 +75,9 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             name = origin.getName();
             period = origin.getChangelogPeriodId();
             start = origin.getChangelogPeriodStartTso();
+            // A shorter TTL can delete history before dispatch. Restoring the old TTL
+            // cannot restore those rows, so retain the policy generation as well.
+            retention = readsChangelog && period > 0 ? new ChangelogConfig(origin.getChangelogConfig()) : null;
             baseIndex = origin.getBaseIndexId();
             MaterializedIndexMeta meta = origin.getChangelogIndexMeta();
             if (meta == null) {
@@ -88,7 +96,8 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             if (origin.isDropped || !origin.hasChangelog() || origin.getId() != tableId
                     || !Objects.equals(name, origin.getName()) || !Objects.equals(database, origin.getQualifiedDbName())
                     || origin.getChangelogPeriodId() != period || origin.getChangelogPeriodStartTso() != start
-                    || origin.getBaseIndexId() != baseIndex) {
+                    || origin.getBaseIndexId() != baseIndex
+                    || (retention != null && !retention.equals(origin.getChangelogConfig()))) {
                 throw staleScan();
             }
             // A light schema change can replace the metadata while preserving the physical index.
@@ -178,7 +187,7 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             boolean streamScan) {
         super(originTable, originTable.getName(), originTable.getChangelogIndexMeta().getSchema(), KeysType.DUP_KEYS,
                 partitionScanStates);
-        this.binding = new ScanBinding(originTable);
+        this.binding = new ScanBinding(originTable, true);
         this.changelogIndexMeta = originTable.getChangelogIndexMeta();
         this.streamScan = streamScan;
         Preconditions.checkNotNull(changelogIndexMeta, "changelog meta is null, table=%s", originTable.getName());
@@ -280,12 +289,13 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
         OlapChangelogTableWrapper other = (OlapChangelogTableWrapper) obj;
         return streamScan == other.streamScan && binding.period == other.binding.period
                 && binding.start == other.binding.start && binding.baseIndex == other.binding.baseIndex
+                && Objects.equals(binding.retention, other.binding.retention)
                 && changelogIndexMeta.equals(other.changelogIndexMeta);
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(super.hashCode(), changelogIndexMeta.getChangelogIndexId(), streamScan,
-                binding.period, binding.start, binding.baseIndex);
+                binding.period, binding.start, binding.baseIndex, binding.retention);
     }
 }
