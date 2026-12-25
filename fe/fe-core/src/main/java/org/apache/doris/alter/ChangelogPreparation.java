@@ -834,12 +834,20 @@ public final class ChangelogPreparation {
                 || request.isSetCatchUpVersion() || !currentJob.getAsBoolean()) {
             throw new TException("Missing or outdated changelog publication");
         }
-        return withClient(env, pool, target.backendId(), target.pathHash(), (client, current) -> {
-            if (!currentJob.getAsBoolean() || !current.getAsBoolean()) {
-                throw new TException("Changelog destination changed while borrowing client");
-            }
-            return client.switchChangelogPair(request);
-        });
+        try {
+            return withClient(env, pool, target.backendId(), target.pathHash(), (client, current) -> {
+                if (!currentJob.getAsBoolean() || !current.getAsBoolean()) {
+                    throw new TException("Changelog destination changed while borrowing client");
+                }
+                return client.switchChangelogPair(request);
+            });
+        } catch (RuntimeException e) {
+            // Returning a pooled client may fail after the BE replied. Treat this dispatch
+            // as unconfirmed without discarding unrelated acknowledgements in this term.
+            LOG.warn("Changelog publication unconfirmed for backend {}, replica {}",
+                    target.backendId(), request.getBaseReplicaId(), e);
+            throw new TException("Changelog publication did not complete", e);
+        }
     }
 
     // Disk reports are a veto, never a substitute for the BE's durable pair checks.

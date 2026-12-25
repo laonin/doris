@@ -909,6 +909,62 @@ class ChangelogPublishTest {
     }
 
     @Test
+    void failedClientReturnDoesNotStarveOtherPublishedReplicas() throws Exception {
+        checkFailedReturn(false);
+    }
+
+    @Test
+    void failedClientReturnAcrossTermsDiscardsEveryReceipt() throws Exception {
+        checkFailedReturn(true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkFailedReturn(boolean changeLeader) throws Exception {
+        Fixture f = recovered();
+        FrontendServiceImpl fe = new FrontendServiceImpl(null);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        List<Long> calls = new java.util.ArrayList<>();
+        Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(rpc -> {
+            TChangelogPairRequest op = rpc.getArgument(0);
+            boolean second = op.getBaseReplicaId() == 203;
+            Endpoint target = new Endpoint(second ? 92 : 91, "127.0.0.1", second ? 9061 : 9060,
+                    (second ? f.second : f.first).getProcessEpoch(), op.getPathHash(), "/store");
+            Assertions.assertEquals(f.env.getEpoch(), op.getLeaderEpoch());
+            Assertions.assertTrue(call(fe, target.host(), callback(target, op)).isSetActivationVersion());
+            calls.add(op.getBaseReplicaId());
+            return new TStatus(TStatusCode.OK);
+        });
+        Mockito.doAnswer(invocation -> {
+            // Fail after the callback and durable acknowledgement of the second RPC,
+            // independent of the map's iteration order.
+            if (calls.size() == 2) {
+                if (changeLeader) {
+                    Mockito.when(f.env.getEpoch()).thenReturn(32L);
+                }
+                throw new IllegalStateException("client already returned");
+            }
+            return null;
+        }).when(pool).returnObject(Mockito.any(TNetworkAddress.class), Mockito.eq(client));
+        Runnable tick = visit(new ChangelogPreparation.Recovery(() -> pool), f);
+        tick.run();
+        int firstPass = calls.size();
+        long outstanding = calls.get(1);
+        tick.run();
+        tick.run();
+        if (changeLeader) {
+            Assertions.assertEquals(2, firstPass);
+            Assertions.assertEquals(5, calls.size());
+            Assertions.assertEquals(Set.of(201L, 203L, 205L), Set.copyOf(calls.subList(2, 5)));
+        } else {
+            Assertions.assertEquals(3, firstPass);
+            Assertions.assertEquals(Set.of(201L, 203L, 205L), Set.copyOf(calls.subList(0, 3)));
+            Assertions.assertEquals(List.of(outstanding), calls.subList(3, calls.size()));
+        }
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void recoveryRediscoversPublishedJobAndRetriesOnlyLostOrRestartedReplicas() throws Exception {
         Fixture f = recovered();
