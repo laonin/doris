@@ -198,7 +198,12 @@ public final class ChangelogStagedSchema {
         } finally {
             table.readUnlock();
         }
-        return snapshot == null ? null : snapshot.build();
+        if (snapshot == null) {
+            return null;
+        }
+        ChangelogStagedSchema staged = snapshot.build();
+        staged.verifyFrozenVersions(job);
+        return staged;
     }
 
     private static Snapshot capture(OlapTable table, ChangelogConfig config, long indexId,
@@ -327,15 +332,27 @@ public final class ChangelogStagedSchema {
         return request;
     }
 
-    void verifySource(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
+    private void verifySource(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
+        verifyFrozenVersions(job);
+        verifyTableSource(table, job);
+    }
+
+    // Both maps are immutable. Live scans compare them once before locking the
+    // table, then validate the mutable catalog against the same intent under lock.
+    private void verifyFrozenVersions(ChangelogSwitchInfo job) throws AnalysisException {
+        if (!partitionVersions.equals(job.getPartitionVersions())) {
+            throw new AnalysisException("Staged schema does not match the changelog preparation");
+        }
+    }
+
+    void verifyTableSource(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
         if (!job.isPreparing() || job.getTableId() != tableId
                 || table.hasChangelog() || table.getIndexIdToMeta(true).containsKey(changelogIndex.getIndexId())
                 || table.getId() != tableId || !target.equals(job.getTarget())
                 || !job.matchesSource(table.getChangelogPeriodId(), table.getBaseSchemaVersion(),
                         table.getChangelogConfig())
                 || table.getBaseSchemaVersion() != changelogIndex.getSchemaVersion() - 1
-                || table.getBaseIndexMeta().getSchemaHash() != baseSchemaHash
-                || !partitionVersions.equals(job.getPartitionVersions())) {
+                || table.getBaseIndexMeta().getSchemaHash() != baseSchemaHash) {
             throw new AnalysisException("Staged schema does not match the changelog preparation");
         }
     }
@@ -370,9 +387,19 @@ public final class ChangelogStagedSchema {
                 || table.getPartitions().size() != partitionVersions.size()) {
             return false;
         }
-        verifySource(table, job);
+        verifyTableSource(table, job);
+        Map<Long, Long> starts = job.getPartitionVersions();
+        if (starts.size() != partitionVersions.size()) {
+            return false;
+        }
+        // Fold the version check into the final placement scan. A writer can
+        // arrive even while checking the first version of a large table.
         for (var part : partitionVersions.entrySet()) {
             long id = part.getKey();
+            if (table.hasChangelogLockWaiters() || !part.getValue().equals(starts.get(id))
+                    || table.hasChangelogLockWaiters()) {
+                return false;
+            }
             Partition partition = table.getPartition(id);
             if (partition == null || partition.getIndex(changelogIndex.getIndexId()) != null
                     || partition.getBaseIndex().getState() != MaterializedIndex.IndexState.NORMAL
@@ -556,6 +583,7 @@ public final class ChangelogStagedSchema {
         if (partitionVersions.isEmpty()) {
             throw new AnalysisException("No changelog partitions to scan");
         }
+        verifyFrozenVersions(job);
         PlacementScan scan = new PlacementScan(replay);
         for (long partitionId : partitionVersions.keySet()) {
             TCreateTabletReq template;
@@ -575,7 +603,7 @@ public final class ChangelogStagedSchema {
                     throw new AnalysisException("Changed base table during changelog placement scan");
                 }
                 if (scan.templates.isEmpty() || scan.templates.size() + 1 == partitionVersions.size()) {
-                    verifySource(table, job);
+                    verifyTableSource(table, job);
                 }
                 List<Long> order = buckets == null ? null : new ArrayList<>();
                 template = capturePartition(table, job, partitionId, reservedIds, scan, order, !replay);

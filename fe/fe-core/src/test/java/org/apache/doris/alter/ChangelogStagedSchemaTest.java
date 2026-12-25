@@ -1552,6 +1552,69 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void rollingScanComparesFrozenVersionsOutsideTableLocks() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        new QuietPass(table);
+        var job = Mockito.spy(table.getChangelogSwitchIntent());
+        var staged = ChangelogStagedSchema.restoreDescriptor(table, job);
+        Mockito.doReturn(job).when(table).getChangelogSwitchIntent();
+        var reads = new AtomicLong();
+        Map<Long, Long> versions = new HashMap<>(job.getPartitionVersions()) {
+            @Override
+            public Long get(Object key) {
+                if (reads.incrementAndGet() == 1) {
+                    boolean acquired = CompletableFuture.supplyAsync(() -> {
+                        if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+                            return false;
+                        }
+                        table.writeUnlock();
+                        return true;
+                    }).orTimeout(5, TimeUnit.SECONDS).join();
+                    Assertions.assertTrue(acquired, "frozen version comparison blocked a writer");
+                }
+                return super.get(key);
+            }
+        };
+        Mockito.doReturn(versions).when(job).getPartitionVersions();
+        Assertions.assertTrue(staged.checkRollingPlacement(table, job));
+        Assertions.assertEquals(versions.size(), reads.get());
+        versions.put(4L, 39L);
+        Assertions.assertThrows(AnalysisException.class, () -> staged.checkRollingPlacement(table, job));
+    }
+
+    @Test
+    void finalVersionCheckYieldsBeforeTheNextPartition() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        new QuietPass(table);
+        var job = Mockito.spy(table.getChangelogSwitchIntent());
+        var staged = ChangelogStagedSchema.restoreDescriptor(table, job);
+        Mockito.doReturn(job).when(table).getChangelogSwitchIntent();
+        var reads = new AtomicLong();
+        var writer = new CompletableFuture<Void>();
+        Map<Long, Long> versions = new HashMap<>(job.getPartitionVersions()) {
+            @Override
+            public Long get(Object key) {
+                if (reads.incrementAndGet() == 1) {
+                    queueWriter(table, writer, () -> commitBase(table, 4, 41));
+                }
+                return super.get(key);
+            }
+        };
+        Mockito.doReturn(versions).when(job).getPartitionVersions();
+        table.writeLock();
+        try {
+            Assertions.assertFalse(staged.matchesActivationPlacement(table, job,
+                    new HashMap<>(job.getPlacement().getPairs())));
+        } finally {
+            table.writeUnlock();
+        }
+        writer.get(5, TimeUnit.SECONDS);
+        Assertions.assertEquals(1, reads.get(), "activation checked another version while a writer waited");
+        Assertions.assertEquals(41, table.getPartition(4).getCommittedVersion());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
     void resumeBuildsTheFrozenIndexOutsideTheWriterLock() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();

@@ -2371,7 +2371,7 @@ public final class ChangelogPreparation {
                 if (table.getChangelogSwitchIntent() != job || table.hasChangelogLockWaiters()) {
                     return null;
                 }
-                staged.verifySource(table, job);
+                staged.verifyTableSource(table, job);
                 if (job.getState() == State.PREPARED) {
                     targets = catchUpTargets(table, job);
                     if (targets == null) {
