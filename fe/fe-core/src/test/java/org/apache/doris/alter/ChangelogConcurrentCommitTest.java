@@ -602,7 +602,12 @@ class ChangelogConcurrentCommitTest {
         handoff("journalPublishedLost");
     }
 
-    private long publishBase(GlobalTransactionMgr global, Database db, OlapTable table, String label)
+    @Test
+    void delayedPublishDoesNotBlockEitherThePreviousPageOrTheNextCommit() throws Exception {
+        handoff("journalPublishedDelayed");
+    }
+
+    private long commitBase(GlobalTransactionMgr global, Database db, OlapTable table, String label)
             throws Exception {
         var coordinator = new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1);
         long id = global.beginTransaction(db.getId(), List.of(table.getId()), label, coordinator,
@@ -624,23 +629,34 @@ class ChangelogConcurrentCommitTest {
         Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
         Assertions.assertEquals(-1L, state.getCommitTSO());
         Assertions.assertTrue(state.getChangelogWriteMappings(id).isEmpty());
+        return id;
+    }
+
+    private void finishBase(GlobalTransactionMgr global, Database db, OlapTable table, long id) throws Exception {
+        var state = global.getTransactionState(db.getId(), id);
+        Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
         long be = CatalogTestUtil.testBackendId1;
         var report = new PublishVersionTask(be, id, db.getId(), null, System.currentTimeMillis());
         report.setFinished(true);
-        long a = table.getPartition(CatalogTestUtil.testPartitionId2).getCommittedVersion();
-        long b = table.getPartition(SECOND_PARTITION).getCommittedVersion();
+        // A newer COMMITTED transaction may already own the table's highest versions.
+        var commits = state.getTableCommitInfo(table.getId());
+        long a = commits.getPartitionCommitInfo(CatalogTestUtil.testPartitionId2).getVersion();
+        long b = commits.getPartitionCommitInfo(SECOND_PARTITION).getVersion();
         report.setSuccTablets(Map.of(CatalogTestUtil.testTabletId2, a, SECOND_TABLET, b));
         state.addPublishVersionTask(be, report);
         Map<Long, Long> visible = new HashMap<>();
         global.finishTransaction(db.getId(), id, visible, new HashMap<>());
         Assertions.assertEquals(TransactionStatus.VISIBLE, state.getTransactionStatus());
         Assertions.assertEquals(Map.of(CatalogTestUtil.testPartitionId2, a, SECOND_PARTITION, b), visible);
-        return id;
     }
 
     private ChangelogPreparation.CatchUpPass movingPublication(Env leader, GlobalTransactionMgr global,
-            Database db, OlapTable table, boolean loseReceipt) throws Exception {
-        long first = publishBase(global, db, table, "base_before_inspection");
+            Database db, OlapTable table, String mode) throws Exception {
+        boolean loseReceipt = "journalPublishedLost".equals(mode);
+        boolean delayed = "journalPublishedDelayed".equals(mode);
+        long first = commitBase(global, db, table, "base_before_inspection");
+        finishBase(global, db, table, first);
+        long pending = delayed ? commitBase(global, db, table, "base_waiting_to_publish") : -1;
         List<Long> derived = new ArrayList<>();
         List<TChangelogDeriveRequest> attempts = new ArrayList<>();
         var entered = new CountDownLatch(1);
@@ -674,7 +690,9 @@ class ChangelogConcurrentCommitTest {
                         entered.countDown();
                         Assertions.assertTrue(Assertions.assertDoesNotThrow(() -> release.await(15, TimeUnit.SECONDS)));
                     }
-                    Assertions.assertEquals(txn == first ? 501L : 502L, request.getEventTso());
+                    long lastTso = delayed ? 503L : 502L;
+                    Assertions.assertEquals(txn == first ? 501L : (txn == pending ? 502L : lastTso),
+                            request.getEventTso());
                     if (loseReceipt && derived.size() == 4) {
                         return null;
                     }
@@ -690,14 +708,34 @@ class ChangelogConcurrentCommitTest {
                     attempt.get(1, TimeUnit.SECONDS);
                     Assertions.fail("No derivation request reached the transport");
                 }
-                second = publishBase(global, db, table, "base_during_derivation");
+                second = commitBase(global, db, table, "base_during_derivation");
+                if (!delayed) {
+                    finishBase(global, db, table, second);
+                }
                 Assertions.assertFalse(attempt.isDone());
             } finally {
                 release.countDown();
             }
             var pass = attempt.get(10, TimeUnit.SECONDS);
             Assertions.assertNotEquals(first, second);
-            Assertions.assertEquals(List.of(first, first, second, second), derived);
+            if (delayed) {
+                Assertions.assertEquals(List.of(first, first), derived);
+                Assertions.assertNull(pass.activation);
+                Assertions.assertFalse(table.hasChangelog());
+                for (var part : table.getPartitions()) {
+                    Assertions.assertEquals(part.getVisibleVersion(), pass.cursor.getAfter().get(part.getId()));
+                    Assertions.assertEquals(part.getCommittedVersion() - 1, pass.cursor.getUpper().get(part.getId()));
+                    Assertions.assertEquals(part.getVisibleVersion() + 2, part.getCommittedVersion());
+                }
+                finishBase(global, db, table, pending);
+                finishBase(global, db, table, second);
+                // Rebuild from a fresh visit with no local cursor, as after a leader restart.
+                pass = ChangelogPreparation.resume(leader, table, sender);
+                Assertions.assertEquals(List.of(first, first, first, first, pending, pending, second, second), derived);
+                Assertions.assertEquals(attempts.subList(0, 2), attempts.subList(2, 4));
+            } else {
+                Assertions.assertEquals(List.of(first, first, second, second), derived);
+            }
             if (loseReceipt) {
                 Assertions.assertNull(pass.activation);
                 Assertions.assertFalse(table.hasChangelog());
@@ -710,7 +748,8 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(attempts.subList(0, 4), attempts.subList(4, 8));
             }
             Assertions.assertNotNull(pass.activation);
-            Assertions.assertEquals(Map.of(CatalogTestUtil.testPartitionId2, 502L, SECOND_PARTITION, 502L),
+            long last = delayed ? 503L : 502L;
+            Assertions.assertEquals(Map.of(CatalogTestUtil.testPartitionId2, last, SECOND_PARTITION, last),
                     pass.activation.getLastCommits());
             return pass;
         } finally {
@@ -743,12 +782,13 @@ class ChangelogConcurrentCommitTest {
             ChangelogPreparation.CatchUpPass pass;
             if (mode.startsWith("journalPublished")) {
                 var stagedClock = Mockito.mock(org.apache.doris.tso.TSOService.class);
-                Mockito.when(stagedClock.tryAllocateStagedCommitTso(env)).thenReturn(501L, 502L);
+                Mockito.when(stagedClock.tryAllocateStagedCommitTso(env)).thenReturn(501L, 502L, 503L);
                 Deencapsulation.setField(env, "tsoService", stagedClock);
                 Config.enable_feature_changelog = true;
-                pass = movingPublication(leader, global, db, table, "journalPublishedLost".equals(mode));
-                a += 2;
-                b += 2;
+                pass = movingPublication(leader, global, db, table, mode);
+                int committed = "journalPublishedDelayed".equals(mode) ? 3 : 2;
+                a += committed;
+                b += committed;
             } else {
                 pass = ChangelogPreparation.resume(leader, table, (be, op) -> {
                     Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
