@@ -1481,7 +1481,8 @@ class ChangelogStagedSchemaTest {
             if (current == interruptAt) {
                 queueWriter(table, writer, () -> commitBase(table, 4, 41));
             } else if (current == interruptAt + 1) {
-                Assertions.assertTrue(writer.isDone(), "reservation kept scanning past a queued writer");
+                Assertions.assertEquals(41, table.getPartition(4).getCommittedVersion(),
+                        "reservation kept scanning past a queued writer");
             }
             return call.callRealMethod();
         }).when(placement).getReplicaAllocation(Mockito.anyLong());
@@ -1572,7 +1573,8 @@ class ChangelogStagedSchemaTest {
             return call.callRealMethod();
         }).when(first).getVisibleVersion();
         Mockito.doAnswer(call -> {
-            Assertions.assertTrue(writer.isDone(), "version capture held the read lock across partitions");
+            Assertions.assertEquals(41, first.getCommittedVersion(),
+                    "version capture held the read lock across partitions");
             return call.callRealMethod();
         }).when(next).getState();
         ChangelogSwitchInfo job = ChangelogPreparation.begin(env, db, table, plan);
@@ -2455,9 +2457,15 @@ class ChangelogStagedSchemaTest {
             table.writeLock();
             try {
                 update.run();
-                writer.complete(null);
             } finally {
                 table.writeUnlock();
+            }
+        }).whenComplete((unused, failure) -> {
+            // The next probe takes a nonblocking read lock. Signal only after writeUnlock.
+            if (failure != null) {
+                writer.completeExceptionally(failure);
+            } else {
+                writer.complete(null);
             }
         });
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -2714,6 +2722,27 @@ class ChangelogStagedSchemaTest {
             quiet.table.writeUnlock();
         }
         Assertions.assertFalse(quiet.table.hasChangelog());
+    }
+
+    @Test
+    void queuedWriterCompletionMeansTheNextNonblockingProbeCanRun() throws Exception {
+        var table = Mockito.spy(existingTable());
+        var writer = new CompletableFuture<Void>();
+        var signalledBeforeUnlock = new CompletableFuture<Boolean>();
+        Mockito.doAnswer(call -> {
+            signalledBeforeUnlock.complete(writer.isDone());
+            return call.callRealMethod();
+        }).when(table).writeUnlock();
+        table.readLock();
+        try {
+            queueWriter(table, writer);
+        } finally {
+            table.readUnlock();
+        }
+        writer.get(5, TimeUnit.SECONDS);
+        Assertions.assertFalse(signalledBeforeUnlock.get(5, TimeUnit.SECONDS));
+        Assertions.assertTrue(table.tryReadLock(0, TimeUnit.MILLISECONDS));
+        table.readUnlock();
     }
 
     @Test
