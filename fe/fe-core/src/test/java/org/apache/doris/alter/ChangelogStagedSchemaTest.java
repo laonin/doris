@@ -22,6 +22,7 @@ import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.CatalogRecycleBin;
 import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.ColumnToThrift;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DiskInfo;
@@ -378,6 +379,47 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(4, cancelled.stream().distinct().count());
         Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, table.getChangelogSwitchIntent().getState());
         Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void rollingPlacementConvertsColumnsOnceOutsidePartitionLocks() throws Exception {
+        OlapTable table = table(KeysType.DUP_KEYS);
+        ChangelogStagedSchema staged = stage(table, false);
+        ChangelogSwitchInfo job = prepareJob(table, staged);
+        var ids = new AtomicLong(1000);
+        var count = new AtomicLong();
+        ChangelogSwitchInfo frozen;
+        try (var converter = Mockito.mockStatic(ColumnToThrift.class, Mockito.CALLS_REAL_METHODS)) {
+            converter.when(() -> ColumnToThrift.toThrift(Mockito.any(Column.class))).thenAnswer(call -> {
+                if (count.getAndIncrement() == 0) {
+                    boolean acquired = CompletableFuture.supplyAsync(() -> {
+                        if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+                            return false;
+                        }
+                        try {
+                            commitBase(table, 4, 41);
+                            return true;
+                        } finally {
+                            table.writeUnlock();
+                        }
+                    }).get(5, TimeUnit.SECONDS);
+                    Assertions.assertTrue(acquired, "wire schema conversion held a partition read lock");
+                }
+                return call.callRealMethod();
+            });
+            frozen = staged.freezePlacement(table, job, ids::incrementAndGet);
+        }
+        Assertions.assertEquals(staged.getChangelogIndex().getSchema().size(), count.get());
+        Assertions.assertEquals(41, table.getPartition(4).getCommittedVersion());
+        Assertions.assertEquals(1006, ids.get());
+        var restored = reload(frozen);
+        staged.verifyPlacement(table, restored);
+        var first = ChangelogStagedSchema.requestFor(restored, 409).getCompanion();
+        var second = ChangelogStagedSchema.requestFor(restored, 509).getCompanion();
+        Assertions.assertEquals(40, first.getVersion());
+        Assertions.assertEquals(50, second.getVersion());
+        Assertions.assertEquals(first.getTabletSchema(), second.getTabletSchema());
+        Assertions.assertNotSame(first.getTabletSchema(), second.getTabletSchema());
     }
 
     @Test

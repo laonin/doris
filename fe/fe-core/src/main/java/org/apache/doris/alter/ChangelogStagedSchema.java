@@ -219,12 +219,25 @@ public final class ChangelogStagedSchema {
             throw new AnalysisException("Changelog preparation is no longer dispatchable");
         }
         verifySource(table, job);
-        return createRequest(table, job, partitionId, baseTabletId, backendId, companionId, replicaId, false);
+        return createRequest(table, job, partitionId, baseTabletId, backendId, companionId, replicaId, false,
+                tabletSchema());
+    }
+
+    private TTabletSchema tabletSchema() {
+        TTabletSchema schema = new TTabletSchema();
+        schema.setSchemaHash(changelogIndex.getSchemaHash());
+        schema.setShortKeyColumnCount(changelogIndex.getShortKeyColumnCount());
+        schema.setKeysType(changelogIndex.getKeysType().toThrift());
+        schema.setStorageType(changelogIndex.getStorageType());
+        for (Column column : changelogIndex.getSchema()) {
+            schema.addToColumns(ColumnToThrift.toThrift(column));
+        }
+        return schema;
     }
 
     private TChangelogPairRequest createRequest(OlapTable table, ChangelogSwitchInfo job, long partitionId,
-            long baseTabletId, long backendId, long companionId, long replicaId, boolean replay)
-            throws AnalysisException {
+            long baseTabletId, long backendId, long companionId, long replicaId, boolean replay,
+            TTabletSchema schema) throws AnalysisException {
         Long start = partitionVersions.get(partitionId);
         Partition partition = table.getPartition(partitionId);
         if (start == null || start < 1 || start == Long.MAX_VALUE || partition == null
@@ -236,14 +249,6 @@ public final class ChangelogStagedSchema {
         Tablet base = partition.getBaseIndex().getTablet(baseTabletId);
         Replica replica = base == null ? null : base.getReplicaByBackendId(backendId);
         long path = verifiedReplicaPath(replica, start, replicaId, replay);
-        TTabletSchema schema = new TTabletSchema();
-        schema.setSchemaHash(changelogIndex.getSchemaHash());
-        schema.setShortKeyColumnCount(changelogIndex.getShortKeyColumnCount());
-        schema.setKeysType(changelogIndex.getKeysType().toThrift());
-        schema.setStorageType(changelogIndex.getStorageType());
-        for (Column column : changelogIndex.getSchema()) {
-            schema.addToColumns(ColumnToThrift.toThrift(column));
-        }
         TCreateTabletReq create = new TCreateTabletReq(companionId, schema);
         create.setTableId(tableId);
         create.setPartitionId(partitionId);
@@ -382,6 +387,9 @@ public final class ChangelogStagedSchema {
     }
 
     private final class PlacementScan {
+        // Only the staged columns are common to every partition. Convert them once before
+        // the rolling scan acquires any table lock. Each request is serialized separately.
+        private final TTabletSchema schema = tabletSchema();
         private final Map<Long, String> templates = new HashMap<>();
         private final Map<Long, ReplicaPair> pairs = new HashMap<>();
         private final Set<Long> ids = new HashSet<>();
@@ -599,7 +607,7 @@ public final class ChangelogStagedSchema {
                         path, companion, replicaId));
                 if (template == null) {
                     TChangelogPairRequest op = createRequest(table, job, partitionId, base.getId(), be,
-                            companion, replicaId, scan.replay);
+                            companion, replicaId, scan.replay, scan.schema);
                     if (op.getBaseReplicaId() != replica.getId()) {
                         throw new AnalysisException("Base replica changed during placement");
                     }
