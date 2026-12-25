@@ -832,7 +832,10 @@ static Status append_empty_changelog_range(Tablet* companion, const Version& ver
     return companion->modify_rowsets(additions, removals);
 }
 
-static Status catch_up_changelog_pair(const TChangelogPairRequest& op,
+static Status inspect_companion_writes(StorageEngine& engine, Tablet* tablet, bool allow_visible,
+                                       bool* pending);
+
+static Status catch_up_changelog_pair(StorageEngine& engine, const TChangelogPairRequest& op,
                                       const ChangelogPairPB& identity, Tablet* base,
                                       Tablet* companion) {
     // A lost install reply can leave an older map than the durable header.
@@ -841,13 +844,23 @@ static Status catch_up_changelog_pair(const TChangelogPairRequest& op,
     TabletMetaPB disk;
     RETURN_IF_ERROR(read_cleanup_header(companion->data_dir(), identity, &disk));
     const bool installed = has_private_receipt(disk);
+    // The FE also uses an equal bound to confirm each replica at its original
+    // start. A live empty map alone cannot certify a durable prepared prefix.
+    const bool at_start = op.catch_up_version == identity.start_version();
     std::unique_lock<std::shared_timed_mutex> pin;
-    if (installed) {
+    if (installed || at_start) {
         pin = std::unique_lock(companion->get_migration_lock(), std::try_to_lock);
         if (!pin) {
             return Status::Aborted("Busy private event history");
         }
         RETURN_IF_ERROR(verify_live_event_owner(base, companion, disk, false));
+        if (at_start) {
+            bool pending = false;
+            RETURN_IF_ERROR(inspect_companion_writes(engine, companion, false, &pending));
+            if (pending) {
+                return Status::Aborted("Pending changelog write at start version");
+            }
+        }
     }
     std::unique_lock lock(companion->get_header_lock(), std::try_to_lock);
     if (!lock) {
@@ -859,10 +872,24 @@ static Status catch_up_changelog_pair(const TChangelogPairRequest& op,
     int64_t frozen = -1;
     RETURN_IF_ERROR(check_prepared_history(companion, identity, true, &versions, &frozen));
     if (installed != (frozen >= 0) ||
-        (installed && (disk.tablet_state() != PB_RUNNING ||
-                       !owns_cleanup_history(disk, base->tablet_uid(), base->schema_hash()) ||
-                       !matches_cleanup_copy(companion, disk)))) {
-        return Status::Aborted("Private catch-up history differs from disk");
+        ((installed || at_start) &&
+         (disk.tablet_state() != PB_RUNNING ||
+          !owns_cleanup_history(disk, base->tablet_uid(), base->schema_hash()) ||
+          !matches_cleanup_copy(companion, disk)))) {
+        return Status::Aborted("Prepared catch-up history differs from disk");
+    }
+    if (at_start) {
+        if (versions.size() != static_cast<size_t>(disk.rs_metas_size()) ||
+            versions.size() != companion->tablet_meta()->all_rs_metas().size()) {
+            return Status::Aborted("Incomplete durable changelog prefix");
+        }
+        for (const auto& row : disk.rs_metas()) {
+            auto live = companion->get_rowset_by_version({row.start_version(), row.end_version()});
+            if (!live || live->rowset_id().to_string() != row.rowset_id_v2() ||
+                live->rowset_meta()->get_rowset_pb(true).has_staged_changelog()) {
+                return Status::Aborted("Changed prepared changelog rowset");
+            }
+        }
     }
     if (frozen >= 0 && op.catch_up_version > frozen) {
         return Status::Aborted("Cannot extend an empty prefix through private events");
@@ -1173,7 +1200,7 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
         if (origin.owns_lock()) {
             origin.unlock();
         }
-        return catch_up_changelog_pair(op, identity, base.get(), companion.get());
+        return catch_up_changelog_pair(_engine, op, identity, base.get(), companion.get());
     }
 
     auto* dir = base->data_dir();

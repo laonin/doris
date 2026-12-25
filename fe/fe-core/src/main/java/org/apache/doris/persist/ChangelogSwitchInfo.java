@@ -216,11 +216,16 @@ public final class ChangelogSwitchInfo implements Writable {
         // Keyed by base replica id, just like Placement.pairs. A partition maximum loses holes.
         @SerializedName("continuousThrough")
         private final Map<Long, Long> continuousThrough;
+        // A version after the frozen cut carries its own TSO. The partition's base
+        // commit may have had no public timestamp while recording was still disabled.
+        @SerializedName("lastCommits")
+        private final Map<Long, Long> lastCommits;
 
         ActivationDecision(ChangelogSwitchInfo prepared, long baseIndexId, long companionIndexId,
-                Map<Long, Long> committed, Map<Long, Long> continuousThrough) {
+                Map<Long, Long> committed, Map<Long, Long> continuousThrough, Map<Long, Long> lastCommits) {
+            this.lastCommits = Map.copyOf(lastCommits);
             Preconditions.checkArgument(prepared != null && prepared.hasValidFrozenCut());
-            this.version = 1;
+            this.version = 2;
             this.prepared = prepared;
             this.periodId = prepared.jobId;
             this.startTso = prepared.frozenCut.lowerBound;
@@ -235,7 +240,11 @@ public final class ChangelogSwitchInfo implements Writable {
         public static ActivationDecision fromCoverage(ChangelogInspection.Coverage coverage) {
             ChangelogSwitchInfo job = coverage.getJob();
             return new ActivationDecision(job, job.placement.sourceIndexId, job.placement.indexId,
-                    coverage.getCommitted(), coverage.getContinuousThrough());
+                    coverage.getCommitted(), coverage.getContinuousThrough(), coverage.getLastCommits());
+        }
+
+        public Map<Long, Long> getLastCommits() {
+            return Collections.unmodifiableMap(lastCommits);
         }
 
         public Map<Long, Long> getCommitted() {
@@ -255,7 +264,7 @@ public final class ChangelogSwitchInfo implements Writable {
         }
 
         private boolean valid() {
-            if (version != 1 || prepared == null || !prepared.hasValidFrozenCut()
+            if (version != 2 || prepared == null || !prepared.hasValidFrozenCut()
                     || prepared.dbId <= 0 || prepared.tableId <= 0 || prepared.jobId <= 0
                     || prepared.sourcePeriodId != 0 || periodId != prepared.jobId
                     || startTso != prepared.frozenCut.lowerBound || prepared.closedPeriod != null
@@ -269,6 +278,7 @@ public final class ChangelogSwitchInfo implements Writable {
             if (plan == null || baseIndexId <= 0 || companionIndexId <= 0 || baseIndexId == companionIndexId
                     || baseIndexId != plan.sourceIndexId || companionIndexId != plan.indexId || plan.mapping == null
                     || plan.templates == null || plan.pairs == null || committed == null || continuousThrough == null
+                    || lastCommits == null || !committed.keySet().containsAll(lastCommits.keySet())
                     || !committed.keySet().equals(prepared.partitionVersions.keySet())
                     || !committed.keySet().equals(plan.templates.keySet())
                     || !continuousThrough.keySet().equals(plan.pairs.keySet())) {
@@ -282,6 +292,12 @@ public final class ChangelogSwitchInfo implements Writable {
             for (Map.Entry<Long, Long> entry : committed.entrySet()) {
                 String template = plan.templates.get(entry.getKey());
                 Long end = entry.getValue();
+                Long last = lastCommits.get(entry.getKey());
+                boolean advanced = !Objects.equals(end, prepared.frozenCut.committed.get(entry.getKey()));
+                if (advanced != lastCommits.containsKey(entry.getKey())
+                        || (advanced && (last == null || last < startTso || last > TSOTimestamp.MAX_REAL_TSO))) {
+                    return false;
+                }
                 if (template == null || template.isBlank() || end == null || end == Long.MAX_VALUE
                         || end < prepared.frozenCut.committed.get(entry.getKey())) {
                     return false;
@@ -318,6 +334,12 @@ public final class ChangelogSwitchInfo implements Writable {
                 partitions.add(pair.partitionId);
             }
             return partitions.equals(committed.keySet());
+        }
+
+        public boolean sameActivation(ActivationDecision other) {
+            return other != null && valid() && other.valid() && matches(other.prepared)
+                    && committed.equals(other.committed) && continuousThrough.equals(other.continuousThrough)
+                    && lastCommits.equals(other.lastCommits);
         }
 
         public boolean confirms(ChangelogSwitchInfo current) {
@@ -387,7 +409,8 @@ public final class ChangelogSwitchInfo implements Writable {
                 if (decision != null) {
                     // Later commits must not change the original decision on duplicate replay.
                     return decision.committed.equals(next.committed)
-                            && decision.continuousThrough.equals(next.continuousThrough);
+                            && decision.continuousThrough.equals(next.continuousThrough)
+                            && decision.lastCommits.equals(next.lastCommits);
                 }
                 if (!next.committed.equals(currentCommitted)) {
                     return false;

@@ -18,6 +18,7 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.alter.ChangelogDisableCheck;
+import org.apache.doris.alter.ChangelogStagedSchema;
 import org.apache.doris.alter.MaterializedViewHandler;
 import org.apache.doris.analysis.ColumnDef;
 import org.apache.doris.analysis.DataSortInfo;
@@ -63,6 +64,7 @@ import org.apache.doris.nereids.hint.Hint;
 import org.apache.doris.nereids.hint.UseMvHint;
 import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
 import org.apache.doris.persist.ChangelogSwitchInfo;
+import org.apache.doris.persist.ChangelogSwitchInfo.ActivationDecision;
 import org.apache.doris.persist.ColocatePersistInfo;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -307,6 +309,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     @SerializedName("retiredChangelogs")
     private TreeMap<Long, RetiredChangelog> retiredChangelogs;
+    @SerializedName("installedChangelogActivation")
+    private ActivationDecision installedChangelogActivation;
+
     @SerializedName("changelogSwitchIntent")
     private volatile ChangelogSwitchInfo changelogSwitchIntent;
     // Leader-only reservation. Never checkpoint or dispatch a request before
@@ -393,7 +398,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     // Lock-free hint for SHOW. Always re-read the intent under the table lock.
     public boolean hasChangelogSwitchHistory() {
-        return changelogSwitchIntent != null;
+        return changelogSwitchIntent != null || installedChangelogActivation != null;
     }
 
     public ChangelogSwitchInfo getChangelogSwitchIntent() {
@@ -563,6 +568,88 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return true;
     }
 
+    // Catalog replay only. Do not call this while processing a live ALTER. The
+    // live path must enqueue a durable decision and recheck the writer generation first.
+    boolean replayChangelogActivation(ActivationDecision decision) throws AnalysisException, IOException {
+        Preconditions.checkState(isWriteLockHeldByCurrentThread());
+        if (decision == null || pendingChangelogIntent != null || isDropped) {
+            return false;
+        }
+        if (installedChangelogActivation != null) {
+            return hasChangelog() && changelogPeriodId == decision.getPeriodId()
+                    && changelogPeriodStartTso == decision.getStartTso()
+                    && installedChangelogActivation.sameActivation(decision);
+        }
+        ChangelogSwitchInfo job = changelogSwitchIntent;
+        if (!decision.confirms(job) || getId() != job.getTableId() || tableProperty == null
+                || autoIncrementGenerator != null || stagedChangelogLsns == null || hasChangelog()
+                || getBaseIndexMeta() == null || getBaseIndexMeta().getChangelogIndexId() > 0
+                || !job.matchesSource(changelogPeriodId, getBaseSchemaVersion(), getChangelogConfig())) {
+            return false;
+        }
+        if (retiredChangelogs != null && !retiredChangelogs.isEmpty()) {
+            ChangelogSwitchInfo last = retiredChangelogs.lastEntry().getValue().decision;
+            if (decision.getPeriodId() <= last.getJobId()
+                    || decision.getStartTso() <= last.getClosedPeriod().getEndTso()) {
+                return false;
+            }
+        }
+        String indexName = ChangelogUtils.wrapChangelogIndexName(getName());
+        if (getIndexIdByName(indexName) != null) {
+            return false;
+        }
+        ChangelogStagedSchema schema = ChangelogStagedSchema.restoreDescriptor(this, job);
+        Map<Long, MaterializedIndex> indexes = schema.replayCompanions(this, job, decision);
+        MaterializedIndexMeta base = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(getBaseIndexMeta()),
+                MaterializedIndexMeta.class);
+        base.setSchema(new ArrayList<>(schema.getBaseSchema()));
+        base.setSchemaVersion(schema.getChangelogIndex().getSchemaVersion());
+        for (Column column : schema.getBaseSchema()) {
+            base.setMaxColUniqueId(Math.max(base.getMaxColUniqueId(), column.getUniqueId()));
+        }
+        // Check all partitions before modifying the first pointer. The physical
+        // bucket order is authoritative even if the replica map was deserialized.
+        for (Partition partition : getPartitions()) {
+            long id = partition.getId();
+            Long prior = partition.getTso();
+            if (prior == null || (prior != -1 && (prior <= 0 || prior >= decision.getStartTso()))
+                    || partition.getVisibleVersion() != decision.getCommitted().get(id)
+                    || partition.getCommittedVersion() != partition.getVisibleVersion()) {
+                return false;
+            }
+        }
+        for (Partition partition : getPartitions()) {
+            long id = partition.getId();
+            MaterializedIndex index = indexes.get(id);
+            List<Tablet> buckets = partition.getBaseIndex().getTablets();
+            List<Tablet> companions = index.getTablets();
+            for (int i = 0; i < buckets.size(); ++i) {
+                buckets.get(i).setChangelogTabletId(companions.get(i).getId());
+            }
+            partition.createRollupIndex(index);
+            Long lastCommit = decision.getLastCommits().get(id);
+            if (lastCommit == null) {
+                partition.recordEmptyChangelogPeriod(decision.getPeriodId(), decision.getCommitted().get(id));
+            } else {
+                partition.setVisibleVersionAndTime(partition.getVisibleVersion(),
+                        partition.getVisibleVersionTime(), lastCommit);
+            }
+        }
+        indexIdToMeta.put(baseIndexId, base);
+        setChangelogIndexMeta(schema.getChangelogIndex(), indexName);
+        autoIncrementGenerator = stagedChangelogLsns;
+        stagedChangelogLsns = null;
+        changelogPeriodId = decision.getPeriodId();
+        changelogPeriodStartTso = decision.getStartTso();
+        installedChangelogActivation = decision;
+        changelogSwitchIntent = null;
+        changelogBaseOnlyThrough = null;
+        changelogPlanEpoch++;
+        setChangelogConfig(job.getTarget());
+        rebuildFullSchema();
+        return true;
+    }
+
     // Only replay of a durable decision reaches here. Validate every partition before
     // detaching the first companion. No journal, clock, catalog lookup or BE call under this lock.
     private boolean retireChangelog(ChangelogSwitchInfo info) {
@@ -607,6 +694,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             autoIncrementGenerator = null;
         }
         tableProperty.replayChangelogDisable(info.getTarget());
+        installedChangelogActivation = null;
         changelogPeriodId = 0;
         changelogPeriodStartTso = 0;
         return true;

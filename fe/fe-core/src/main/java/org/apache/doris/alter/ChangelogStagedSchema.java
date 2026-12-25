@@ -71,7 +71,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
 /** Detached metadata only. Preparing a schema does not install an index or schedule historical row copies. */
-final class ChangelogStagedSchema {
+public final class ChangelogStagedSchema {
     private final long tableId;
     private final int baseSchemaHash;
     private final long sourceIndexId;
@@ -118,7 +118,7 @@ final class ChangelogStagedSchema {
         return staged;
     }
 
-    static ChangelogStagedSchema restoreDescriptor(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
+    public static ChangelogStagedSchema restoreDescriptor(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
         Placement saved = job.getPlacement();
         if (saved == null || saved.getPairs().isEmpty() || !job.isPreparing()) {
             throw new AnalysisException("No changelog preparation to resume");
@@ -191,11 +191,12 @@ final class ChangelogStagedSchema {
             throw new AnalysisException("Changelog preparation is no longer dispatchable");
         }
         verifySource(table, job);
-        return createRequest(table, job, partitionId, baseTabletId, backendId, companionId, replicaId);
+        return createRequest(table, job, partitionId, baseTabletId, backendId, companionId, replicaId, false);
     }
 
     private TChangelogPairRequest createRequest(OlapTable table, ChangelogSwitchInfo job, long partitionId,
-            long baseTabletId, long backendId, long companionId, long replicaId) throws AnalysisException {
+            long baseTabletId, long backendId, long companionId, long replicaId, boolean replay)
+            throws AnalysisException {
         Long start = partitionVersions.get(partitionId);
         Partition partition = table.getPartition(partitionId);
         if (start == null || start < 1 || start == Long.MAX_VALUE || partition == null
@@ -206,7 +207,7 @@ final class ChangelogStagedSchema {
         }
         Tablet base = partition.getBaseIndex().getTablet(baseTabletId);
         Replica replica = base == null ? null : base.getReplicaByBackendId(backendId);
-        verifyReplica(replica, start, replicaId);
+        verifyReplica(replica, start, replicaId, replay);
         TTabletSchema schema = new TTabletSchema();
         schema.setSchemaHash(changelogIndex.getSchemaHash());
         schema.setShortKeyColumnCount(changelogIndex.getShortKeyColumnCount());
@@ -251,10 +252,13 @@ final class ChangelogStagedSchema {
         }
     }
 
-    private void verifyReplica(Replica replica, long start, long replicaId) throws AnalysisException {
-        if (replica == null || replica.getId() <= 0 || replica.getId() == replicaId || replica.getPathHash() == -1
+    private void verifyReplica(Replica replica, long start, long replicaId, boolean replay)
+            throws AnalysisException {
+        if (replica == null || replica.getId() <= 0 || replica.getId() == replicaId
+                || (!replay && replica.getPathHash() == -1)
                 || replica.getState() != Replica.ReplicaState.NORMAL || replica.getVersion() < start
-                || replica.getSchemaHash() != baseSchemaHash || replica.isBad() || replica.getLastFailedVersion() > 0) {
+                || (replica.getSchemaHash() != baseSchemaHash && !(replay && replica.getSchemaHash() == -1))
+                || replica.isBad() || replica.getLastFailedVersion() > 0) {
             throw new AnalysisException("Base replica is not ready for changelog preparation");
         }
     }
@@ -299,7 +303,14 @@ final class ChangelogStagedSchema {
         private final Map<Long, ReplicaPair> pairs = new HashMap<>();
         private final Set<Long> ids = new HashSet<>();
 
+        private final boolean replay;
+
         PlacementScan() {
+            this(false);
+        }
+
+        PlacementScan(boolean replay) {
+            this.replay = replay;
             ids.add(changelogIndex.getIndexId());
         }
 
@@ -325,18 +336,33 @@ final class ChangelogStagedSchema {
     // this local map. The original locations are rechecked again before dispatch.
     private Placement scanPlacement(OlapTable table, ChangelogSwitchInfo job, LongSupplier reservedIds)
             throws AnalysisException {
-        return scanPlacement(table, job, reservedIds, null, null);
+        return scanPlacement(table, job, reservedIds, null, null, false);
     }
 
     // Build the exact partition indexes needed for replay. Do not register tablets or
     // mutate the base while the leader can still abandon a rolling observation.
     Map<Long, MaterializedIndex> buildCompanions(OlapTable table, ChangelogSwitchInfo job,
             ActivationDecision decision) throws AnalysisException {
+        return buildCompanions(table, job, decision, false);
+    }
+
+    // Only reapply a recorded decision to a catalog image. Local replica path and
+    // schema hashes are transient. A known mismatch still vetoes reconstruction.
+    public Map<Long, MaterializedIndex> replayCompanions(OlapTable table, ChangelogSwitchInfo job,
+            ActivationDecision decision) throws AnalysisException {
+        if (!table.isWriteLockHeldByCurrentThread()) {
+            throw new AnalysisException("Catalog replay requires the table write lock");
+        }
+        return buildCompanions(table, job, decision, true);
+    }
+
+    private Map<Long, MaterializedIndex> buildCompanions(OlapTable table, ChangelogSwitchInfo job,
+            ActivationDecision decision, boolean replay) throws AnalysisException {
         if (decision == null || !decision.confirms(job)) {
             throw new AnalysisException("Unrelated changelog activation");
         }
         Map<Long, List<Long>> buckets = new HashMap<>();
-        Placement current = scanPlacement(table, job, null, decision.getCommitted(), buckets);
+        Placement current = scanPlacement(table, job, null, decision.getCommitted(), buckets, replay);
         if (current == null || !job.getPlacement().equals(current)) {
             throw new AnalysisException("Changelog placement or version changed before activation");
         }
@@ -380,11 +406,11 @@ final class ChangelogStagedSchema {
     }
 
     private Placement scanPlacement(OlapTable table, ChangelogSwitchInfo job, LongSupplier reservedIds,
-            Map<Long, Long> committed, Map<Long, List<Long>> buckets) throws AnalysisException {
+            Map<Long, Long> committed, Map<Long, List<Long>> buckets, boolean replay) throws AnalysisException {
         if (partitionVersions.isEmpty()) {
             throw new AnalysisException("No changelog partitions to scan");
         }
-        PlacementScan scan = new PlacementScan();
+        PlacementScan scan = new PlacementScan(replay);
         for (long partitionId : partitionVersions.keySet()) {
             TCreateTabletReq template;
             if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
@@ -470,12 +496,16 @@ final class ChangelogStagedSchema {
                         || !ids.add(replica.getId()) || !ids.add(replicaId)) {
                     throw new AnalysisException("Invalid backend or replica for tablet " + base.getId());
                 }
-                verifyReplica(replica, partitionVersions.get(partitionId), replicaId);
+                verifyReplica(replica, partitionVersions.get(partitionId), replicaId, scan.replay);
+                long path = replica.getPathHash();
+                if (scan.replay && path == -1) {
+                    path = job.getPlacement().getPairs().get(replica.getId()).getPathHash();
+                }
                 pairs.put(replica.getId(), new ReplicaPair(partitionId, base.getId(), be,
-                        replica.getPathHash(), companion, replicaId));
+                        path, companion, replicaId));
                 if (template == null) {
                     TChangelogPairRequest op = createRequest(table, job, partitionId, base.getId(), be,
-                            companion, replicaId);
+                            companion, replicaId, scan.replay);
                     if (op.getBaseReplicaId() != replica.getId()) {
                         throw new AnalysisException("Base replica changed during placement");
                     }
@@ -694,11 +724,11 @@ final class ChangelogStagedSchema {
         return true;
     }
 
-    List<Column> getBaseSchema() {
+    public List<Column> getBaseSchema() {
         return baseSchema;
     }
 
-    MaterializedIndexMeta getChangelogIndex() {
+    public MaterializedIndexMeta getChangelogIndex() {
         return changelogIndex;
     }
 

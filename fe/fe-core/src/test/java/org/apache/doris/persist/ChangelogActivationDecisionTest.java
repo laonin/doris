@@ -49,6 +49,8 @@ class ChangelogActivationDecisionTest {
     private static final Map<Long, Long> COMMITTED = Map.of(4L, 15L, 5L, 81L);
     private static final Map<Long, Long> COVERAGE = Map.of(41L, 15L, 42L, 15L, 51L, 81L);
 
+    private static final Map<Long, Long> LAST = Map.of(4L, START + 3);
+
     private ChangelogSwitchInfo preparing(long job) {
         ChangelogWriteMapping mapping = ChangelogWriteMapping.fromThrift(new TChangelogWriteColumnMappings()
                 .setNeedHistoricalValue(false).setEntries(List.of(new TChangelogWriteColumnMapping()
@@ -66,7 +68,7 @@ class ChangelogActivationDecisionTest {
     }
 
     private ActivationDecision decision(ChangelogSwitchInfo job) {
-        return new ActivationDecision(job, 3, 6, COMMITTED, COVERAGE);
+        return new ActivationDecision(job, 3, 6, COMMITTED, COVERAGE, LAST);
     }
 
     private DataInputStream input(ByteArrayOutputStream bytes) {
@@ -84,7 +86,7 @@ class ChangelogActivationDecisionTest {
         ChangelogSwitchInfo job = frozen();
         Map<Long, Long> committed = new HashMap<>(COMMITTED);
         Map<Long, Long> coverage = new HashMap<>(COVERAGE);
-        ActivationDecision first = new ActivationDecision(job, 3, 6, committed, coverage);
+        ActivationDecision first = new ActivationDecision(job, 3, 6, committed, coverage, LAST);
         committed.put(4L, 16L);
         coverage.put(41L, 16L);
         coverage.put(42L, 16L);
@@ -95,6 +97,10 @@ class ChangelogActivationDecisionTest {
         Assertions.assertNull(replay.getDecision());
         Assertions.assertTrue(replay.apply(durable, COMMITTED));
         Assertions.assertEquals(START, durable.getStartTso());
+        Assertions.assertEquals(LAST, durable.getLastCommits());
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> durable.getLastCommits().clear());
+        Assertions.assertFalse(replay.apply(new ActivationDecision(job, 3, 6, COMMITTED, COVERAGE,
+                Map.of(4L, START + 4)), COMMITTED));
         Assertions.assertEquals(20, durable.getPeriodId());
         Assertions.assertEquals(3, durable.getBaseIndexId());
         Assertions.assertEquals(6, durable.getCompanionIndexId());
@@ -103,7 +109,7 @@ class ChangelogActivationDecisionTest {
         Assertions.assertEquals(COMMITTED, durable.getCommitted());
         Assertions.assertThrows(UnsupportedOperationException.class, () -> durable.getCommitted().clear());
         Assertions.assertTrue(replay.apply(reload(first), committed));
-        Assertions.assertFalse(replay.apply(new ActivationDecision(job, 3, 6, committed, coverage), committed));
+        Assertions.assertFalse(replay.apply(new ActivationDecision(job, 3, 6, committed, coverage, LAST), committed));
         Assertions.assertFalse(replay.apply(job.cancelled()));
         Assertions.assertFalse(replay.apply(job.cancelled(ChangelogSwitchInfo.CancelReason.TIMEOUT)));
         Assertions.assertSame(durable, replay.getDecision());
@@ -139,7 +145,8 @@ class ChangelogActivationDecisionTest {
         Assertions.assertFalse(replay.apply(value, COMMITTED));
         Assertions.assertTrue(replay.apply(job));
         Assertions.assertFalse(replay.apply(decision(pending.withFrozenCut(START + 1, CUT)), COMMITTED));
-        Assertions.assertFalse(replay.apply(decision(pending.withFrozenCut(START, COMMITTED)), COMMITTED));
+        Assertions.assertFalse(replay.apply(new ActivationDecision(pending.withFrozenCut(START, COMMITTED),
+                3, 6, COMMITTED, COVERAGE, Map.of()), COMMITTED));
         Assertions.assertTrue(replay.apply(job.cancelled()));
         Assertions.assertFalse(replay.apply(value, COMMITTED));
         Assertions.assertTrue(replay.apply(job.cancelled().cleaned()));
@@ -155,18 +162,18 @@ class ChangelogActivationDecisionTest {
     void everyPartitionAndEveryFrozenReplicaMustCoverExactlyTheCommittedVersion() {
         ChangelogSwitchInfo job = frozen();
         Assertions.assertThrows(IllegalArgumentException.class, () -> new ActivationDecision(job, 7, 6,
-                COMMITTED, COVERAGE));
+                COMMITTED, COVERAGE, LAST));
         Assertions.assertThrows(IllegalArgumentException.class, () -> new ActivationDecision(job, 3, 7,
-                COMMITTED, COVERAGE));
+                COMMITTED, COVERAGE, LAST));
         Assertions.assertThrows(IllegalArgumentException.class, () -> new ActivationDecision(job, 3, 6,
-                Map.of(4L, 15L), COVERAGE));
+                Map.of(4L, 15L), COVERAGE, LAST));
         Assertions.assertThrows(IllegalArgumentException.class, () -> new ActivationDecision(job, 3, 6,
-                Map.of(4L, 11L, 5L, 81L), Map.of(41L, 11L, 42L, 11L, 51L, 81L)));
+                Map.of(4L, 11L, 5L, 81L), Map.of(41L, 11L, 42L, 11L, 51L, 81L), LAST));
         for (Map<Long, Long> incomplete : List.of(Map.of(41L, 15L, 51L, 81L),
                 Map.of(41L, 15L, 42L, 14L, 51L, 81L), Map.of(41L, 15L, 42L, 16L, 51L, 81L),
                 Map.of(41L, 15L, 42L, 15L, 51L, 81L, 52L, 81L))) {
             Assertions.assertThrows(IllegalArgumentException.class,
-                    () -> new ActivationDecision(job, 3, 6, COMMITTED, incomplete));
+                    () -> new ActivationDecision(job, 3, 6, COMMITTED, incomplete, LAST));
         }
     }
 
@@ -184,6 +191,12 @@ class ChangelogActivationDecisionTest {
             JsonObject edited = image.deepCopy();
             edited.addProperty(field, 99L);
             Assertions.assertThrows(IOException.class, () -> readJson(edited));
+        }
+        for (Map<Long, Long> invalid : List.of(Map.<Long, Long>of(), Map.of(4L, START - 1),
+                Map.of(4L, Long.MAX_VALUE), Map.of(4L, START, 5L, START), Map.of(4L, START, 6L, START))) {
+            JsonObject stale = image.deepCopy();
+            stale.add("lastCommits", GsonUtils.GSON.toJsonTree(invalid));
+            Assertions.assertThrows(IOException.class, () -> readJson(stale));
         }
         JsonObject old = image.deepCopy();
         old.getAsJsonObject("prepared").remove("frozenCut");

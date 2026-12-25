@@ -26,6 +26,8 @@ import org.apache.doris.thrift.TChangelogDeriveRequest;
 import org.apache.doris.thrift.TChangelogDeriveResult;
 import org.apache.doris.thrift.TChangelogInspectRequest;
 import org.apache.doris.thrift.TChangelogInspectResult;
+import org.apache.doris.thrift.TChangelogPairAction;
+import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TCreateTabletReq;
 import org.apache.doris.thrift.TStagedChangelogWrite;
 import org.apache.doris.thrift.TStatusCode;
@@ -92,8 +94,11 @@ public final class ChangelogInspection {
         private final ChangelogSwitchInfo job;
         private final Map<Long, Long> committed;
         private final Map<Long, Long> continuousThrough;
+        private final Map<Long, Long> lastCommits;
 
-        private Coverage(ChangelogSwitchInfo job, Map<Long, Long> committed, Map<Long, Long> continuousThrough) {
+        private Coverage(ChangelogSwitchInfo job, Map<Long, Long> committed,
+                Map<Long, Long> continuousThrough, Map<Long, Long> lastCommits) {
+            this.lastCommits = Map.copyOf(lastCommits);
             this.job = job;
             this.committed = Map.copyOf(committed);
             this.continuousThrough = Map.copyOf(continuousThrough);
@@ -103,19 +108,43 @@ public final class ChangelogInspection {
     // Never stored in the cursor or shared between passes. Keep only private copies of the
     // first reads and the exact requests whose receipts were checked, including zero-row events.
     static final class Evidence {
+        private final ChangelogSwitchInfo owner;
         private final Map<Long, Map<Long, TChangelogInspectResult>> reads = new HashMap<>();
         private final Map<Long, Map<Long, TChangelogDeriveRequest>> receipts = new HashMap<>();
         private final Map<Long, Long> prefixes = new HashMap<>();
         private final List<Long> order = new ArrayList<>();
         private final Set<String> eventIds = new HashSet<>();
 
-        void prefix(long replica, long version) {
-            prefixes.put(replica, version);
+        Evidence(ChangelogSwitchInfo owner) {
+            this.owner = owner;
+        }
+
+        boolean confirmPrefix(long replica, long version, ChangelogStagedSchema.PairSender sender)
+                throws AnalysisException, TException {
+            ReplicaPair pair = owner.getPlacement().getPairs().get(replica);
+            long start = owner.getPartitionVersions().get(pair.getPartitionId());
+            TChangelogPairRequest expected;
+            if (version == start) {
+                // The ordinary catch-up builder requires progress. At equality ask the BE to
+                // recheck the prepared pair and its continuous prefix without appending rows.
+                expected = new TChangelogPairRequest().setAction(TChangelogPairAction.CATCH_UP)
+                        .setJobId(owner.getJobId()).setPeriodId(owner.getTargetPeriodId())
+                        .setBaseReplicaId(replica).setPathHash(pair.getPathHash())
+                        .setCompanion(ChangelogStagedSchema.readCompanion(owner, replica)).setCatchUpVersion(start);
+            } else {
+                expected = ChangelogStagedSchema.catchUpRequest(owner, replica, version);
+            }
+            TChangelogPairRequest sent = expected.deepCopy();
+            var reply = sender.send(pair.getBackendId(), sent);
+            if (reply == null || reply.getStatusCode() != TStatusCode.OK || !expected.equals(sent)) {
+                return false;
+            }
+            return prefixes.putIfAbsent(replica, version) == null;
         }
 
         Coverage verify(ChangelogSwitchInfo job, ChangelogPreparation.CommitCut cut,
                 Map<Long, Long> committed, Map<Long, Published> retained) {
-            if (!job.hasValidFrozenCut() || !cut.completeOrder || !cut.prefixDebt.isEmpty() || order.isEmpty()
+            if (job != owner || !job.hasValidFrozenCut() || !cut.completeOrder || !cut.prefixDebt.isEmpty()
                     || !cut.committed.equals(job.getFrozenCut().getCommitted())
                     || cut.lowerBound != job.getFrozenCut().getLowerBound()
                     || !order.equals(new ArrayList<>(cut.ordered.keySet()))
@@ -123,8 +152,17 @@ public final class ChangelogInspection {
                 return null;
             }
             Map<Long, Long> through = new HashMap<>();
+            if (order.isEmpty()) {
+                if (prefixes.isEmpty() || !committed.equals(cut.committed) || !cut.advancedThrough.isEmpty()
+                        || !reads.isEmpty() || !receipts.isEmpty() || !eventIds.isEmpty()
+                        || !prefixes.keySet().equals(job.getPlacement().getPairs().keySet())) {
+                    return null;
+                }
+                through.putAll(prefixes);
+            }
             Set<TUniqueId> tablets = new HashSet<>();
             Set<String> rowsets = new HashSet<>(eventIds);
+            Map<Long, Long> lastCommits = new HashMap<>();
             long lastTso = cut.lowerBound - 1;
             for (long txn : order) {
                 Published original = cut.ordered.get(txn);
@@ -141,6 +179,9 @@ public final class ChangelogInspection {
                     return null;
                 }
                 lastTso = source.getEventTso();
+                for (long partition : source.getVersions().keySet()) {
+                    lastCommits.put(partition, lastTso);
+                }
                 TStagedChangelogWrite plan = source.getProbe().toThrift();
                 for (var leg : legs.entrySet()) {
                     long replica = leg.getKey();
@@ -173,14 +214,14 @@ public final class ChangelogInspection {
                     through.put(replica, version);
                 }
             }
-            // A bare PREPARE or CATCH_UP status cannot identify the two tablet incarnations.
+            // A suffix still requires event receipts on every replica, even for zero rows.
             for (var pair : job.getPlacement().getPairs().entrySet()) {
                 Long end = through.get(pair.getKey());
                 if (end == null || !end.equals(committed.get(pair.getValue().getPartitionId()))) {
                     return null;
                 }
             }
-            return new Coverage(job, committed, through);
+            return new Coverage(job, committed, through, lastCommits);
         }
     }
 
@@ -189,7 +230,7 @@ public final class ChangelogInspection {
     static int inspectPublished(Env env, OlapTable table, ChangelogSwitchInfo job, CommitCheck check,
             Map<Long, ChangelogPreparation.CatchUpTarget> targets, ChangelogStagedSchema.PairSender sender)
             throws AnalysisException {
-        return inspectPublished(env, table, job, check, targets, sender, new Evidence());
+        return inspectPublished(env, table, job, check, targets, sender, new Evidence(job));
     }
 
     static int inspectPublished(Env env, OlapTable table, ChangelogSwitchInfo job, CommitCheck check,

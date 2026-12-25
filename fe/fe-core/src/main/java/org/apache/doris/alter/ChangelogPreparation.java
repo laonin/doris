@@ -727,7 +727,7 @@ final class ChangelogPreparation {
         }
         // Never hold a writer or table lock during inspection. A positive observation
         // cannot remove a pending transaction or establish durable event coverage.
-        ChangelogInspection.Evidence evidence = new ChangelogInspection.Evidence();
+        ChangelogInspection.Evidence evidence = new ChangelogInspection.Evidence(job);
         int requested = 0;
         int acknowledged = 0;
         // A newly elected leader may already see a suffix on its first pass.
@@ -745,11 +745,17 @@ final class ChangelogPreparation {
         } else if (cursor.isComplete() && !cursor.getAfter().equals(upper)) {
             cursor = cursor.extend(upper);
         }
-        boolean candidate = !cursor.isComplete();
+        // A completed suffix is not a quiet table. Only the original, fully visible cut
+        // can be certified without events, and every replica must answer again this pass.
+        boolean quiet = cursor.isComplete() && cursor.getAfter().equals(upper)
+                && upper.equals(job.getFrozenCut().getCommitted()) && visibleThrough(cursor, sample)
+                && check.getPendingWrites().isEmpty() && check.getProbes().isEmpty()
+                && unchangedEmptyWindow(cursor, readWindow(env, job, cursor));
+        boolean candidate = !cursor.isComplete() || quiet;
         Map<Long, BooleanSupplier> endpoints = new HashMap<>();
         Map<Long, Long> confirmed = new HashMap<>();
         for (Map.Entry<Long, CatchUpTarget> entry : targets.entrySet()) {
-            if (entry.getValue().visible > entry.getValue().start) {
+            if (quiet || entry.getValue().visible > entry.getValue().start) {
                 confirmed.put(entry.getKey(), entry.getValue().visible);
             }
         }
@@ -757,7 +763,12 @@ final class ChangelogPreparation {
             for (var entry : job.getPlacement().getPairs().entrySet()) {
                 ReplicaPair pair = entry.getValue();
                 try {
-                    endpoints.put(entry.getKey(), sender.pin(pair.getBackendId(), pair.getPathHash()));
+                    BooleanSupplier endpoint = sender.pin(pair.getBackendId(), pair.getPathHash());
+                    if (endpoint == null) {
+                        candidate = false;
+                        break;
+                    }
+                    endpoints.put(entry.getKey(), endpoint);
                 } catch (TException e) {
                     candidate = false;
                     LOG.debug("Cannot verify changelog endpoint for replica {}", entry.getKey(), e);
@@ -770,7 +781,11 @@ final class ChangelogPreparation {
         for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
             ReplicaPair pair = entry.getValue();
             CatchUpTarget target = targets.get(pair.getPartitionId());
-            if (target.visible == target.start) {
+            if (target.visible == target.start && !quiet) {
+                continue;
+            }
+            if (quiet && (!candidate || !endpoints.get(entry.getKey()).getAsBoolean())) {
+                confirmed.remove(pair.getPartitionId());
                 continue;
             }
             if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
@@ -778,13 +793,9 @@ final class ChangelogPreparation {
             }
             // Use the visible prefix sampled before the first RPC. New commits belong to
             // the next pass. A lagging BE cannot make a different partition skip its turn.
-            TChangelogPairRequest op = ChangelogStagedSchema.catchUpRequest(job, entry.getKey(), target.visible);
             requested++;
             try {
-                TChangelogPairRequest sent = op.deepCopy();
-                TStatus result = sender.send(pair.getBackendId(), sent);
-                if (result != null && result.getStatusCode() == TStatusCode.OK && op.equals(sent)) {
-                    evidence.prefix(entry.getKey(), op.getCatchUpVersion());
+                if (evidence.confirmPrefix(entry.getKey(), target.visible, sender)) {
                     acknowledged++;
                     continue;
                 }
@@ -835,16 +846,15 @@ final class ChangelogPreparation {
             // An endpoint changed during this pass. Restart from the journal next time.
             return null;
         }
-        if (candidate && cut.prefixDebt.isEmpty() && requested == acknowledged
+        if (quiet && candidate && status == CommitStatus.BE_UNVERIFIED && !advanced && cut.completeOrder
+                && cut.ordered.isEmpty() && cut.advancedThrough.isEmpty() && cut.prefixDebt.isEmpty()
+                && requested == acknowledged && requested == job.getPlacement().getPairs().size()
+                && endpoints.keySet().equals(job.getPlacement().getPairs().keySet())) {
+            activation = activationCandidate(env, table, job, staged, epoch, check, cut,
+                    cursor, upper, evidence, endpoints);
+        } else if (!quiet && candidate && cut.prefixDebt.isEmpty() && requested == acknowledged
                 && visibleThrough(cursor, current) && staged.checkRollingPlacement(table, job)) {
-            ChangelogSourceWindow.Batch page = null;
-            try {
-                page = env.getGlobalTransactionMgr().readChangelogWindow(job, cursor);
-            } catch (AnalysisException unavailable) {
-                // A missing manifest can race visibility or expiry. Do not advance any
-                // leg. The existing deadline still cancels a permanently lost source.
-                LOG.debug("Waiting for changelog sources for job {}", job.getJobId(), unavailable);
-            }
+            ChangelogSourceWindow.Batch page = readWindow(env, job, cursor);
             if (page != null && !page.getOrdered().isEmpty()
                     && page.getOrdered().keySet().stream().noneMatch(check.getPendingWrites()::containsKey)) {
                 boolean complete = ChangelogInspection.derive(job, cut, page.getOrdered(), sender, endpoints,
@@ -874,6 +884,22 @@ final class ChangelogPreparation {
                 status == CommitStatus.PENDING_WRITES ? sources : 0, published, derived, cut, cursor, pins, activation);
     }
 
+    private static ChangelogSourceWindow.Batch readWindow(Env env, ChangelogSwitchInfo job,
+            ChangelogSourceWindow window) {
+        try {
+            return env.getGlobalTransactionMgr().readChangelogWindow(job, window);
+        } catch (AnalysisException unavailable) {
+            // Missing manifests can race visibility or expiry. Leave the cursor unchanged.
+            LOG.debug("Waiting for changelog sources for job {}", job.getJobId(), unavailable);
+            return null;
+        }
+    }
+
+    private static boolean unchangedEmptyWindow(ChangelogSourceWindow window, ChangelogSourceWindow.Batch page) {
+        return page != null && page.getOrdered().isEmpty() && page.getNext() != null
+                && page.getNext().isComplete() && page.getNext().getAfter().equals(window.getAfter());
+    }
+
     private static ActivationDecision activationCandidate(Env env, OlapTable table, ChangelogSwitchInfo job,
             ChangelogStagedSchema staged, long epoch, CommitCheck check, CommitCut cut,
             ChangelogSourceWindow window, Map<Long, Long> committed, ChangelogInspection.Evidence evidence,
@@ -882,7 +908,7 @@ final class ChangelogPreparation {
             // A source can be revoked while the RPC is outstanding. Re-read the same window
             // outside the table lock and compare the actual manifests, not the next cursor.
             var retained = env.getGlobalTransactionMgr().readChangelogWindow(job, window);
-            if (retained == null) {
+            if (retained == null || (window.isComplete() && !unchangedEmptyWindow(window, retained))) {
                 return null;
             }
             var coverage = evidence.verify(job, cut, committed, retained.getOrdered());

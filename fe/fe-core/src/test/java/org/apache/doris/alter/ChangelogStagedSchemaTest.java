@@ -96,6 +96,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -109,6 +110,8 @@ class ChangelogStagedSchemaTest {
         List<Column> base = List.of(key, value);
         OlapTable table = new OlapTable(2, "t", base, type, new SinglePartitionInfo(), new RandomDistributionInfo(1));
         table.setBaseIndexId(3);
+        // InternalCatalog persists the compression property even for the default codec.
+        table.setCompressionType(org.apache.doris.thrift.TCompressionType.LZ4F);
         table.setIndexMeta(3, "t", base, 7, 42, (short) 1, TStorageType.COLUMN, type);
         table.getBaseIndexMeta().setMaxColUniqueId(12);
         table.setEnableUniqueKeyMergeOnWrite(type == KeysType.UNIQUE_KEYS);
@@ -1494,6 +1497,234 @@ class ChangelogStagedSchemaTest {
         }
     }
 
+    private final class QuietPass implements ChangelogStagedSchema.PairSender {
+        final OlapTable table = existingTable();
+        final List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        final Env env = journalLeader(table, journal);
+        final Map<Long, Long> replies = new HashMap<>();
+        final ChangelogWritePlan.CommitCheck check;
+        Consumer<TChangelogPairRequest> mutate = request -> {};
+        Runnable onRecheck = () -> {};
+        boolean pinned = true;
+        boolean loseWindow;
+        long missing = -1;
+        int windows;
+
+        QuietPass() throws Exception {
+            startCleanupJob(env, table);
+            ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+            var manager = env.getGlobalTransactionMgr();
+            check = manager.inspectChangelogCommits(table.getChangelogSwitchIntent());
+            Mockito.when(manager.readChangelogWindow(Mockito.any(), Mockito.any())).thenAnswer(call -> {
+                ChangelogSwitchInfo job = call.getArgument(0);
+                ChangelogSourceWindow window = call.getArgument(1);
+                var page = ChangelogSourceFixture.read(job, window, Map.of());
+                if (++windows == 2) {
+                    onRecheck.run();
+                    if (loseWindow) {
+                        throw new AnalysisException("source window unavailable");
+                    }
+                }
+                return page;
+            });
+        }
+
+        @Override
+        public BooleanSupplier pin(long backend, long path) {
+            return () -> pinned;
+        }
+
+        @Override
+        public TStatus send(long backend, TChangelogPairRequest op) {
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            table.writeUnlock();
+            ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+            long replica = op.getBaseReplicaId();
+            var pair = job.getPlacement().getPairs().get(replica);
+            Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
+            Assertions.assertEquals(job.getJobId(), op.getJobId());
+            Assertions.assertEquals(job.getTargetPeriodId(), op.getPeriodId());
+            Assertions.assertEquals(pair.getBackendId(), backend);
+            Assertions.assertEquals(pair.getPathHash(), op.getPathHash());
+            Assertions.assertEquals(pair.getCompanionId(), op.getCompanion().getTabletId());
+            Assertions.assertEquals(job.getPartitionVersions().get(pair.getPartitionId()),
+                    op.getCompanion().getVersion());
+            Assertions.assertEquals(job.getFrozenCut().getCommitted().get(pair.getPartitionId()),
+                    op.getCatchUpVersion());
+            Assertions.assertNull(replies.put(replica, op.getCatchUpVersion()));
+            mutate.accept(op);
+            return replica == missing ? null : new TStatus(TStatusCode.OK);
+        }
+
+        ChangelogPreparation.CatchUpPass observe() throws Exception {
+            replies.clear();
+            windows = 0;
+            var pass = ChangelogPreparation.resume(env, table, this);
+            Assertions.assertEquals(3, journal.size());
+            Assertions.assertFalse(table.hasChangelog());
+            Assertions.assertSame(table.getChangelogSwitchIntent(), pass.job);
+            return pass;
+        }
+    }
+
+    @Test
+    void quietActivationRequiresFreshConfirmationEvenAtTheStartVersion() throws Exception {
+        QuietPass quiet = new QuietPass();
+        var pass = quiet.observe();
+        Assertions.assertNotNull(pass.activation);
+        Assertions.assertEquals(2, quiet.windows);
+        Assertions.assertEquals(0, pass.derivedTransactions);
+        Assertions.assertEquals(4, pass.acknowledged);
+        Assertions.assertEquals(500, pass.activation.getStartTso());
+        Assertions.assertEquals(pass.job.getJobId(), pass.activation.getPeriodId());
+        Assertions.assertEquals(Map.of(4L, 40L, 5L, 50L), pass.activation.getCommitted());
+        Assertions.assertEquals(Map.of(409L, 40L, 410L, 40L, 509L, 50L, 510L, 50L), quiet.replies);
+        Assertions.assertEquals(quiet.replies, pass.activation.getContinuousThrough());
+        Assertions.assertTrue(pass.activation.getLastCommits().isEmpty());
+
+        quiet.missing = 409;
+        Assertions.assertNull(quiet.observe().activation);
+        quiet.missing = 510;
+        Assertions.assertNull(quiet.observe().activation);
+        quiet.missing = -1;
+        quiet.mutate = op -> op.setPeriodId(op.getPeriodId() + 1);
+        Assertions.assertNull(quiet.observe().activation);
+        quiet.mutate = op -> op.getCompanion().setVersion(op.getCatchUpVersion() - 1);
+        Assertions.assertNull(quiet.observe().activation);
+        quiet.mutate = op -> op.setCatchUpVersion(op.getCatchUpVersion() + 1);
+        Assertions.assertNull(quiet.observe().activation);
+    }
+
+    @Test
+    void quietActivationWaitsForVisibilityAndRejectsPendingOrChangedCommits() throws Exception {
+        QuietPass quiet = new QuietPass();
+        commitBase(quiet.table, 4, 41);
+        Assertions.assertNull(quiet.observe().activation);
+        quiet.table.getPartition(4).setVisibleVersionAndTime(41, 123457);
+        var pass = quiet.observe();
+        Assertions.assertNotNull(pass.activation);
+        Assertions.assertEquals(Map.of(409L, 41L, 410L, 41L, 509L, 50L, 510L, 50L),
+                pass.activation.getContinuousThrough());
+        Mockito.when(quiet.check.getPendingWrites()).thenReturn(Map.of(73L, ChangelogWritePlan.Status.UNKNOWN));
+        Assertions.assertNull(quiet.observe().activation);
+        Mockito.when(quiet.check.getPendingWrites()).thenReturn(Map.of());
+        Mockito.when(quiet.env.getGlobalTransactionMgr().recheckChangelogCommits(quiet.table, quiet.check))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED, ChangelogWritePlan.CommitStatus.CHANGED);
+        Assertions.assertNull(quiet.observe().activation);
+        Assertions.assertEquals(2, quiet.windows);
+    }
+
+    @Test
+    void quietActivationRechecksEndpointsAndLatestCommittedAfterReplies() throws Exception {
+        QuietPass quiet = new QuietPass();
+        quiet.loseWindow = true;
+        Assertions.assertNull(quiet.observe().activation);
+        Assertions.assertEquals(4, quiet.replies.size());
+        Assertions.assertEquals(2, quiet.windows);
+        quiet.loseWindow = false;
+        quiet.onRecheck = () -> quiet.pinned = false;
+        Assertions.assertNull(quiet.observe().activation);
+        Assertions.assertFalse(quiet.pinned);
+        quiet.pinned = true;
+        quiet.onRecheck = () -> commitBase(quiet.table, 4, 41);
+        Assertions.assertNull(quiet.observe().activation);
+        Assertions.assertEquals(41, quiet.table.getPartition(4).getCommittedVersion());
+        quiet.table.getPartition(4).setVisibleVersionAndTime(41, 123457);
+        Assertions.assertNull(quiet.observe().activation);
+    }
+
+    private boolean replayActivation(OlapTable table, ChangelogSwitchInfo.ActivationDecision activation)
+            throws Exception {
+        var method = OlapTable.class.getDeclaredMethod("replayChangelogActivation",
+                ChangelogSwitchInfo.ActivationDecision.class);
+        method.setAccessible(true);
+        table.writeLock();
+        try {
+            return (boolean) method.invoke(table, activation);
+        } finally {
+            table.writeUnlock();
+        }
+    }
+
+    @Test
+    void activationJournalReplaysAfterPreparedImageWithoutAdmittingAnUnknownLivePath() throws Exception {
+        EventPass events = new EventPass();
+        var decision = events.observe().activation;
+        var json = org.apache.doris.persist.gson.GsonUtils.GSON;
+        String image = json.toJson(events.table);
+        OlapTable restored = json.fromJson(image, OlapTable.class);
+        var job = restored.getChangelogSwitchIntent();
+        var staged = ChangelogStagedSchema.restoreDescriptor(restored, job);
+        var replica = restored.getPartition(4).getBaseIndex().getTablets().get(0).getReplicas().get(0);
+        Assertions.assertEquals(events.table.getCompressionType(), restored.getCompressionType());
+        Assertions.assertEquals(-1, replica.getPathHash());
+        Assertions.assertThrows(AnalysisException.class, () -> staged.buildCompanions(restored, job, decision));
+        Assertions.assertThrows(AnalysisException.class, () -> staged.replayCompanions(restored, job, decision));
+        Assertions.assertTrue(replayActivation(restored, decision));
+        Assertions.assertEquals(501L, restored.getPartition(4).getTso().longValue());
+        Assertions.assertEquals(500L, restored.getPartition(5).getTso().longValue());
+        Assertions.assertEquals(-1, replica.getPathHash());
+
+        OlapTable moved = json.fromJson(image, OlapTable.class);
+        moved.getPartition(5).getBaseIndex().getTablets().get(0).getReplicas().get(0).setPathHash(1111);
+        var failure = Assertions.assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> replayActivation(moved, decision));
+        Assertions.assertTrue(failure.getCause() instanceof AnalysisException);
+        Assertions.assertFalse(moved.hasChangelog());
+        Assertions.assertFalse(moved.getPartition(4).getBaseIndex().getTablets().get(0).hasChangelogTabletId());
+    }
+
+    @Test
+    void replayActivationKeepsBaseBucketsAndExactLastCommitsAcrossImage() throws Exception {
+        EventPass events = new EventPass();
+        var activation = events.observe().activation;
+        var table = events.table;
+        var bucket = table.getPartition(4).getBaseIndex().getTablets().get(0);
+        Assertions.assertTrue(replayActivation(table, activation));
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertEquals(activation.getPeriodId(), table.getChangelogPeriodId());
+        Assertions.assertEquals(500, table.getChangelogPeriodStartTso());
+        Assertions.assertEquals(8, table.getBaseSchemaVersion());
+        Assertions.assertEquals(42, table.getBaseIndexMeta().getSchemaHash());
+        Assertions.assertEquals(14, table.getBaseIndexMeta().getMaxColUniqueId());
+        Assertions.assertEquals(4, table.getBaseSchema(true).size());
+        Assertions.assertSame(bucket, table.getPartition(4).getBaseIndex().getTablets().get(0));
+        Assertions.assertEquals(501L, table.getPartition(4).getTso().longValue());
+        Assertions.assertEquals(500L, table.getPartition(5).getTso().longValue());
+        var pair = table.getPartition(4).getIndex(activation.getCompanionIndexId()).getTablets().get(0);
+        Assertions.assertEquals(bucket.getId(), pair.getChangelogBaseTabletId());
+        Assertions.assertEquals(pair.getId(), bucket.getChangelogTabletId());
+        Assertions.assertFalse(table.getPartition(4).hasEmptyChangelogPeriod(activation.getPeriodId()));
+        Assertions.assertNull(table.getChangelogSwitchIntent());
+        var image = org.apache.doris.persist.gson.GsonUtils.GSON;
+        OlapTable restored = image.fromJson(image.toJson(table), OlapTable.class);
+        restored.getPartition(4).setNextVersion(45);
+        restored.getPartition(4).setVisibleVersionAndTime(44, 123460, 502);
+        Assertions.assertTrue(replayActivation(restored, activation));
+        Assertions.assertEquals(502L, restored.getPartition(4).getTso().longValue());
+        Assertions.assertEquals(500, restored.getChangelogPeriodStartTso());
+        Assertions.assertEquals(44, restored.getPartition(4).getVisibleVersion());
+        Assertions.assertEquals(8, restored.getBaseSchemaVersion());
+    }
+
+    @Test
+    void replayQuietActivationCertifiesEmptyOnlyAfterWholeTableValidation() throws Exception {
+        QuietPass quiet = new QuietPass();
+        var activation = quiet.observe().activation;
+        var table = quiet.table;
+        table.getPartition(5).setVisibleVersionAndTime(50, 123456, 501);
+        Assertions.assertFalse(replayActivation(table, activation));
+        Assertions.assertNull(table.getPartition(4).getIndex(activation.getCompanionIndexId()));
+        Assertions.assertFalse(table.getPartition(4).getBaseIndex().getTablets().get(0).hasChangelogTabletId());
+        Assertions.assertFalse(table.hasChangelog());
+        table.getPartition(5).setVisibleVersionAndTime(50, 123456, -1);
+        Assertions.assertTrue(replayActivation(table, activation));
+        for (var partition : table.getPartitions()) {
+            Assertions.assertTrue(partition.hasEmptyChangelogPeriod(activation.getPeriodId()));
+            Assertions.assertEquals(-1L, partition.getTso().longValue());
+        }
+    }
+
     @Test
     void reconstructCompanionsFromCoverageWithoutChangingAnyBaseTablet() throws Exception {
         EventPass events = new EventPass();
@@ -1541,6 +1772,7 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(6, events.calls.size());
         Assertions.assertNotNull(pass.activation);
         Assertions.assertEquals(events.job.getJobId(), pass.activation.getPeriodId());
+        Assertions.assertEquals(Map.of(4L, 501L, 5L, 500L), pass.activation.getLastCommits());
         Assertions.assertEquals(500, pass.activation.getStartTso());
         Assertions.assertEquals(3, pass.activation.getBaseIndexId());
         Assertions.assertEquals(events.job.getPlacement().getIndexId(), pass.activation.getCompanionIndexId());
