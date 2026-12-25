@@ -40,13 +40,21 @@ import org.apache.doris.persist.ChangelogActivationDecisionTest;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.task.PublishVersionTask;
+import org.apache.doris.thrift.TChangelogDeriveRequest;
+import org.apache.doris.thrift.TChangelogDeriveResult;
+import org.apache.doris.thrift.TChangelogInspectRequest;
+import org.apache.doris.thrift.TChangelogInspectResult;
 import org.apache.doris.thrift.TChangelogPairAction;
+import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TChangelogWriteColumnMapping;
 import org.apache.doris.thrift.TChangelogWriteColumnMappings;
+import org.apache.doris.thrift.TOlapTableSchemaParam;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TTabletCommitInfo;
+import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.ChangelogWriteMapping;
 import org.apache.doris.transaction.ChangelogWritePlan;
 import org.apache.doris.transaction.FakeTransactionIDGenerator;
@@ -63,6 +71,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -582,6 +592,133 @@ class ChangelogConcurrentCommitTest {
         }
     }
 
+    @Test
+    void publishedTailDuringDerivationHandsOffToTheFirstMappedWriter() throws Exception {
+        handoff("journalPublished");
+    }
+
+    @Test
+    void lostTailReceiptRepeatsPrivateWorkButNeitherBaseCommit() throws Exception {
+        handoff("journalPublishedLost");
+    }
+
+    private long publishBase(GlobalTransactionMgr global, Database db, OlapTable table, String label)
+            throws Exception {
+        var coordinator = new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+        long id = global.beginTransaction(db.getId(), List.of(table.getId()), label, coordinator,
+                LoadJobSourceType.BACKEND_STREAMING, 600);
+        var wire = new TOlapTableSchemaParam().setDbId(db.getId()).setTableId(table.getId())
+                .setVersion(table.getBaseSchemaVersion());
+        TxnWriteSchemaSnapshot snapshot;
+        Assertions.assertTrue(table.tryReadLock(0, TimeUnit.MILLISECONDS));
+        try {
+            snapshot = TxnWriteSchemaSnapshot.captureForSink(db.getId(), id, table, false)
+                    .attachStagedWrite(wire, id, table);
+        } finally {
+            table.readUnlock();
+        }
+        Assertions.assertEquals(id, wire.getStagedChangelogWrite().getWriteTxnId());
+        global.registerWriteSchema(db.getId(), id, snapshot);
+        commit(global, db, table, id);
+        var state = global.getTransactionState(db.getId(), id);
+        Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+        Assertions.assertEquals(-1L, state.getCommitTSO());
+        Assertions.assertTrue(state.getChangelogWriteMappings(id).isEmpty());
+        long be = CatalogTestUtil.testBackendId1;
+        var report = new PublishVersionTask(be, id, db.getId(), null, System.currentTimeMillis());
+        report.setFinished(true);
+        long a = table.getPartition(CatalogTestUtil.testPartitionId2).getCommittedVersion();
+        long b = table.getPartition(SECOND_PARTITION).getCommittedVersion();
+        report.setSuccTablets(Map.of(CatalogTestUtil.testTabletId2, a, SECOND_TABLET, b));
+        state.addPublishVersionTask(be, report);
+        Map<Long, Long> visible = new HashMap<>();
+        global.finishTransaction(db.getId(), id, visible, new HashMap<>());
+        Assertions.assertEquals(TransactionStatus.VISIBLE, state.getTransactionStatus());
+        Assertions.assertEquals(Map.of(CatalogTestUtil.testPartitionId2, a, SECOND_PARTITION, b), visible);
+        return id;
+    }
+
+    private ChangelogPreparation.CatchUpPass movingPublication(Env leader, GlobalTransactionMgr global,
+            Database db, OlapTable table, boolean loseReceipt) throws Exception {
+        long first = publishBase(global, db, table, "base_before_inspection");
+        List<Long> derived = new ArrayList<>();
+        List<TChangelogDeriveRequest> attempts = new ArrayList<>();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var sender = new ChangelogStagedSchema.PairSender() {
+                @Override
+                public TStatus send(long be, TChangelogPairRequest request) {
+                    Assertions.assertEquals(TChangelogPairAction.CATCH_UP, request.getAction());
+                    return new TStatus(TStatusCode.OK);
+                }
+
+                @Override
+                public TChangelogInspectResult inspect(TChangelogInspectRequest request) {
+                    long replica = request.getBaseReplicaId();
+                    long txn = request.getPlan().getWriteTxnId();
+                    return new TChangelogInspectResult().setStatus(new TStatus(TStatusCode.OK))
+                            .setObserved(request.deepCopy()).setBaseUid(new TUniqueId(1, replica))
+                            .setCompanionUid(new TUniqueId(2, replica)).setLoadId(new TUniqueId(3, txn))
+                            .setRowsetId("base-" + txn + "-" + replica);
+                }
+
+                @Override
+                public TChangelogDeriveResult derive(TChangelogDeriveRequest request) {
+                    long txn = request.getSource().getObserved().getPlan().getWriteTxnId();
+                    derived.add(txn);
+                    attempts.add(request.deepCopy());
+                    if (derived.size() == 1) {
+                        // The second writer must finish while the first replica RPC is outstanding.
+                        entered.countDown();
+                        Assertions.assertTrue(Assertions.assertDoesNotThrow(() -> release.await(15, TimeUnit.SECONDS)));
+                    }
+                    Assertions.assertEquals(txn == first ? 501L : 502L, request.getEventTso());
+                    if (loseReceipt && derived.size() == 4) {
+                        return null;
+                    }
+                    return new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.OK))
+                            .setObserved(request.deepCopy()).setEventRows(1)
+                            .setEventRowsetId("event-" + request.getSource().getRowsetId());
+                }
+            };
+            var attempt = worker.submit(() -> ChangelogPreparation.resume(leader, table, sender));
+            long second;
+            try {
+                if (!entered.await(10, TimeUnit.SECONDS)) {
+                    attempt.get(1, TimeUnit.SECONDS);
+                    Assertions.fail("No derivation request reached the transport");
+                }
+                second = publishBase(global, db, table, "base_during_derivation");
+                Assertions.assertFalse(attempt.isDone());
+            } finally {
+                release.countDown();
+            }
+            var pass = attempt.get(10, TimeUnit.SECONDS);
+            Assertions.assertNotEquals(first, second);
+            Assertions.assertEquals(List.of(first, first, second, second), derived);
+            if (loseReceipt) {
+                Assertions.assertNull(pass.activation);
+                Assertions.assertFalse(table.hasChangelog());
+                for (long id : List.of(first, second)) {
+                    Assertions.assertEquals(TransactionStatus.VISIBLE,
+                            global.getTransactionState(db.getId(), id).getTransactionStatus());
+                }
+                pass = ChangelogPreparation.resume(leader, table, sender);
+                Assertions.assertEquals(8, attempts.size());
+                Assertions.assertEquals(attempts.subList(0, 4), attempts.subList(4, 8));
+            }
+            Assertions.assertNotNull(pass.activation);
+            Assertions.assertEquals(Map.of(CatalogTestUtil.testPartitionId2, 502L, SECOND_PARTITION, 502L),
+                    pass.activation.getLastCommits());
+            return pass;
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+        }
+    }
+
     private void handoff(String mode) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
@@ -603,10 +740,21 @@ class ChangelogConcurrentCommitTest {
             Mockito.when(leader.isReady()).thenReturn(true);
             Mockito.when(leader.isMaster()).thenReturn(true);
             Mockito.when(leader.getInternalCatalog()).thenReturn(env.getInternalCatalog());
-            ChangelogPreparation.CatchUpPass pass = ChangelogPreparation.resume(leader, table, (be, op) -> {
-                Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
-                return new TStatus(TStatusCode.OK);
-            });
+            ChangelogPreparation.CatchUpPass pass;
+            if (mode.startsWith("journalPublished")) {
+                var stagedClock = Mockito.mock(org.apache.doris.tso.TSOService.class);
+                Mockito.when(stagedClock.tryAllocateStagedCommitTso(env)).thenReturn(501L, 502L);
+                Deencapsulation.setField(env, "tsoService", stagedClock);
+                Config.enable_feature_changelog = true;
+                pass = movingPublication(leader, global, db, table, "journalPublishedLost".equals(mode));
+                a += 2;
+                b += 2;
+            } else {
+                pass = ChangelogPreparation.resume(leader, table, (be, op) -> {
+                    Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
+                    return new TStatus(TStatusCode.OK);
+                });
+            }
             Assertions.assertNotNull(pass);
             Assertions.assertNotNull(pass.activation);
             boolean live = mode.startsWith("journal");
@@ -702,7 +850,8 @@ class ChangelogConcurrentCommitTest {
                 waiter.get().get(5, TimeUnit.SECONDS);
                 Assertions.assertEquals(1, examined.get());
             }
-            boolean successful = "delayed".equals(mode) || "confirmed".equals(mode) || "removed".equals(mode)
+            boolean successful = mode.startsWith("journalPublished") || "delayed".equals(mode)
+                    || "confirmed".equals(mode) || "removed".equals(mode)
                     || "journalReady".equals(mode) || "journalSchedule".equals(mode)
                     || "journalScheduleAbort".equals(mode);
             Assertions.assertEquals("lastWriter".equals(mode), admitted.get() > 0);
