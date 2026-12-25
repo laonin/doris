@@ -1892,6 +1892,12 @@ class ChangelogStagedSchemaTest {
         }
 
         @Override
+        public ChangelogStagedSchema.PairSender bind(OlapTable target, ChangelogSwitchInfo intent) {
+            prefixes = 0;
+            return this;
+        }
+
+        @Override
         public TStatus send(long backend, TChangelogPairRequest request) {
             Assertions.assertEquals(TChangelogPairAction.CATCH_UP, request.getAction());
             if (request.getCatchUpVersion() == 50) {
@@ -1966,7 +1972,8 @@ class ChangelogStagedSchemaTest {
             calls.clear();
             prefixes = 0;
             reads = 0;
-            recovery.schedule(env, Runnable::run, this);
+            // Pause between pages to inject races at precise cursor boundaries.
+            recovery.schedule(env, Runnable::run, this, 0);
             String result = recovery.lastPass(job);
             Assertions.assertTrue(result.contains("privately derived transactions " + expected + ","), result);
             Assertions.assertTrue(result.contains(status.name()), result);
@@ -2769,6 +2776,74 @@ class ChangelogStagedSchemaTest {
         pass.table.getPartition(4).setVisibleVersionAndTime(171, 123460);
         // No entries from the rolling diagnostic sample. The new index has all 130.
         Mockito.when(pass.check.getPublished()).thenReturn(Map.of());
+    }
+
+    @Test
+    void backgroundVisitDrainsFrozenPagesButStillNeedsFreshVerification() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        pass.starts.clear();
+        pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+        var tail = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertEquals(List.of(Map.of(4L, 41L, 5L, 50L), Map.of(4L, 169L, 5L, 51L)), pass.starts);
+        Assertions.assertTrue(tail.cursor.isComplete());
+        Assertions.assertNull(tail.activation);
+        pass.run(0);
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void backgroundVisitYieldsAfterFourPagesAndResumesTheSameRange() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        for (long version = 172; version <= 555; version++) {
+            long txn = version + 1000;
+            pass.manifests.put(txn, pass.published(txn, Map.of(4L, version), version + 458));
+        }
+        commitBase(pass.table, 4, 555);
+        pass.table.getPartition(4).setVisibleVersionAndTime(555, 123466);
+        pass.starts.clear();
+        pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+        var page = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(4, pass.starts.size());
+        Assertions.assertEquals(553L, page.cursor.getAfter().get(4L));
+        Assertions.assertFalse(page.cursor.isComplete());
+        Assertions.assertNull(page.activation);
+        pass.run(2);
+        Assertions.assertEquals(4, pass.calls.size());
+        Assertions.assertTrue(pass.recovery.lastObservation(pass.job).cursor.isComplete());
+    }
+
+    @Test
+    void backgroundVisitNeverRetriesALostPageReplyInTheSameTurn() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        pass.loseReplyAt = 259;
+        pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+        var progress = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(259, pass.calls.size());
+        Assertions.assertEquals(169L, progress.cursor.getAfter().get(4L));
+        Assertions.assertNull(progress.activation);
+        Assertions.assertFalse(pass.table.hasChangelog());
+    }
+
+    @Test
+    void backgroundVisitDiscardsBothPagesWhenLeadershipChanges() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        pass.change = reply -> {
+            if (pass.calls.size() == 259) {
+                Mockito.when(pass.env.getEpoch()).thenReturn(4L);
+            }
+        };
+        pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+        Assertions.assertEquals(259, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job));
+        Assertions.assertFalse(pass.table.hasChangelog());
+        pass.change = reply -> {};
+        pass.run(128);
+        Assertions.assertEquals(500, pass.calls.get(0).getEventTso());
     }
 
     private EventPass completedTwoPages() throws Exception {

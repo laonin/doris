@@ -97,6 +97,7 @@ public final class ChangelogPreparation {
     // Use the existing alter worker pool. Discover journal/image work once on leadership,
     // then visit only tracked tables. The registry is a hint, never a source of RPC identities.
     static final class Recovery {
+        private static final int MAX_PAGES_PER_VISIT = 4;
         private final Map<Long, ChangelogSwitchInfo> tracked = new ConcurrentHashMap<>();
         private final Map<Long, CatchUpPass> observations = new ConcurrentHashMap<>();
         // Only the single recovery worker accesses this map. A rejection can outlive a
@@ -164,6 +165,10 @@ public final class ChangelogPreparation {
         }
 
         void schedule(Env env, Executor executor, ChangelogStagedSchema.PairSender sender) {
+            schedule(env, executor, sender, TimeUnit.SECONDS.toNanos(1));
+        }
+
+        void schedule(Env env, Executor executor, ChangelogStagedSchema.PairSender sender, long pageBudgetNanos) {
             if (!env.isReady() || !env.isMaster()) {
                 discoveredEpoch = Long.MIN_VALUE;
                 deferred = List.of();
@@ -193,7 +198,7 @@ public final class ChangelogPreparation {
                         }
                         tracked.forEach((id, hint) -> {
                             if (env.getEpoch() == epoch) {
-                                visit(env, hint, sender);
+                                visit(env, epoch, hint, sender, pageBudgetNanos);
                             }
                         });
                         publications.forEach((id, hint) -> {
@@ -329,7 +334,19 @@ public final class ChangelogPreparation {
             return prepared == null ? null : journal.tryChangelogActivation(prepared);
         }
 
-        private void visit(Env env, ChangelogSwitchInfo hint, ChangelogStagedSchema.PairSender sender) {
+        private static boolean canContinuePaging(Env env, long epoch, OlapTable table,
+                ChangelogSwitchInfo hint, CatchUpPass pass) {
+            return pass != null && pass.cut != null && pass.cut.epoch == epoch && pass.activation == null
+                    && pass.derivedTransactions == Verification.PAGE_SIZE && pass.cursor != null
+                    && !pass.cursor.isComplete() && pass.requested == pass.acknowledged
+                    && !Thread.currentThread().isInterrupted() && env.isReady() && env.isMaster()
+                    && env.getEpoch() == epoch && pass.job.getJobId() == hint.getJobId()
+                    && pass.pinned.values().stream().allMatch(BooleanSupplier::getAsBoolean)
+                    && ChangelogStagedSchema.isCurrent(env, table, pass.job);
+        }
+
+        private void visit(Env env, long epoch, ChangelogSwitchInfo hint,
+                ChangelogStagedSchema.PairSender sender, long pageBudgetNanos) {
             if (!env.isMaster() || !env.isReady()) {
                 return;
             }
@@ -379,7 +396,21 @@ public final class ChangelogPreparation {
             }
             try {
                 CatchUpPass previous = observations.get(hint.getTableId());
+                long start = System.nanoTime();
                 CatchUpPass pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous, this);
+                // Make progress on a finite range without waiting for another scheduler tick.
+                // Admit only whole new pages. Never chase a moving upper bound, retry a lost
+                // acknowledgement or reuse these receipts for the separate verification pass.
+                for (int pages = 1; pages < MAX_PAGES_PER_VISIT && System.nanoTime() - start < pageBudgetNanos
+                        && canContinuePaging(env, epoch, table, hint, pass); pages++) {
+                    CatchUpPass prior = pass;
+                    pass = resumeAt(env, table, sender, System.currentTimeMillis(), prior, this, true);
+                    if (pass == null || pass.cursor == null
+                            || !prior.cursor.getUpper().equals(pass.cursor.getUpper())
+                            || prior.cursor.getAfter().equals(pass.cursor.getAfter())) {
+                        break;
+                    }
+                }
                 // A writer can also roll back during a prefix RPC. The generation
                 // then changes without advancing a version. Observe the table once
                 // more with a fresh transaction check and fresh replica receipts.
@@ -2057,6 +2088,11 @@ public final class ChangelogPreparation {
 
     private static CatchUpPass resumeAt(Env env, OlapTable table, ChangelogStagedSchema.PairSender sender,
             long nowMs, CatchUpPass prior, Recovery recovery) throws UserException, TException {
+        return resumeAt(env, table, sender, nowMs, prior, recovery, false);
+    }
+
+    private static CatchUpPass resumeAt(Env env, OlapTable table, ChangelogStagedSchema.PairSender sender,
+            long nowMs, CatchUpPass prior, Recovery recovery, boolean sameRange) throws UserException, TException {
         long epoch = env.getEpoch();
         ChangelogSwitchInfo job;
         if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
@@ -2068,6 +2104,10 @@ public final class ChangelogPreparation {
             table.readUnlock();
         }
         if (job == null || job.isReleased()) {
+            return null;
+        }
+        if (sameRange && (job != prior.job || epoch != prior.cut.epoch || job.expiredAt(nowMs)
+                || !env.isReady() || !env.isMaster())) {
             return null;
         }
         if (job.getState() == State.CANCELLED) {
