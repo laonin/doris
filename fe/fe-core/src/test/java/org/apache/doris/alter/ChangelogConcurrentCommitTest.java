@@ -793,6 +793,11 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void successiveDelayedPublicationsCatchUpWithoutResubmittingAnyStream() throws Exception {
+        handoff("journalPublishedDelayedPipeline");
+    }
+
+    @Test
     void publishingOnlyTheFirstPendingWriteCannotAuthorizeTheNext() throws Exception {
         handoff("journalPublishedDelayedPartial");
     }
@@ -951,7 +956,8 @@ class ChangelogConcurrentCommitTest {
         boolean delayed = mode.startsWith("journalPublishedDelayed");
         boolean partial = mode.startsWith("journalPublishedDelayedPartial");
         boolean missing = "journalPublishedDelayedPartialMissing".equals(mode);
-        boolean lateFinish = "journalPublishedDelayedPartialFinish".equals(mode);
+        boolean pipeline = "journalPublishedDelayedPipeline".equals(mode);
+        boolean lateFinish = pipeline || "journalPublishedDelayedPartialFinish".equals(mode);
         boolean collecting = mode.startsWith("journalPublishedDelayedCollecting");
         boolean collectingOpen = "journalPublishedDelayedCollectingOpen".equals(mode);
         boolean overlap = collecting || mode.startsWith("journalPublishedDelayedJoining");
@@ -995,11 +1001,14 @@ class ChangelogConcurrentCommitTest {
         List<Long> derived = new ArrayList<>();
         List<TChangelogDeriveRequest> attempts = new ArrayList<>();
         boolean burst = "journalPublishedBurst".equals(mode);
-        int arrivals = burst ? 5 : 1;
+        int arrivals = burst ? 5 : (pipeline ? 3 : 1);
         var entered = new java.util.concurrent.Semaphore(0);
         var release = new java.util.concurrent.Semaphore(0);
         List<Long> writers = new ArrayList<>();
         writers.add(first);
+        if (pipeline) {
+            writers.add(pending);
+        }
         var worker = Executors.newSingleThreadExecutor();
         try {
             var sender = new ChangelogStagedSchema.PairSender() {
@@ -1026,12 +1035,12 @@ class ChangelogConcurrentCommitTest {
                     attempts.add(request.deepCopy());
                     // Hold one replica response per transaction while the next stream publishes.
                     if ((derived.size() <= 2 * arrivals && derived.size() % 2 == 1)
-                            || (lateFinish && derived.size() == 3)) {
+                            || (lateFinish && derived.size() == 2 * arrivals + 1)) {
                         entered.release();
                         Assertions.assertTrue(Assertions.assertDoesNotThrow(() -> release.tryAcquire(15,
                                 TimeUnit.SECONDS)));
                     }
-                    long lastTso = burst ? 501L + writers.indexOf(txn) : (delayed ? 503L : 502L);
+                    long lastTso = burst || pipeline ? 501L + writers.indexOf(txn) : (delayed ? 503L : 502L);
                     Assertions.assertEquals(txn == first ? 501L : (txn == pending ? 502L : lastTso),
                             request.getEventTso());
                     if (((loseReceipt || missing) && derived.size() == 4) || (lostFinal && derived.size() == 6)) {
@@ -1056,7 +1065,13 @@ class ChangelogConcurrentCommitTest {
                 } else if (joining && !open) {
                     commitBase(global, db, table, stream);
                 }
-                if (partial || publishBoth) {
+                if (pipeline) {
+                    // The next write is already committed when the previous one becomes visible.
+                    Assertions.assertEquals(TransactionStatus.COMMITTED,
+                            global.getTransactionState(db.getId(), writer).getTransactionStatus());
+                    finishBase(global, db, table, writers.get(writers.size() - 1));
+                    Assertions.assertFalse(table.hasChangelog());
+                } else if (partial || publishBoth) {
                     finishBase(global, db, table, pending);
                 }
                 if (!open && (!delayed || publishBoth)) {
@@ -1072,14 +1087,22 @@ class ChangelogConcurrentCommitTest {
                     Assertions.fail("No derivation request for the newly visible transaction");
                 }
                 Assertions.assertFalse(table.hasChangelog());
-                finishBase(global, db, table, writers.get(1));
+                finishBase(global, db, table, writers.get(writers.size() - 1));
                 Assertions.assertFalse(attempt.isDone());
                 release.release();
             }
             var pass = attempt.get(10, TimeUnit.SECONDS);
             long second = writers.get(1);
             Assertions.assertNotEquals(first, second);
-            if (burst) {
+            if (pipeline) {
+                Assertions.assertEquals(5, writers.stream().distinct().count());
+                Assertions.assertEquals(writers.stream().flatMap(id -> java.util.stream.Stream.of(id, id)).toList(),
+                        derived);
+                for (long writer : writers) {
+                    Assertions.assertEquals(TransactionStatus.VISIBLE,
+                            global.getTransactionState(db.getId(), writer).getTransactionStatus());
+                }
+            } else if (burst) {
                 Assertions.assertNull(pass.prepareActivation());
                 Assertions.assertFalse(table.hasChangelog());
                 Assertions.assertEquals(6, writers.stream().distinct().count());
@@ -1180,7 +1203,7 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(attempts.subList(0, 4), attempts.subList(4, 8));
             }
             Assertions.assertNotNull(pass.activation);
-            long last = burst ? 506L : (delayed ? 503L : 502L);
+            long last = pipeline ? 505L : (burst ? 506L : (delayed ? 503L : 502L));
             Assertions.assertEquals(Map.of(CatalogTestUtil.testPartitionId2, last, SECOND_PARTITION, last),
                     pass.activation.getLastCommits());
             return pass;
@@ -1334,7 +1357,8 @@ class ChangelogConcurrentCommitTest {
                 Config.enable_feature_changelog = true;
                 pass = movingPublication(leader, global, db, table, mode);
                 int committed = "journalPublishedBurst".equals(mode) ? 6
-                        : (mode.startsWith("journalPublishedDelayed") ? 3 : 2);
+                        : ("journalPublishedDelayedPipeline".equals(mode) ? 5
+                        : (mode.startsWith("journalPublishedDelayed") ? 3 : 2));
                 a += committed;
                 b += committed;
             } else {
