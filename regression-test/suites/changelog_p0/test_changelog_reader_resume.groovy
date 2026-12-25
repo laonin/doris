@@ -196,26 +196,47 @@ suite("test_changelog_reader_resume", "changelog_alter,p2") {
             exception "period_id=${period}, period_start_tso=${lower}, requested_period_id=${oldPeriod}"
         }
 
-        // One VALUES statement crosses both partitions. Observe the raw
-        // commit and verify every event, including multiplicity, in its one-tick range.
+        // Both commits must reach every split. A single batch cannot expose a dropped range.
+        def insertBatch = { batchKeys ->
+            String tuples = batchKeys.collect { "(${it},${it * 10})" }.join(",")
+            sql "INSERT INTO ${tbl} VALUES ${tuples}"
+            return commit(batchKeys.first())
+        }
         def keys = (3..18).toList() + (103..118).toList()
-        String tuples = keys.collect { "(${it},${it * 10})" }.join(",")
-        sql "INSERT INTO ${tbl} VALUES ${tuples}"
-        long batchTso = commit(3)
+        def nextKeys = keys.collect { it + 20 }
+        long batchTso = insertBatch(keys)
         assertTrue(batchTso >= lower)
-        long upper = Math.addExact(batchTso, 1L)
-        String scan = """${tbl}@incr('incrementType'='DETAIL','periodId'='${period}',
-                         'startTso'='${batchTso}','endTso'='${upper}')"""
+        long nextTso = insertBatch(nextKeys)
+        assertTrue(nextTso > batchTso)
+        def exactScan = { long fromTso, long untilTso ->
+            """${tbl}@incr('incrementType'='DETAIL','periodId'='${period}',
+                           'startTso'='${fromTso}','endTso'='${untilTso}')"""
+        }
+        String scan = exactScan(batchTso, Math.addExact(batchTso, 1L))
+        String beforeNext = exactScan(batchTso, nextTso)
+        String resume = exactScan(nextTso, Math.addExact(nextTso, 1L))
         def events = { String source ->
             sql("""SELECT k,v,__DORIS_CHANGELOG_TSO__,__DORIS_CHANGELOG_LSN__
                    FROM ${source} ORDER BY k""").collect { row -> row.collect { it as long } }
         }
-        def read = { String suffix -> events("${scan} ${suffix}") }
+        def read = { String suffix ->
+            // The second commit is excluded at endTso and included at the identical startTso.
+            def firstRows = events("${scan} ${suffix}")
+            assertEquals(firstRows, events("${beforeNext} ${suffix}"))
+            def nextRows = events("${resume} ${suffix}")
+            assertFalse(firstRows.isEmpty(), "Missing first batch for ${suffix}")
+            assertFalse(nextRows.isEmpty(), "Missing resumed batch for ${suffix}")
+            assertTrue(firstRows.every { it[2] == batchTso })
+            assertTrue(nextRows.every { it[2] == nextTso })
+            return (firstRows + nextRows).sort { it[0] }
+        }
         def whole = read("")
         // A multi-tablet list spanning both partitions must succeed with only current IDs.
         def allLogIds = layout.collectMany { it.logIds }
         assertEquals(whole, read("TABLET (${allLogIds.join(',')})"))
-        assertEquals(keys.collect { [it as long, it * 10L, batchTso] }, whole.collect { it.take(3) })
+        def expected = keys.collect { [it as long, it * 10L, batchTso] } +
+                nextKeys.collect { [it as long, it * 10L, nextTso] }
+        assertEquals(expected.sort { it[0] }, whole.collect { it.take(3) })
         String invalid = "does not belong to the selected partitions of the current changelog period"
         def byPartition = []
         layout.eachWithIndex { part, i ->
@@ -228,11 +249,10 @@ suite("test_changelog_reader_resume", "changelog_alter,p2") {
             part.logIds.each { tablet ->
                 String selector = "TABLET (${tablet})"
                 def bucket = read("${part.clause} ${selector}")
-                assertFalse(bucket.isEmpty(), "No event for ${part.clause} ${selector}")
                 assertEquals(bucket, read(selector))
-                // The raw TVF takes properties, not an INCR relation suffix.
+                // Compare both windows with the full raw split, independently of the INCR bounds.
                 String raw = "changelog('table'='${tbl}','partition'='${part.name}','tablet'='${tablet}')"
-                assertEquals(bucket, events("${raw} WHERE __DORIS_CHANGELOG_TSO__ = ${batchTso}"))
+                assertEquals(bucket, events(raw))
                 byTablet.addAll(bucket)
             }
             assertEquals(rows, byTablet.sort { it[0] })
