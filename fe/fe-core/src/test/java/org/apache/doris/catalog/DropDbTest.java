@@ -17,16 +17,23 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ExceptionChecker;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.RecoverDatabaseCommand;
+import org.apache.doris.persist.DropDbInfo;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 public class DropDbTest extends TestWithFeService {
 
@@ -76,6 +83,86 @@ public class DropDbTest extends TestWithFeService {
         dropDatabaseWithSql(dropDbSql);
         db = Env.getCurrentInternalCatalog().getDbNullable("test1");
         Assertions.assertNull(db);
+    }
+
+    @Test
+    public void testConsumerDatabaseMissingBeforeDropJournal() throws Exception {
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        long before = catalog.getConsumerDbDropVersion();
+        Assertions.assertTrue(before >= 0);
+        createDatabaseWithSql("create database drop_stream_source");
+        createDatabaseWithSql("create database drop_stream_reader");
+        createTable("create table drop_stream_source.orders(k int) duplicate key(k) "
+                + "distributed by hash(k) buckets 1 properties('replication_num' = '1')");
+        Database source = catalog.getDbOrMetaException("drop_stream_source");
+        Database reader = catalog.getDbOrMetaException("drop_stream_reader");
+        OlapTableStream stream = new OlapTableStream(Env.getCurrentEnv().getNextId(), "changes",
+                source.getTableOrMetaException("orders"));
+        Assertions.assertTrue(reader.createTableWithLock(stream, false, false).first);
+
+        EditLog original = Env.getCurrentEnv().getEditLog();
+        EditLog journal = Mockito.spy(original);
+        Mockito.doAnswer(call -> {
+            Assertions.assertFalse(catalog.getDbs().contains(reader));
+            Assertions.assertFalse(reader.isWriteLocked());
+            Assertions.assertEquals(-1L, catalog.getConsumerDbDropVersion());
+            original.logDropDb(call.getArgument(0));
+            return null;
+        }).when(journal).logDropDb(Mockito.any(DropDbInfo.class));
+        Env.getCurrentEnv().setEditLog(journal);
+        try {
+            catalog.dropDb("drop_stream_reader", false, true);
+            Mockito.verify(journal).logDropDb(Mockito.any(DropDbInfo.class));
+        } finally {
+            Env.getCurrentEnv().setEditLog(original);
+        }
+        Assertions.assertEquals(before + 1, catalog.getConsumerDbDropVersion());
+        catalog.dropDb("drop_stream_source", false, true);
+        Assertions.assertEquals(before + 1, catalog.getConsumerDbDropVersion());
+    }
+
+    @Test
+    public void testStreamEraseCannotOvertakeDropJournal() throws Exception {
+        createDatabaseWithSql("create database erase_stream_source");
+        createDatabaseWithSql("create database erase_stream_reader");
+        createTable("create table erase_stream_source.orders(k int) duplicate key(k) "
+                + "distributed by hash(k) buckets 1 properties('replication_num' = '1')");
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database source = catalog.getDbOrMetaException("erase_stream_source");
+        Database reader = catalog.getDbOrMetaException("erase_stream_reader");
+        OlapTableStream stream = new OlapTableStream(Env.getCurrentEnv().getNextId(), "changes",
+                source.getTableOrMetaException("orders"));
+        Assertions.assertTrue(reader.createTableWithLock(stream, false, false).first);
+        CatalogRecycleBin bin = Env.getCurrentRecycleBin();
+
+        // Pause the real DROP after recycleTable and before the caller reads the recycle time.
+        InternalCatalog interleaved = new InternalCatalog() {
+            @Override
+            public boolean unprotectDropTable(Database db, Table table, boolean force, boolean replay,
+                    long recycleTime) throws DdlException {
+                boolean dropped = super.unprotectDropTable(db, table, force, replay, recycleTime);
+                Assertions.assertNull(db.getTableNullable(table.getId()));
+                Assertions.assertSame(table, bin.getRecycledTable(table.getId()));
+                Assertions.assertEquals(-1L, db.getConsumerRegistrationVersion());
+                Long saved = bin.getRecycleTimeById(table.getId());
+                Assertions.assertNotNull(saved);
+                DdlException busy = CompletableFuture.supplyAsync(() -> Assertions.assertThrows(DdlException.class,
+                        () -> bin.eraseTableInstantly(table.getId()))).orTimeout(5, TimeUnit.SECONDS).join();
+                Assertions.assertTrue(busy.getMessage().contains("busy changelog consumer"), busy.getMessage());
+                Assertions.assertEquals(saved, bin.getRecycleTimeById(table.getId()));
+                return dropped;
+            }
+        };
+        long generation = reader.getConsumerRegistrationVersion();
+        interleaved.dropTableWithoutCheck(reader, stream, false, false);
+        Assertions.assertTrue(reader.getConsumerRegistrationVersion() > generation);
+        Assertions.assertNull(reader.getTableNullable(stream.getId()));
+        Assertions.assertTrue(bin.isRecycleTable(reader.getId(), stream.getId()));
+        bin.eraseTableInstantly(stream.getId());
+        Assertions.assertNull(bin.getRecycleTimeById(stream.getId()));
+        Assertions.assertFalse(bin.isRecycleTable(reader.getId(), stream.getId()));
+        catalog.dropDb("erase_stream_reader", false, true);
+        catalog.dropDb("erase_stream_source", false, true);
     }
 
     @Test

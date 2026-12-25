@@ -65,6 +65,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 /**
@@ -92,6 +93,10 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
     private volatile String fullQualifiedName;
 
     private MonitoredReentrantReadWriteLock rwLock;
+
+    // Local only. A cross-database dependency scan cannot lock every database until publication.
+    private final transient AtomicLong consumerRegistrationsStarted = new AtomicLong();
+    private final transient AtomicLong consumerRegistrationsFinished = new AtomicLong();
 
     // table family group map
     private final Map<Long, Table> idToTable;
@@ -479,6 +484,18 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
         return Pair.of(result, isTableExist);
     }
 
+    // DROP removes the consumer from idToTable before logging it, under the DB write lock.
+    // A lock-free observer can reject that window, but must not infer durability from an idle lock.
+    public boolean isWriteLocked() {
+        return rwLock.isWriteLocked();
+    }
+
+    /** Returns a local observation, or -1 during registration or a database write. */
+    public long getConsumerRegistrationVersion() {
+        long finished = consumerRegistrationsFinished.get();
+        return finished == consumerRegistrationsStarted.get() && !isWriteLocked() ? finished : -1;
+    }
+
     @Override
     public boolean registerTable(TableIf table) {
         boolean result = true;
@@ -491,11 +508,21 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
         if (isTableExist(tableName)) {
             result = false;
         } else {
-            idToTable.put(olapTable.getId(), olapTable);
-            nameToTable.put(olapTable.getName(), olapTable);
-            lowerCaseToTableName.put(tableName.toLowerCase(), tableName);
-            if (olapTable instanceof MTMV) {
-                Env.getCurrentEnv().getMtmvService().registerMTMV((MTMV) olapTable, id);
+            boolean consumer = olapTable instanceof BaseTableStream || olapTable instanceof MTMV;
+            if (consumer) {
+                consumerRegistrationsStarted.incrementAndGet();
+            }
+            try {
+                idToTable.put(olapTable.getId(), olapTable);
+                nameToTable.put(olapTable.getName(), olapTable);
+                lowerCaseToTableName.put(tableName.toLowerCase(), tableName);
+                if (olapTable instanceof MTMV) {
+                    Env.getCurrentEnv().getMtmvService().registerMTMV((MTMV) olapTable, id);
+                }
+            } finally {
+                if (consumer) {
+                    consumerRegistrationsFinished.incrementAndGet();
+                }
             }
         }
         olapTable.unmarkDropped();
@@ -517,6 +544,11 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
     public void unregisterTable(Long tableId) {
         Table table = getTableNullable(tableId);
         if (table != null) {
+            // Invalidate scans even when removal finishes entirely between their two samples.
+            boolean consumer = table instanceof BaseTableStream || table instanceof MTMV;
+            if (consumer) {
+                consumerRegistrationsStarted.incrementAndGet();
+            }
             this.nameToTable.remove(table.getName());
             this.lowerCaseToTableName.remove(table.getName().toLowerCase());
             this.idToTable.remove(table.getId());
@@ -527,6 +559,9 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
             // will check mtmv if exist by markDrop, so unregisterMTMV() need after markDropped()
             if (table instanceof MTMV) {
                 Env.getCurrentEnv().getMtmvService().unregisterMTMV((MTMV) table);
+            }
+            if (consumer) {
+                consumerRegistrationsFinished.incrementAndGet();
             }
         }
     }

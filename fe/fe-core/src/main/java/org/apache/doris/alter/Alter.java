@@ -295,9 +295,7 @@ public class Alter {
             // TODO(Drogon): check error
             ((SchemaChangeHandler) schemaChangeHandler).updateBinlogConfig(db, olapTable, alterOps);
         } else if (currentAlterOps.checkChangelogConfigChange(alterOps)) {
-            if (!Config.enable_feature_changelog) {
-                throw new DdlException("Changelog feature is not enabled");
-            }
+            ChangelogAlterPlan.checkFeatureEnabled();
             ((SchemaChangeHandler) schemaChangeHandler).updateChangelogConfig(db, olapTable, alterOps);
         } else if (alterOps.size() == 1 && alterOps.get(0).getProperties() != null
                 && alterOps.get(0).getProperties().containsKey(RowTtlConfig.TTL_PROPERTY)) {

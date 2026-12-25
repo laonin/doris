@@ -63,6 +63,7 @@ import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
@@ -100,6 +101,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.ModifyTablePropertiesO
 import org.apache.doris.nereids.trees.plans.commands.info.ReorderColumnsOp;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.persist.AlterLightSchemaChangeInfo;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.RemoveAlterJobV2OperationLog;
 import org.apache.doris.persist.TableAddOrDropColumnsInfo;
 import org.apache.doris.persist.TableAddOrDropInvertedIndicesInfo;
@@ -172,6 +174,8 @@ public class SchemaChangeHandler extends AlterHandler {
     public final Map<Long, IndexChangeJob> activeIndexChangeJob = Maps.newConcurrentMap();
 
     public final Map<Long, IndexChangeJob> runnableIndexChangeJob = Maps.newConcurrentMap();
+
+    private final ChangelogPreparation.Recovery changelogRecovery = new ChangelogPreparation.Recovery();
 
     public int cycleCount = 0;
 
@@ -2177,7 +2181,16 @@ public class SchemaChangeHandler extends AlterHandler {
         }
         runAlterJobV2();
         runIndexChangeJob();
+        if (Config.enable_feature_changelog && !Config.forbid_running_alter_job && !Config.isCloudMode()) {
+            Env env = Env.getCurrentEnv();
+            changelogRecovery.schedule(env, schemaChangeThreadPool,
+                    ChangelogPreparation.client(env, ClientPool.backendPool));
+        }
         cycleCount++;
+    }
+
+    void trackChangelogPreparation(ChangelogSwitchInfo job) {
+        changelogRecovery.track(job);
     }
 
     private void runAlterJobV2() {
@@ -2301,11 +2314,69 @@ public class SchemaChangeHandler extends AlterHandler {
     public List<List<Comparable>> getAlterJobInfosByDb(Database db) {
         List<List<Comparable>> schemaChangeJobInfos = new LinkedList<>();
         getAlterJobV2Infos(db, schemaChangeJobInfos);
+        getChangelogJobInfos(db, schemaChangeJobInfos);
 
         // sort by "JobId", "PartitionName", "CreateTime", "FinishTime", "IndexName", "IndexState"
         ListComparator<List<Comparable>> comparator = new ListComparator<List<Comparable>>(0, 1, 2, 3, 4, 5);
         schemaChangeJobInfos.sort(comparator);
         return schemaChangeJobInfos;
+    }
+
+    // Only the latest intent is stored on each table. A prepared replica set is not a published period.
+    private void getChangelogJobInfos(Database db, List<List<Comparable>> rows) {
+        ConnectContext ctx = ConnectContext.get();
+        for (Table entry : db.getTables()) {
+            if (!(entry instanceof OlapTable) || !((OlapTable) entry).hasChangelogSwitchHistory()) {
+                continue;
+            }
+            OlapTable table = (OlapTable) entry;
+            ChangelogSwitchInfo job;
+            String name;
+            long baseIndexId;
+            String targets;
+            table.readLock();
+            try {
+                job = table.getChangelogSwitchIntent();
+                if (job == null || job.getDbId() != db.getId() || job.getTableId() != table.getId()
+                        || table.isDropped) {
+                    continue;
+                }
+                name = table.getName();
+                baseIndexId = table.getBaseIndexId();
+                targets = job.getState() == ChangelogSwitchInfo.State.PREPARED
+                        ? ChangelogPreparation.describeTargets(table, job) : "";
+            } finally {
+                table.readUnlock();
+            }
+            if (ctx != null && !Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
+                    InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), name, PrivPredicate.ALTER)) {
+                continue;
+            }
+            boolean prepared = job.getState() == ChangelogSwitchInfo.State.PREPARED;
+            String progress = "N/A";
+            if (prepared) {
+                int count = job.getPlacement().getPairs().size();
+                progress = count + "/" + count + " replicas prepared" + changelogRecovery.lastPass(job);
+            }
+            List<Comparable> info = new ArrayList<>();
+            info.add(job.getJobId());
+            info.add(name);
+            info.add(TimeUtils.longToTimeStringWithms(job.getCreateTimeMs()));
+            info.add(TimeUtils.longToTimeStringWithms(job.getFinishTimeMs()));
+            info.add("CHANGELOG");
+            info.add(job.getPlacement() == null ? -1L : job.getPlacement().getIndexId());
+            info.add(baseIndexId);
+            info.add(Integer.toString(job.getSchemaVersion()));
+            info.add(-1L);
+            info.add(job.isReleased() ? "CANCELLED" : "RUNNING");
+            info.add(job.getState().name() + " target period " + job.getTargetPeriodId()
+                    + (prepared ? " awaiting catch-up, not recording. " + targets : "")
+                    + (job.getCancelReason() == null ? "" : " reason " + job.getCancelReason())
+                    + (!job.isPreparing() && !job.isReleased() ? " cleanup pending" : ""));
+            info.add(progress);
+            info.add((long) job.getTimeoutSeconds());
+            rows.add(info);
+        }
     }
 
     private void getAlterJobV2Infos(Database db, List<AlterJobV2> alterJobsV2,
@@ -4345,41 +4416,53 @@ public class SchemaChangeHandler extends AlterHandler {
 
     public boolean updateChangelogConfig(Database db, OlapTable olapTable, List<AlterOp> alterOps)
             throws UserException {
+        Map<String, String> properties = new HashMap<>();
+        for (AlterOp op : alterOps) {
+            Map<String, String> clause = op.getProperties();
+            if (clause == null) {
+                continue;
+            }
+            for (Map.Entry<String, String> entry : clause.entrySet()) {
+                if (properties.putIfAbsent(entry.getKey(), entry.getValue()) != null) {
+                    throw new DdlException("Duplicate changelog property: " + entry.getKey());
+                }
+            }
+        }
+
         ChangelogConfig oldChangelogConfig;
+        ChangelogAlterPlan plan = null;
         olapTable.readLock();
         try {
             oldChangelogConfig = new ChangelogConfig(olapTable.getChangelogConfig());
+            plan = ChangelogAlterPlan.analyze(olapTable.getName(), oldChangelogConfig, properties);
+            ChangelogSwitchInfo active = olapTable.getChangelogSwitchIntent();
+            if (olapTable.hasPendingChangelogIntent() || (active != null && !active.isReleased())) {
+                throw new DdlException(active == null ? "Changelog journal acknowledgement pending"
+                        : "Changelog job " + active.getJobId() + " is " + active.getState());
+            }
+            plan.validateTable(db, olapTable);
+        } catch (AnalysisException e) {
+            throw plan == null ? new DdlException(e.getMessage()) : plan.switchError(e.getMessage());
         } finally {
             olapTable.readUnlock();
         }
 
-        ChangelogConfig newChangelogConfig = new ChangelogConfig(oldChangelogConfig);
-        boolean setTtl = false;
-        for (AlterOp alterOp : alterOps) {
-            Map<String, String> properties = alterOp.getProperties();
-            if (properties == null) {
-                continue;
-            }
-            try {
-                newChangelogConfig.alterFromProperties(
-                        PropertyAnalyzer.analyzeChangelogConfig(Maps.newHashMap(properties)));
-            } catch (AnalysisException e) {
-                throw new DdlException(e.getMessage());
-            }
-            setTtl |= properties.containsKey(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS);
-        }
-
-        if (!oldChangelogConfig.isEnable()) {
-            // Changelog can not be turned on, and a table without changelog has no retention.
-            if (setTtl) {
-                throw new DdlException(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS
-                        + " can not be set because changelog is not enabled for table: " + olapTable.getName());
-            }
-            LOG.info("table {} changelog config is same as the previous version, so nothing need to do",
-                    olapTable.getName());
+        if (plan.getKind() == ChangelogAlterPlan.Kind.UNCHANGED) {
             return true;
         }
-
+        if (plan.getKind() != ChangelogAlterPlan.Kind.UPDATE_TTL) {
+            // Structural changes must never use the TTL-only publisher.
+            try {
+                ChangelogAlterPlan.checkCluster();
+                if (plan.getKind() == ChangelogAlterPlan.Kind.DISABLE) {
+                    ChangelogDisableCheck.preflight(Env.getCurrentEnv(), db, olapTable);
+                }
+            } catch (AnalysisException e) {
+                throw plan.switchError(e.getMessage());
+            }
+            throw plan.switchError("This FE does not implement the online changelog switch job");
+        }
+        ChangelogConfig newChangelogConfig = plan.getTarget();
         LOG.info("begin to update table's changelog config. table: {}, old changelog: {}, new changelog: {}",
                 olapTable.getName(), oldChangelogConfig, newChangelogConfig);
         updateChangelogConfig(db, olapTable, oldChangelogConfig, newChangelogConfig);

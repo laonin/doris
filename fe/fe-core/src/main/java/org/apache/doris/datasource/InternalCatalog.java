@@ -208,6 +208,11 @@ public class InternalCatalog implements CatalogIf<Database> {
     private static final Logger LOG = LogManager.getLogger(InternalCatalog.class);
 
     private MonitoredReentrantLock lock = new MonitoredReentrantLock(true);
+    // Serialized by the catalog lock. A consumer database disappears from getDbs() before
+    // DROP is journaled. Uncertain outcomes must keep the local observation invalid.
+    private transient volatile long consumerDbDropsStarted;
+    private transient volatile long consumerDbDropsLogged;
+
     private transient ConcurrentHashMap<Long, Database> idToDb = new ConcurrentHashMap<>();
     private transient ConcurrentHashMap<String, Database> fullNameToDb = new ConcurrentHashMap<>();
 
@@ -350,6 +355,11 @@ public class InternalCatalog implements CatalogIf<Database> {
                 }
             }
         }
+    }
+
+    public long getConsumerDbDropVersion() {
+        long logged = consumerDbDropsLogged;
+        return logged == consumerDbDropsStarted ? logged : -1;
     }
 
     public List<Database> getDbs() {
@@ -495,6 +505,7 @@ public class InternalCatalog implements CatalogIf<Database> {
 
             // 2. drop tables in db
             Database db = this.fullNameToDb.get(dbName);
+            boolean dropsConsumers = false;
             db.writeLock();
             long recycleTime = 0;
             try {
@@ -514,6 +525,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 Set<Long> tableIds = Sets.newHashSet();
                 for (Table table : tableList) {
                     tableIds.add(table.getId());
+                    dropsConsumers |= table instanceof BaseTableStream || table instanceof MTMV;
                 }
                 MetaLockUtils.writeLockTables(tableList);
                 try {
@@ -534,6 +546,9 @@ public class InternalCatalog implements CatalogIf<Database> {
                     if (force) {
                         forceDroppedFunctions = db.getFunctions();
                     }
+                    if (dropsConsumers) {
+                        consumerDbDropsStarted++;
+                    }
                     unprotectDropDb(db, force, false, 0);
                 } finally {
                     MetaLockUtils.writeUnlockTables(tableList);
@@ -553,6 +568,9 @@ public class InternalCatalog implements CatalogIf<Database> {
             Env.getCurrentEnv().getQueryStats().clear(Env.getCurrentEnv().getCurrentCatalog().getId(), db.getId());
             Env.getCurrentEnv().getDictionaryManager().dropDbDictionaries(dbName);
             Env.getCurrentEnv().getEditLog().logDropDb(info);
+            if (dropsConsumers) {
+                consumerDbDropsLogged++;
+            }
         } finally {
             unlock();
         }
@@ -1157,9 +1175,15 @@ public class InternalCatalog implements CatalogIf<Database> {
         AgentTaskExecutor.submit(batchTask);
     }
 
-    /** Creates durable external cleanup work before a recycle-bin table entry is erased. */
+    /** Check whether a recycle-bin table can be erased before starting any external cleanup. */
     public void beforeEraseTable(long dbId, Table table, boolean isReplay) throws DdlException {
-        // Local tables do not need an external cleanup task before their recycle entry is erased.
+        // dropTableInternal publishes the recycle entry under the table write lock, then
+        // reads its recycle time and journals DROP. Erasing it early can leave the consumer
+        // unregistered without a DROP record. Never wait for the table under the recycle lock.
+        if (!isReplay && (table instanceof BaseTableStream || table instanceof MTMV) && table.isWriteLocked()) {
+            throw new DdlException("Cannot erase busy changelog consumer " + dbId + "." + table.getId()
+                    + " from the recycle bin, retry after the table change");
+        }
     }
 
     public void erasePartitionDropBackendReplicas(List<Partition> partitions) {
@@ -2431,6 +2455,13 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
         } // end for indexMap
 
+        // Only this creation path proves the companion is new. A version reset
+        // or an image loaded at the initial version is not evidence of emptiness.
+        if (tbl.hasChangelog() && version == Partition.PARTITION_INIT_VERSION
+                && indexMap.values().stream().anyMatch(MaterializedIndex::isChangelog)) {
+            partition.recordEmptyChangelogPeriod(tbl.getChangelogPeriodId(), version);
+        }
+
         LOG.info("succeed in creating partition[{}-{}], table : [{}-{}]", partitionId, partitionName,
                 tbl.getId(), tbl.getName());
 
@@ -3094,26 +3125,9 @@ public class InternalCatalog implements CatalogIf<Database> {
             ChangelogConfig changelogConfig = ChangelogConfig.fromProperties(
                     PropertyAnalyzer.analyzeChangelogConfig(properties));
             if (changelogConfig.isEnable()) {
-                if (!(keysType == KeysType.DUP_KEYS
-                        || (keysType == KeysType.UNIQUE_KEYS && enableUniqueKeyMergeOnWrite))) {
-                    throw new AnalysisException("Only duplicate and mow table model support changelog");
-                }
-                if (keysType == KeysType.UNIQUE_KEYS && enableUniqueKeyMergeOnWrite
-                        && !CollectionUtils.isEmpty(keysDesc.getOrderByKeysColumnNames())) {
-                    throw new AnalysisException(
-                            "Unique merge-on-write tables with cluster keys do not support changelog");
-                }
-                if (keysType == KeysType.DUP_KEYS && changelogConfig.getNeedHistoricalValue()) {
-                    throw new AnalysisException("Duplicate table model don't support record historical value");
-                }
-                for (Column column : baseSchema) {
-                    if (column.isAutoInc()) {
-                        throw new AnalysisException("auto-inc column can't be created on table with changelog");
-                    } else if (column.getType().isVariantType() && column.getVariantEnableNestedGroup()) {
-                        throw new AnalysisException(
-                                "variant column with nested group can't be created on table with changelog");
-                    }
-                }
+                boolean hasClusterKeys = keysType == KeysType.UNIQUE_KEYS
+                        && !CollectionUtils.isEmpty(keysDesc.getOrderByKeysColumnNames());
+                changelogConfig.validateSchema(keysType, enableUniqueKeyMergeOnWrite, hasClusterKeys, baseSchema);
                 olapTable.setChangelogConfig(changelogConfig);
             }
         } catch (AnalysisException e) {
@@ -4224,7 +4238,7 @@ public class InternalCatalog implements CatalogIf<Database> {
     public void replayAutoIncrementIdUpdateLog(AutoIncrementIdUpdateLog log) throws MetaNotFoundException {
         Database db = getDbOrMetaException(log.getDbId());
         OlapTable olapTable = (OlapTable) db.getTableOrMetaException(log.getTableId(), TableType.OLAP);
-        olapTable.getAutoIncrementGenerator().applyChange(log.getColumnId(), log.getBatchEndId());
+        olapTable.replayAutoIncrementRange(log.getColumnId(), log.getBatchEndId());
     }
 
     @Override

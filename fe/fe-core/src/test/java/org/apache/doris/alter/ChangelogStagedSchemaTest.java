@@ -1,0 +1,1367 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.alter;
+
+import org.apache.doris.catalog.BinlogConfig;
+import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.LocalReplica;
+import org.apache.doris.catalog.LocalTablet;
+import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.MetaIdGenerator;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.RandomDistributionInfo;
+import org.apache.doris.catalog.Replica;
+import org.apache.doris.catalog.ReplicaAllocation;
+import org.apache.doris.catalog.SinglePartitionInfo;
+import org.apache.doris.catalog.Table;
+import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.DdlException;
+import org.apache.doris.common.GenericPool;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.persist.ChangelogSwitchInfo;
+import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.system.Backend;
+import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.BackendService;
+import org.apache.doris.thrift.TChangelogInspectRequest;
+import org.apache.doris.thrift.TChangelogInspectResult;
+import org.apache.doris.thrift.TChangelogPairAction;
+import org.apache.doris.thrift.TChangelogPairRequest;
+import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TStagedChangelogWrite;
+import org.apache.doris.thrift.TStatus;
+import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TStorageType;
+import org.apache.doris.thrift.TTabletRole;
+import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.ChangelogWriteMapping;
+import org.apache.doris.transaction.ChangelogWritePlan;
+import org.apache.doris.transaction.GlobalTransactionMgrIface;
+import org.apache.doris.transaction.TransactionState;
+import org.apache.doris.transaction.TransactionStatus;
+import org.apache.doris.transaction.TxnWriteSchemaSnapshot;
+
+import com.google.gson.JsonObject;
+import org.apache.thrift.TException;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
+
+class ChangelogStagedSchemaTest {
+    private OlapTable table(KeysType type) {
+        Column key = new Column("k", PrimitiveType.INT);
+        key.setIsKey(true);
+        key.setUniqueId(3);
+        Column value = new Column("v", PrimitiveType.INT);
+        value.setUniqueId(7);
+        List<Column> base = List.of(key, value);
+        OlapTable table = new OlapTable(2, "t", base, type, new SinglePartitionInfo(), new RandomDistributionInfo(1));
+        table.setBaseIndexId(3);
+        table.setIndexMeta(3, "t", base, 7, 42, (short) 1, TStorageType.COLUMN, type);
+        table.getBaseIndexMeta().setMaxColUniqueId(12);
+        table.setEnableUniqueKeyMergeOnWrite(type == KeysType.UNIQUE_KEYS);
+        for (long id : new long[] {4, 5}) {
+            MaterializedIndex index = new MaterializedIndex(3, MaterializedIndex.IndexState.NORMAL);
+            index.setRowCount(1000 * id);
+            Partition partition = new Partition(id, "p" + id, index, new RandomDistributionInfo(1));
+            partition.setVisibleVersionAndTime(id * 10, 123456);
+            partition.setNextVersion(id * 10 + 1);
+            table.addPartition(partition);
+        }
+        return table;
+    }
+
+    private ChangelogStagedSchema stage(OlapTable table, boolean history) throws AnalysisException {
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true", "changelog.need_historical_value", String.valueOf(history)));
+        table.readLock();
+        try {
+            return ChangelogStagedSchema.prepare(table, plan, 20, 1234);
+        } finally {
+            table.readUnlock();
+        }
+    }
+
+    @Test
+    void preservesColumnIdsAndIndependentPartitionVersions() throws AnalysisException {
+        OlapTable table = table(KeysType.DUP_KEYS);
+        ChangelogStagedSchema staged = stage(table, false);
+        Assertions.assertEquals(List.of(3, 7, 13, 14), staged.getBaseSchema().stream()
+                .map(Column::getUniqueId).collect(Collectors.toList()));
+        Assertions.assertTrue(staged.getBaseSchema().get(2).isCommitTsoColumn());
+        Assertions.assertTrue(staged.getBaseSchema().get(3).isRowLsnColumn());
+        Assertions.assertEquals(Map.of(4L, 40L, 5L, 50L), staged.getPartitionVersions());
+        Assertions.assertEquals(8, staged.getChangelogIndex().getSchemaVersion());
+        Assertions.assertEquals(20, staged.getChangelogIndex().getChangelogIndexId());
+        Assertions.assertEquals(2, table.getBaseSchema(true).size());
+        Assertions.assertEquals(12, table.getBaseIndexMeta().getMaxColUniqueId());
+        Assertions.assertEquals(1, table.getIndexIdToMeta(true).size());
+        Assertions.assertFalse(table.hasChangelog());
+        for (Partition p : table.getPartitions()) {
+            Assertions.assertNull(p.getIndex(20));
+            Assertions.assertEquals(1000 * p.getId(), p.getBaseIndex().getRowCount());
+            Assertions.assertEquals(10 * p.getId(), p.getVisibleVersion());
+        }
+        staged.getBaseSchema().get(0).setUniqueId(98);
+        Assertions.assertEquals(3, table.getBaseSchema(true).get(0).getUniqueId());
+    }
+
+    @Test
+    void mowBeforeImagesAreStagedButNotPublished() throws AnalysisException {
+        OlapTable table = table(KeysType.UNIQUE_KEYS);
+        ChangelogStagedSchema staged = stage(table, true);
+        Assertions.assertEquals(3, staged.getBaseSchema().size());
+        Assertions.assertTrue(staged.getBaseSchema().get(2).isCommitTsoColumn());
+        Assertions.assertTrue(staged.getChangelogIndex().getSchema().stream()
+                .anyMatch(c -> c.getName().equals(Column.generateBeforeColName("v"))));
+        Assertions.assertFalse(table.getChangelogConfig().getNeedHistoricalValue());
+    }
+
+    @Test
+    void emptyCompanionsUseFrozenPartitionVersionsAndLocalReplicas() throws Exception {
+        OlapTable table = table(KeysType.DUP_KEYS);
+        ChangelogStagedSchema staged = stage(table, false);
+        ChangelogConfig target = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true")).getTarget();
+        ChangelogSwitchInfo job = new ChangelogSwitchInfo(1, 2, 101, 0, 7,
+                staged.getPartitionVersions(), table.getChangelogConfig(), target);
+        for (long id : new long[] {4, 5}) {
+            Partition partition = table.getPartition(id);
+            LocalTablet base = new LocalTablet(100 + id);
+            LocalReplica replica = new LocalReplica(200 + id, 9, Replica.ReplicaState.NORMAL, id * 10 + 2, 42);
+            replica.setPathHash(300 + id);
+            base.addReplica(replica, true);
+            partition.getBaseIndex().addTablet(base, null, true);
+            partition.setVisibleVersionAndTime(id * 10 + 2, 123457);
+            table.readLock();
+            try {
+                TChangelogPairRequest op = staged.prepareReplica(table, job, id, base.getId(), 9, 400 + id, 500 + id);
+                Assertions.assertEquals(TChangelogPairAction.PREPARE, op.getAction());
+                Assertions.assertEquals(101, op.getPeriodId());
+                Assertions.assertEquals(200 + id, op.getBaseReplicaId());
+                Assertions.assertEquals(300 + id, op.getPathHash());
+                Assertions.assertEquals(id * 10, op.getCompanion().getVersion());
+                Assertions.assertEquals(TTabletRole.TABLET_ROLE_CHANGELOG, op.getCompanion().getTabletRole());
+                Assertions.assertEquals(1234, op.getCompanion().getTabletSchema().getSchemaHash());
+                Assertions.assertNull(partition.getIndex(20));
+                Assertions.assertEquals(id * 1000, partition.getBaseIndex().getRowCount());
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> staged.prepareReplica(table, job, id, base.getId(), 10, 400 + id, 500 + id));
+                replica.setPathHash(-1);
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> staged.prepareReplica(table, job, id, base.getId(), 9, 400 + id, 500 + id));
+            } finally {
+                table.readUnlock();
+            }
+        }
+    }
+
+    private ChangelogSwitchInfo prepareJob(OlapTable table, ChangelogStagedSchema staged) throws Exception {
+        for (long id : new long[] {4, 5}) {
+            table.getPartitionInfo().setReplicaAllocation(id, new ReplicaAllocation((short) 2));
+            LocalTablet base = new LocalTablet(100 + id);
+            for (long be : new long[] {9, 10}) {
+                LocalReplica replica = new LocalReplica(100 * id + be, be, Replica.ReplicaState.NORMAL, id * 10, 42);
+                replica.setPathHash(300 + be);
+                base.addReplica(replica, true);
+            }
+            table.getPartition(id).getBaseIndex().addTablet(base, null, true);
+        }
+        ChangelogConfig target = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true")).getTarget();
+        return new ChangelogSwitchInfo(1, 2, 101, 0, 7,
+                staged.getPartitionVersions(), table.getChangelogConfig(), target);
+    }
+
+    private ChangelogSwitchInfo reload(ChangelogSwitchInfo job) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        job.write(new DataOutputStream(bytes));
+        return ChangelogSwitchInfo.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+    }
+
+    private TransactionState writer(long id) {
+        return new TransactionState(1, new ArrayList<>(List.of(2L)), id, "writer_" + id, null,
+                TransactionState.LoadJobSourceType.BATCH_LOAD_JOB,
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1),
+                -1, 60000);
+    }
+
+    @Test
+    void stagedBindingSurvivesReplayWithoutActivatingTheCompanion() throws Exception {
+        for (KeysType type : List.of(KeysType.DUP_KEYS, KeysType.UNIQUE_KEYS)) {
+            boolean history = type == KeysType.UNIQUE_KEYS;
+            OlapTable table = table(type);
+            ChangelogStagedSchema staged = stage(table, history);
+            ChangelogSwitchInfo initial = prepareJob(table, staged);
+            ChangelogConfig target = new ChangelogConfig(true, 86400, history);
+            ChangelogSwitchInfo job = new ChangelogSwitchInfo(1, 2, 101, 0, 7,
+                    initial.getPartitionVersions(), table.getChangelogConfig(), target);
+            job = reload(staged.freezePlacement(table, job, new AtomicLong(1000)::incrementAndGet));
+            Env env = leader(table);
+            env.replayChangelogSwitchIntent(job);
+            TxnWriteSchemaSnapshot snapshot = TxnWriteSchemaSnapshot.captureForSink(1, 73, table, false);
+            TransactionState txn = writer(73);
+            txn.registerWriteSchema(73, snapshot);
+            txn.setTransactionStatus(TransactionStatus.PRECOMMITTED);
+            ChangelogSwitchInfo prepared = reload(job.prepared());
+            env.replayChangelogSwitchIntent(prepared);
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            txn.write(new DataOutputStream(bytes));
+            TransactionState replay = TransactionState.read(new DataInputStream(
+                    new ByteArrayInputStream(bytes.toByteArray())));
+            Assertions.assertEquals(ChangelogWritePlan.Status.BE_UNVERIFIED, replay.getChangelogWriteStatus(prepared));
+            Assertions.assertTrue(replay.getChangelogWriteMappings(73).isEmpty());
+            Assertions.assertFalse(table.hasChangelog());
+            JsonObject persisted = GsonUtils.GSON.toJsonTree(replay.getWriteSchema(73, 2)).getAsJsonObject();
+            JsonObject binding = persisted.getAsJsonObject("stagedPlan");
+            Assertions.assertNotNull(binding);
+            ChangelogWriteMapping expected = ChangelogWriteMapping.fromColumns(table.getBaseSchema(true),
+                    staged.getChangelogIndex().getSchema(true), history);
+            Assertions.assertEquals(expected, GsonUtils.GSON.fromJson(binding.get("mapping"),
+                    ChangelogWriteMapping.class));
+            binding.addProperty("sourceIndex", 999L);
+            TransactionState wrong = writer(73);
+            wrong.registerWriteSchema(73, GsonUtils.GSON.fromJson(persisted, TxnWriteSchemaSnapshot.class));
+            Assertions.assertEquals(ChangelogWritePlan.Status.LEGACY_OR_STALE, wrong.getChangelogWriteStatus(job));
+            replay.registerWriteSchema(73, TxnWriteSchemaSnapshot.capture(table, false));
+            replay.registerWriteSchema(73, snapshot);
+            Assertions.assertEquals(ChangelogWritePlan.Status.LEGACY_OR_STALE, replay.getChangelogWriteStatus(job));
+        }
+    }
+
+    @Test
+    void mappingFollowsCapturedColumnIdsAndCannotCrossChildTransactions() throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        ChangelogSwitchInfo job = ChangelogPreparation.begin(env, env.getInternalCatalog().getDbNullable(1L),
+                table, ChangelogAlterPlan.analyze("t", new ChangelogConfig(), Map.of("changelog.enable", "true")));
+        TxnWriteSchemaSnapshot snapshot = TxnWriteSchemaSnapshot.captureForSink(1, 74, table, false);
+        JsonObject json = GsonUtils.GSON.toJsonTree(snapshot).getAsJsonObject();
+        Assertions.assertTrue(json.has("stagedPlan"));
+        TxnWriteSchemaSnapshot restored = GsonUtils.GSON.fromJson(json, TxnWriteSchemaSnapshot.class);
+        TransactionState wrong = writer(75);
+        wrong.registerWriteSchema(75, restored);
+        Assertions.assertEquals(ChangelogWritePlan.Status.LEGACY_OR_STALE, wrong.getChangelogWriteStatus(job));
+        JsonObject mapping = json.getAsJsonObject("stagedPlan").getAsJsonObject("mapping");
+        mapping.getAsJsonArray("entries").get(0).getAsJsonObject().addProperty("current", 999);
+        TransactionState stale = writer(74);
+        stale.registerWriteSchema(74, GsonUtils.GSON.fromJson(json, TxnWriteSchemaSnapshot.class));
+        Assertions.assertEquals(ChangelogWritePlan.Status.LEGACY_OR_STALE, stale.getChangelogWriteStatus(job));
+        Assertions.assertTrue(stale.getChangelogWriteMappings(74).isEmpty());
+    }
+
+    @Test
+    void recoveryReleasesUndispatchedLegacyEnableWithoutReplicaCalls() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo draft = new ChangelogSwitchInfo(1, 2, 101, 0, 7,
+                stage(table, false).getPartitionVersions(), table.getChangelogConfig(),
+                new ChangelogConfig(true, 86400, false));
+        env.replayChangelogSwitchIntent(reload(draft));
+        ChangelogPreparation.Recovery recovery = new ChangelogPreparation.Recovery();
+        ChangelogStagedSchema.PairSender sender = (be, op) -> Assertions.fail("No replica was ever assigned");
+        Mockito.when(env.isMaster()).thenReturn(false);
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertTrue(journal.isEmpty());
+        Mockito.when(env.isMaster()).thenReturn(true);
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertEquals(1, journal.size());
+        Assertions.assertTrue(journal.get(0).isReleased());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, journal.get(0).getState());
+        env.replayChangelogSwitchIntent(reload(draft));
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertTrue(table.getChangelogSwitchIntent().isReleased());
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertEquals(1, journal.size());
+    }
+
+    @Test
+    void legacyPlacementCanOnlyCleanItsOwnReplicasAfterRestart() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogStagedSchema staged = stage(table, false);
+        ChangelogSwitchInfo draft = new ChangelogSwitchInfo(1, 2, 101, 0, 7,
+                staged.getPartitionVersions(), table.getChangelogConfig(), new ChangelogConfig(true, 86400, false));
+        ChangelogSwitchInfo frozen = staged.freezePlacement(table, draft, new AtomicLong(1000)::incrementAndGet);
+        JsonObject old = GsonUtils.GSON.toJsonTree(frozen).getAsJsonObject();
+        old.getAsJsonObject("placement").remove("sourceIndex");
+        old.getAsJsonObject("placement").remove("mapping");
+        ChangelogSwitchInfo legacy = GsonUtils.GSON.fromJson(old, ChangelogSwitchInfo.class);
+        env.replayChangelogSwitchIntent(legacy);
+        env.replayChangelogSwitchIntent(reload(legacy.prepared()));
+        TransactionState txn = writer(73);
+        txn.registerWriteSchema(73, TxnWriteSchemaSnapshot.captureForSink(1, 73, table, false));
+        Assertions.assertFalse(GsonUtils.GSON.toJson(txn).contains("stagedPlan"));
+        List<Long> cancelled = new ArrayList<>();
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogPreparation.resume(env, table, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            long base = op.getBaseReplicaId();
+            var pair = frozen.getPlacement().getPairs().get(base);
+            Assertions.assertEquals(pair.getCompanionId(), op.getCompanion().getTabletId());
+            Assertions.assertEquals(pair.getBackendId(), be);
+            cancelled.add(base);
+            return new TStatus(TStatusCode.OK);
+        }));
+        Assertions.assertEquals(4, cancelled.stream().distinct().count());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, table.getChangelogSwitchIntent().getState());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void replayAndCancellationKeepEveryOriginalDestination() throws Exception {
+        OlapTable table = table(KeysType.DUP_KEYS);
+        ChangelogStagedSchema staged = stage(table, false);
+        ChangelogSwitchInfo job = prepareJob(table, staged);
+        AtomicLong ids = new AtomicLong(1000);
+        ChangelogSwitchInfo frozen = staged.freezePlacement(table, job, ids::incrementAndGet);
+        Assertions.assertEquals(1006, ids.get());
+        ChangelogSwitchInfo restored = reload(frozen);
+        Assertions.assertEquals(frozen.getPlacement(), restored.getPlacement());
+        Assertions.assertEquals(4, restored.getPlacement().getPairs().size());
+        Assertions.assertThrows(AnalysisException.class, () -> staged.verifyPlacement(table, job));
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogStagedSchema.requestFor(job, 409));
+        table.getPartition(4).setVisibleVersionAndTime(45, 123457);
+        staged.verifyPlacement(table, restored);
+        Assertions.assertThrows(AnalysisException.class, () -> stage(table, false).verifyPlacement(table, restored));
+        ChangelogStagedSchema resumed = ChangelogStagedSchema.restore(table, restored);
+        Assertions.assertEquals(Map.of(4L, 40L, 5L, 50L), resumed.getPartitionVersions());
+        Assertions.assertEquals(20, resumed.getChangelogIndex().getIndexId());
+        TChangelogPairRequest original = ChangelogStagedSchema.requestFor(frozen, 409);
+        Assertions.assertEquals(40, original.getCompanion().getVersion());
+        Assertions.assertEquals(original, ChangelogStagedSchema.requestFor(restored, 409));
+        Assertions.assertEquals(original.getCompanion().getTabletId(),
+                ChangelogStagedSchema.requestFor(restored, 410).getCompanion().getTabletId());
+        Assertions.assertNotEquals(original.getCompanion().getTabletId(),
+                ChangelogStagedSchema.requestFor(restored, 509).getCompanion().getTabletId());
+        ChangelogSwitchInfo different = staged.freezePlacement(table, job, ids::incrementAndGet);
+        Assertions.assertFalse(different.cancelled().follows(frozen));
+        table.getPartition(4).getBaseIndex().getTablet(104).getReplicaByBackendId(9).setPathHash(999);
+        Assertions.assertThrows(AnalysisException.class, () -> staged.verifyPlacement(table, restored));
+        ChangelogSwitchInfo cancelled = reload(restored.cancelled());
+        Assertions.assertTrue(cancelled.follows(frozen));
+        for (long id : cancelled.getPlacement().getPairs().keySet()) {
+            TChangelogPairRequest expected = ChangelogStagedSchema.requestFor(frozen, id);
+            expected.setAction(TChangelogPairAction.CANCEL);
+            Assertions.assertEquals(expected, ChangelogStagedSchema.requestFor(cancelled, id));
+        }
+        Assertions.assertEquals(309, ChangelogStagedSchema.requestFor(cancelled, 409).getPathHash());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    private Env leader(OlapTable table) throws Exception {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database db = Mockito.mock(Database.class);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        GlobalTransactionMgrIface txns = Mockito.mock(GlobalTransactionMgrIface.class);
+        ChangelogWritePlan.CommitCheck check = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        Mockito.when(env.getGlobalTransactionMgr()).thenReturn(txns);
+        Mockito.when(txns.inspectChangelogCommits(Mockito.any())).thenReturn(check);
+        Mockito.when(txns.recheckChangelogCommits(table, check))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Mockito.when(catalog.getDbNullable(1L)).thenReturn(db);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table);
+        Mockito.when(catalog.getDbOrMetaException(1L)).thenReturn(db);
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(table);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(env.getSchemaChangeHandler()).thenReturn(Mockito.mock(SchemaChangeHandler.class));
+        Mockito.when(catalog.getDbIds()).thenReturn(List.of(1L));
+        Mockito.doCallRealMethod().when(env).replayChangelogSwitchIntent(Mockito.any());
+        return env;
+    }
+
+    private Env journalLeader(OlapTable table, List<ChangelogSwitchInfo> journal) throws Exception {
+        Env env = leader(table);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        Mockito.when(db.getId()).thenReturn(1L);
+        Mockito.when(db.getTables()).thenReturn(List.of(table));
+        Mockito.when(db.getBinlogConfig()).thenReturn(new BinlogConfig());
+        MetaIdGenerator generator = new MetaIdGenerator(1000);
+        Mockito.when(env.getIdGeneratorBuffer(Mockito.anyLong())).thenAnswer(call ->
+                generator.getIdGeneratorBuffer(call.getArgument(0)));
+        EditLog log = Mockito.mock(EditLog.class);
+        Field field = Env.class.getDeclaredField("editLog");
+        field.setAccessible(true);
+        field.set(env, log);
+        Mockito.doCallRealMethod().when(env).recordChangelogSwitchIntent(Mockito.any());
+        Mockito.when(log.prepareChangelogSwitchIntent(Mockito.any())).thenAnswer(call -> {
+            ChangelogSwitchInfo intent = call.getArgument(0);
+            EditLog.EditLogItem item = Mockito.mock(EditLog.EditLogItem.class);
+            Mockito.when(item.await()).thenAnswer(await -> {
+                Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                Assertions.assertNull(table.getChangelogSwitchIntent());
+                journal.add(reload(intent));
+                return (long) journal.size();
+            });
+            return (EditLog.ChangelogSubmission) () -> item;
+        });
+        return env;
+    }
+
+    private OlapTable existingTable() throws Exception {
+        OlapTable table = table(KeysType.DUP_KEYS);
+        table.setEnableLightSchemaChange(true);
+        prepareJob(table, stage(table, false));
+        return table;
+    }
+
+    @Test
+    void newLeaderResumesTheSamePreparationAndShowsUnpublishedStatus() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogSwitchInfo job = ChangelogPreparation.begin(env, db, table, plan);
+        Assertions.assertSame(job, ChangelogPreparation.begin(env, db, table, plan));
+        Mockito.verify(env).getIdGeneratorBuffer(8L);
+        AtomicLong calls = new AtomicLong();
+        Assertions.assertThrows(TException.class, () -> ChangelogPreparation.resume(env, table, (be, op) -> {
+            Assertions.assertEquals(1, journal.size());
+            if (calls.incrementAndGet() == 2) {
+                throw new TException("lost prepare acknowledgement");
+            }
+            return new TStatus(TStatusCode.OK);
+        }));
+        Mockito.when(env.isMaster()).thenReturn(false);
+        ChangelogPreparation.resume(env, table, (be, op) -> Assertions.fail("old leader sent an RPC"));
+        Assertions.assertEquals(1, journal.size());
+
+        OlapTable recovered = existingTable();
+        Env successor = journalLeader(recovered, journal);
+        successor.replayChangelogSwitchIntent(journal.get(0));
+        ChangelogPreparation.resume(successor, recovered, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.PREPARE, op.getAction());
+            calls.incrementAndGet();
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(6, calls.get());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARED, journal.get(1).getState());
+        Assertions.assertEquals(job.getJobId(), journal.get(1).getJobId());
+        Assertions.assertEquals(job.getCreateTimeMs(), journal.get(1).getCreateTimeMs());
+        Assertions.assertEquals(job.getPlacement(), journal.get(1).getPlacement());
+        OlapTable restarted = existingTable();
+        Env next = journalLeader(restarted, journal);
+        next.replayChangelogSwitchIntent(journal.get(0));
+        next.replayChangelogSwitchIntent(journal.get(1));
+        next.replayChangelogSwitchIntent(journal.get(0));
+        ChangelogPreparation.resume(next, restarted, (be, op) -> Assertions.fail("unexpected prepare or publish"));
+        Database current = next.getInternalCatalog().getDbNullable(1L);
+        List<List<Comparable>> rows = new SchemaChangeHandler().getAlterJobInfosByDb(current);
+        Assertions.assertEquals(1, rows.size());
+        Assertions.assertEquals(13, rows.get(0).size());
+        Assertions.assertEquals(job.getJobId(), rows.get(0).get(0));
+        Assertions.assertEquals("RUNNING", rows.get(0).get(9));
+        Assertions.assertTrue(rows.get(0).get(10).toString().contains("not recording"));
+        Assertions.assertEquals("4/4 replicas prepared", rows.get(0).get(11));
+        Assertions.assertFalse(restarted.getChangelogConfig().isEnable());
+        Assertions.assertEquals(0, restarted.getChangelogPeriodId());
+        Assertions.assertEquals(7, restarted.getBaseSchemaVersion());
+    }
+
+    @Test
+    void discoversImageWorkOnceAndDoesNotOverlapRecoveryPasses() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogSwitchInfo job = ChangelogPreparation.begin(env, db, table, plan);
+        Mockito.verify(env.getSchemaChangeHandler()).trackChangelogPreparation(job);
+        ChangelogPreparation.Recovery recovery = new ChangelogPreparation.Recovery();
+        List<Runnable> queued = new ArrayList<>();
+        AtomicLong sent = new AtomicLong();
+        ChangelogStagedSchema.PairSender sender = (id, request) -> {
+            Assertions.assertEquals(TChangelogPairAction.PREPARE, request.getAction());
+            if (sent.incrementAndGet() == 1) {
+                throw new TException("retry on next scheduler pass");
+            }
+            return new TStatus(TStatusCode.OK);
+        };
+        Mockito.when(env.isMaster()).thenReturn(false);
+        recovery.schedule(env, queued::add, sender);
+        Assertions.assertTrue(queued.isEmpty());
+        Mockito.when(env.isMaster()).thenReturn(true);
+        recovery.schedule(env, queued::add, sender);
+        recovery.schedule(env, queued::add, sender);
+        Assertions.assertEquals(1, queued.size());
+        queued.remove(0).run();
+        Assertions.assertEquals(1, sent.get());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        recovery.schedule(env, Runnable::run, sender);
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertEquals(5, sent.get());
+        Mockito.verify(env.getInternalCatalog()).getDbIds();
+        Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARED, table.getChangelogSwitchIntent().getState());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void transportRechecksCapabilityAfterBorrowAndRefusesPublish() throws Exception {
+        Env env = leader(existingTable());
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        Backend backend = Mockito.mock(Backend.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(backend);
+        Mockito.when(backend.getHost()).thenReturn("be9");
+        Mockito.when(backend.getBePort()).thenReturn(9060);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        TNetworkAddress address = new TNetworkAddress("be9", 9060);
+        TChangelogPairRequest op = new TChangelogPairRequest();
+        op.setAction(TChangelogPairAction.PREPARE);
+        Assertions.assertThrows(TException.class, () -> ChangelogPreparation.send(env, pool, 9, op));
+        Mockito.verifyNoInteractions(pool);
+        Mockito.when(pool.borrowObject(address)).thenReturn(client);
+        Mockito.when(backend.supportsOnlineChangelog()).thenReturn(true, false);
+        Assertions.assertThrows(TException.class, () -> ChangelogPreparation.send(env, pool, 9, op));
+        Mockito.verify(pool).invalidateObject(address, client);
+        Mockito.verifyNoInteractions(client);
+        Mockito.when(backend.supportsOnlineChangelog()).thenReturn(true);
+        Mockito.when(client.switchChangelogPair(op)).thenReturn(new TStatus(TStatusCode.OK));
+        Assertions.assertEquals(TStatusCode.OK, ChangelogPreparation.send(env, pool, 9, op).getStatusCode());
+        Mockito.verify(pool).returnObject(address, client);
+        op.setAction(TChangelogPairAction.PUBLISH);
+        Assertions.assertThrows(TException.class, () -> ChangelogPreparation.send(env, pool, 9, op));
+        Mockito.verify(pool, Mockito.times(2)).borrowObject(address);
+    }
+
+    @Test
+    void independentlyTracksVisibleAndPendingCommitsWithoutPublishing() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogStagedSchema.requestFor(job, 409));
+        commitBase(table, 4, 44);
+        table.getPartition(4).setVisibleVersionAndTime(42, 123457);
+        AtomicLong attempts = new AtomicLong();
+        ChangelogPreparation.resume(env, table, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
+            Assertions.assertEquals(4, op.getCompanion().getPartitionId());
+            Assertions.assertEquals(40, op.getCompanion().getVersion());
+            Assertions.assertEquals(42, op.getCatchUpVersion());
+            Assertions.assertEquals(job.getJobId(), op.getJobId());
+            attempts.incrementAndGet();
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(2, attempts.get(), "one request per replica of the advanced partition");
+        table.readLock();
+        try {
+            Map<Long, ChangelogPreparation.CatchUpTarget> targets = ChangelogPreparation.catchUpTargets(table, job);
+            Assertions.assertEquals(40, targets.get(4L).start);
+            Assertions.assertEquals(42, targets.get(4L).visible);
+            Assertions.assertEquals(44, targets.get(4L).committed);
+            Assertions.assertEquals(50, targets.get(5L).committed);
+            Assertions.assertEquals("1/2 partitions advanced, 1 awaiting visibility",
+                    ChangelogPreparation.describeTargets(table, job));
+        } finally {
+            table.readUnlock();
+        }
+        commitBase(table, 5, 51);
+        table.getPartition(5).setVisibleVersionAndTime(51, 123458);
+        table.getPartition(4).setVisibleVersionAndTime(44, 123459);
+        String message = new SchemaChangeHandler().getAlterJobInfosByDb(db).get(0).get(10).toString();
+        Assertions.assertTrue(message.contains("2/2 partitions advanced, 0 awaiting visibility"), message);
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    private void commitBase(OlapTable table, long id, long through) {
+        Partition part = table.getPartition(id);
+        for (long version = part.getNextVersion(); version <= through; version++) {
+            table.recordBaseOnlyVersion(table.getBaseOnlyChangelogJob(), id, version);
+        }
+        part.setNextVersion(through + 1);
+    }
+
+    @Test
+    void commitsDuringJournalAcknowledgementAreNotLostOrUsedToDispatch() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>() {
+            @Override
+            public boolean add(ChangelogSwitchInfo info) {
+                Assertions.assertTrue(table.hasPendingChangelogIntent());
+                Assertions.assertNull(table.getChangelogSwitchIntent());
+                Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                table.writeLock();
+                try {
+                    Assertions.assertEquals(info.getJobId(), table.getBaseOnlyChangelogJob());
+                    commitBase(table, 4, table.getPartition(4).getNextVersion());
+                } finally {
+                    table.writeUnlock();
+                }
+                return super.add(info);
+            }
+        };
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogSwitchInfo job = ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertEquals(42, table.getBaseOnlyThrough(job.getJobId(), 4));
+        Assertions.assertEquals(42, table.getPartition(4).getCommittedVersion());
+        Assertions.assertEquals(40, table.getPartition(4).getVisibleVersion());
+        ChangelogPreparation.resume(env, table, (be, op) -> Assertions.fail("invisible commit sent"));
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void unmarkedFirstCommitAndRestoreCannotBecomePreIntentHistory() throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogSwitchInfo job = ChangelogPreparation.begin(env, db, table, plan);
+        table.recordBaseOnlyVersion(0, 4, 41);
+        table.getPartition(4).setNextVersion(42);
+        commitBase(table, 4, 42);
+        Assertions.assertEquals(40, table.getBaseOnlyThrough(job.getJobId(), 4));
+        Assertions.assertEquals(50, table.getBaseOnlyThrough(job.getJobId(), 5));
+        table.setState(OlapTable.OlapTableState.RESTORE);
+        table.setState(OlapTable.OlapTableState.NORMAL);
+        Assertions.assertEquals(-1, table.getBaseOnlyThrough(job.getJobId(), 5));
+        Assertions.assertEquals(42, table.getPartition(4).getCommittedVersion());
+    }
+
+    @Test
+    void missingCommitOrDifferentJobCannotBeFilledAsEmptyHistory() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        long job = table.getBaseOnlyChangelogJob();
+        commitBase(table, 4, 41);
+        table.recordBaseOnlyVersion(job, 4, 41);
+        table.recordBaseOnlyVersion(job + 1, 4, 42);
+        table.recordBaseOnlyVersion(job, 4, 43);
+        table.getPartition(4).setNextVersion(44);
+        table.getPartition(4).setVisibleVersionAndTime(43, 123457);
+        Assertions.assertEquals(41, table.getBaseOnlyThrough(job, 4));
+        Assertions.assertEquals(-1, table.getBaseOnlyThrough(job + 1, 4));
+        AtomicLong cancels = new AtomicLong();
+        AnalysisException failure = Assertions.assertThrows(AnalysisException.class, () ->
+                ChangelogPreparation.resume(env, table, (be, op) -> {
+                    Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+                    cancels.incrementAndGet();
+                    return new TStatus(TStatusCode.OK);
+                }));
+        Assertions.assertTrue(failure.getMessage().contains("Unproven base-only history"));
+        Assertions.assertEquals(4, cancels.get());
+        Assertions.assertEquals(43, table.getPartition(4).getVisibleVersion());
+        Assertions.assertEquals(-1, table.getBaseOnlyThrough(job, 4));
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void checkpointPreservesPreIntentCommitsAndDoesNotInferMissingProof() throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        table.getPartition(4).setNextVersion(43);
+        ChangelogPreparation.begin(env, db, table, plan);
+        commitBase(table, 4, 43);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        long job = table.getBaseOnlyChangelogJob();
+        Assertions.assertEquals(43, table.getBaseOnlyThrough(job, 4));
+        Assertions.assertEquals(40, table.getPartition(4).getVisibleVersion());
+        JsonObject image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        OlapTable restored = GsonUtils.GSON.fromJson(image.deepCopy(), OlapTable.class);
+        Assertions.assertEquals(43, restored.getBaseOnlyThrough(job, 4));
+        Assertions.assertEquals(50, restored.getBaseOnlyThrough(job, 5));
+        image.remove("changelogBaseOnlyThrough");
+        OlapTable old = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        Assertions.assertEquals(-1, old.getBaseOnlyThrough(job, 4));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogPreparation.catchUpTargets(old, old.getChangelogSwitchIntent()));
+    }
+
+    @Test
+    void initialPlacementLetsWritesAdvanceBetweenPartitions() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        AtomicLong scans = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if (scans.incrementAndGet() == 2) {
+                CompletableFuture.runAsync(() -> {
+                    table.writeLock();
+                    try {
+                        commitBase(table, 4, 41);
+                        table.getPartition(4).setVisibleVersionAndTime(41, 123459);
+                    } finally {
+                        table.writeUnlock();
+                    }
+                }).orTimeout(5, TimeUnit.SECONDS).join();
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        ChangelogSwitchInfo job = ChangelogPreparation.begin(env, db, table, plan);
+        Assertions.assertEquals(41, table.getPartition(4).getCommittedVersion());
+        Assertions.assertEquals(40L, job.getPartitionVersions().get(4L));
+        Assertions.assertEquals(41, table.getBaseOnlyThrough(job.getJobId(), 4));
+        Assertions.assertEquals(4, job.getPlacement().getPairs().size());
+        Assertions.assertEquals(1, journal.size());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void initialPlacementContentionCannotJournalAPartialMap() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        Mockito.doCallRealMethod().doReturn(false).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogPreparation.begin(env, db, table, plan));
+        Assertions.assertTrue(journal.isEmpty());
+        Assertions.assertNull(table.getChangelogSwitchIntent());
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+    }
+
+    @Test
+    void preparationYieldsToWritersWithoutCancellingOrChangingIds() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogSwitchInfo frozen = table.getChangelogSwitchIntent();
+        AtomicLong scans = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            long scan = scans.incrementAndGet();
+            // Contention on the second partition, first before dispatch, then after all replies.
+            if (scan == 2 || scan == 6) {
+                CompletableFuture.runAsync(() -> {
+                    table.writeLock();
+                    try {
+                        commitBase(table, 4, table.getPartition(4).getNextVersion());
+                    } finally {
+                        table.writeUnlock();
+                    }
+                }).orTimeout(5, TimeUnit.SECONDS).join();
+                return false;
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        ChangelogPreparation.resume(env, table, (be, op) -> Assertions.fail("incomplete scan sent a request"));
+        Assertions.assertSame(frozen, table.getChangelogSwitchIntent());
+        List<Long> sent = new ArrayList<>();
+        ChangelogStagedSchema.PairSender sender = (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.PREPARE, op.getAction());
+            Assertions.assertEquals(frozen.getPlacement().getPairs().get(op.getBaseReplicaId()).getCompanionId(),
+                    op.getCompanion().getTabletId());
+            sent.add(op.getCompanion().getReplicaId());
+            return new TStatus(TStatusCode.OK);
+        };
+        ChangelogPreparation.resume(env, table, sender);
+        Assertions.assertSame(frozen, table.getChangelogSwitchIntent());
+        int replicas = frozen.getPlacement().getPairs().size();
+        Assertions.assertEquals(4, replicas);
+        Assertions.assertEquals(replicas, sent.size());
+        Assertions.assertEquals(42, table.getPartition(4).getCommittedVersion());
+        ChangelogPreparation.resume(env, table, sender);
+        Assertions.assertEquals(2 * replicas, sent.size());
+        Assertions.assertEquals(sent.subList(0, replicas), sent.subList(replicas, 2 * replicas));
+        Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARED, table.getChangelogSwitchIntent().getState());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void recoveryFollowsMovingPrefixOnceWithoutWaitingForQuiet() throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+        ChangelogPreparation.Recovery recovery = new ChangelogPreparation.Recovery();
+        recovery.track(job);
+        commitBase(table, 4, 41);
+        table.getPartition(4).setVisibleVersionAndTime(41, 123457);
+        List<Long> targets = new ArrayList<>();
+        ChangelogStagedSchema.PairSender moving = (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
+            targets.add(op.getCatchUpVersion());
+            Assertions.assertTrue(targets.size() <= 4, "do not loop until all writers stop");
+            if (targets.size() % 2 == 1) {
+                long next = op.getCatchUpVersion() + 1;
+                table.writeLock();
+                try {
+                    commitBase(table, 4, next);
+                    table.getPartition(4).setVisibleVersionAndTime(next, 123458);
+                } finally {
+                    table.writeUnlock();
+                }
+            }
+            return new TStatus(TStatusCode.OK);
+        };
+        recovery.schedule(env, Runnable::run, moving);
+        Assertions.assertEquals(List.of(41L, 41L, 42L, 42L), targets);
+        Assertions.assertEquals(43, table.getPartition(4).getVisibleVersion());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertFalse(table.hasChangelog());
+        targets.clear();
+        recovery.schedule(env, Runnable::run, (be, op) -> {
+            moving.send(be, op);
+            return new TStatus(TStatusCode.INTERNAL_ERROR);
+        });
+        Assertions.assertEquals(List.of(43L, 43L), targets);
+    }
+
+    @Test
+    void slowCatchUpDoesNotHoldUpBaseOrMoveAnInflightTarget() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        Partition part = table.getPartition(4);
+        commitBase(table, 4, 41);
+        part.setVisibleVersionAndTime(41, 123457);
+        AtomicLong attempts = new AtomicLong();
+        ChangelogPreparation.resume(env, table, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
+            Assertions.assertEquals(41, op.getCatchUpVersion());
+            Assertions.assertEquals(40, op.getCompanion().getVersion());
+            if (attempts.incrementAndGet() == 1) {
+                CompletableFuture<Void> writer = CompletableFuture.runAsync(() -> {
+                    for (long version = 42; version <= 61; version++) {
+                        table.writeLock();
+                        try {
+                            commitBase(table, 4, version);
+                            part.setVisibleVersionAndTime(version, 123457 + version);
+                        } finally {
+                            table.writeUnlock();
+                        }
+                    }
+                });
+                Assertions.assertDoesNotThrow(() -> writer.get(5, TimeUnit.SECONDS));
+                throw new TException("lost response after catching up");
+            }
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(61, part.getVisibleVersion());
+        Assertions.assertEquals(2, attempts.get());
+        ChangelogPreparation.resume(env, table, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
+            Assertions.assertEquals(61, op.getCatchUpVersion());
+            Assertions.assertEquals(40, op.getCompanion().getVersion());
+            attempts.incrementAndGet();
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(4, attempts.get());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    private TChangelogInspectResult sourceReply(TChangelogInspectRequest request) {
+        return new TChangelogInspectResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(request.deepCopy())
+                .setBaseUid(new TUniqueId(1, 2)).setCompanionUid(new TUniqueId(3, 4))
+                .setLoadId(new TUniqueId(5, 6)).setRowsetId("rowset-1");
+    }
+
+    @Test
+    void sourceInspectionCannotTreatStatusOrAnotherIncarnationAsEvidence() {
+        TChangelogInspectRequest request = new TChangelogInspectRequest().setBaseReplicaId(409)
+                .setPlan(new TStagedChangelogWrite().setWriteTxnId(73));
+        Assertions.assertTrue(ChangelogInspection.matches(request, sourceReply(request)));
+        Assertions.assertFalse(ChangelogInspection.matches(request, null));
+        Assertions.assertFalse(ChangelogInspection.matches(request,
+                new TChangelogInspectResult().setStatus(new TStatus(TStatusCode.OK))));
+        TChangelogInspectResult old = sourceReply(request);
+        old.getObserved().getPlan().setWriteTxnId(72);
+        Assertions.assertFalse(ChangelogInspection.matches(request, old));
+        Assertions.assertFalse(ChangelogInspection.matches(request,
+                sourceReply(request).setObserved(request.deepCopy().setBaseReplicaId(410))));
+        Assertions.assertFalse(ChangelogInspection.matches(request,
+                sourceReply(request).setCompanionUid(new TUniqueId(1, 2))));
+        Assertions.assertFalse(ChangelogInspection.matches(request,
+                sourceReply(request).setStatus(new TStatus(TStatusCode.INTERNAL_ERROR))));
+        Assertions.assertFalse(ChangelogInspection.matches(request, sourceReply(request).setRowsetId("")));
+        Assertions.assertFalse(ChangelogInspection.matches(request, sourceReply(request).setLoadId(null)));
+    }
+
+    @Test
+    void onlyReportedSourcesAreReadOutsideLocksAndNeverReleasePublication() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+        ChangelogSwitchInfo.Placement placement = job.getPlacement();
+        ChangelogSwitchInfo.ReplicaPair pair = placement.getPairs().get(409L);
+        TStagedChangelogWrite wire = new TStagedChangelogWrite().setWriteTxnId(73)
+                .setDbId(job.getDbId()).setTableId(job.getTableId()).setSchemaVersion(job.getSchemaVersion())
+                .setJobId(job.getJobId()).setSourcePeriodId(job.getSourcePeriodId())
+                .setTargetPeriodId(job.getTargetPeriodId()).setSourceIndexId(placement.getSourceIndexId())
+                .setCompanionIndexId(placement.getIndexId()).setMapping(placement.getMapping().toThrift());
+        ChangelogWritePlan.CommitCheck check = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
+        ChangelogWritePlan.Probe probe = Mockito.mock(ChangelogWritePlan.Probe.class);
+        Mockito.when(probe.toThrift()).thenReturn(wire);
+        Mockito.when(probe.getTargets()).thenReturn(Map.of(409L, pair));
+        Mockito.when(check.getProbes()).thenReturn(Map.of(73L, probe));
+        Mockito.when(check.getPendingWrites()).thenReturn(Map.of(73L, ChangelogWritePlan.Status.BE_UNVERIFIED));
+        Mockito.when(env.getGlobalTransactionMgr().recheckChangelogCommits(table, check))
+                .thenReturn(ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        AtomicLong reads = new AtomicLong();
+        ChangelogStagedSchema.PairSender endpoint = new ChangelogStagedSchema.PairSender() {
+            @Override
+            public TStatus send(long id, TChangelogPairRequest op) {
+                throw new AssertionError("Source inspection must never use a tablet mutation request");
+            }
+
+            @Override
+            public TChangelogInspectResult inspect(TChangelogInspectRequest request) throws TException {
+                Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                Assertions.assertEquals(409, request.getBaseReplicaId());
+                Assertions.assertEquals(pair.getBackendId(), request.getBackendId());
+                Assertions.assertEquals(pair.getCompanionId(), request.getCompanionTabletId());
+                Assertions.assertEquals(pair.getPathHash(), request.getPathHash());
+                Assertions.assertEquals(40, request.getStartVersion());
+                Assertions.assertEquals(wire, request.getPlan());
+                long pass = reads.incrementAndGet();
+                if (pass == 2) {
+                    throw new TException("lost source response");
+                }
+                if (pass == 3) {
+                    request.getPlan().setJobId(-1);
+                }
+                if (pass == 4) {
+                    Mockito.when(env.isMaster()).thenReturn(false);
+                }
+                return sourceReply(request);
+            }
+        };
+        ChangelogPreparation.CatchUpPass pass = ChangelogPreparation.resume(env, table, endpoint);
+        Assertions.assertEquals(1, pass.observedSources);
+        Assertions.assertEquals(1, pass.unverifiedTransactions);
+        Assertions.assertEquals(ChangelogWritePlan.CommitStatus.PENDING_WRITES, pass.commitStatus);
+        Assertions.assertEquals(0, ChangelogPreparation.resume(env, table, endpoint).observedSources);
+        Assertions.assertEquals(0, ChangelogPreparation.resume(env, table, endpoint).observedSources);
+        Assertions.assertNull(ChangelogPreparation.resume(env, table, endpoint));
+        Assertions.assertEquals(4, reads.get());
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertEquals(2, journal.size());
+    }
+
+    @Test
+    void partialReceiptCannotCoverAnotherReplicaAndOldLeaderDropsItsReceipts() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        for (long id : List.of(4L, 5L)) {
+            commitBase(table, id, id * 10 + 1);
+            table.getPartition(id).setVisibleVersionAndTime(id * 10 + 1, 123457);
+        }
+        ChangelogPreparation.CatchUpPass partial = ChangelogPreparation.resume(env, table, (be, op) ->
+                new TStatus(op.getBaseReplicaId() == 409 ? TStatusCode.INTERNAL_ERROR : TStatusCode.OK));
+        Assertions.assertEquals(4, partial.requested);
+        Assertions.assertEquals(3, partial.acknowledged);
+        Assertions.assertEquals(Map.of(5L, 51L), partial.confirmedVersions);
+        Assertions.assertEquals(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED, partial.commitStatus);
+        AtomicLong attempts = new AtomicLong();
+        Assertions.assertNull(ChangelogPreparation.resume(env, table, (be, op) -> {
+            attempts.incrementAndGet();
+            Mockito.when(env.isMaster()).thenReturn(false);
+            return new TStatus(TStatusCode.OK);
+        }));
+        Assertions.assertEquals(1, attempts.get());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void timeoutCancelsOnlyTheUnpublishedSwitchAndKeepsCleaningAcrossRestart() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogSwitchInfo initial = ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        ChangelogSwitchInfo job = journal.get(1);
+        Assertions.assertTrue(job.getTimeoutSeconds() > 0);
+        long deadline = initial.getCreateTimeMs() + initial.getTimeoutSeconds() * 1000L;
+        Assertions.assertFalse(job.expiredAt(deadline - 1));
+        Assertions.assertTrue(job.expiredAt(deadline));
+        commitBase(table, 4, 42);
+        table.getPartition(4).setVisibleVersionAndTime(42, 123457);
+        ChangelogPreparation.resumeAt(env, table, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
+            return new TStatus(TStatusCode.INTERNAL_ERROR);
+        }, deadline - 1);
+        ChangelogPreparation.resumeAt(env, table, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(ChangelogSwitchInfo.CancelReason.TIMEOUT, journal.get(2).getCancelReason());
+            throw new TException("offline during cleanup");
+        }, deadline);
+        Assertions.assertFalse(table.getChangelogSwitchIntent().isReleased());
+        Assertions.assertEquals(42, table.getPartition(4).getVisibleVersion());
+        Assertions.assertFalse(table.hasChangelog());
+        OlapTable restored = existingTable();
+        Env successor = journalLeader(restored, journal);
+        for (ChangelogSwitchInfo entry : journal) {
+            successor.replayChangelogSwitchIntent(entry);
+        }
+        AtomicLong cancels = new AtomicLong();
+        ChangelogPreparation.resumeAt(successor, restored, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            cancels.incrementAndGet();
+            return new TStatus(TStatusCode.OK);
+        }, deadline + 10000);
+        Assertions.assertEquals(4, cancels.get());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(3).getState());
+        Assertions.assertEquals(ChangelogSwitchInfo.CancelReason.TIMEOUT, journal.get(3).getCancelReason());
+        Assertions.assertFalse(restored.hasChangelog());
+    }
+
+    @Test
+    void placementLossAfterPreparationCancelsOnlyOriginalDestinations() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        table.getPartition(4).getBaseIndex().getTablet(104).getReplicaByBackendId(9).setPathHash(999);
+        AtomicLong calls = new AtomicLong();
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogPreparation.resume(env, table, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(300 + be, op.getPathHash());
+            calls.incrementAndGet();
+            return new TStatus(TStatusCode.OK);
+        }));
+        Assertions.assertEquals(4, calls.get());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, journal.get(2).getState());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(3).getState());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void rejectionJournalsCancellationBeforeCleanupAndDoesNotReleaseOnMissingReceipt() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogSwitchInfo job = ChangelogPreparation.begin(env, db, table, plan);
+        AtomicLong cancels = new AtomicLong();
+        ChangelogPreparation.resume(env, table, (be, op) -> {
+            if (op.getAction() == TChangelogPairAction.PREPARE) {
+                return new TStatus(TStatusCode.INTERNAL_ERROR);
+            }
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, journal.get(1).getState());
+            if (cancels.incrementAndGet() == 1) {
+                throw new TException("lost cancel acknowledgement");
+            }
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(4, cancels.get());
+        Assertions.assertThrows(DdlException.class, () -> ChangelogPreparation.begin(env, db, table, plan));
+        ChangelogPreparation.resume(env, table, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            cancels.incrementAndGet();
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(8, cancels.get());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(2).getState());
+        Assertions.assertTrue(ChangelogPreparation.begin(env, db, table, plan).getJobId() > job.getJobId());
+        Assertions.assertFalse(table.getChangelogConfig().isEnable());
+    }
+
+    @Test
+    void lostPreparationCanResumeWithOriginalVersionsWhileWriterCommits() throws Exception {
+        OlapTable table = table(KeysType.DUP_KEYS);
+        ChangelogStagedSchema staged = stage(table, false);
+        ChangelogSwitchInfo job = prepareJob(table, staged);
+        ChangelogSwitchInfo frozen = staged.freezePlacement(table, job, new AtomicLong(1000)::incrementAndGet);
+        Env env = leader(table);
+        env.replayChangelogSwitchIntent(frozen);
+        AtomicLong calls = new AtomicLong();
+        Assertions.assertThrows(TException.class, () -> staged.prepareAll(env, table, frozen, (be, op) -> {
+            if (calls.incrementAndGet() == 2) {
+                throw new TException("reply lost after prepare");
+            }
+            return new TStatus(TStatusCode.OK);
+        }));
+        Assertions.assertEquals(2, calls.get());
+        Assertions.assertFalse(table.hasChangelog());
+        OlapTable recovered = table(KeysType.DUP_KEYS);
+        prepareJob(recovered, stage(recovered, false));
+        recovered.getPartition(4).setVisibleVersionAndTime(43, 123459);
+        Env newLeader = leader(recovered);
+        ChangelogSwitchInfo restored = reload(frozen);
+        newLeader.replayChangelogSwitchIntent(restored);
+        ChangelogStagedSchema resumed = ChangelogStagedSchema.restore(recovered, restored);
+        Assertions.assertEquals(ChangelogStagedSchema.PrepareResult.READY,
+                resumed.prepareAll(newLeader, recovered, restored, (be, op) -> {
+                    calls.incrementAndGet();
+                    Assertions.assertEquals(TChangelogPairAction.PREPARE, op.getAction());
+                    Assertions.assertEquals(10 * op.getCompanion().getPartitionId(), op.getCompanion().getVersion());
+                    CompletableFuture.runAsync(() -> {
+                        recovered.writeLock();
+                        try {
+                            Partition part = recovered.getPartition(4);
+                            part.setVisibleVersionAndTime(part.getVisibleVersion() + 1, 123460);
+                        } finally {
+                            recovered.writeUnlock();
+                        }
+                    }).orTimeout(5, TimeUnit.SECONDS).join();
+                    return new TStatus(TStatusCode.OK);
+                }));
+        Assertions.assertEquals(6, calls.get());
+        Assertions.assertEquals(47, recovered.getPartition(4).getVisibleVersion());
+        Assertions.assertFalse(recovered.hasChangelog());
+        Assertions.assertNull(recovered.getPartition(4).getIndex(20));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> resumed.prepareAll(newLeader, recovered, restored, (be, op) -> {
+                    recovered.getPartition(4).getBaseIndex().getTablet(104).getReplicaByBackendId(9).setPathHash(888);
+                    return new TStatus(TStatusCode.OK);
+                }));
+        Mockito.verify(newLeader, Mockito.never()).recordChangelogSwitchIntent(Mockito.any());
+    }
+
+    @Test
+    void lateCancelReceiptCannotReleaseReplayedSuccessor() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogSwitchInfo old = ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(
+                op.getAction() == TChangelogPairAction.PREPARE ? TStatusCode.INTERNAL_ERROR : TStatusCode.OK));
+        ChangelogSwitchInfo next = ChangelogPreparation.begin(env, db, table, plan);
+        Assertions.assertTrue(next.getJobId() > old.getJobId());
+
+        OlapTable restored = existingTable();
+        List<ChangelogSwitchInfo> writes = new ArrayList<>();
+        Env successor = journalLeader(restored, writes);
+        successor.replayChangelogSwitchIntent(journal.get(0));
+        successor.replayChangelogSwitchIntent(journal.get(1));
+        ChangelogSwitchInfo cancelled = restored.getChangelogSwitchIntent();
+        AtomicLong calls = new AtomicLong();
+        Assertions.assertFalse(ChangelogStagedSchema.cleanup(successor, restored, cancelled, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(old.getJobId(), op.getJobId());
+            if (calls.incrementAndGet() == 4) {
+                // Replay the previous leader's cleanup and new intent before the last old reply arrives.
+                Assertions.assertDoesNotThrow(() -> {
+                    successor.replayChangelogSwitchIntent(journal.get(2));
+                    successor.replayChangelogSwitchIntent(journal.get(3));
+                });
+            }
+            return new TStatus(TStatusCode.OK);
+        }));
+        Assertions.assertEquals(4, calls.get());
+        successor.replayChangelogSwitchIntent(reload(cancelled));
+        successor.replayChangelogSwitchIntent(reload(journal.get(2)));
+        Assertions.assertSame(journal.get(3), restored.getChangelogSwitchIntent());
+        Assertions.assertTrue(writes.isEmpty());
+        List<Long> prepared = new ArrayList<>();
+        ChangelogPreparation.resume(successor, restored, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.PREPARE, op.getAction());
+            Assertions.assertEquals(next.getJobId(), op.getJobId());
+            prepared.add(op.getBaseReplicaId());
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(next.getPlacement().getPairs().keySet(), prepared.stream()
+                .collect(Collectors.toSet()));
+        Assertions.assertEquals(1, writes.size());
+        Assertions.assertEquals(next.getJobId(), writes.get(0).getJobId());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARED, writes.get(0).getState());
+    }
+
+    @Test
+    void unreadableTemplateDoesNotBlockOtherCancellationsAfterReplay() throws Exception {
+        // Exercise both partitions so the failure cannot hide at the end of the map.
+        for (long bad : new long[] {4, 5}) {
+            OlapTable table = table(KeysType.DUP_KEYS);
+            ChangelogStagedSchema staged = stage(table, false);
+            ChangelogSwitchInfo draft = prepareJob(table, staged);
+            ChangelogSwitchInfo.Placement plan = staged.freezePlacement(table, draft,
+                    new AtomicLong(1000)::incrementAndGet).getPlacement();
+            long good = bad == 4 ? 5 : 4;
+            ChangelogSwitchInfo damaged = draft.withPlacement(new ChangelogSwitchInfo.Placement(plan.getIndexId(),
+                    Map.of(bad, "!", good, plan.getTemplate(good)), plan.getPairs(),
+                    plan.getSourceIndexId(), plan.getMapping()));
+            Env env = leader(table);
+            env.replayChangelogSwitchIntent(reload(damaged));
+            env.replayChangelogSwitchIntent(reload(damaged.cancelled()));
+            List<Long> sent = new ArrayList<>();
+            Assertions.assertThrows(AnalysisException.class, () -> ChangelogPreparation.resume(env, table, (be, op) -> {
+                Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+                Assertions.assertEquals(good, op.getCompanion().getPartitionId());
+                sent.add(op.getBaseReplicaId());
+                return new TStatus(TStatusCode.OK);
+            }));
+            Assertions.assertEquals(List.of(100 * good + 9, 100 * good + 10),
+                    sent.stream().sorted().collect(Collectors.toList()));
+            Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, table.getChangelogSwitchIntent().getState());
+            Mockito.verify(env, Mockito.never()).recordChangelogSwitchIntent(Mockito.any());
+        }
+    }
+
+    @Test
+    void lostCancellationAndOfflineReplicaKeepTheJournalFenceUntilRetry() throws Exception {
+        OlapTable table = table(KeysType.DUP_KEYS);
+        ChangelogStagedSchema staged = stage(table, false);
+        ChangelogSwitchInfo draft = prepareJob(table, staged);
+        ChangelogSwitchInfo frozen = staged.freezePlacement(table, draft, new AtomicLong(1000)::incrementAndGet);
+        ChangelogSwitchInfo next = new ChangelogSwitchInfo(1, 2, 102, 0, 7, staged.getPartitionVersions(),
+                table.getChangelogConfig(), frozen.getTarget());
+        Env env = leader(table);
+        env.replayChangelogSwitchIntent(frozen);
+        env.replayChangelogSwitchIntent(reload(frozen.cancelled()));
+        ChangelogSwitchInfo cancel = table.getChangelogSwitchIntent();
+        Assertions.assertFalse(next.follows(cancel));
+        AtomicLong calls = new AtomicLong();
+        Assertions.assertFalse(ChangelogStagedSchema.cleanup(env, table, cancel, (be, op) -> {
+            calls.incrementAndGet();
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(be, cancel.getPlacement().getPairs().get(op.getBaseReplicaId()).getBackendId());
+            if (op.getBaseReplicaId() == 409) {
+                throw new TException("lost response");
+            }
+            return new TStatus(be == 9 ? TStatusCode.OK : TStatusCode.INTERNAL_ERROR);
+        }));
+        Assertions.assertEquals(4, calls.get());
+        Mockito.verify(env, Mockito.never()).recordChangelogSwitchIntent(Mockito.any());
+        Assertions.assertFalse(ChangelogStagedSchema.cleanup(env, table, cancel, (be, op) -> {
+            Mockito.when(env.isMaster()).thenReturn(false);
+            return new TStatus(TStatusCode.OK);
+        }));
+        Mockito.verify(env, Mockito.never()).recordChangelogSwitchIntent(Mockito.any());
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.doAnswer(invocation -> {
+            env.replayChangelogSwitchIntent(reload(invocation.getArgument(0)));
+            return null;
+        }).when(env).recordChangelogSwitchIntent(Mockito.any());
+        Assertions.assertTrue(ChangelogStagedSchema.cleanup(env, table, cancel, (be, op) -> {
+            calls.incrementAndGet();
+            return new TStatus(TStatusCode.OK);
+        }));
+        Assertions.assertEquals(8, calls.get());
+        ChangelogSwitchInfo cleaned = table.getChangelogSwitchIntent();
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, cleaned.getState());
+        Assertions.assertTrue(next.follows(cleaned));
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogStagedSchema.requestFor(cleaned, 409));
+        env.replayChangelogSwitchIntent(next);
+        Assertions.assertFalse(ChangelogStagedSchema.cleanup(env, table, cancel, (be, op) -> {
+            throw new AssertionError("stale cancellation sent");
+        }));
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void incompleteOrAlreadyPairedReplicaSetCannotStartWork() throws Exception {
+        OlapTable table = table(KeysType.DUP_KEYS);
+        ChangelogStagedSchema staged = stage(table, false);
+        ChangelogSwitchInfo job = prepareJob(table, staged);
+        AtomicLong ids = new AtomicLong(1000);
+        Assertions.assertThrows(AnalysisException.class, () -> staged.freezePlacement(table, job, () -> 777));
+        table.getPartitionInfo().setReplicaAllocation(5, new ReplicaAllocation((short) 3));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> staged.freezePlacement(table, job, ids::incrementAndGet));
+        table.getPartitionInfo().setReplicaAllocation(5, new ReplicaAllocation((short) 2));
+        table.getPartition(5).getBaseIndex().getTablet(105).setChangelogTabletId(1234);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> staged.freezePlacement(table, job, ids::incrementAndGet));
+        Assertions.assertNull(job.getPlacement());
+        Assertions.assertNull(table.getChangelogSwitchIntent());
+        Assertions.assertNull(table.getPartition(4).getIndex(20));
+    }
+
+    @Test
+    void duplicateIdsCannotProduceAnAmbiguousSchema() {
+        OlapTable table = table(KeysType.DUP_KEYS);
+        table.getBaseSchema(true).get(1).setUniqueId(3);
+        Assertions.assertThrows(AnalysisException.class, () -> stage(table, false));
+        Assertions.assertEquals(1, table.getIndexIdToMeta(true).size());
+    }
+}
