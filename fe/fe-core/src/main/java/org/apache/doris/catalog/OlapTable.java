@@ -686,22 +686,25 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return base;
     }
 
+    private static boolean matchesActivationVersion(Partition partition, Long committed, long startTso) {
+        if (committed == null) {
+            return false;
+        }
+        Long prior = partition.getTso();
+        return prior != null && (prior == -1 || (prior > 0 && prior < startTso))
+                && partition.getVisibleVersion() == committed
+                && partition.getCommittedVersion() == partition.getVisibleVersion();
+    }
+
     private boolean versionsMatchActivation(ActivationDecision decision) {
-        // Check all partitions before modifying the first pointer. The physical
-        // bucket order is authoritative even if the replica map was deserialized.
+        // Replay must install an already ordered decision even if a writer is queued.
+        Map<Long, Long> committed = decision.getCommitted();
         for (Partition partition : getPartitions()) {
-            long id = partition.getId();
-            if (!decision.getCommitted().containsKey(id)) {
-                return false;
-            }
-            Long prior = partition.getTso();
-            if (prior == null || (prior != -1 && (prior <= 0 || prior >= decision.getStartTso()))
-                    || partition.getVisibleVersion() != decision.getCommitted().get(id)
-                    || partition.getCommittedVersion() != partition.getVisibleVersion()) {
+            if (!matchesActivationVersion(partition, committed.get(partition.getId()), decision.getStartTso())) {
                 return false;
             }
         }
-        return getPartitions().size() == decision.getCommitted().size();
+        return getPartitions().size() == committed.size();
     }
 
     private void installChangelog(ActivationDecision decision, ChangelogStagedSchema schema,
@@ -762,10 +765,19 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             if (!isWriteLockHeldByCurrentThread() || isDropped || hasPendingChangelogIntent()
                     || installedChangelogActivation != null || original != getBaseIndexMeta()
                     || changelogSwitchIntent != decision.getPrepared() || !canInstallChangelog(decision)
-                    || !versionsMatchActivation(decision) || hasChangelogLockWaiters()) {
+                    || hasChangelogLockWaiters()) {
+                return false;
+            }
+            // Before acceptance, check the cut and physical bucket order in one pass.
+            Map<Long, Long> committed = decision.getCommitted();
+            if (getPartitions().size() != committed.size()) {
                 return false;
             }
             for (Partition part : getPartitions()) {
+                if (hasChangelogLockWaiters()
+                        || !matchesActivationVersion(part, committed.get(part.getId()), decision.getStartTso())) {
+                    return false;
+                }
                 var targets = indexes.get(part.getId()).getTablets();
                 var sources = part.getBaseIndex().getTablets();
                 var property = getPartitionInfo().getDataProperty(part.getId());

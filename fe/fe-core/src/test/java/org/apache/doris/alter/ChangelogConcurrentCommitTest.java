@@ -399,6 +399,11 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void activationDraftStopsAtFirstPartitionWhenAWriterQueues() throws Exception {
+        handoff("queuedDraft");
+    }
+
+    @Test
     void busyInvertedIndexDiscardsOnlyTheActivation() throws Exception {
         handoff("busy");
     }
@@ -778,6 +783,12 @@ class ChangelogConcurrentCommitTest {
             Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
             OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
             setupTable(db, table);
+            boolean queueOnDraft = "queuedDraft".equals(mode);
+            if (queueOnDraft) {
+                // Keep the transaction assertions and the catalog on the same partitions.
+                Map<Long, Partition> partitions = Deencapsulation.getField(table, "idToPartition");
+                partitions.replaceAll((id, part) -> Mockito.spy(part));
+            }
             Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
             Partition second = table.getPartition(SECOND_PARTITION);
             ChangelogSwitchInfo job = replayPreparation(env, db, table);
@@ -889,6 +900,16 @@ class ChangelogConcurrentCommitTest {
                     return registry;
                 });
             }
+            if (queueOnDraft) {
+                for (Partition observed : table.getPartitions()) {
+                    Mockito.doAnswer(call -> {
+                        if (table.isWriteLockHeldByCurrentThread() && examined.incrementAndGet() == 1) {
+                            enqueue.run();
+                        }
+                        return call.callRealMethod();
+                    }).when(observed).getTso();
+                }
+            }
             if ("queued".equals(mode)) {
                 Map<Long, TabletMeta> metas = Deencapsulation.getField(registry, "tabletMetaMap");
                 for (var part : table.getPartitions()) {
@@ -916,7 +937,7 @@ class ChangelogConcurrentCommitTest {
                     indexLock.unlockRead(stamp);
                 }
             }
-            if ("queued".equals(mode) || queueOnRead || queueOnWrite) {
+            if ("queued".equals(mode) || queueOnRead || queueOnWrite || queueOnDraft) {
                 Assertions.assertNotNull(waiter.get());
                 waiter.get().get(5, TimeUnit.SECONDS);
                 Assertions.assertEquals(1, examined.get());
