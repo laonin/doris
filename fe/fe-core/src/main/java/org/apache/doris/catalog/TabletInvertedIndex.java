@@ -314,7 +314,8 @@ public abstract class TabletInvertedIndex {
             }
             try {
                 var local = (LocalTabletInvertedIndex) this;
-                if (!local.isRegistrationFree(table.getBaseIndexId(), plan) || table.hasChangelogLockWaiters()) {
+                if (!local.isRegistrationFree(table, table.getBaseIndexId(), plan)
+                        || table.hasChangelogLockWaiters()) {
                     return null;
                 }
                 EditLog.EditLogItem accepted = order.tryAccept();

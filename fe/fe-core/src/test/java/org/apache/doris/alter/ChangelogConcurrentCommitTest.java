@@ -374,6 +374,11 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void registryYieldsBeforeExaminingAnotherTabletWhenAWriterQueues() throws Exception {
+        handoff("queued");
+    }
+
+    @Test
     void busyInvertedIndexDiscardsOnlyTheActivation() throws Exception {
         handoff("busy");
     }
@@ -656,6 +661,32 @@ class ChangelogConcurrentCommitTest {
                     return registry;
                 });
             }
+            AtomicLong examined = new AtomicLong();
+            var waiter = new java.util.concurrent.atomic.AtomicReference<Future<?>>();
+            if ("queued".equals(mode)) {
+                Map<Long, TabletMeta> metas = Deencapsulation.getField(registry, "tabletMetaMap");
+                for (var part : table.getPartitions()) {
+                    for (var tablet : part.getBaseIndex().getTablets()) {
+                        var meta = Mockito.spy(metas.get(tablet.getId()));
+                        Mockito.doAnswer(call -> {
+                            if (table.isWriteLockHeldByCurrentThread() && examined.incrementAndGet() == 1) {
+                                // Arrive after the last placement check, during the first registry lookup.
+                                waiter.set(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                                    table.writeLock();
+                                    table.writeUnlock();
+                                }));
+                                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                                while (!table.hasChangelogLockWaiters() && System.nanoTime() < until) {
+                                    Thread.yield();
+                                }
+                                Assertions.assertTrue(table.hasChangelogLockWaiters());
+                            }
+                            return call.callRealMethod();
+                        }).when(meta).getStorageMedium();
+                        metas.put(tablet.getId(), meta);
+                    }
+                }
+            }
             java.util.concurrent.locks.StampedLock indexLock = Deencapsulation.getField(registry, "lock");
             long stamp = "busy".equals(mode) ? indexLock.readLock() : 0;
             EditLog.EditLogItem accepted;
@@ -665,6 +696,11 @@ class ChangelogConcurrentCommitTest {
                 if (stamp != 0) {
                     indexLock.unlockRead(stamp);
                 }
+            }
+            if ("queued".equals(mode)) {
+                Assertions.assertNotNull(waiter.get());
+                waiter.get().get(5, TimeUnit.SECONDS);
+                Assertions.assertEquals(1, examined.get());
             }
             boolean successful = "delayed".equals(mode) || "confirmed".equals(mode) || "removed".equals(mode)
                     || "journalReady".equals(mode) || "journalSchedule".equals(mode)

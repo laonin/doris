@@ -792,8 +792,13 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
 
     // Caller holds the index write stamp. A leader can only install fresh destinations.
     // Unlike replay, a pre-existing matching destination is not evidence of ownership.
-    boolean isRegistrationFree(long baseIndexId, Registration plan) throws AnalysisException {
+    // Give up before the next lookup if a writer arrived during a large scan.
+    // Once the slot is accepted the installation must instead run to completion.
+    boolean isRegistrationFree(OlapTable table, long baseIndexId, Registration plan) throws AnalysisException {
         for (var entry : plan.bases.entrySet()) {
+            if (table.hasChangelogLockWaiters()) {
+                return false;
+            }
             long id = entry.getKey();
             TabletMeta expected = entry.getValue();
             checkTabletOwner(id, expected, baseIndexId, false);
@@ -804,16 +809,25 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
             }
         }
         for (var cell : plan.originals.cellSet()) {
+            if (table.hasChangelogLockWaiters()) {
+                return false;
+            }
             if (replicaMetaTable.get(cell.getRowKey(), cell.getColumnKey()) != cell.getValue()) {
                 return false;
             }
         }
         for (long id : plan.tablets.keySet()) {
+            if (table.hasChangelogLockWaiters()) {
+                return false;
+            }
             if (tabletMetaMap.containsKey(id) || replicaMetaTable.containsRow(id) || replicaIdCounts.containsKey(id)) {
                 return false;
             }
         }
         for (var cell : plan.replicas.cellSet()) {
+            if (table.hasChangelogLockWaiters()) {
+                return false;
+            }
             long id = cell.getValue().getId();
             Map<Long, Replica> reverse = backingReplicaMetaTable.get(cell.getColumnKey().longValue());
             if (tabletMetaMap.containsKey(id) || replicaIdCounts.containsKey(id)
