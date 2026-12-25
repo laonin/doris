@@ -395,8 +395,17 @@ void FlushToken::_flush_memtable_impl(RowsetWriter* flush_writer, MemTable* memt
             std::shared_ptr<Block> flush_block;
             RETURN_IF_ERROR(_memtable2block(memtable, shared_memtable, flush_block));
             RETURN_IF_ERROR(_get_load_cancel_status());
-            RETURN_IF_ERROR(
-                    flush_writer->flush_memtable(flush_block.get(), segment_id, &flush_size));
+            const auto job = memtable->staged_job();
+            auto ids = !shared_memtable && job > 0
+                               ? memtable->staged_lsns(job, flush_block->rows())
+                               : nullptr;
+            if (ids) {
+                RETURN_IF_ERROR(flush_writer->flush_staged_memtable(
+                        flush_block.get(), segment_id, &flush_size, job, std::move(ids)));
+            } else {
+                RETURN_IF_ERROR(
+                        flush_writer->flush_memtable(flush_block.get(), segment_id, &flush_size));
+            }
             memtable->set_flush_success();
 
             return Status::OK();

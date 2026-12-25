@@ -145,6 +145,13 @@ public:
                 "RowsetWriter not support final_flush");
     }
 
+    // Only a local direct writer can preserve this extra evidence. Unsupported
+    // writers must keep their usual behavior even when given a staged plan.
+    virtual Status flush_staged_memtable(Block* block, int32_t segment_id, int64_t* flush_size,
+                                         int64_t job, ConstAllocatedLsnVectorSharedPtr ids) {
+        return flush_memtable(block, segment_id, flush_size);
+    }
+
     virtual Status flush_memtable(Block* block, int32_t segment_id, int64_t* flush_size) {
         return Status::Error<ErrorCode::NOT_IMPLEMENTED_ERROR>(
                 "RowsetWriter not support flush_memtable");

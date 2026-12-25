@@ -35,6 +35,7 @@
 #include "storage/olap_define.h"
 #include "storage/segment/column_writer.h"
 #include "storage/segment/segment_index_file_cache_loader.h"
+#include "storage/segment/staged_segment_lsns.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/faststring.h"
@@ -127,6 +128,8 @@ public:
     // Sets the row-store column for the next write_block, which pumps it from its
     // generator in batches instead of reading it from the block. append_block
     // ignores it.
+    void set_staged_lsns(StagedSegmentLsns staged) { _staged = std::move(staged); }
+
     void set_derived_column(DerivedColumn derived_column) {
         _derived_column = std::move(derived_column);
     }
@@ -250,6 +253,7 @@ private:
     IndexFileWriter* _index_file_writer = nullptr;
 
     SegmentFooterPB _footer;
+    StagedSegmentLsns _staged;
     SegmentIndexFileCacheInfo _index_file_cache_info;
     uint64_t _inline_index_bytes = 0;
     size_t _num_short_key_columns;

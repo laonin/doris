@@ -3763,6 +3763,58 @@ TEST_F(SegmentFlusherFormatTest, PhysicalMetadataOracleIgnoresOnlyPageOffsets) {
               physical_column_metadata_signature(recoded));
 }
 
+TEST_F(SegmentFlusherFormatTest, StagedOrderSurvivesReopeningBothStorageFormats) {
+    for (auto format : {TABLET_STORAGE_FORMAT_V2, TABLET_STORAGE_FORMAT_V3}) {
+        auto schema = create_all_scalar_value_schema(format, true, false);
+        const auto directory = fmt::format("{}/staged_{}", kTestDir, int(format));
+        ASSERT_TRUE(io::global_local_filesystem()->create_directory(directory).ok());
+        auto files = std::make_shared<LocalSegmentFileWriterCreator>(directory, schema);
+        RowsetWriterContext context;
+        context.tablet_schema = schema;
+        context.tablet_path = directory;
+        context.tablet_id = 10001;
+        context.rowset_id.init(10002);
+        context.txn_id = 71;
+        context.max_rows_per_segment = 1024;
+        context.write_type = DataWriteType::TYPE_DIRECT;
+        context.file_writer_creator = files;
+        context.segment_collector = std::make_shared<TestSegmentCollector>();
+        const std::vector<int64_t> original {301, 400, 295};
+        {
+            SegmentFileCollection segment_files;
+            InvertedIndexFileCollection index_files;
+            SegmentFlusher flusher(context, segment_files, index_files);
+            for (int i = 0; i < 3; ++i) {
+                auto block = create_all_scalar_value_block(schema, i);
+                ASSERT_TRUE(block.has_value()) << block.error();
+                auto ids = std::make_shared<std::vector<int64_t>>(original);
+                if (i == 1) {
+                    ids->pop_back();
+                }
+                ASSERT_TRUE(flusher.flush_single_block(&block.value(), i, nullptr, 96,
+                                                        i == 2 ? nullptr : ids).ok());
+            }
+            ASSERT_TRUE(flusher.close().ok());
+        }
+        for (int i = 0; i < 3; ++i) {
+            std::shared_ptr<segment_v2::Segment> segment;
+            auto status = segment_v2::Segment::open(io::global_local_filesystem(), files->path(i),
+                                                    context.tablet_id, i, context.rowset_id,
+                                                    schema, io::FileReaderOptions {}, &segment);
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(3, segment->num_rows());
+            EXPECT_FALSE(segment->read_staged_lsns(97, context.tablet_id, context.txn_id));
+            auto ids = segment->read_staged_lsns(96, context.tablet_id, context.txn_id);
+            if (i == 0) {
+                ASSERT_TRUE(ids);
+                EXPECT_EQ(original, *ids);
+            } else {
+                EXPECT_FALSE(ids);
+            }
+        }
+    }
+}
+
 TEST_F(SegmentFlusherFormatTest, WideKeyTableModelsKeepTheirSegmentBytes) {
     auto run_case = [this](std::string_view name, const WideKeySchemaOptions& options,
                            bool use_flush_single_block) -> testing::AssertionResult {

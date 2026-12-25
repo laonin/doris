@@ -202,6 +202,7 @@ public:
             _staged_job = job;
         }
     }
+    int64_t staged_job() const { return _staged_job; }
     ConstAllocatedLsnVectorSharedPtr staged_lsns(int64_t job, size_t rows) const {
         if (!_staged_complete || _staged_job <= 0 || _staged_job != job || rows == 0 ||
             _output_allocated_lsns->size() != rows) {

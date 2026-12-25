@@ -138,6 +138,9 @@ public:
 
     Status flush() override;
 
+    Status flush_staged_memtable(Block* block, int32_t segment_id, int64_t* flush_size,
+                                 int64_t job, ConstAllocatedLsnVectorSharedPtr ids) override;
+
     Status flush_memtable(Block* block, int32_t segment_id, int64_t* flush_size) override;
 
     // Return the file size flushed to disk in "flush_size"

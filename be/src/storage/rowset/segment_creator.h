@@ -115,7 +115,8 @@ public:
     // Return the file size flushed to disk in "flush_size"
     // This method is thread-safe.
     Status flush_single_block(const Block* block, int32_t segment_id,
-                              int64_t* flush_size = nullptr);
+                              int64_t* flush_size = nullptr, int64_t job = 0,
+                              std::shared_ptr<const std::vector<int64_t>> ids = nullptr);
 
     int64_t num_rows_written() const { return _num_rows_written; }
 
@@ -237,7 +238,8 @@ public:
     // Return the file size flushed to disk in "flush_size"
     // This method is thread-safe.
     Status flush_single_block(const Block* block, int32_t segment_id,
-                              int64_t* flush_size = nullptr);
+                              int64_t* flush_size = nullptr, int64_t job = 0,
+                              std::shared_ptr<const std::vector<int64_t>> ids = nullptr);
 
     // Flush a block into a single segment, without pre-allocated segment_id.
     // This method is thread-safe.

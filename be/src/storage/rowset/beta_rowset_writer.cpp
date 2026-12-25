@@ -922,13 +922,20 @@ Status BaseBetaRowsetWriter::flush() {
 }
 
 Status BaseBetaRowsetWriter::flush_memtable(Block* block, int32_t segment_id, int64_t* flush_size) {
+    return flush_staged_memtable(block, segment_id, flush_size, 0, nullptr);
+}
+
+Status BaseBetaRowsetWriter::flush_staged_memtable(Block* block, int32_t segment_id,
+                                                   int64_t* flush_size, int64_t job,
+                                                   ConstAllocatedLsnVectorSharedPtr ids) {
     if (block->rows() == 0) {
         return Status::OK();
     }
 
     {
         SCOPED_RAW_TIMER(&_segment_writer_ns);
-        RETURN_IF_ERROR(_segment_creator.flush_single_block(block, segment_id, flush_size));
+        RETURN_IF_ERROR(_segment_creator.flush_single_block(block, segment_id, flush_size, job,
+                                                             std::move(ids)));
     }
     return Status::OK();
 }

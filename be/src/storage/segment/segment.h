@@ -213,6 +213,10 @@ public:
         return _pk_index_meta->max_key();
     }
 
+    // Background activation only. An unavailable mapping must never fail a base scan.
+    std::shared_ptr<const std::vector<int64_t>> read_staged_lsns(int64_t job, int64_t tablet,
+                                                                int64_t txn) const;
+
     io::FileReaderSPtr file_reader() { return _file_reader; }
 
     // Including the column reader memory.

@@ -672,7 +672,7 @@ protected:
         return next;
     }
 
-    void check_published_source(bool history);
+    void check_published_source(bool history, bool incomplete = false, bool overlap = false);
 
     test::ScopedTempDirectory root {"ChangelogPairManagerTest"};
     std::unique_ptr<BaseStorageEngine> previous;
@@ -696,7 +696,15 @@ TEST_F(ChangelogPairManagerTest, InspectPublishedBaseOnlyThroughService) {
     check_published_source(true);
 }
 
-void ChangelogPairManagerTest::check_published_source(bool history) {
+TEST_F(ChangelogPairManagerTest, NoActivationProofForVisibleRowsWithoutOrder) {
+    check_published_source(false, true);
+}
+
+TEST_F(ChangelogPairManagerTest, ReusedIdInSecondSegmentRejectsOnlyActivation) {
+    check_published_source(false, false, true);
+}
+
+void ChangelogPairManagerTest::check_published_source(bool history, bool incomplete, bool overlap) {
     auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
     auto service = std::make_shared<BackendService>(engine);
     BackendServiceProcessor processor(service);
@@ -771,6 +779,8 @@ void ChangelogPairManagerTest::check_published_source(bool history) {
     auto write = [&]() -> Status {
         RowsetWriterContext context;
         context.txn_id = 73;
+        context.write_type = DataWriteType::TYPE_DIRECT;
+        context.enable_segcompaction = false;
         context.db_id = 7;
         context.table_id = 123;
         context.index_id = 81;
@@ -785,8 +795,18 @@ void ChangelogPairManagerTest::check_published_source(bool history) {
             int32_t key = 10;
             cols.mutable_columns()[0]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
         }
-        RETURN_IF_ERROR(writer->add_block(&block));
-        RETURN_IF_ERROR(writer->flush());
+        if (history || incomplete) {
+            RETURN_IF_ERROR(writer->add_block(&block));
+            RETURN_IF_ERROR(writer->flush());
+        } else {
+            for (int i = 0; i < 2; ++i) {
+                auto id = DORIS_TRY(writer->allocate_segment_id());
+                int64_t bytes = 0;
+                auto lsns = std::make_shared<const std::vector<int64_t>>(1, overlap ? 57 : 57 - i);
+                RETURN_IF_ERROR(writer->flush_staged_memtable(&block, id, &bytes, plan.job_id,
+                                                               std::move(lsns)));
+            }
+        }
         RETURN_IF_ERROR(writer->build(rows));
         // This fixture builds the original rowset directly, without RowsetBuilder.
         received.set_db_id(plan.db_id);
@@ -868,6 +888,16 @@ void ChangelogPairManagerTest::check_published_source(bool history) {
         visible.__set_base_only(true);
         EXPECT_FALSE(inspect(500).ok());
         EXPECT_FALSE(pinned);
+    }
+    if (incomplete || overlap) {
+        EXPECT_FALSE(round_trip(visible).__isset.observed);
+        EXPECT_FALSE(inspect(500).ok());
+        EXPECT_FALSE(pinned);
+        EXPECT_FALSE(observed);
+        std::shared_lock lock(base->get_header_lock());
+        EXPECT_EQ(rows, base->get_rowset_by_version(Version(6, 6)));
+        EXPECT_EQ(incomplete ? 1 : 2, rows->num_rows());
+        return;
     }
     auto published_reply = round_trip(visible);
     ASSERT_TRUE(published_reply.__isset.observed);

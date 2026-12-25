@@ -44,6 +44,7 @@
 #include "storage/olap_define.h"
 #include "storage/rowset/beta_rowset_writer.h" // SegmentStatistics
 #include "storage/segment/segment_index_file_cache_loader.h"
+#include "storage/partial_update_info.h"
 #include "storage/segment/vertical_segment_writer.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/transform/block_transform.h"
@@ -81,7 +82,8 @@ SegmentFlusher::~SegmentFlusher() = default;
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 Status SegmentFlusher::flush_single_block(const Block* block, int32_t segment_id,
-                                          int64_t* flush_size) {
+                                          int64_t* flush_size, int64_t job,
+                                          std::shared_ptr<const std::vector<int64_t>> ids) {
     if (block->rows() == 0) {
         return Status::OK();
     }
@@ -95,6 +97,17 @@ Status SegmentFlusher::flush_single_block(const Block* block, int32_t segment_id
     // write_block pumps the derived column from its generator in small batches
     writer->set_derived_column(std::move(derived_column));
     RETURN_IF_ERROR_OR_CATCH_EXCEPTION(writer->write_block(&flush_block, 0, flush_block.rows()));
+    // Validation and row-store generation preserve row order for full direct loads.
+    // No ID map is passed through a filter, partial update, or changelog transform.
+    if (ids && job > 0 && segment_id >= 0 && writer->segment_id() == uint32_t(segment_id) &&
+        input_rows == flush_block.rows() && input_rows == ids->size() &&
+        _context.write_type == DataWriteType::TYPE_DIRECT && !_context.is_transient_rowset_writer &&
+        !_context.write_changelog_opt().enable && !_context.need_allocated_lsn() &&
+        (!_context.partial_update_info || !_context.partial_update_info->is_partial_update())) {
+        writer->set_staged_lsns({job, _context.tablet_id, _context.txn_id,
+                                 _context.rowset_id.to_string(), writer->segment_id(),
+                                 std::move(ids)});
+    }
     [[maybe_unused]] uint32_t flushed_segment_id = writer->segment_id();
     TEST_SYNC_POINT_CALLBACK("SegmentFlusher::write_block_path", &flushed_segment_id);
     RETURN_IF_ERROR(_flush_segment_writer(writer, flush_size));
@@ -351,11 +364,13 @@ Status SegmentCreator::flush() {
 }
 
 Status SegmentCreator::flush_single_block(const Block* block, int32_t segment_id,
-                                          int64_t* flush_size) {
+                                          int64_t* flush_size, int64_t job,
+                                          std::shared_ptr<const std::vector<int64_t>> ids) {
     if (block->rows() == 0) {
         return Status::OK();
     }
-    RETURN_IF_ERROR(_segment_flusher.flush_single_block(block, segment_id, flush_size));
+    RETURN_IF_ERROR(_segment_flusher.flush_single_block(block, segment_id, flush_size, job,
+                                                         std::move(ids)));
     return Status::OK();
 }
 

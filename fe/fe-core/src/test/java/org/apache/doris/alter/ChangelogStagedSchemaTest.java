@@ -18,8 +18,10 @@
 package org.apache.doris.alter;
 
 import org.apache.doris.catalog.BinlogConfig;
+import org.apache.doris.catalog.CatalogRecycleBin;
 import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
@@ -38,6 +40,7 @@ import org.apache.doris.catalog.Table;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.GenericPool;
+import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
@@ -53,6 +56,7 @@ import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStagedChangelogWrite;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.thrift.TTabletRole;
 import org.apache.doris.thrift.TUniqueId;
@@ -391,6 +395,7 @@ class ChangelogStagedSchemaTest {
         InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
         Database db = Mockito.mock(Database.class);
         Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(env.getRecycleBin()).thenReturn(new CatalogRecycleBin());
         GlobalTransactionMgrIface txns = Mockito.mock(GlobalTransactionMgrIface.class);
         ChangelogWritePlan.CommitCheck check = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
         Mockito.when(env.getGlobalTransactionMgr()).thenReturn(txns);
@@ -1166,6 +1171,134 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(3).getState());
         Assertions.assertEquals(ChangelogSwitchInfo.CancelReason.TIMEOUT, journal.get(3).getCancelReason());
         Assertions.assertFalse(restored.hasChangelog());
+    }
+
+    private ChangelogSwitchInfo startCleanupJob(Env env, OlapTable table) throws Exception {
+        return ChangelogPreparation.begin(env, env.getInternalCatalog().getDbNullable(1L), table,
+                ChangelogAlterPlan.analyze("t", new ChangelogConfig(), Map.of("changelog.enable", "true")));
+    }
+
+    private void recycleForCleanup(Env env, OlapTable table) throws Exception {
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(null);
+        Mockito.when(db.getTables()).thenReturn(List.of());
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP))
+                .thenThrow(new MetaNotFoundException("dropped"));
+        table.markDropped();
+        Assertions.assertTrue(env.getRecycleBin().recycleTable(1L, table, true, true, 0));
+        InternalCatalog catalog = env.getInternalCatalog();
+        Mockito.doCallRealMethod().when(catalog).beforeEraseTable(1L, table, false);
+    }
+
+    @Test
+    void droppedTableRetriesFrozenPairsAfterLeaderReplayBeforeErase() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        recycleForCleanup(env, table);
+        Assertions.assertThrows(DdlException.class,
+                () -> env.getInternalCatalog().beforeEraseTable(1L, table, false));
+        List<Long> calls = new ArrayList<>();
+        new ChangelogPreparation.Recovery().schedule(env, Runnable::run, (be, op) -> {
+            Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, journal.get(1).getState());
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+            calls.add(op.getBaseReplicaId());
+            return calls.size() == 1 ? null : new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(4, calls.size());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertThrows(DdlException.class,
+                () -> env.getInternalCatalog().beforeEraseTable(1L, table, false));
+
+        OlapTable restored = existingTable();
+        Env next = journalLeader(restored, journal);
+        next.replayChangelogSwitchIntent(reload(journal.get(0)));
+        recycleForCleanup(next, restored);
+        next.replayChangelogSwitchIntent(reload(journal.get(1)));
+        calls.clear();
+        ChangelogPreparation.Recovery recovery = new ChangelogPreparation.Recovery();
+        recovery.schedule(next, Runnable::run, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(job.getJobId(), op.getJobId());
+            var pair = job.getPlacement().getPairs().get(op.getBaseReplicaId());
+            Assertions.assertEquals(pair.getBackendId(), be);
+            Assertions.assertEquals(pair.getPathHash(), op.getPathHash());
+            Assertions.assertEquals(pair.getCompanionId(), op.getCompanion().getTabletId());
+            calls.add(op.getBaseReplicaId());
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(job.getPlacement().getPairs().keySet(), calls.stream().collect(Collectors.toSet()));
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(2).getState());
+        next.getInternalCatalog().beforeEraseTable(1L, restored, false);
+        recovery.schedule(next, Runnable::run, (be, op) -> Assertions.fail("already cleaned"));
+    }
+
+    @Test
+    void droppedPartitionStillRequiresEveryOriginalReceiptInOneEpoch() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        table.writeLock();
+        try {
+            table.getPartitionInfo().setDataProperty(4L, new DataProperty(TStorageMedium.HDD));
+            table.getPartitionInfo().setIsInMemory(4L, false);
+            Assertions.assertNotNull(table.dropPartitionAndReserveTablet("p4"));
+        } finally {
+            table.writeUnlock();
+        }
+        List<Long> calls = new ArrayList<>();
+        ChangelogPreparation.Recovery recovery = new ChangelogPreparation.Recovery();
+        recovery.schedule(env, Runnable::run, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            calls.add(op.getBaseReplicaId());
+            if (calls.size() == 4) {
+                Mockito.when(env.getEpoch()).thenReturn(2L);
+            }
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(4, calls.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, table.getChangelogSwitchIntent().getState());
+        calls.clear();
+        recovery.schedule(env, Runnable::run, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            calls.add(op.getBaseReplicaId());
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(job.getPlacement().getPairs().keySet(), calls.stream().collect(Collectors.toSet()));
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, table.getChangelogSwitchIntent().getState());
+    }
+
+    @Test
+    void newEpochRediscoversCancelledJobAfterEmptyPassAndRegistrationGap() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogPreparation.Recovery recovery = new ChangelogPreparation.Recovery();
+        recovery.schedule(env, Runnable::run, (be, op) -> Assertions.fail("empty"));
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        env.recordChangelogSwitchIntent(job.cancelled());
+        Mockito.when(env.getEpoch()).thenReturn(2L);
+        AtomicLong sent = new AtomicLong();
+        recovery.schedule(env, Runnable::run, (be, op) -> {
+            sent.incrementAndGet();
+            throw new TException("reply lost");
+        });
+        Assertions.assertEquals(4, sent.get());
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(null);
+        recovery.schedule(env, Runnable::run, (be, op) -> Assertions.fail("only a hint"));
+        Assertions.assertEquals(2, journal.size());
+        recycleForCleanup(env, table);
+        recovery.schedule(env, Runnable::run, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            sent.incrementAndGet();
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(8, sent.get());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, table.getChangelogSwitchIntent().getState());
     }
 
     @Test

@@ -130,6 +130,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionOp;
 import org.apache.doris.persist.AlterDatabasePropertyInfo;
 import org.apache.doris.persist.AutoIncrementIdUpdateLog;
+import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ColocatePersistInfo;
 import org.apache.doris.persist.CreateDbInfo;
 import org.apache.doris.persist.DatabaseInfo;
@@ -1029,6 +1030,12 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
             DropInfo info = new DropInfo(db.getId(), table.getId(), tableName, isView, forceDrop, recycleTime);
             Env.getCurrentEnv().getEditLog().logDropTable(info);
+            // The leader's initial scan may have run between unregister and recycle.
+            // Queue only a hint here. Recovery rechecks the durable job outside the DROP locks.
+            if (table instanceof OlapTable && ((OlapTable) table).hasChangelogSwitchHistory()) {
+                Env.getCurrentEnv().getSchemaChangeHandler()
+                        .trackChangelogPreparation(((OlapTable) table).getChangelogSwitchIntent());
+            }
         } finally {
             table.writeUnlock();
         }
@@ -1177,6 +1184,23 @@ public class InternalCatalog implements CatalogIf<Database> {
 
     /** Check whether a recycle-bin table can be erased before starting any external cleanup. */
     public void beforeEraseTable(long dbId, Table table, boolean isReplay) throws DdlException {
+        // The recycle entry owns the frozen destinations until the last CANCEL is journaled.
+        // Erasure holds the recycle lock, opposite to DROP. Never wait for the table here.
+        if (!isReplay && table instanceof OlapTable) {
+            OlapTable olap = (OlapTable) table;
+            if (!olap.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                throw new DdlException("Cannot erase busy table " + table.getId());
+            }
+            try {
+                ChangelogSwitchInfo job = olap.getChangelogSwitchIntent();
+                if (olap.hasPendingChangelogIntent() || (job != null && job.getTargetPeriodId() > 0
+                        && !job.isReleased())) {
+                    throw new DdlException("Changelog cleanup pending for table " + table.getId());
+                }
+            } finally {
+                olap.readUnlock();
+            }
+        }
         // dropTableInternal publishes the recycle entry under the table write lock, then
         // reads its recycle time and journals DROP. Erasing it early can leave the consumer
         // unregistered without a DROP record. Never wait for the table under the recycle lock.

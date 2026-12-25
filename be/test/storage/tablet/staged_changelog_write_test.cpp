@@ -29,6 +29,7 @@
 
 #include "exec/sink/staged_changelog_lsns.h"
 #include "storage/meta_snapshot.h"
+#include "storage/segment/staged_segment_lsns.h"
 
 namespace doris::changelog_pair {
 namespace {
@@ -101,6 +102,70 @@ protected:
         return StagedWriteSource::capture(plan, pair, 5, -70, base, companion, rows);
     }
 };
+
+TEST_F(StagedWriteSourceTest, SegmentIdsSurviveReopenOnlyAtTheirPhysicalAddress) {
+    using namespace segment_v2;
+    std::vector<int64_t> original {1234, 7, 87, 8388608};
+    StagedSegmentLsns staged {110, 43, 71, "98765", 2,
+                              std::make_shared<const std::vector<int64_t>>(original)};
+    SegmentFooterPB footer;
+    footer.set_num_rows(4);
+    std::string file("base rows");
+    file.append(staged.attach(&footer, file.size()));
+    file.append(footer.SerializeAsString());
+    staged.ids.reset();
+    SegmentFooterPB reopened;
+    ASSERT_TRUE(reopened.ParseFromString(file.substr(9 + 4 * sizeof(int64_t))));
+    auto read = [&](uint64_t offset, char* bytes, size_t size) {
+        return file.copy(bytes, size, offset) == size;
+    };
+    const auto restored = staged.restore(reopened, file.size(), read);
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(original, *restored);
+    for (auto* field : {&staged.job, &staged.tablet, &staged.txn}) {
+        ++*field;
+        EXPECT_FALSE(staged.restore(reopened, file.size(), read));
+        --*field;
+    }
+    staged.rowset = "98766";
+    EXPECT_FALSE(staged.restore(reopened, file.size(), read));
+    staged.rowset = "98765";
+    staged.segment++;
+    EXPECT_FALSE(staged.restore(reopened, file.size(), read));
+    staged.segment--;
+    EXPECT_FALSE(staged.restore(reopened, 40, read));
+    EXPECT_FALSE(staged.restore(reopened, file.size(), [](auto...) { return false; }));
+    file[12] ^= 1;
+    EXPECT_FALSE(staged.restore(reopened, file.size(), read));
+    file[12] ^= 1;
+    *reopened.add_file_meta_datas() = footer.file_meta_datas(0);
+    EXPECT_FALSE(staged.restore(reopened, file.size(), read));
+}
+
+TEST_F(StagedWriteSourceTest, InvalidStagingNeverAuthorizesAnIncompleteSegment) {
+    using namespace segment_v2;
+    StagedSegmentLsns staged {110, 43, 71, "98765", 0, nullptr};
+    SegmentFooterPB footer;
+    footer.set_num_rows(3);
+    EXPECT_TRUE(staged.attach(&footer, 0).empty());
+    staged.ids = std::make_shared<const std::vector<int64_t>>(2, 1);
+    EXPECT_TRUE(staged.attach(&footer, 0).empty());
+    EXPECT_EQ(0, footer.file_meta_datas_size());
+    for (int64_t invalid : {0, -1, 2}) {
+        staged.ids = std::make_shared<const std::vector<int64_t>>(
+                std::vector<int64_t> {1, 2, invalid});
+        auto copy = footer;
+        auto payload = staged.attach(&copy, 0);
+        EXPECT_FALSE(staged.restore(copy, 100, [&](auto offset, char* bytes, size_t size) {
+            return payload.copy(bytes, size, offset) == size;
+        }));
+    }
+    footer.set_num_rows(StagedSegmentLsns::MAX_ROWS + 1);
+    EXPECT_FALSE(staged.restore(footer, UINT64_MAX, [](auto...) {
+        ADD_FAILURE() << "must bound untrusted row count before reading";
+        return false;
+    }));
+}
 
 TEST_F(StagedWriteSourceTest, RequestAloneCannotAuthorizeALegacyRowset) {
     rows.clear_staged_changelog();

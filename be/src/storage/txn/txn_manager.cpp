@@ -49,7 +49,9 @@
 #include "storage/rowset/rowset_meta.h"
 #include "storage/rowset/rowset_meta_manager.h"
 #include "storage/schema_change/schema_change.h"
+#include "storage/segment/segment.h"
 #include "storage/segment/segment_loader.h"
+#include "storage/segment/staged_segment_lsns.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/staged_changelog_write.h"
 #include "storage/tablet/tablet_manager.h"
@@ -554,6 +556,44 @@ Status TxnManager::inspect_base_only_write(
     return _inspect_staged_write(plan, pair, partition_id, version, -1, result, &local);
 }
 
+// Only inspect immutable, local, visible files after releasing the tablet header.
+// A checkpoint may have absorbed the rowset metadata, but that does not prove that
+// every physical row retained its original identity during flush or segcompaction.
+static Status verify_staged_segments(const RowsetSharedPtr& visible, const RowsetMetaPB& rows,
+                                     int64_t job) {
+    if (!visible->rowset_meta()->is_local() || rows.rowset_type() != BETA_ROWSET ||
+        rows.segment_ids_size() != 0 || !rows.has_num_segments() || rows.num_segments() <= 0 ||
+        !rows.has_num_rows() || rows.num_rows() < rows.num_segments() ||
+        rows.num_rows() > segment_v2::StagedSegmentLsns::MAX_ROWS ||
+        visible->num_segments() != rows.num_segments() || visible->num_rows() != rows.num_rows()) {
+        return Status::Aborted("Incomplete staged segment manifest");
+    }
+    auto beta = std::dynamic_pointer_cast<BetaRowset>(visible);
+    if (!beta) {
+        return Status::Aborted("Unsupported staged rowset");
+    }
+    std::vector<int64_t> seen;
+    for (int64_t i = 0; i < rows.num_segments(); ++i) {
+        segment_v2::SegmentSharedPtr segment;
+        RETURN_IF_ERROR(beta->load_segment(i, nullptr, &segment));
+        if (!segment || segment->id() != i || segment->rowset_id() != visible->rowset_id() ||
+            segment->num_rows() > visible->num_rows() - seen.size()) {
+            return Status::Aborted("Staged segment identity changed");
+        }
+        auto ids = segment->read_staged_lsns(job, rows.tablet_id(), rows.txn_id());
+        if (!ids || ids->size() != segment->num_rows()) {
+            return Status::Aborted("Missing row order for staged segment {}", i);
+        }
+        seen.insert(seen.end(), ids->begin(), ids->end());
+    }
+    std::sort(seen.begin(), seen.end());
+    if (seen.size() != visible->num_rows() ||
+        std::adjacent_find(seen.begin(), seen.end()) != seen.end()) {
+        return Status::Aborted("Staged row identifiers incomplete or repeated");
+    }
+    return Status::OK();
+}
+
 Status TxnManager::inspect_visible_staged_write(
         const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
         int64_t version, int64_t commit_tso,
@@ -686,6 +726,9 @@ Status TxnManager::_inspect_staged_write(
     output->init_from_pb(destination.schema());
     std::shared_ptr<const changelog::ResolvedChangelogLayout> layout;
     RETURN_IF_ERROR(changelog::resolve_layout(input, output, plan.mapping(), &layout));
+    if (pinned && commit_tso > 0) {
+        RETURN_IF_ERROR(verify_staged_segments(visible, rows, plan.job_id()));
+    }
     if (pinned) {
         // The disk read can race with compaction. Do not hand a stale source to
         // the derivation worker, even when the standalone metadata is still present.

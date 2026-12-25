@@ -17,6 +17,8 @@
 
 #include "storage/segment/segment.h"
 
+#include "storage/segment/staged_segment_lsns.h"
+
 #include <crc32c/crc32c.h>
 #include <gen_cpp/Descriptors_types.h>
 #include <gen_cpp/PlanNodes_types.h>
@@ -375,6 +377,22 @@ void Segment::update_metadata_size() {
     MetadataAdder::update_metadata_size();
     g_segment_estimate_mem_bytes << _meta_mem_usage - _tracked_meta_mem_usage;
     _tracked_meta_mem_usage = _meta_mem_usage;
+}
+
+std::shared_ptr<const std::vector<int64_t>> Segment::read_staged_lsns(
+        int64_t job, int64_t tablet, int64_t txn) const {
+    std::shared_ptr<SegmentFooterPB> footer;
+    OlapReaderStatistics stats;
+    if (!_parse_footer(footer, &stats).ok() || footer->num_rows() != _num_rows) {
+        return {};
+    }
+    StagedSegmentLsns staged {job, tablet, txn, _rowset_id.to_string(), _segment_id, nullptr};
+    return staged.restore(*footer, _file_reader->size(),
+                          [&](uint64_t offset, char* data, size_t size) {
+                              size_t n = 0;
+                              return _file_reader->read_at(offset, Slice(data, size), &n).ok() &&
+                                     n == size;
+                          });
 }
 
 Status Segment::_open(OlapReaderStatistics* stats, const io::IOContext* source_io_ctx) {

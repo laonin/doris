@@ -73,7 +73,7 @@ final class ChangelogPreparation {
         private final Map<Long, ChangelogSwitchInfo> tracked = new ConcurrentHashMap<>();
         private final Map<Long, CatchUpPass> observations = new ConcurrentHashMap<>();
         private final AtomicBoolean busy = new AtomicBoolean();
-        private volatile boolean discovered;
+        private volatile long discoveredEpoch = Long.MIN_VALUE;
 
         String lastPass(ChangelogSwitchInfo job) {
             CatchUpPass pass = observations.get(job.getTableId());
@@ -95,20 +95,26 @@ final class ChangelogPreparation {
 
         void schedule(Env env, Executor executor, ChangelogStagedSchema.PairSender sender) {
             if (!env.isReady() || !env.isMaster()) {
-                discovered = false;
+                discoveredEpoch = Long.MIN_VALUE;
                 observations.clear();
                 return;
             }
-            if ((discovered && tracked.isEmpty()) || !busy.compareAndSet(false, true)) {
+            long epoch = env.getEpoch();
+            if ((discoveredEpoch == epoch && tracked.isEmpty()) || !busy.compareAndSet(false, true)) {
                 return;
             }
             try {
                 executor.execute(() -> {
                     try {
-                        if (!discovered) {
-                            discover(env);
+                        if (discoveredEpoch != epoch) {
+                            observations.clear();
+                            discover(env, epoch);
                         }
-                        tracked.forEach((id, hint) -> visit(env, hint, sender));
+                        tracked.forEach((id, hint) -> {
+                            if (env.getEpoch() == epoch) {
+                                visit(env, hint, sender);
+                            }
+                        });
                     } finally {
                         busy.set(false);
                     }
@@ -119,7 +125,7 @@ final class ChangelogPreparation {
             }
         }
 
-        private void discover(Env env) {
+        private void discover(Env env, long epoch) {
             for (long id : env.getInternalCatalog().getDbIds()) {
                 if (!env.isMaster() || !env.isReady()) {
                     return;
@@ -130,17 +136,25 @@ final class ChangelogPreparation {
                 }
                 for (Table entry : db.getTables()) {
                     if (entry instanceof OlapTable && ((OlapTable) entry).hasChangelogSwitchHistory()) {
-                        OlapTable table = (OlapTable) entry;
-                        table.readLock();
-                        try {
-                            track(table.getChangelogSwitchIntent());
-                        } finally {
-                            table.readUnlock();
-                        }
+                        discoverTable((OlapTable) entry);
                     }
                 }
             }
-            discovered = env.isMaster() && env.isReady();
+            for (OlapTable table : env.getRecycleBin().getRecycledChangelogTables()) {
+                discoverTable(table);
+            }
+            if (env.isMaster() && env.isReady() && env.getEpoch() == epoch) {
+                discoveredEpoch = epoch;
+            }
+        }
+
+        private void discoverTable(OlapTable table) {
+            table.readLock();
+            try {
+                track(table.getChangelogSwitchIntent());
+            } finally {
+                table.readUnlock();
+            }
         }
 
         private void visit(Env env, ChangelogSwitchInfo hint, ChangelogStagedSchema.PairSender sender) {
@@ -148,10 +162,16 @@ final class ChangelogPreparation {
                 return;
             }
             Database db = env.getInternalCatalog().getDbNullable(hint.getDbId());
-            Table entry = db == null ? null : db.getTableNullable(hint.getTableId());
-            if (!(entry instanceof OlapTable) || entry.isDropped || db.isDropped()) {
+            if (db == null || db.isDropped()) {
+                return;
+            }
+            Table entry = db.getTableNullable(hint.getTableId());
+            if (entry == null) {
+                entry = env.getRecycleBin().getRecycledTable(hint.getDbId(), hint.getTableId());
+            }
+            if (!(entry instanceof OlapTable)) {
+                // DROP unregisters before recycling. A missing entry cannot retire the hint.
                 observations.remove(hint.getTableId());
-                tracked.remove(hint.getTableId(), hint);
                 return;
             }
             OlapTable table = (OlapTable) entry;
@@ -185,6 +205,17 @@ final class ChangelogPreparation {
                 }
             } catch (UserException | TException | RuntimeException e) {
                 LOG.warn("Changelog job {} recovery deferred", hint.getJobId(), e);
+            } finally {
+                // Erasure may remove a CLEANED table before the next scheduler pass.
+                table.readLock();
+                try {
+                    ChangelogSwitchInfo current = table.getChangelogSwitchIntent();
+                    if (current != null && current.isReleased() && current.getJobId() == hint.getJobId()) {
+                        tracked.remove(hint.getTableId(), hint);
+                    }
+                } finally {
+                    table.readUnlock();
+                }
             }
         }
     }
@@ -515,12 +546,19 @@ final class ChangelogPreparation {
         } finally {
             table.readUnlock();
         }
-        if (job == null || job.isReleased()
-                || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+        if (job == null || job.isReleased()) {
             return null;
         }
         if (job.getState() == State.CANCELLED) {
             ChangelogStagedSchema.cleanup(env, table, job, sender);
+            return null;
+        }
+        if (!ChangelogStagedSchema.isCurrent(env, table, job)) {
+            // Missing live metadata alone cannot authorize cancellation.
+            if (env.isMaster() && env.isReady()
+                    && env.getRecycleBin().getRecycledTable(job.getDbId(), job.getTableId()) == table) {
+                cancel(env, table, job, sender, CancelReason.PREPARATION_FAILED);
+            }
             return null;
         }
         // A legacy enable journaled before placement allocation cannot have sent PREPARE.
@@ -582,7 +620,7 @@ final class ChangelogPreparation {
 
     private static void cancel(Env env, OlapTable table, ChangelogSwitchInfo job,
             ChangelogStagedSchema.PairSender sender, CancelReason reason) throws UserException {
-        if (!job.isPreparing() || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+        if (!job.isPreparing() || !ChangelogStagedSchema.canCleanup(env, table, job)) {
             return;
         }
         ChangelogSwitchInfo cancelled = job.cancelled(reason);

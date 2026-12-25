@@ -912,6 +912,7 @@ Status VerticalSegmentWriter::_write_footer() {
                 [this](const std::vector<Slice>& slices) { return _write_raw_data(slices); }));
     }
 
+    const auto payload = _staged.attach(&_footer, _file_writer->bytes_appended());
     // Footer := SegmentFooterPB, FooterPBSize(4), FooterPBChecksum(4), MagicNumber(4)
     VLOG_DEBUG << "footer " << _footer.DebugString();
     std::string footer_buf;
@@ -929,6 +930,9 @@ Status VerticalSegmentWriter::_write_footer() {
     // that will need an extra seek when reading
     fixed_buf.append(k_segment_magic, k_segment_magic_length);
 
+    if (!payload.empty()) {
+        return _write_raw_data({Slice(payload.data(), payload.size()), footer_buf, fixed_buf});
+    }
     std::vector<Slice> slices {footer_buf, fixed_buf};
     return _write_raw_data(slices);
 }

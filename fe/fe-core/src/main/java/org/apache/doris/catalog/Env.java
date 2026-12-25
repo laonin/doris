@@ -697,7 +697,7 @@ public class Env {
         return this.colocateTableIndex;
     }
 
-    private CatalogRecycleBin getRecycleBin() {
+    public CatalogRecycleBin getRecycleBin() {
         return this.recycleBin;
     }
 
@@ -2828,18 +2828,34 @@ public class Env {
         return checksum;
     }
 
+    // Only cancellation and its final receipt may follow a table into the recycle bin.
+    private OlapTable changelogTable(Database db, ChangelogSwitchInfo info) throws MetaNotFoundException {
+        try {
+            return (OlapTable) db.getTableOrMetaException(info.getTableId(), TableType.OLAP);
+        } catch (MetaNotFoundException missing) {
+            if (!info.isPreparing() && db.getTableNullable(info.getTableId()) == null) {
+                Table recycled = getRecycleBin().getRecycledTable(info.getDbId(), info.getTableId());
+                if (recycled instanceof OlapTable) {
+                    return (OlapTable) recycled;
+                }
+            }
+            throw missing;
+        }
+    }
+
     // A preparation record alone never changes the published schema, recording period or retention.
     public void recordChangelogSwitchIntent(ChangelogSwitchInfo info) throws UserException {
         if (!isMaster() || !isReady()) {
             throw new DdlException("Only a ready leader may record changelog work");
         }
         Database db = getInternalCatalog().getDbOrMetaException(info.getDbId());
-        OlapTable table = (OlapTable) db.getTableOrMetaException(info.getTableId(), TableType.OLAP);
+        OlapTable table = changelogTable(db, info);
         EditLog.ChangelogSubmission submission = editLog.prepareChangelogSwitchIntent(info);
         EditLog.EditLogItem item;
-        table.writeLockOrDdlException();
+        table.writeLock();
         try {
-            if (!isMaster() || !isReady() || db.isDropped()) {
+            if (!isMaster() || !isReady() || db.isDropped() || changelogTable(db, info) != table
+                    || (info.isPreparing() && table.isDropped)) {
                 throw new DdlException("Changelog leadership or database changed");
             }
             if (info.isPreparing()
@@ -2859,7 +2875,9 @@ public class Env {
         }
         // An indeterminate flush must keep the reservation until recovery.
         item.await();
-        table.writeLockOrDdlException();
+        // DROP can move the same object while the earlier journal entry is being flushed.
+        // Finish its reservation on that object so recovery can see the durable intent.
+        table.writeLock();
         try {
             if (!table.applyChangelogSwitchIntent(info)) {
                 throw new DdlException("Changelog period changed during journal flush");
@@ -2872,8 +2890,8 @@ public class Env {
 
     public void replayChangelogSwitchIntent(ChangelogSwitchInfo info) throws MetaNotFoundException {
         Database db = getInternalCatalog().getDbOrMetaException(info.getDbId());
-        OlapTable table = (OlapTable) db.getTableOrMetaException(info.getTableId(), TableType.OLAP);
-        table.writeLockOrMetaException();
+        OlapTable table = changelogTable(db, info);
+        table.writeLock();
         try {
             table.applyChangelogSwitchIntent(info);
         } finally {

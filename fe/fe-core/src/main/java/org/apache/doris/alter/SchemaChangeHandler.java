@@ -2189,7 +2189,7 @@ public class SchemaChangeHandler extends AlterHandler {
         cycleCount++;
     }
 
-    void trackChangelogPreparation(ChangelogSwitchInfo job) {
+    public void trackChangelogPreparation(ChangelogSwitchInfo job) {
         changelogRecovery.track(job);
     }
 

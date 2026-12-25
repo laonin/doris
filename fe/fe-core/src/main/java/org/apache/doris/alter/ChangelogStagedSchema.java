@@ -27,6 +27,7 @@ import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
+import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletBinlogConfig;
 import org.apache.doris.common.AnalysisException;
@@ -506,14 +507,24 @@ final class ChangelogStagedSchema {
     }
 
     static boolean isCurrent(Env env, OlapTable table, ChangelogSwitchInfo job) {
+        return matchesIntent(env, table, job, false);
+    }
+
+    static boolean canCleanup(Env env, OlapTable table, ChangelogSwitchInfo job) {
+        return matchesIntent(env, table, job, true);
+    }
+
+    private static boolean matchesIntent(Env env, OlapTable table, ChangelogSwitchInfo job, boolean allowRecycled) {
         Database db = env.getInternalCatalog().getDbNullable(job.getDbId());
-        if (!env.isMaster() || !env.isReady() || db == null || db.isDropped()
-                || db.getTableNullable(job.getTableId()) != table) {
+        if (!env.isMaster() || !env.isReady() || db == null || db.isDropped()) {
             return false;
         }
         table.readLock();
         try {
-            return table.getChangelogSwitchIntent() == job
+            Table active = db.getTableNullable(job.getTableId());
+            return ((active == table && !table.isDropped) || (allowRecycled && active == null
+                    && env.getRecycleBin().getRecycledTable(job.getDbId(), job.getTableId()) == table))
+                    && table.getChangelogSwitchIntent() == job
                     && table.getChangelogPeriodId() == job.getSourcePeriodId();
         } finally {
             table.readUnlock();
@@ -556,10 +567,11 @@ final class ChangelogStagedSchema {
                 || job.getPlacement().getPairs().isEmpty()) {
             throw new AnalysisException("Missing cancelled changelog placement");
         }
+        long epoch = env.getEpoch();
         boolean complete = true;
         AnalysisException firstFailure = null;
         for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
-            if (!isCurrent(env, table, job)) {
+            if (!canCleanup(env, table, job) || env.getEpoch() != epoch) {
                 return false;
             }
             try {
@@ -580,7 +592,7 @@ final class ChangelogStagedSchema {
         if (firstFailure != null) {
             throw firstFailure;
         }
-        if (!complete || !isCurrent(env, table, job)) {
+        if (!complete || !canCleanup(env, table, job) || env.getEpoch() != epoch) {
             return false;
         }
         env.recordChangelogSwitchIntent(job.cleaned());

@@ -284,6 +284,23 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
         return tableInfo == null ? null : tableInfo.getTable();
     }
 
+    // Concurrent lookups only. Recovery takes the table lock after collecting these hints.
+    public Table getRecycledTable(long dbId, long tableId) {
+        RecycleTableInfo info = idToTable.get(tableId);
+        return info != null && info.getDbId() == dbId ? info.getTable() : null;
+    }
+
+    public List<OlapTable> getRecycledChangelogTables() {
+        List<OlapTable> tables = new ArrayList<>();
+        for (RecycleTableInfo info : idToTable.values()) {
+            Table table = info.getTable();
+            if (table instanceof OlapTable && ((OlapTable) table).hasChangelogSwitchHistory()) {
+                tables.add((OlapTable) table);
+            }
+        }
+        return tables;
+    }
+
     public void setRecycleTimeByIdForReplay(long id, Long recycleTime) {
         idToRecycleTime.put(id, recycleTime);
     }
