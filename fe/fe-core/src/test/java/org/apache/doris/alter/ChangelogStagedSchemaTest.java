@@ -3332,6 +3332,73 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(45, pass.table.getPartition(4).getCommittedVersion());
     }
 
+    private ChangelogWritePlan.CommitCheck finishWithoutNewVersion(EventPass pass) throws Exception {
+        var manager = pass.env.getGlobalTransactionMgr();
+        var fresh = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of(1172L, ChangelogWritePlan.Status.COLLECTING));
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenAnswer(call -> pass.calls.size() >= 3
+                        ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, fresh))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Mockito.when(manager.inspectChangelogCommits(pass.job)).thenAnswer(call ->
+                pass.calls.size() >= 3 ? fresh : pass.check);
+        return fresh;
+    }
+
+    @Test
+    void completedWriterWithoutNewVersionRechecksEveryPageInBothDirections() throws Exception {
+        EventPass pass = completedTwoPages();
+        finishWithoutNewVersion(pass);
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(262, pass.calls.size());
+        var head = Map.of(4L, 41L, 5L, 50L);
+        var tail = Map.of(4L, 169L, 5L, 51L);
+        Assertions.assertEquals(List.of(head, tail, head, tail, tail, head), pass.starts);
+        Assertions.assertEquals(Map.of(4L, 171L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void unchangedRangeStillRequiresAnIdleWriterSetAndMatchingManifests() throws Exception {
+        EventPass pending = new EventPass();
+        var next = finishWithoutNewVersion(pending);
+        Mockito.when(next.getPendingWrites()).thenReturn(Map.of(1173L, ChangelogWritePlan.Status.COLLECTING));
+        Mockito.when(pending.env.getGlobalTransactionMgr().recheckChangelogCommits(pending.table, next))
+                .thenReturn(ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        Assertions.assertNull(pending.observe().activation);
+
+        EventPass changed = new EventPass();
+        var conflict = finishWithoutNewVersion(changed);
+        var other = changed.published(12, Map.of(4L, 43L), 520);
+        Mockito.when(conflict.getPublished()).thenReturn(Map.of(12L, other));
+        Assertions.assertNull(changed.observe().activation);
+
+        EventPass missing = new EventPass();
+        finishWithoutNewVersion(missing);
+        missing.loseReplyAt = 5;
+        Assertions.assertNull(missing.observe().activation);
+        Assertions.assertEquals(5, missing.calls.size());
+    }
+
+    @Test
+    void sameVersionsCannotHideRevocationDuringLastReverseRead() throws Exception {
+        EventPass revoked = completedTwoPages();
+        finishWithoutNewVersion(revoked);
+        revoked.afterWindow = () -> {
+            if (revoked.starts.size() == 5) {
+                revoked.manifests.remove(73L);
+            }
+        };
+        revoked.calls.clear();
+        revoked.recovery.schedule(revoked.env, Runnable::run, revoked);
+        Assertions.assertEquals(6, revoked.starts.size());
+        Assertions.assertNull(revoked.recovery.lastObservation(revoked.job).activation);
+        Assertions.assertFalse(revoked.table.hasChangelog());
+    }
+
     private EventPass extendingPass() throws Exception {
         EventPass pass = completedTwoPages();
         var next = Mockito.mock(ChangelogWritePlan.CommitCheck.class);

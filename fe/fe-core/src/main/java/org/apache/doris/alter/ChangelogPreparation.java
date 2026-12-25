@@ -1632,14 +1632,14 @@ public final class ChangelogPreparation {
         if (ready != null) {
             CommitCheck finalCheck = check;
             // Bound both the number of refreshes and their combined version span.
-            // Every refresh needs a new FE observation and an independently verified
-            // extension. Only private work can overlap another commit. Never reuse an
+            // Every refresh needs a new FE observation and a complete source scan.
+            // Only private work can overlap another commit. Never reuse an
             // older candidate when a new source, receipt or endpoint cannot be verified.
             Map<Long, Published> retained = null;
             int refreshes = 0;
             while (true) {
-                // A collecting writer may overlap another extension. Only a strictly
-                // longer range with no remaining writers can reach finishActivation().
+                // A collecting writer may finish without committing. Always recheck
+                // the complete range against the latest writer generation before activation.
                 boolean moved = status != CommitStatus.BE_UNVERIFIED || !finalCheck.getPendingWrites().isEmpty()
                         || !stableSample(env, table, job, epoch, finalCheck);
                 if (!moved || ready.ordered.isEmpty()) {
@@ -1659,11 +1659,11 @@ public final class ChangelogPreparation {
                 if (extension == null) {
                     break;
                 }
+                advanced |= !ready.end.getUpper().equals(extension.end.getUpper());
                 ready = extension;
                 finalCheck = fresh;
                 cut = extension.extendedCut;
                 status = Verification.expectedStatus(fresh);
-                advanced = true;
                 published = extension.legs;
                 if (derived > 0) {
                     derived = extension.ordered.size();
@@ -1909,11 +1909,17 @@ public final class ChangelogPreparation {
             }
             Map<Long, Long> upper = new HashMap<>();
             latest.forEach((id, target) -> upper.put(id, target.committed));
-            if (end.getUpper().equals(upper)) {
+            // A rollback changes the writer generation without advancing any version.
+            // A nonempty verified range can survive that change only within this pass,
+            // with no pending writer, a matching forward scan and a fresh reverse read.
+            // Empty ranges still require a new round of prefix acknowledgements.
+            boolean unchanged = end.getUpper().equals(upper);
+            if (unchanged && (ordered.isEmpty() || !fresh.getPendingWrites().isEmpty())) {
                 return null;
             }
             Verification next = collect(env, table, job, epoch, fresh, previous, upper);
-            if (next == null || next.ordered.size() <= ordered.size()) {
+            if (next == null || next.ordered.size() < ordered.size()
+                    || unchanged != (next.ordered.size() == ordered.size())) {
                 return null;
             }
             // Reconstruct the entire index, including a formerly partial last page. A
@@ -1930,9 +1936,11 @@ public final class ChangelogPreparation {
             entries.forEachRemaining(entry -> tail.put(entry.getKey(), entry.getValue()));
             var cut = new CommitCut(epoch, job.getFrozenCut().getLowerBound(), targets, confirmed,
                     latest, fresh, next.ordered);
-            if (!cut.completeOrder || !cut.prefixDebt.isEmpty()
-                    || !deriveChunks(env, table, job, fresh, latest, sender, evidence, cut, tail, endpoints,
-                            () -> currentSample(env, table, job, epoch, fresh))) {
+            if (!cut.completeOrder || !cut.prefixDebt.isEmpty()) {
+                return null;
+            }
+            if (!unchanged && !deriveChunks(env, table, job, fresh, latest, sender, evidence, cut, tail,
+                    endpoints, () -> currentSample(env, table, job, epoch, fresh))) {
                 return null;
             }
             next.extendedCut = cut;
