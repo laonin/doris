@@ -38,6 +38,8 @@ import org.apache.doris.catalog.stream.TableStreamBaseTableInfo;
 import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.journal.JournalBatch;
+import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVCacheManager;
 import org.apache.doris.mtmv.MTMVRelation;
@@ -45,6 +47,7 @@ import org.apache.doris.mtmv.ivm.IvmInfo;
 import org.apache.doris.persist.ChangelogDisableDecision;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.transaction.ChangelogWritePlan;
@@ -62,6 +65,7 @@ import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -75,6 +79,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 class ChangelogDisableCheckTest {
     private static final long NOW = TSOTimestamp.composeTimestamp(90000L, 15);
@@ -156,6 +162,185 @@ class ChangelogDisableCheckTest {
         return job;
     }
 
+    private ChangelogSwitchInfo simulatedClose() throws Exception {
+        ChangelogSwitchInfo job = installDisable();
+        Mockito.when(clock.getTSO()).thenReturn(NOW, NOW, NOW + 1, NOW + 2);
+        try (MockedStatic<ChangelogDisableCheck> proof = Mockito.mockStatic(
+                ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS)) {
+            proof.when(() -> ChangelogDisableCheck.externalConsumers(env, db, table))
+                    .thenReturn(ExternalConsumers.DETACHED);
+            return ChangelogDisableDecision.atCommit(check(), env, db, table, job);
+        }
+    }
+
+    @Test
+    void durableDecisionCannotRetireAfterBusinessVersionAdvanced() throws Exception {
+        ChangelogSwitchInfo closed = simulatedClose();
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        closed.write(new DataOutputStream(bytes));
+        table.updateVisibleVersionAndTime(table.getNextVersion(), 123457);
+        env.replayChangelogSwitchIntent(ChangelogSwitchInfo.read(
+                new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))));
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertNull(table.getRetiredChangelogPeriod(0));
+        Assertions.assertNotNull(table.getPartition(4).getIndex(16));
+        Assertions.assertNotNull(table.getPartition(5).getIndex(16));
+    }
+
+    @Test
+    void missingBusinessVersionCannotRetireAnEmptyPeriod() throws Exception {
+        JsonObject image = GsonUtils.GSON.toJsonTree(simulatedClose()).getAsJsonObject();
+        image.getAsJsonObject("closedPeriod").remove("nextTableVersion");
+        env.replayChangelogSwitchIntent(GsonUtils.GSON.fromJson(image, ChangelogSwitchInfo.class));
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+        Assertions.assertNull(table.getRetiredChangelogPeriod(0));
+    }
+
+    // Execute the real JournalBatch encoder and interleave a change after it has produced
+    // bytes, before the persistence candidate can be returned to its caller.
+    private void rejectDuringEncoding(Executable change, ExternalConsumers lastProof, String reason)
+            throws Exception {
+        ChangelogSwitchInfo job = installDisable();
+        Mockito.when(clock.getTSO()).thenReturn(NOW, NOW, NOW + 1, NOW + 2);
+        ChangelogDisableCheck before = check();
+        AtomicBoolean encoded = new AtomicBoolean();
+        try (MockedStatic<ChangelogDisableCheck> proof = Mockito.mockStatic(
+                ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS);
+                MockedStatic<JournalBatch> journal = Mockito.mockStatic(JournalBatch.class, call -> {
+                    Object result = call.callRealMethod();
+                    if (result instanceof JournalBatch.Entity) {
+                        Assertions.assertTrue(encoded.compareAndSet(false, true));
+                        change.execute();
+                    }
+                    return result;
+                })) {
+            proof.when(() -> ChangelogDisableCheck.externalConsumers(env, db, table))
+                    .thenReturn(ExternalConsumers.DETACHED, ExternalConsumers.DETACHED, lastProof);
+            AnalysisException failure = Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogDisableDecision.atCommit(before, env, db, table, job));
+            Assertions.assertTrue(encoded.get());
+            Assertions.assertTrue(failure.getMessage().contains(reason), failure.getMessage());
+        }
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertNull(table.getRetiredChangelogPeriod(0));
+        Assertions.assertNotNull(table.getPartition(4).getIndex(16));
+        Assertions.assertNotNull(table.getPartition(5).getIndex(16));
+        Assertions.assertTrue(table.getChangelogConfig().getTtlSeconds() >= 10);
+    }
+
+    @Test
+    void writerProgressDuringEncodingInvalidatesEmptyPartition() throws Exception {
+        rejectDuringEncoding(() -> CompletableFuture.runAsync(() -> {
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                commit(5, 2, LIVE);
+            } finally {
+                table.writeUnlock();
+            }
+        }).orTimeout(5, TimeUnit.SECONDS).join(), ExternalConsumers.DETACHED, "still retained for partition 5");
+        Assertions.assertEquals(LIVE, table.getPartition(5).getTso());
+        Assertions.assertEquals(2, table.getPartition(5).getVisibleVersion());
+    }
+
+    @Test
+    void committedButInvisibleLoadDuringEncodingBlocksDecision() throws Exception {
+        TransactionState load = Mockito.mock(TransactionState.class);
+        Mockito.when(load.getTableIdList()).thenReturn(List.of(2L));
+        Mockito.when(load.getTransactionStatus()).thenReturn(TransactionStatus.COMMITTED);
+        Mockito.when(load.getSourceType()).thenReturn(LoadJobSourceType.FRONTEND);
+        rejectDuringEncoding(() -> Mockito.doReturn(List.of(load)).when(transactions)
+                .getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of()),
+                ExternalConsumers.DETACHED, "pending transactions");
+    }
+
+    @Test
+    void businessVersionAdvanceDuringEncodingRejectsDecision() throws Exception {
+        rejectDuringEncoding(() -> table.updateVisibleVersionAndTime(table.getNextVersion(), 123457),
+                ExternalConsumers.DETACHED, "state changed since preflight");
+    }
+
+    @Test
+    void stalledClockAfterEncodingCannotConfirmTheCut() throws Exception {
+        rejectDuringEncoding(() -> Mockito.when(clock.getTSO()).thenReturn(NOW + 1),
+                ExternalConsumers.DETACHED, "Stale changelog disable boundary");
+    }
+
+    @Test
+    void policyGenerationAloneInvalidatesEncodedDecision() throws Exception {
+        rejectDuringEncoding(() -> {
+            ChangelogConfig changed = new ChangelogConfig(table.getChangelogConfig());
+            changed.setConfigVersion(changed.getConfigVersion() + 1);
+            table.setChangelogConfig(changed);
+        }, ExternalConsumers.DETACHED, "retention changed");
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+    }
+
+    @Test
+    void extensionDuringEncodingMustPreserveLongerRetention() throws Exception {
+        commit(4, 8, EXPIRED);
+        rejectDuringEncoding(() -> {
+            ChangelogConfig changed = new ChangelogConfig(table.getChangelogConfig());
+            changed.setTtlSeconds(11);
+            table.setChangelogConfig(changed);
+        }, ExternalConsumers.DETACHED, "retention changed");
+        Assertions.assertEquals(11, table.getChangelogConfig().getTtlSeconds());
+    }
+
+    @Test
+    void losingExternalProofDuringEncodingRejectsDecision() throws Exception {
+        rejectDuringEncoding(() -> { }, ExternalConsumers.UNKNOWN, "external changelog consumers");
+    }
+
+    @Test
+    void reattachedConsumerDuringEncodingRejectsDecision() throws Exception {
+        rejectDuringEncoding(() -> { }, ExternalConsumers.ACTIVE, "external consumer still depends");
+    }
+
+    @Test
+    void completedGroupDispatchDuringEncodingCannotEvadeBothScans() throws Exception {
+        rejectDuringEncoding(() -> {
+            try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+                current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(transactions);
+                ChangelogWritePlan.observeGroupPlan(1);
+            }
+        }, ExternalConsumers.DETACHED, "transaction activity");
+    }
+
+    @Test
+    void transientCrossDatabaseStreamInvalidatesEncodedDecision() throws Exception {
+        Database other = new Database(8, "consumers");
+        Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(db, other));
+        OlapTableStream stream = sourceStream();
+        rejectDuringEncoding(() -> {
+            Assertions.assertTrue(other.registerTable(stream));
+            other.unregisterTable(12L);
+        }, ExternalConsumers.DETACHED, "Consumer registration changed");
+        Assertions.assertTrue(other.getTables().isEmpty());
+    }
+
+    @Test
+    void ivmRelationChangeDuringEncodingInvalidatesDecision() throws Exception {
+        Database other = new Database(8, "consumers");
+        MTMV mv = new MTMV();
+        mv.setId(23);
+        mv.getIvmInfo().setEnableIvm(true);
+        BaseTableInfo unrelated = new BaseTableInfo(new TableNameInfo("other_catalog", "db", "items"));
+        mv.setRelation(new MTMVRelation(Set.of(unrelated), null, null, null, null));
+        other.getIdToTableRef().put(mv.getId(), mv);
+        Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(db, other));
+        table.setQualifiedDbName("source");
+        MTMVRelation changed = new MTMVRelation(Set.of(new BaseTableInfo(table, 1L)), null, null, null, null);
+        rejectDuringEncoding(() -> mv.setRelation(changed), ExternalConsumers.DETACHED, "IVM relation changed");
+    }
+
+    @Test
+    void leaderChangeDuringEncodingCannotReuseTheOldCut() throws Exception {
+        rejectDuringEncoding(() -> Mockito.when(env.getEpoch()).thenReturn(2L),
+                ExternalConsumers.DETACHED, "Leader or consumer database changed");
+    }
+
     @Test
     void detachedDiagnosticCannotAuthorizeARealDecision() throws Exception {
         ChangelogSwitchInfo job = installDisable();
@@ -175,11 +360,19 @@ class ChangelogDisableCheckTest {
         table.setChangelogConfig(policy);
         ChangelogSwitchInfo job = installDisable();
         long boundary = TSOTimestamp.nextTso(NOW);
-        Mockito.when(clock.getTSO()).thenReturn(NOW, NOW, boundary);
+        Mockito.when(clock.getTSO()).thenReturn(NOW, NOW, boundary, boundary + 1);
         ChangelogSwitchInfo decision;
-        // Simulate only the external authority. All state transitions and retention checks are real.
+        // Capture the actual encoded journal entry rather than serializing the returned object again.
+        AtomicReference<JournalBatch.Entity> encoded = new AtomicReference<>();
         try (MockedStatic<ChangelogDisableCheck> proof = Mockito.mockStatic(
-                ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS)) {
+                ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS);
+                MockedStatic<JournalBatch> journal = Mockito.mockStatic(JournalBatch.class, call -> {
+                    Object result = call.callRealMethod();
+                    if (result instanceof JournalBatch.Entity entity) {
+                        Assertions.assertTrue(encoded.compareAndSet(null, entity));
+                    }
+                    return result;
+                })) {
             proof.when(() -> ChangelogDisableCheck.externalConsumers(env, db, table))
                     .thenReturn(ExternalConsumers.DETACHED);
             ChangelogDisableCheck preflight = ChangelogDisableCheck.prepareDisable(env, db, table);
@@ -188,19 +381,19 @@ class ChangelogDisableCheckTest {
         Assertions.assertTrue(decision.follows(job));
         Assertions.assertEquals(ChangelogSwitchInfo.State.DISABLED, decision.getState());
         Assertions.assertEquals(boundary, decision.getClosedPeriod().getEndTso());
+        Assertions.assertEquals(table.getNextVersion(), decision.getClosedPeriod().getNextTableVersion());
         Assertions.assertEquals(Map.of(4L, EXPIRED), decision.getClosedPeriod().getLastCommits());
         Assertions.assertEquals(Map.of(4L, 8L, 5L, 1L), decision.getPartitionVersions());
         Assertions.assertSame(job, table.getChangelogSwitchIntent());
         Assertions.assertTrue(table.hasChangelog());
         Assertions.assertNotNull(table.getPartition(4).getIndex(16));
 
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        decision.write(new DataOutputStream(bytes));
-        ChangelogSwitchInfo persisted = ChangelogSwitchInfo.read(
-                new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
-        env.replayChangelogSwitchIntent(persisted);
+        JournalEntity persisted = new JournalEntity();
+        persisted.readFields(new DataInputStream(new ByteArrayInputStream(encoded.get().getBinaryData())));
+        Assertions.assertEquals(OperationType.OP_CHANGELOG_SWITCH_INTENT, persisted.getOpCode());
+        EditLog.loadJournal(env, 1L, persisted);
         long epoch = table.getChangelogPlanEpoch();
-        env.replayChangelogSwitchIntent(persisted);
+        EditLog.loadJournal(env, 2L, persisted);
         Assertions.assertEquals(epoch, table.getChangelogPlanEpoch());
         Assertions.assertFalse(table.hasChangelog());
         Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());

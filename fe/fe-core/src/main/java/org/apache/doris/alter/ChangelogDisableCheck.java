@@ -189,7 +189,8 @@ public final class ChangelogDisableCheck {
         }
         try {
             ChangelogDisableCheck snapshot = new ChangelogDisableCheck(info.getDbId(), table, closed.getEndTso(), null);
-            return snapshot.companionId == closed.getIndexId()
+            return snapshot.nextTableVersion == closed.getNextTableVersion()
+                    && snapshot.companionId == closed.getIndexId()
                     && snapshot.versions.equals(info.getPartitionVersions())
                     && snapshot.lastCommits.equals(closed.getLastCommits());
         } catch (AnalysisException inconsistent) {
@@ -302,8 +303,77 @@ public final class ChangelogDisableCheck {
         recheck(env, db, table, consumers, null);
     }
 
-    public record Boundary(long startTso, long endTso, long baseIndexId, long companionId,
-            Map<Long, Long> lastCommits) {
+    // These observations are local to the leader. Retain them across journal encoding:
+    // starting a second independent scan would miss a completed write or a transient registration.
+    public final class Boundary {
+        private final Env env;
+        private final ChangelogSwitchInfo job;
+        private final long endTso;
+        private final long intentEpoch;
+        private final ActivityCheck activity;
+        private final ChangelogDependencies.Registrations registrations;
+
+        private Boundary(Env env, ChangelogSwitchInfo job, long endTso, long intentEpoch,
+                ActivityCheck activity, ChangelogDependencies.Registrations registrations) {
+            this.env = env;
+            this.job = job;
+            this.endTso = endTso;
+            this.intentEpoch = intentEpoch;
+            this.activity = activity;
+            this.registrations = registrations;
+        }
+
+        public long startTso() {
+            return periodStart;
+        }
+
+        public long endTso() {
+            return endTso;
+        }
+
+        public long baseIndexId() {
+            return baseIndexId;
+        }
+
+        public long companionId() {
+            return companionId;
+        }
+
+        public long nextTableVersion() {
+            return nextTableVersion;
+        }
+
+        public Map<Long, Long> lastCommits() {
+            return Map.copyOf(lastCommits);
+        }
+
+        // This never reserves a log slot. A future publisher still needs ordering with
+        // transaction admission, policy updates and dependency changes at enqueue.
+        public void verifyAfterSerialization() throws UserException {
+            Database db = catalogCheck.sourceDb;
+            if (sourceTable.isWriteLockHeldByCurrentThread() || db.isWriteLockHeldByCurrentThread()) {
+                throw new AnalysisException("Cannot verify changelog disable under catalog or table write locks");
+            }
+            catalogCheck.verify(env);
+            verifyIdentity(env, db, sourceTable);
+            verifySourceAt(sourceTable, job, endTso);
+            registrations.verify(catalogCheck.catalog.getDbs());
+            ChangelogDependencies.checkInternal(dbId, tableId, catalogCheck.catalog.getDbs());
+            verifyTransactions(env, dbId, tableId);
+            long now = leaderTso(env);
+            if (now <= endTso || now > TSOTimestamp.MAX_REAL_TSO
+                    || job.expiredAt(TSOTimestamp.extractPhysicalTime(now))) {
+                throw new AnalysisException("Stale changelog disable boundary after serialization");
+            }
+            requireDetached(externalConsumers(env, db, sourceTable));
+            verifyTransactions(env, dbId, tableId);
+            verifyIdentity(env, db, sourceTable);
+            registrations.verify(catalogCheck.catalog.getDbs());
+            catalogCheck.verify(env);
+            // Reuse the encoded cutoff. Elapsed time must never make a stale decision admissible.
+            verifySourceAt(sourceTable, job, endTso);
+            verifyActivity(env, sourceTable, job, intentEpoch, activity);
+        }
     }
 
     // Only ChangelogDisableDecision consumes this snapshot. Its caller must order the decision
@@ -356,9 +426,13 @@ public final class ChangelogDisableCheck {
         catalogCheck.verify(env);
         // Even an already-expired version advance or a TTL-only publication during
         // registration verification invalidates the boundary. Re-read the whole source.
-        ChangelogDisableCheck last = verifySourceAt(table, job, endTso);
-        Boundary boundary = job == null ? null : new Boundary(periodStart, endTso, baseIndexId,
-                companionId, Map.copyOf(last.lastCommits));
+        verifySourceAt(table, job, endTso);
+        verifyActivity(env, table, job, intentEpoch, activity);
+        return job == null ? null : new Boundary(env, job, endTso, intentEpoch, activity, registrations);
+    }
+
+    private static void verifyActivity(Env env, OlapTable table, ChangelogSwitchInfo job,
+            long intentEpoch, ActivityCheck activity) throws AnalysisException {
         // A writer can join after the last transaction scan, even without a visible version.
         // Close the observation interval only after all table and catalog reads.
         if (job != null && table.getChangelogPlanEpoch() != intentEpoch) {
@@ -367,10 +441,9 @@ public final class ChangelogDisableCheck {
         if (!activity.unchanged(env.getGlobalTransactionMgr())) {
             throw new AnalysisException("Cannot verify stable transaction activity during changelog disable");
         }
-        return boundary;
     }
 
-    private ChangelogDisableCheck verifySourceAt(OlapTable table, ChangelogSwitchInfo job, long endTso)
+    private void verifySourceAt(OlapTable table, ChangelogSwitchInfo job, long endTso)
             throws AnalysisException {
         if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
             throw new AnalysisException("Cannot verify final changelog retention for table " + tableId);
@@ -386,7 +459,6 @@ public final class ChangelogDisableCheck {
             table.readUnlock();
         }
         verifyUnchanged(snapshot);
-        return snapshot;
     }
 
     private void verifyIntent(OlapTable table, ChangelogSwitchInfo job, long endTso) throws AnalysisException {

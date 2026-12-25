@@ -728,9 +728,9 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
     @Override
     protected void installReplayedChangelog(long baseIndexId, Map<Long, TabletMeta> pairs,
             Map<Long, TabletMeta> tablets, Table<Long, Long, Replica> replicas) throws AnalysisException {
-        LongOpenHashSet replicaIds = new LongOpenHashSet();
+        LongOpenHashSet newIds = new LongOpenHashSet(tablets.keySet());
         for (Replica replica : replicas.values()) {
-            replicaIds.add(replica.getId());
+            newIds.add(replica.getId());
         }
         // StampedLock is not reentrant. Validate the entire batch before changing any of
         // the three maps, including the backend lookup used by concurrent tablet reports.
@@ -748,18 +748,20 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
                     }
                 }
             }
-            for (long id : replicaIds) {
+            for (Replica replica : replicas.values()) {
+                long id = replica.getId();
                 if (tabletMetaMap.containsKey(id)) {
                     throw new AnalysisException("Changelog replica ID already used by tablet " + id);
                 }
             }
             // There is no global replica-ID lookup. Check even unrelated tablets for an
             // alias. An existing entry is reusable only if it points to the catalog object.
-            for (var cell : replicaMetaTable.cellSet()) {
-                long id = cell.getValue().getId();
-                if (tablets.containsKey(id) || (replicaIds.contains(id)
-                        && replicas.get(cell.getRowKey(), cell.getColumnKey()) != cell.getValue())) {
-                    throw new AnalysisException("Conflicting global changelog ID " + id);
+            for (var row : replicaMetaTable.rowMap().entrySet()) {
+                for (var entry : row.getValue().entrySet()) {
+                    Replica replica = entry.getValue();
+                    if (newIds.contains(replica.getId()) && replicas.get(row.getKey(), entry.getKey()) != replica) {
+                        throw new AnalysisException("Conflicting global changelog ID " + replica.getId());
+                    }
                 }
             }
             for (var cell : replicas.cellSet()) {

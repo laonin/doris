@@ -1368,6 +1368,14 @@ class ChangelogStagedSchemaTest {
         }
 
         EventPass(List<ChangelogSwitchInfo> replay) throws Exception {
+            this(replay, false);
+        }
+
+        boolean loseQuietReplica;
+        final List<Long> quietReplies = new ArrayList<>();
+        Runnable duringQuietCheck = () -> {};
+
+        EventPass(List<ChangelogSwitchInfo> replay, boolean quietSecond) throws Exception {
             if (replay.isEmpty()) {
                 startCleanupJob(env, table);
                 ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
@@ -1395,10 +1403,12 @@ class ChangelogStagedSchemaTest {
             Assertions.assertEquals(journal.get(2).getFrozenCut(), job.getFrozenCut());
 
             commitBase(table, 4, 43);
-            commitBase(table, 5, 51);
             table.getPartition(4).setVisibleVersionAndTime(43, 123458);
-            table.getPartition(5).setVisibleVersionAndTime(51, 123459);
-            first = published(73, Map.of(4L, 42L, 5L, 51L), 500);
+            if (!quietSecond) {
+                commitBase(table, 5, 51);
+                table.getPartition(5).setVisibleVersionAndTime(51, 123459);
+            }
+            first = published(73, quietSecond ? Map.of(4L, 42L) : Map.of(4L, 42L, 5L, 51L), 500);
             second = published(12, Map.of(4L, 43L), 501);
             Mockito.when(check.getPublished()).thenReturn(Map.of(12L, second, 73L, first));
             Mockito.when(env.getGlobalTransactionMgr().readChangelogWindow(Mockito.same(job), Mockito.any()))
@@ -1435,6 +1445,14 @@ class ChangelogStagedSchemaTest {
         @Override
         public TStatus send(long backend, TChangelogPairRequest request) {
             Assertions.assertEquals(TChangelogPairAction.CATCH_UP, request.getAction());
+            if (request.getCatchUpVersion() == 50) {
+                Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                table.writeUnlock();
+                quietReplies.add(request.getBaseReplicaId());
+                duringQuietCheck.run();
+                return new TStatus(loseQuietReplica && backend == 10
+                        ? TStatusCode.INTERNAL_ERROR : TStatusCode.OK);
+            }
             Assertions.assertEquals(41, request.getCatchUpVersion());
             prefixes++;
             return new TStatus(rejectPrefix && backend == 9 ? TStatusCode.INTERNAL_ERROR : TStatusCode.OK);
@@ -1943,6 +1961,54 @@ class ChangelogStagedSchemaTest {
             }
         };
         Assertions.assertNull(moving.observe().activation);
+    }
+
+    @Test
+    void mixedRangeRequiresEveryIdleReplicaWithoutInventingATimestamp() throws Exception {
+        EventPass events = new EventPass(List.of(), true);
+        var firstPass = events.observe();
+        Assertions.assertNotNull(firstPass.activation);
+        Assertions.assertEquals(Map.of(4L, 501L), firstPass.activation.getLastCommits());
+        Assertions.assertEquals(Map.of(409L, 43L, 410L, 43L, 509L, 50L, 510L, 50L),
+                firstPass.activation.getContinuousThrough());
+        Assertions.assertEquals(Set.of(509L, 510L), Set.copyOf(events.quietReplies));
+        Assertions.assertEquals(2, events.quietReplies.size());
+        events.loseQuietReplica = true;
+        Assertions.assertNull(events.observe().activation);
+        events.loseQuietReplica = false;
+        Assertions.assertNotNull(events.observe().activation);
+    }
+
+    @Test
+    void idlePartitionAdvancingDuringVerificationVetoesMixedActivation() throws Exception {
+        EventPass events = new EventPass(List.of(), true);
+        events.duringQuietCheck = () -> {
+            if (events.quietReplies.size() == 1) {
+                commitBase(events.table, 5, 51);
+                events.table.getPartition(5).setVisibleVersionAndTime(51, 123461);
+            }
+        };
+        Assertions.assertNull(events.observe().activation);
+        Assertions.assertFalse(events.quietReplies.isEmpty());
+        Assertions.assertEquals(51, events.table.getPartition(5).getVisibleVersion());
+    }
+
+    @Test
+    void mixedRangeRechecksIdleReplicasAcrossPages() throws Exception {
+        EventPass events = new EventPass(List.of(), true);
+        populateTwoPages(events);
+        events.run(128);
+        events.run(2);
+        events.loseQuietReplica = true;
+        events.run(0);
+        Assertions.assertNull(events.recovery.lastObservation(events.job).activation);
+        events.loseQuietReplica = false;
+        events.quietReplies.clear();
+        events.run(0);
+        var activation = events.recovery.lastObservation(events.job).activation;
+        Assertions.assertNotNull(activation);
+        Assertions.assertEquals(Map.of(4L, 629L), activation.getLastCommits());
+        Assertions.assertEquals(Set.of(509L, 510L), Set.copyOf(events.quietReplies));
     }
 
     private void populateTwoPages(EventPass pass) {

@@ -151,7 +151,9 @@ public abstract class TabletInvertedIndex {
         }
         if (dbId <= 0 || table == null || !table.isWriteLockHeldByCurrentThread() || table.isDropped
                 || table.getId() <= 0 || !table.hasChangelog() || table.getChangelogPeriodId() <= 0
-                || table.getBaseIndexMeta() == null || table.getPartitionInfo() == null
+                || table.getChangelogPeriodStartTso() <= 0 || !table.hasChangelogSwitchHistory()
+                || table.getBaseIndexId() <= 0 || table.getBaseIndexMeta() == null
+                || table.getBaseIndexMeta().getIndexId() != table.getBaseIndexId() || table.getPartitionInfo() == null
                 || table.getPartitions().isEmpty()) {
             throw new AnalysisException("Expected a locked, restored changelog table in database " + dbId);
         }
@@ -173,9 +175,13 @@ public abstract class TabletInvertedIndex {
             long id = partition.getId();
             DataProperty property = table.getPartitionInfo().getDataProperty(id);
             MaterializedIndex base = partition.getBaseIndex();
-            MaterializedIndex index = partition.getIndex(meta.getIndexId());
+            MaterializedIndex index = base == null ? null : partition.getIndex(meta.getIndexId());
+            ReplicaAllocation allocation = table.getPartitionInfo().getReplicaAllocation(id);
             if (id <= 0 || property == null || property.getStorageMedium() == null
+                    || allocation == null || partition.getDistributionInfo() == null
                     || base == null || base.getId() != table.getBaseIndexId() || base.isChangelog()
+                    || base.getState() != MaterializedIndex.IndexState.NORMAL
+                    || base.getTablets().size() != partition.getDistributionInfo().getBucketNum()
                     || index == null || !index.isChangelog() || index.getId() != meta.getIndexId()
                     || index.getState() != MaterializedIndex.IndexState.NORMAL
                     || base.getTablets().isEmpty() || base.getTablets().size() != index.getTablets().size()) {
@@ -187,6 +193,7 @@ public abstract class TabletInvertedIndex {
                 Tablet source = buckets.get(n);
                 Tablet target = companions.get(n);
                 if (!(source instanceof LocalTablet) || !(target instanceof LocalTablet)
+                        || source.getReplicas().size() != allocation.getTotalReplicaNum()
                         || source.getId() <= 0 || target.getId() <= 0
                         || !ids.add(source.getId()) || !ids.add(target.getId())
                         || !source.hasChangelogTabletId() || source.getChangelogTabletId() != target.getId()
@@ -206,10 +213,10 @@ public abstract class TabletInvertedIndex {
 
     private static void collectChangelogReplicas(Tablet source, Tablet target, int hash, Set<Long> ids,
             Table<Long, Long, Replica> replicas) throws AnalysisException {
-        Set<Long> backends = new HashSet<>();
+        Map<Long, Replica> backends = new HashMap<>();
         for (Replica base : source.getReplicas()) {
             if (!(base instanceof LocalReplica) || base.getId() <= 0 || !ids.add(base.getId())
-                    || !backends.add(base.getBackendIdWithoutException())) {
+                    || backends.put(base.getBackendIdWithoutException(), base) != null) {
                 throw new AnalysisException("Invalid base replicas for tablet " + source.getId());
             }
         }
@@ -218,8 +225,11 @@ public abstract class TabletInvertedIndex {
         }
         for (Replica replica : target.getReplicas()) {
             long backend = replica == null ? -1 : replica.getBackendIdWithoutException();
+            Replica base = backends.remove(backend);
             // Schema and path hashes can be absent in an image. Never invent a path or mutate the replica.
-            if (!(replica instanceof LocalReplica) || backend <= 0 || !backends.remove(backend)
+            if (!(replica instanceof LocalReplica) || backend <= 0 || base == null
+                    || (base.getPathHash() != -1 && replica.getPathHash() != -1
+                            && base.getPathHash() != replica.getPathHash())
                     || replica.getId() <= 0 || !ids.add(replica.getId())
                     || (replica.getSchemaHash() != -1 && replica.getSchemaHash() != hash)) {
                 throw new AnalysisException("Invalid changelog replica for tablet " + target.getId());

@@ -206,6 +206,18 @@ class ChangelogTabletRegistryTest {
     }
 
     @Test
+    void requiresTableLockAndRejectsAnotherDatabaseOwningTheBase() {
+        Assertions.assertThrows(AnalysisException.class, () -> registry.registerReplayedChangelog(1, restored));
+        TabletMeta base = new TabletMeta(99, 2, 4, 3, 42, TStorageMedium.SSD, false);
+        registry.addTablet(105, base);
+        Assertions.assertThrows(AnalysisException.class, this::register);
+        Assertions.assertSame(base, registry.getTabletMeta(105));
+        Assertions.assertEquals(1, registry.getTabletMetaMap().size());
+        Assertions.assertTrue(registry.getReplicaMetaTable().isEmpty());
+        Assertions.assertTrue(registry.getBackingReplicaMetaTable().isEmpty());
+    }
+
+    @Test
     void checkpointNeverUpdatesLiveIndex() throws Exception {
         try (var env = Mockito.mockStatic(Env.class)) {
             env.when(Env::isCheckpointThread).thenReturn(true);

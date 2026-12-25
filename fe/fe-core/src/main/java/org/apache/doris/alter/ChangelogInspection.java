@@ -142,6 +142,27 @@ public final class ChangelogInspection {
             return prefixes.putIfAbsent(replica, version) == null;
         }
 
+        // Only the final activation attempt needs fresh receipts for idle partitions.
+        // Prefixes above the start must already have succeeded during normal catch-up.
+        boolean confirmIdlePartitions(Map<Long, Long> committed, ChangelogStagedSchema.PairSender sender,
+                Map<Long, BooleanSupplier> endpoints, BooleanSupplier current) throws AnalysisException, TException {
+            for (var entry : owner.getPlacement().getPairs().entrySet()) {
+                long replica = entry.getKey();
+                long partition = entry.getValue().getPartitionId();
+                Long frozen = owner.getFrozenCut().getCommitted().get(partition);
+                if (frozen == null || !frozen.equals(committed.get(partition)) || prefixes.containsKey(replica)) {
+                    continue;
+                }
+                BooleanSupplier pinned = endpoints.get(replica);
+                if (!frozen.equals(owner.getPartitionVersions().get(partition))
+                        || pinned == null || !pinned.getAsBoolean() || !current.getAsBoolean()
+                        || !confirmPrefix(replica, frozen, sender)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         Coverage verify(ChangelogSwitchInfo job, ChangelogPreparation.CommitCut cut,
                 Map<Long, Long> committed, Map<Long, Published> retained) {
             if (job != owner || !job.hasValidFrozenCut() || !cut.completeOrder || !cut.prefixDebt.isEmpty()
@@ -216,7 +237,15 @@ public final class ChangelogInspection {
             }
             // A suffix still requires event receipts on every replica, even for zero rows.
             for (var pair : job.getPlacement().getPairs().entrySet()) {
+                long partition = pair.getValue().getPartitionId();
                 Long end = through.get(pair.getKey());
+                if (end == null && !lastCommits.containsKey(partition)
+                        && cut.committed.get(partition).equals(committed.get(partition))) {
+                    end = prefixes.get(pair.getKey());
+                    if (end != null) {
+                        through.put(pair.getKey(), end);
+                    }
+                }
                 if (end == null || !end.equals(committed.get(pair.getValue().getPartitionId()))) {
                     return null;
                 }

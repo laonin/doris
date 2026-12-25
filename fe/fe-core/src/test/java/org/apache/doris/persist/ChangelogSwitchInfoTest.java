@@ -318,7 +318,7 @@ class ChangelogSwitchInfoTest {
         }
         ChangelogSwitchInfo job = stopping(active, 50);
         ChangelogSwitchInfo closed = job.disabled(new ChangelogSwitchInfo.ClosedPeriod(
-                START, END, 3, 16, Map.of(4L, LAST)));
+                START, END, 3, 16, active.getNextVersion(), Map.of(4L, LAST)));
         Assertions.assertThrows(DdlException.class, () -> env.recordChangelogSwitchIntent(closed));
         EditLog.loadJournal(env, 1L, roundTrip(closed));
         Assertions.assertTrue(active.hasChangelog());
@@ -380,11 +380,20 @@ class ChangelogSwitchInfoTest {
         }
         ChangelogSwitchInfo second = stopping(reopened, 70);
         EditLog.loadJournal(env, 11L, roundTrip(second));
+        long stale = reopened.getNextVersion();
+        reopened.updateVisibleVersionAndTime(stale, 123456);
         EditLog.loadJournal(env, 12L, roundTrip(second.disabled(
-                new ChangelogSwitchInfo.ClosedPeriod(END + 1, END + 2, 3, 61, Map.of()))));
+                new ChangelogSwitchInfo.ClosedPeriod(END + 1, END + 2, 3, 61, stale, Map.of()))));
+        Assertions.assertTrue(reopened.hasChangelog());
+        Assertions.assertNull(reopened.getRetiredChangelogPeriod(60));
+        Assertions.assertNotNull(reopened.getPartition(4).getIndex(61));
+        EditLog.loadJournal(env, 13L, roundTrip(second.disabled(
+                new ChangelogSwitchInfo.ClosedPeriod(END + 1, END + 2, 3, 61,
+                        reopened.getNextVersion(), Map.of()))));
         OlapTable twice = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(reopened), OlapTable.class);
         Assertions.assertEquals(END, twice.getRetiredChangelogPeriod(41).getClosedPeriod().getEndTso());
         Assertions.assertEquals(END + 1, twice.getRetiredChangelogPeriod(60).getClosedPeriod().getStartTso());
+        Assertions.assertEquals(stale + 1, twice.getRetiredChangelogPeriod(60).getClosedPeriod().getNextTableVersion());
         Assertions.assertEquals(List.of(614L), twice.getRetiredChangelogTabletIds(60, 4));
     }
 
@@ -399,7 +408,8 @@ class ChangelogSwitchInfoTest {
         ChangelogSwitchInfo job = stopping(active, 50);
         EditLog.loadJournal(env, 1L, roundTrip(job));
         EditLog.loadJournal(env, 2L, roundTrip(job.disabled(
-                new ChangelogSwitchInfo.ClosedPeriod(START, END, 3, 16, Map.of(4L, LAST)))));
+                new ChangelogSwitchInfo.ClosedPeriod(START, END, 3, 16,
+                        active.getNextVersion(), Map.of(4L, LAST)))));
         Assertions.assertNull(partition.getIndex(16));
         Assertions.assertNotNull(partition.getIndex(3));
         Assertions.assertThrows(AnalysisException.class, () -> old.getPartitionIndex(partition, 16));
@@ -429,7 +439,7 @@ class ChangelogSwitchInfoTest {
         OlapTable active = recording(table, 0, 0, 16);
         ChangelogSwitchInfo job = stopping(active, 50);
         ChangelogSwitchInfo closed = job.disabled(new ChangelogSwitchInfo.ClosedPeriod(
-                0, END, 3, 16, Map.of(4L, LAST)));
+                0, END, 3, 16, active.getNextVersion(), Map.of(4L, LAST)));
         EditLog.loadJournal(env, 1L, roundTrip(job));
         OlapTable prepared = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(active), OlapTable.class);
         Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(prepared);
@@ -452,10 +462,11 @@ class ChangelogSwitchInfoTest {
         OlapTable active = recording(table, 41, START, 16);
         ChangelogSwitchInfo job = stopping(active, 50);
         ChangelogSwitchInfo closed = job.disabled(new ChangelogSwitchInfo.ClosedPeriod(
-                START, END, 3, 16, Map.of(4L, LAST)));
+                START, END, 3, 16, active.getNextVersion(), Map.of(4L, LAST)));
         EditLog.loadJournal(env, 1L, roundTrip(job));
         EditLog.loadJournal(env, 2L, roundTrip(job.disabled(
-                new ChangelogSwitchInfo.ClosedPeriod(START, END, 3, 16, Map.of(4L, LAST - 1)))));
+                new ChangelogSwitchInfo.ClosedPeriod(START, END, 3, 16,
+                        active.getNextVersion(), Map.of(4L, LAST - 1)))));
         Assertions.assertTrue(active.hasChangelog());
         active.getPartition(5L).setNextVersion(3);
         EditLog.loadJournal(env, 3L, roundTrip(closed));

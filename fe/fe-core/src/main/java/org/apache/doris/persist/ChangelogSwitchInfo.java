@@ -67,10 +67,15 @@ public final class ChangelogSwitchInfo implements Writable {
         @Getter
         @SerializedName("index")
         private final long indexId;
+        @Getter
+        @SerializedName("nextTableVersion")
+        private final long nextTableVersion;
         @SerializedName("commits")
         private final Map<Long, Long> lastCommits;
 
-        ClosedPeriod(long startTso, long endTso, long baseIndexId, long indexId, Map<Long, Long> lastCommits) {
+        ClosedPeriod(long startTso, long endTso, long baseIndexId, long indexId, long nextTableVersion,
+                Map<Long, Long> lastCommits) {
+            this.nextTableVersion = nextTableVersion;
             this.startTso = startTso;
             this.endTso = endTso;
             this.baseIndexId = baseIndexId;
@@ -645,6 +650,7 @@ public final class ChangelogSwitchInfo implements Writable {
                 && target != null && !target.isEnable() && target.getTtlSeconds() == source.getTtlSeconds()
                 && target.getConfigVersion() == source.getConfigVersion()
                 && target.getNeedHistoricalValue() == source.getNeedHistoricalValue()
+                && closedPeriod.nextTableVersion > 1
                 && closedPeriod.baseIndexId > 0 && closedPeriod.indexId > 0
                 && closedPeriod.indexId != closedPeriod.baseIndexId
                 && closedPeriod.startTso >= 0 && (sourcePeriodId == 0) == (closedPeriod.startTso == 0)

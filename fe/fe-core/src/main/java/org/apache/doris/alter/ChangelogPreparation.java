@@ -884,7 +884,7 @@ final class ChangelogPreparation {
                 Map<Long, Published> retained = verification.reread(env, table, job, epoch, check);
                 if (retained != null) {
                     activation = finishActivation(env, table, job, staged, epoch, check, cut,
-                            upper, evidence, endpoints, retained);
+                            upper, evidence, endpoints, retained, sender);
                 }
                 if (activation != null) {
                     cursor = verification.end;
@@ -899,7 +899,7 @@ final class ChangelogPreparation {
                 && requested == acknowledged && requested == job.getPlacement().getPairs().size()
                 && endpoints.keySet().equals(job.getPlacement().getPairs().keySet())) {
             activation = activationCandidate(env, table, job, staged, epoch, check, cut,
-                    cursor, upper, evidence, endpoints);
+                    cursor, upper, evidence, endpoints, sender);
         } else if (!quiet && candidate && cut.prefixDebt.isEmpty() && requested == acknowledged
                 && visibleThrough(cursor, current) && staged.checkRollingPlacement(table, job)) {
             ChangelogSourceWindow.Batch page = readWindow(env, job, cursor);
@@ -919,7 +919,7 @@ final class ChangelogPreparation {
                     if (status == CommitStatus.BE_UNVERIFIED && check.getPendingWrites().isEmpty()
                             && cut.completeOrder && !advanced && cut.ordered.size() == page.getOrdered().size()) {
                         activation = activationCandidate(env, table, job, staged, epoch, check, cut,
-                                cursor, upper, evidence, endpoints);
+                                cursor, upper, evidence, endpoints, sender);
                     }
                     cursor = page.getNext();
                     derived = page.getOrdered().size();
@@ -1080,20 +1080,25 @@ final class ChangelogPreparation {
     private static ActivationDecision activationCandidate(Env env, OlapTable table, ChangelogSwitchInfo job,
             ChangelogStagedSchema staged, long epoch, CommitCheck check, CommitCut cut,
             ChangelogSourceWindow window, Map<Long, Long> committed, ChangelogInspection.Evidence evidence,
-            Map<Long, BooleanSupplier> endpoints) {
+            Map<Long, BooleanSupplier> endpoints, ChangelogStagedSchema.PairSender sender) {
         var retained = readWindow(env, job, window);
         if (retained == null || (window.isComplete() && !unchangedEmptyWindow(window, retained))) {
             return null;
         }
         return finishActivation(env, table, job, staged, epoch, check, cut, committed,
-                evidence, endpoints, retained.getOrdered());
+                evidence, endpoints, retained.getOrdered(), sender);
     }
 
     private static ActivationDecision finishActivation(Env env, OlapTable table, ChangelogSwitchInfo job,
             ChangelogStagedSchema staged, long epoch, CommitCheck check, CommitCut cut,
             Map<Long, Long> committed, ChangelogInspection.Evidence evidence,
-            Map<Long, BooleanSupplier> endpoints, Map<Long, Published> retained) {
+            Map<Long, BooleanSupplier> endpoints, Map<Long, Published> retained,
+            ChangelogStagedSchema.PairSender sender) {
         try {
+            if (!evidence.confirmIdlePartitions(committed, sender, endpoints,
+                    () -> stableSample(env, table, job, epoch, check))) {
+                return null;
+            }
             var coverage = evidence.verify(job, cut, committed, retained);
             if (coverage == null || !staged.checkRollingPlacement(table, job)
                     || !endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
@@ -1123,7 +1128,7 @@ final class ChangelogPreparation {
                 return null;
             }
             return ActivationDecision.fromCoverage(coverage);
-        } catch (AnalysisException | IllegalArgumentException unavailable) {
+        } catch (AnalysisException | TException | IllegalArgumentException unavailable) {
             LOG.debug("No activation evidence for changelog job {}", job.getJobId(), unavailable);
             return null;
         }
