@@ -49,6 +49,7 @@ class CumulativeCompactionPolicy;
 class ActiveTabletCollector;
 class MemTracker;
 class ChangelogPairPB;
+class PChangelogWriteColumnMappings;
 class TChangelogPairRequest;
 class TChangelogReplicaActivation;
 class TCreateTabletReq;
@@ -219,9 +220,12 @@ public:
 
     void get_partition_related_tablets(int64_t partition_id, std::set<TabletInfo>* tablet_infos);
 
-    bool is_private_changelog_for_publish(const TabletSharedPtr& child, int64_t txn_id,
-                                          const Version& version,
-                                          const std::set<TTabletId>& base_ids);
+    using ChangelogPublishMappings =
+            std::unordered_map<int64_t, std::shared_ptr<const PChangelogWriteColumnMappings>>;
+
+    bool is_private_changelog_for_publish(
+            const TabletSharedPtr& child, int64_t txn_id, const Version& version,
+            const std::set<TTabletId>& base_ids, const ChangelogPublishMappings& mappings);
 
     void get_partitions_visible_version(std::map<int64_t, int64_t>* partitions_version);
 

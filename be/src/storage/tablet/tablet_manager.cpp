@@ -4035,9 +4035,9 @@ void TabletManager::update_root_path_info(std::map<string, DataDirInfo>* path_ma
 // Its PREPARED tag survives publication, so never classify it by that tag alone.
 // Only omit it for a proven, already visible base-only write. Contention or
 // missing evidence falls back to the normal version check.
-bool TabletManager::is_private_changelog_for_publish(const TabletSharedPtr& child, int64_t txn_id,
-                                                      const Version& version,
-                                                      const std::set<TTabletId>& base_ids) {
+bool TabletManager::is_private_changelog_for_publish(
+        const TabletSharedPtr& child, int64_t txn_id, const Version& version,
+        const std::set<TTabletId>& base_ids, const ChangelogPublishMappings& mappings) {
     if (txn_id <= 0 || !child || !child->is_changelog_tablet() || version.first != version.second) {
         return false;
     }
@@ -4087,10 +4087,30 @@ bool TabletManager::is_private_changelog_for_publish(const TabletSharedPtr& chil
     // A retry can arrive after TxnManager has erased its entry. Do not infer
     // the original transaction from a compacted version range.
     auto rows = base->get_rowset_by_version(version);
-    return rows && rows->rowset_meta_state() == VISIBLE && rows->txn_id() == txn_id &&
-           rows->rowset_meta()->tablet_id() == base->tablet_id() &&
-           rows->rowset_meta()->tablet_uid() == base->tablet_uid() &&
-           !rows->rowset_meta()->changelog_group();
+    if (!rows || rows->rowset_meta_state() != VISIBLE || rows->txn_id() != txn_id ||
+        rows->rowset_meta()->tablet_id() != base->tablet_id() ||
+        rows->rowset_meta()->tablet_uid() != base->tablet_uid() ||
+        rows->rowset_meta()->changelog_group()) {
+        return false;
+    }
+    if (mappings.empty()) {
+        return true;
+    }
+
+    // Mappings span all tables in the transaction. In a mixed publish only
+    // the original staged rowset can identify both indexes for this pair.
+    const auto pb = rows->rowset_meta()->get_rowset_pb(true);
+    const auto& plan = pb.staged_changelog().plan();
+    return plan.source_index_id() > 0 && plan.companion_index_id() > 0 &&
+           plan.source_index_id() != plan.companion_index_id() &&
+           pb.index_id() == plan.source_index_id() && plan.write_txn_id() == txn_id &&
+           plan.job_id() == pair->job_id() && plan.target_period_id() == pair->period_id() &&
+           plan.db_id() > 0 && plan.db_id() == pb.db_id() && plan.table_id() == base->table_id() &&
+           pb.table_id() == base->table_id() && pb.partition_id() == base->partition_id() &&
+           pb.tablet_schema_hash() == base->schema_hash() && plan.mapping().entries_size() > 0 &&
+           !mappings.contains(plan.source_index_id()) &&
+           !mappings.contains(plan.companion_index_id()) &&
+           changelog_pair::matches_staged_rowset(plan, pb);
 }
 
 void TabletManager::get_partition_related_tablets(int64_t partition_id,

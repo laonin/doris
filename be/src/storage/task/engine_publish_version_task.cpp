@@ -98,7 +98,7 @@ void EnginePublishVersionTask::add_error_tablet_id(int64_t tablet_id) {
 
 Status EnginePublishVersionTask::execute() {
     Status res = Status::OK();
-    std::unordered_map<int64_t, std::shared_ptr<const PChangelogWriteColumnMappings>> mappings;
+    TabletManager::ChangelogPublishMappings mappings;
     for (const auto& snapshot : _publish_version_req.changelog_column_mappings) {
         if (!snapshot.__isset.source_index_id || !snapshot.__isset.mappings) {
             return Status::InvalidArgument("publish changelog snapshot misses index/mapping");
@@ -336,13 +336,14 @@ Status EnginePublishVersionTask::execute() {
                              << ", version=" << par_ver_info.version;
             } else {
                 // A private companion shares the partition but is not a participant
-                // in this base-only transaction. Do not report it as success or error.
+                // in this table's base-only write. Do not report it as success or error.
                 if (tablet->is_changelog_tablet() && tablet->partition_id() == partition_id &&
                     tablet->tablet_uid() == tablet_info.tablet_uid &&
-                    _publish_version_req.__isset.changelog_column_mappings && mappings.empty() &&
+                    _publish_version_req.__isset.changelog_column_mappings &&
                     _publish_version_req.__isset.base_tablet_ids &&
                     _engine.tablet_manager()->is_private_changelog_for_publish(
-                            tablet, transaction_id, version, _publish_version_req.base_tablet_ids)) {
+                            tablet, transaction_id, version, _publish_version_req.base_tablet_ids,
+                            mappings)) {
                     continue;
                 }
                 // check if the version exist, if not exist, then set publish failed

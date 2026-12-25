@@ -3485,6 +3485,31 @@ TEST_F(ChangelogPairManagerTest, RepublishBaseOnlyVersionWhilePreparationOrClean
     ASSERT_TRUE(cancel(op).ok());
 }
 
+TEST_F(ChangelogPairManagerTest, MixedTablePublishIgnoresOnlyAnUnmappedPrivateCompanion) {
+    TChangelogInspectResult source;
+    ASSERT_NO_FATAL_FAILURE(check_published_source(true, false, false, true, false, false, nullptr,
+                                                   &source));
+    auto req = base_republish_request();
+    TChangelogIndexWriteSnapshot other;
+    other.__set_source_index_id(901);
+    other.__set_mappings(source.observed.plan.mapping);
+    req.__set_changelog_column_mappings({other});
+    check_base_republish(req, false, false);
+
+    auto local = other;
+    for (auto id : {source.observed.plan.source_index_id, source.observed.plan.companion_index_id}) {
+        local.__set_source_index_id(id);
+        req.__set_changelog_column_mappings({other, local});
+        check_base_republish(req, false, true);
+    }
+    req.__set_changelog_column_mappings({other});
+    req.__set_transaction_id(74);
+    check_base_republish(req, false, true);
+    req.__set_transaction_id(73);
+    req.__isset.base_tablet_ids = false;
+    check_base_republish(req, false, true);
+}
+
 TEST_F(ChangelogPairManagerTest, PublishedOwnerKeepsCompanionInVersionReport) {
     Activation decision;
     ASSERT_NO_FATAL_FAILURE(activation_fixture(&decision));
