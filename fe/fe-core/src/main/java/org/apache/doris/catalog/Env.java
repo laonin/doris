@@ -2931,7 +2931,18 @@ public class Env {
         } finally {
             table.writeUnlock();
         }
+        trackChangelogCancellation(info);
         return true;
+    }
+
+    // Discovery runs once per term. A durable cancellation can arrive after that pass
+    // without a local begin() (for example, a recovered preparation). Only queue a hint
+    // after installation and unlock. Recovery resolves the current intent before any RPC.
+    private void trackChangelogCancellation(ChangelogSwitchInfo info) {
+        if (info.getState() == ChangelogSwitchInfo.State.CANCELLED && info.getPlacement() != null
+                && !isCheckpointThread() && isMaster() && isReady()) {
+            getSchemaChangeHandler().trackChangelogPreparation(info);
+        }
     }
 
     public void replayChangelogActivation(ChangelogSwitchInfo.ActivationRecord record)
@@ -2970,8 +2981,11 @@ public class Env {
         } finally {
             table.writeUnlock();
         }
-        if (applied && info.getState() == ChangelogSwitchInfo.State.DISABLED) {
-            onTableChanged(table);
+        if (applied) {
+            trackChangelogCancellation(info);
+            if (info.getState() == ChangelogSwitchInfo.State.DISABLED) {
+                onTableChanged(table);
+            }
         }
     }
 

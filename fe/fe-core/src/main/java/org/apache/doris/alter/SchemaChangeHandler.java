@@ -67,6 +67,7 @@ import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.MarkedCountDownLatch;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.Pair;
@@ -113,6 +114,7 @@ import org.apache.doris.task.AgentTaskExecutor;
 import org.apache.doris.task.AgentTaskQueue;
 import org.apache.doris.task.ClearAlterTask;
 import org.apache.doris.task.UpdateTabletMetaInfoTask;
+import org.apache.doris.thrift.BackendService;
 import org.apache.doris.thrift.TColumn;
 import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.thrift.TStorageFormat;
@@ -146,6 +148,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntSupplier;
@@ -2183,10 +2186,27 @@ public class SchemaChangeHandler extends AlterHandler {
         runIndexChangeJob();
         if (Config.enable_feature_changelog && !Config.forbid_running_alter_job && !Config.isCloudMode()) {
             Env env = Env.getCurrentEnv();
-            changelogRecovery.schedule(env, schemaChangeThreadPool,
-                    ChangelogPreparation.client(env, ClientPool.backendPool));
+            scheduleChangelogRecovery(env, schemaChangeThreadPool, ClientPool.backendPool);
         }
         cycleCount++;
+    }
+
+    // Internal handoff only. The caller must have checked ALTER privileges. Do not
+    // route structural ALTER here until the publication and recovery gates are met.
+    ChangelogSwitchInfo requestChangelogPreparation(Database db, OlapTable table, ChangelogAlterPlan plan)
+            throws UserException {
+        ChangelogAlterPlan.checkFeatureEnabled();
+        Env env = Env.getCurrentEnv();
+        if (Config.forbid_running_alter_job || !env.isMaster() || !env.isReady()
+                || env.getSchemaChangeHandler() != this || plan.getKind() != ChangelogAlterPlan.Kind.ENABLE) {
+            throw new DdlException("Cannot schedule changelog preparation");
+        }
+        ChangelogAlterPlan.checkCluster();
+        return ChangelogPreparation.begin(env, db, table, plan);
+    }
+
+    void scheduleChangelogRecovery(Env env, Executor executor, GenericPool<BackendService.Client> pool) {
+        changelogRecovery.schedule(env, executor, ChangelogPreparation.client(env, pool));
     }
 
     public void trackChangelogPreparation(ChangelogSwitchInfo job) {

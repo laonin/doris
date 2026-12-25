@@ -17,6 +17,7 @@
 
 package org.apache.doris.persist;
 
+import org.apache.doris.alter.SchemaChangeHandler;
 import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
@@ -74,6 +75,7 @@ class ChangelogSwitchInfoTest {
     private static final long LAST = TSOTimestamp.composeRealTso(20000, 1);
     private static final long END = TSOTimestamp.composeRealTso(30000, 1);
     private final Env env = Mockito.mock(Env.class);
+    private final SchemaChangeHandler handler = Mockito.mock(SchemaChangeHandler.class);
     private final Database db = Mockito.mock(Database.class);
     private final EditLog log = Mockito.mock(EditLog.class);
     private final OlapTable table = new OlapTable(2, "t", List.of(), KeysType.DUP_KEYS,
@@ -89,6 +91,7 @@ class ChangelogSwitchInfoTest {
         InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
         Mockito.when(env.isMaster()).thenReturn(true);
         Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(env.getSchemaChangeHandler()).thenReturn(handler);
         Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
         Mockito.when(catalog.getDbOrMetaException(1L)).thenReturn(db);
         Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(table);
@@ -136,6 +139,8 @@ class ChangelogSwitchInfoTest {
         env.replayChangelogSwitchIntent(cancel);
         Assertions.assertNull(table.reserveStagedChangelogLsns(env, ready, 4));
         env.replayChangelogSwitchIntent(cancel.cleaned());
+        Mockito.verify(handler).trackChangelogPreparation(Mockito.same(cancel));
+        Mockito.verifyNoMoreInteractions(handler);
         OlapTable restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
         Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(restored);
         Mockito.when(db.getTableNullable(2L)).thenReturn(restored);

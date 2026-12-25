@@ -54,6 +54,7 @@ import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.BackendHbResponse;
+import org.apache.doris.system.Frontend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.BackendService;
 import org.apache.doris.thrift.TChangelogDeriveRequest;
@@ -4054,6 +4055,166 @@ class ChangelogStagedSchemaTest {
         });
         Assertions.assertEquals(job.getPlacement().getPairs().keySet(), calls.stream().collect(Collectors.toSet()));
         Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, table.getChangelogSwitchIntent().getState());
+    }
+
+    @SuppressWarnings("unchecked")
+    private GenericPool<BackendService.Client> pairPool(Env env, ChangelogStagedSchema.PairSender reply)
+            throws Exception {
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        ImmutableMap<Long, Backend> nodes = ImmutableMap.of(9L, cleanupBackend(9L, 11L), 10L, cleanupBackend(10L, 12L));
+        Mockito.when(cluster.getAllBackendsByAllCluster()).thenReturn(nodes);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        for (Backend node : nodes.values()) {
+            Mockito.when(cluster.getBackend(node.getId())).thenReturn(node);
+            BackendService.Client client = Mockito.mock(BackendService.Client.class);
+            TNetworkAddress address = new TNetworkAddress(node.getHost(), node.getBePort());
+            Mockito.when(pool.borrowObject(address)).thenReturn(client);
+            Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call ->
+                    reply.send(node.getId(), call.getArgument(0)));
+        }
+        return pool;
+    }
+
+    @Test
+    void installedCancellationWakesIdleRecoveryInSameEpoch() throws Exception {
+        checkCancellationHandoff(false);
+    }
+
+    @Test
+    void replayedCancellationWakesIdleRecoveryInSameEpoch() throws Exception {
+        checkCancellationHandoff(true);
+    }
+
+    private void checkCancellationHandoff(boolean replay) throws Exception {
+        OlapTable source = existingTable();
+        Env producer = journalLeader(source, new ArrayList<>());
+        ChangelogSwitchInfo job = startCleanupJob(producer, source);
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        SchemaChangeHandler handler = new SchemaChangeHandler();
+        Mockito.when(env.getSchemaChangeHandler()).thenReturn(handler);
+        handler.scheduleChangelogRecovery(env, Runnable::run,
+                pairPool(env, (be, op) -> Assertions.fail("initial discovery")));
+        env.replayChangelogSwitchIntent(reload(job));
+        var cancelled = reload(job.cancelled());
+        if (replay) {
+            env.replayChangelogSwitchIntent(cancelled);
+        } else {
+            env.recordChangelogSwitchIntent(cancelled);
+        }
+        int initial = replay ? 0 : 1;
+        Assertions.assertEquals(initial, journal.size());
+        Assertions.assertSame(cancelled, table.getChangelogSwitchIntent());
+        List<Long> sent = new ArrayList<>();
+        var pool = pairPool(env, (be, op) -> {
+            Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+            Assertions.assertSame(cancelled, table.getChangelogSwitchIntent());
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(job.getJobId(), op.getJobId());
+            var pair = job.getPlacement().getPairs().get(op.getBaseReplicaId());
+            Assertions.assertEquals(pair.getBackendId(), be);
+            Assertions.assertEquals(pair.getPathHash(), op.getPathHash());
+            Assertions.assertEquals(pair.getCompanionId(), op.getCompanion().getTabletId());
+            sent.add(op.getBaseReplicaId());
+            if (sent.size() == 1) {
+                throw new TException("unconfirmed cancel");
+            }
+            return new TStatus(TStatusCode.OK);
+        });
+        var keys = job.getPlacement().getPairs().keySet();
+        handler.scheduleChangelogRecovery(env, Runnable::run, pool);
+        Assertions.assertEquals(keys.size(), sent.size());
+        Assertions.assertEquals(keys, Set.copyOf(sent));
+        Assertions.assertSame(cancelled, table.getChangelogSwitchIntent());
+        Assertions.assertEquals(initial, journal.size());
+        handler.scheduleChangelogRecovery(env, Runnable::run, pool);
+        Assertions.assertEquals(2 * keys.size(), sent.size());
+        Assertions.assertEquals(keys, Set.copyOf(sent.subList(keys.size(), sent.size())));
+        Assertions.assertEquals(initial + 1, journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(initial).getState());
+        Assertions.assertTrue(table.getChangelogSwitchIntent().isReleased());
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertSame(table, env.getInternalCatalog().getDbNullable(1L).getTableNullable(2L));
+        Assertions.assertEquals(job.getSourcePeriodId(), table.getChangelogPeriodId());
+        env.replayChangelogSwitchIntent(cancelled);
+        handler.scheduleChangelogRecovery(env, Runnable::run,
+                pairPool(env, (be, op) -> Assertions.fail("stale cancellation")));
+        Mockito.verify(env.getInternalCatalog(), Mockito.times(1)).getDbIds();
+    }
+
+    private ChangelogSwitchInfo requestPreparation(SchemaChangeHandler handler, Env env, OlapTable table,
+            List<ChangelogSwitchInfo> journal) throws Exception {
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        Frontend fe = Mockito.mock(Frontend.class);
+        SystemInfoService cluster = env.getClusterInfo();
+        Mockito.when(env.getFrontends(null)).thenReturn(List.of(fe));
+        Mockito.when(fe.supportsOnlineChangelog()).thenReturn(false, true);
+        try (var current = Mockito.mockStatic(Env.class);
+                var gates = Mockito.mockStatic(ChangelogAlterPlan.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            current.when(Env::getCurrentSystemInfo).thenReturn(cluster);
+            // Stub the feature flag only. Exercise the real cluster capability check.
+            gates.when(ChangelogAlterPlan::checkCluster).thenCallRealMethod();
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> handler.requestChangelogPreparation(db, table, plan));
+            Assertions.assertTrue(journal.isEmpty());
+            var job = handler.requestChangelogPreparation(db, table, plan);
+            gates.verify(ChangelogAlterPlan::checkFeatureEnabled, Mockito.times(2));
+            return job;
+        }
+    }
+
+    @Test
+    void beginAndAutomaticCancellationUseTheSameHandlerUntilCleaned() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        SchemaChangeHandler handler = new SchemaChangeHandler();
+        Mockito.when(env.getSchemaChangeHandler()).thenReturn(handler);
+        handler.scheduleChangelogRecovery(env, Runnable::run,
+                pairPool(env, (be, op) -> Assertions.fail("initial discovery")));
+        ChangelogSwitchInfo job = requestPreparation(handler, env, table, journal);
+        AtomicLong prepares = new AtomicLong();
+        List<Long> cancels = new ArrayList<>();
+        var pool = pairPool(env, (be, op) -> {
+            Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+            Assertions.assertEquals(job.getJobId(), op.getJobId());
+            var pair = job.getPlacement().getPairs().get(op.getBaseReplicaId());
+            Assertions.assertEquals(pair.getBackendId(), be);
+            Assertions.assertEquals(pair.getPathHash(), op.getPathHash());
+            Assertions.assertEquals(pair.getCompanionId(), op.getCompanion().getTabletId());
+            if (op.getAction() == TChangelogPairAction.PREPARE) {
+                Assertions.assertEquals(1, journal.size());
+                return new TStatus(prepares.incrementAndGet() == 1 ? TStatusCode.OK : TStatusCode.INTERNAL_ERROR);
+            }
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, journal.get(1).getState());
+            cancels.add(op.getBaseReplicaId());
+            if (cancels.size() == 1) {
+                throw new TException("lost cancel");
+            }
+            return new TStatus(TStatusCode.OK);
+        });
+        handler.scheduleChangelogRecovery(env, Runnable::run, pool);
+        Assertions.assertEquals(2L, prepares.get());
+        Assertions.assertEquals(2, journal.size());
+        var keys = job.getPlacement().getPairs().keySet();
+        Assertions.assertEquals(keys.size(), cancels.size());
+        Assertions.assertEquals(keys, Set.copyOf(cancels));
+        handler.scheduleChangelogRecovery(env, Runnable::run, pool);
+        Assertions.assertEquals(2 * keys.size(), cancels.size());
+        Assertions.assertEquals(keys, Set.copyOf(cancels.subList(keys.size(), cancels.size())));
+        Assertions.assertEquals(3, journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARING, journal.get(0).getState());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(2).getState());
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertSame(table, env.getInternalCatalog().getDbNullable(1L).getTableNullable(2L));
+        Assertions.assertEquals(job.getSourcePeriodId(), table.getChangelogPeriodId());
+        Mockito.verify(env.getInternalCatalog(), Mockito.times(1)).getDbIds();
     }
 
     @Test
