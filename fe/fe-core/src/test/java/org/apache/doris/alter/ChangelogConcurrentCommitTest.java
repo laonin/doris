@@ -120,6 +120,13 @@ class ChangelogConcurrentCommitTest {
     }
 
     private ChangelogSwitchInfo replayPreparation(Env env, Database db, OlapTable table) throws Exception {
+        ChangelogSwitchInfo intent = buildPreparation(db, table);
+        env.replayChangelogSwitchIntent(intent);
+        env.replayChangelogSwitchIntent(intent.prepared());
+        return table.getChangelogSwitchIntent();
+    }
+
+    private ChangelogSwitchInfo buildPreparation(Database db, OlapTable table) throws Exception {
         ChangelogAlterPlan plan = ChangelogAlterPlan.analyze(table.getName(), new ChangelogConfig(),
                 Map.of("changelog.enable", "true"));
         ChangelogSwitchInfo job;
@@ -133,9 +140,7 @@ class ChangelogConcurrentCommitTest {
         } finally {
             table.readUnlock();
         }
-        env.replayChangelogSwitchIntent(job);
-        env.replayChangelogSwitchIntent(job.prepared());
-        return table.getChangelogSwitchIntent();
+        return job;
     }
 
     private TxnWriteSchemaSnapshot plan(Database db, OlapTable table, long id) {
@@ -379,6 +384,11 @@ class ChangelogConcurrentCommitTest {
     @Test
     void writesSeeOrderedActivationBeforeJournalConfirmation() throws Exception {
         handoff("delayed");
+    }
+
+    @Test
+    void newLeaderPublishesCommittedMappedWriteWithoutReplanOrResubmission() throws Exception {
+        handoff("replayCommitted");
     }
 
     @Test
@@ -1000,7 +1010,10 @@ class ChangelogConcurrentCommitTest {
             }
             Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
             Partition second = table.getPartition(SECOND_PARTITION);
-            ChangelogSwitchInfo job = replayPreparation(env, db, table);
+            ChangelogSwitchInfo initial = buildPreparation(db, table);
+            ChangelogSwitchInfo job = initial.prepared();
+            env.replayChangelogSwitchIntent(initial);
+            env.replayChangelogSwitchIntent(job);
             long a = first.getCommittedVersion();
             long b = second.getCommittedVersion();
             env.replayChangelogSwitchIntent(job.withFrozenCut(500, Map.of(first.getId(), a, second.getId(), b)));
@@ -1154,7 +1167,7 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(1, examined.get());
             }
             boolean successful = mode.startsWith("journalPublished") || "delayed".equals(mode)
-                    || "confirmed".equals(mode) || "removed".equals(mode)
+                    || "confirmed".equals(mode) || "removed".equals(mode) || "replayCommitted".equals(mode)
                     || "journalReady".equals(mode) || "journalSchedule".equals(mode)
                     || "journalScheduleAbort".equals(mode);
             Assertions.assertEquals("lastWriter".equals(mode), admitted.get() > 0);
@@ -1247,6 +1260,40 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(org.apache.doris.persist.OperationType.OP_CHANGELOG_ACTIVATION,
                         input.readShort());
                 var record = ChangelogSwitchInfo.ActivationRecord.read(input);
+                if ("replayCommitted".equals(mode)) {
+                    String committed = GsonUtils.GSON.toJson(txn);
+                    Env successor = CatalogTestUtil.createTestCatalog();
+                    Database recoveredDb = successor.getInternalCatalog().getDbOrMetaException(db.getId());
+                    OlapTable recovered = (OlapTable) recoveredDb.getTableOrMetaException(table.getId());
+                    setupTable(recoveredDb, recovered);
+                    for (var intent : List.of(initial, job, record.getPrepared())) {
+                        successor.replayChangelogSwitchIntent(GsonUtils.GSON.fromJson(
+                                GsonUtils.GSON.toJson(intent), ChangelogSwitchInfo.class));
+                    }
+                    successor.replayChangelogActivation(record);
+                    GlobalTransactionMgr recoveredMgr = (GlobalTransactionMgr) successor.getGlobalTransactionMgr();
+                    recoveredMgr.setEditLog(successor.getEditLog());
+                    recoveredMgr.replayUpsertTransactionState(
+                            GsonUtils.GSON.fromJson(committed, TransactionState.class));
+                    var pending = recoveredMgr.getTransactionState(db.getId(), writer);
+                    Assertions.assertEquals(TransactionStatus.COMMITTED, pending.getTransactionStatus());
+                    Assertions.assertEquals(schema.getChangelogMappings(), pending.getChangelogWriteMappings(writer));
+                    Assertions.assertTrue(pending.getPublishVersionTasks().isEmpty());
+                    finishMapped(recoveredMgr, recoveredDb, recovered, writer, a, b, true);
+                    // A duplicate activation and a late COMMITTED entry must not resurrect this write.
+                    successor.replayChangelogActivation(record);
+                    recoveredMgr.replayUpsertTransactionState(
+                            GsonUtils.GSON.fromJson(committed, TransactionState.class));
+                    Assertions.assertEquals(TransactionStatus.VISIBLE,
+                            recoveredMgr.getTransactionState(db.getId(), writer).getTransactionStatus());
+                    Assertions.assertEquals(a + 1, recovered.getPartition(first.getId()).getCommittedVersion());
+                    Assertions.assertEquals(b + 1, recovered.getPartition(second.getId()).getCommittedVersion());
+                    Assertions.assertEquals(a + 1, recovered.getPartition(first.getId()).getVisibleVersion());
+                    Assertions.assertEquals(b + 1, recovered.getPartition(second.getId()).getVisibleVersion());
+                    Assertions.assertTrue(pass.activation.sameActivation(
+                            recovered.captureChangelogActivation(job.getJobId())));
+                    return;
+                }
                 env.replayChangelogActivation(record);
                 Assertions.assertEquals(a + 1, first.getCommittedVersion());
                 Assertions.assertEquals(b + 1, second.getCommittedVersion());
