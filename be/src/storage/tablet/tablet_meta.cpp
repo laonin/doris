@@ -296,6 +296,7 @@ TabletMeta::TabletMeta(const TabletMeta& b)
           _row_ttl_config(b._row_ttl_config),
           _tablet_role(b._tablet_role),
           _changelog_tablet_id(b._changelog_tablet_id),
+          _changelog_pair(b._changelog_pair),
           _compaction_policy(b._compaction_policy),
           _time_series_compaction_goal_size_mbytes(b._time_series_compaction_goal_size_mbytes),
           _time_series_compaction_file_count_threshold(
@@ -751,6 +752,24 @@ Status TabletMeta::save(const string& file_path, const TabletMetaPB& tablet_meta
     return Status::OK();
 }
 
+Status TabletMeta::save_changelog_pair(DataDir* data_dir, const ChangelogPairPB& pair) {
+    std::lock_guard lock(_meta_lock);
+    auto previous = _changelog_pair;
+    auto active = _changelog_tablet_id;
+    _changelog_pair = pair;
+    if (pair.phase() == ChangelogPairPB::PUBLISHED) {
+        _changelog_tablet_id = pair.companion_tablet_id();
+    }
+    std::string encoded;
+    serialize(&encoded);
+    auto status = TabletMetaManager::save(data_dir, tablet_id(), schema_hash(), encoded);
+    if (!status.ok()) {
+        _changelog_pair = std::move(previous);
+        _changelog_tablet_id = active;
+    }
+    return status;
+}
+
 Status TabletMeta::save_meta(DataDir* data_dir) {
     std::lock_guard<std::shared_mutex> wrlock(_meta_lock);
     return _save_meta(data_dir);
@@ -961,6 +980,10 @@ void TabletMeta::init_from_pb(const TabletMetaPB& tablet_meta_pb) {
     }
     _tablet_role = tablet_meta_pb.tablet_role();
     _changelog_tablet_id = tablet_meta_pb.changelog_tablet_id();
+    _changelog_pair.reset();
+    if (tablet_meta_pb.has_changelog_pair()) {
+        _changelog_pair = tablet_meta_pb.changelog_pair();
+    }
     // The policy of a changelog tablet is chosen by its role, which is persisted as a number,
     // not by the persisted policy string, which can name a policy this build does not know.
     // Example: a changelog tablet whose meta was written with an older policy name. Looked
@@ -1076,6 +1099,11 @@ void TabletMeta::to_meta_pb(TabletMetaPB* tablet_meta_pb, bool cloud_get_rowset_
         *tablet_meta_pb->mutable_row_ttl_config() = _row_ttl_config;
     }
     tablet_meta_pb->set_tablet_role(_tablet_role);
+    if (_changelog_pair) {
+        *tablet_meta_pb->mutable_changelog_pair() = *_changelog_pair;
+    } else {
+        tablet_meta_pb->clear_changelog_pair();
+    }
     if (_changelog_tablet_id > 0) {
         tablet_meta_pb->set_changelog_tablet_id(_changelog_tablet_id);
     }
@@ -1327,6 +1355,11 @@ bool operator==(const TabletMeta& a, const TabletMeta& b) {
     if (a._preferred_rowset_type != b._preferred_rowset_type) return false;
     if (a._storage_policy_id != b._storage_policy_id) return false;
     if (a._changelog_tablet_id != b._changelog_tablet_id) return false;
+    if (a._changelog_pair.has_value() != b._changelog_pair.has_value()) return false;
+    if (a._changelog_pair &&
+        a._changelog_pair->SerializeAsString() != b._changelog_pair->SerializeAsString()) {
+        return false;
+    }
     if (a._compaction_policy != b._compaction_policy) return false;
     if (a._time_series_compaction_goal_size_mbytes != b._time_series_compaction_goal_size_mbytes)
         return false;

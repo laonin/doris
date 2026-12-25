@@ -53,6 +53,9 @@ public:
 
     Status get(ColumnFamilyIndex column_family_index, const std::string& key, std::string* value);
 
+    Status get_snapshot(ColumnFamilyIndex column_family_index, const std::vector<std::string>& keys,
+                        const std::string& absent_key, std::vector<std::string>* values);
+
     bool key_may_exist(ColumnFamilyIndex column_family_index, const std::string& key,
                        std::string* value);
 

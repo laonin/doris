@@ -87,6 +87,16 @@ public:
         return _changelog_index_schemas;
     }
 
+    // A candidate is not an active index. A reused schema must not lend its
+    // binding to a different transaction, child or rollup.
+    const PStagedChangelogWrite* staged_changelog_write(int64_t txn_id, int64_t index_id) const {
+        if (_staged_write && _staged_write->write_txn_id() == txn_id &&
+            _staged_write->source_index_id() == index_id) {
+            return _staged_write.get();
+        }
+        return nullptr;
+    }
+
     void to_protobuf(POlapTableSchemaParam* pschema) const;
 
     // NOTE: this function is not thread-safe.
@@ -131,6 +141,8 @@ public:
     Status init_unique_key_update_mode(const TOlapTableSchemaParam& tschema);
 
 private:
+    void _capture_staged_write(const PStagedChangelogWrite& staged);
+    std::unique_ptr<const PStagedChangelogWrite> _staged_write;
     int64_t _db_id = 0;
     int64_t _table_id = 0;
     int64_t _version = 0;

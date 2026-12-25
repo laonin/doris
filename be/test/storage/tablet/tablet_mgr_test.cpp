@@ -16,15 +16,26 @@
 // under the License.
 
 #include <gen_cpp/AgentService_types.h>
+#include <gen_cpp/BackendService_types.h>
 #include <gen_cpp/Descriptors_types.h>
+#include <gen_cpp/MasterService_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gmock/gmock-actions.h>
 #include <gmock/gmock-matchers.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
+#include <thrift/protocol/TBinaryProtocol.h>
+#include <thrift/transport/TBufferTransports.h>
 
 #include <algorithm>
+#include <chrono>
+#include <future>
+#include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -32,11 +43,15 @@
 #include "common/config.h"
 #include "common/metrics/doris_metrics.h"
 #include "common/status.h"
+#include "core/block/block.h"
+#include "cpp/sync_point.h"
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "storage/compaction/cumulative_compaction_policy.h"
 #include "storage/compaction/cumulative_compaction_time_series_policy.h"
+#include "service/backend_options.h"
+#include "service/backend_service.h"
 #include "storage/data_dir.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
@@ -44,11 +59,23 @@
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_meta.h"
+#include "storage/rowset/rowset_meta_manager.h"
+#include "storage/rowset/rowset_reader.h"
+#include "storage/rowset/rowset_reader_context.h"
+#include "storage/rowset/rowset_writer.h"
+#include "storage/rowset/rowset_writer_context.h"
+#include "storage/rowset_id.h"
+#include "storage/schema.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet.h"
+#include "storage/txn/txn_manager.h"
+#include "storage/utils.h"
+#include "testutil/index_storage_test_util.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_meta_manager.h"
+#include "storage/tablet/tablet_schema.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -173,6 +200,91 @@ public:
         return tablet;
     }
 
+    void verify_cancel_retry(int64_t id, TChangelogPairRequest& op) {
+        op.__set_action(TChangelogPairAction::CANCEL);
+        ASSERT_TRUE(_tablet_mgr->switch_changelog_pair(op).ok());
+        ASSERT_TRUE(_tablet_mgr->switch_changelog_pair(op).ok());
+        EXPECT_EQ(nullptr, _tablet_mgr->get_tablet(id + 3));
+        op.__set_action(TChangelogPairAction::PREPARE);
+        EXPECT_FALSE(_tablet_mgr->switch_changelog_pair(op).ok());
+    }
+
+    void verify_publish_retry(int64_t id, TChangelogPairRequest& op, const TabletSharedPtr& base,
+                              const TabletSharedPtr& companion) {
+        op.__set_action(TChangelogPairAction::PUBLISH);
+        ASSERT_TRUE(_tablet_mgr->switch_changelog_pair(op).ok());
+        ASSERT_TRUE(_tablet_mgr->switch_changelog_pair(op).ok());
+        op.__set_action(TChangelogPairAction::CANCEL);
+        EXPECT_FALSE(_tablet_mgr->switch_changelog_pair(op).ok());
+        EXPECT_EQ(id + 3, base->tablet_meta()->changelog_tablet_id());
+        EXPECT_EQ(companion, _tablet_mgr->get_tablet(id + 3));
+    }
+
+    void check_empty_companion(int64_t id, TChangelogPairRequest& op, const TabletSharedPtr& base,
+                               RuntimeProfile& profile) {
+        const auto& req = op.companion;
+        op.__set_path_hash(static_cast<int64_t>(_data_dir->path_hash()) ^ 1);
+        EXPECT_FALSE(_tablet_mgr->switch_changelog_pair(op).ok());
+        EXPECT_EQ(nullptr, _tablet_mgr->get_tablet(id + 3));
+        op.__set_path_hash(static_cast<int64_t>(_data_dir->path_hash()));
+        ASSERT_TRUE(_tablet_mgr->switch_changelog_pair(op).ok());
+        auto companion = _tablet_mgr->get_tablet(id + 3);
+        ASSERT_NE(nullptr, companion);
+        EXPECT_EQ(_data_dir, companion->data_dir());
+        EXPECT_EQ(0, companion->num_rows());
+        EXPECT_EQ(Version(0, id), companion->max_version());
+        EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
+        EXPECT_TRUE(_tablet_mgr->switch_changelog_pair(op).ok());
+        EXPECT_EQ(companion, _tablet_mgr->get_tablet(id + 3));
+        EXPECT_FALSE(_tablet_mgr->create_tablet(req, {_data_dir}, &profile).ok());
+        EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
+        if (id == 40) {
+            verify_cancel_retry(id, op);
+        } else {
+            verify_publish_retry(id, op, base, companion);
+        }
+    }
+
+    void check_existing_history(int64_t id, const TTabletSchema& schema) {
+        RuntimeProfile profile("ChangelogPairTest");
+        TCreateTabletReq req;
+        req.__set_table_id(123);
+        req.__set_partition_id(id);
+        req.__set_tablet_id(id + 1);
+        req.__set_replica_id(id + 2);
+        req.__set_tablet_schema(schema);
+        req.__set_version(id - 1);
+        ASSERT_TRUE(_tablet_mgr->create_tablet(req, {_data_dir}, &profile).ok());
+        auto base = _tablet_mgr->get_tablet(id + 1);
+        ASSERT_NE(nullptr, base);
+        auto rows = std::make_shared<RowsetMeta>();
+        rows->set_version(Version(id, id));
+        rows->set_tablet_id(base->tablet_id());
+        rows->set_tablet_uid(base->tablet_uid());
+        rows->set_rowset_id(k_engine->next_rowset_id());
+        rows->set_num_rows(100 * id);
+        ASSERT_TRUE(base->add_inc_rowset(std::make_shared<BetaRowset>(base->tablet_schema(), rows,
+                                                                      base->tablet_path()))
+                            .ok());
+        ASSERT_EQ(id * 100, base->num_rows());
+
+        req.__set_version(id);
+        req.__set_base_tablet_id(base->tablet_id());
+        req.__set_base_schema_hash(base->schema_hash());
+        req.__set_tablet_id(id + 3);
+        req.__set_replica_id(id + 4);
+        req.__set_tablet_role(TTabletRole::TABLET_ROLE_CHANGELOG);
+        TChangelogPairRequest op;
+        op.__set_job_id(12345);
+        op.__set_period_id(12345);
+        op.__set_action(TChangelogPairAction::PREPARE);
+        op.__set_base_replica_id(base->replica_id());
+        op.__set_companion(req);
+        check_empty_companion(id, op, base, profile);
+        EXPECT_EQ(100 * id, base->num_rows());
+        EXPECT_EQ(id, base->max_version().second);
+    }
+
     StorageEngine* k_engine;
 
 private:
@@ -186,6 +298,1270 @@ DORIS_TEST_SUITE_CONFIG(TabletMgrTest) {
     config::tablet_map_shard_size = 1;
     config::txn_map_shard_size = 1;
     config::txn_shard_size = 1;
+}
+
+TEST_F(TabletMgrTest, ChangelogPairEmptyHistoryAndRetry) {
+    TColumn column;
+    column.column_type.type = TPrimitiveType::INT;
+    column.__set_column_name("k");
+    column.__set_is_key(true);
+    TTabletSchema schema;
+    schema.__set_short_key_column_count(1);
+    schema.__set_schema_hash(3333);
+    schema.__set_keys_type(TKeysType::DUP_KEYS);
+    schema.__set_storage_type(TStorageType::COLUMN);
+    schema.__set_columns({column});
+    check_existing_history(40, schema);
+    check_existing_history(50, schema);
+}
+
+class ChangelogPairManagerTest : public testing::Test {
+protected:
+    using Action = TChangelogPairAction;
+
+    void SetUp() override {
+        previous = std::move(ExecEnv::GetInstance()->_storage_engine);
+        ASSERT_TRUE(open_store().ok());
+        ASSERT_TRUE(create_base(dir.get(), 456, 101, 201, 5, &op).ok());
+    }
+
+    Status create_base(DataDir* store, int64_t partition, int64_t id, int64_t replica,
+                       int64_t version, TChangelogPairRequest* request) {
+        TColumn key;
+        key.column_type.type = TPrimitiveType::INT;
+        key.__set_column_name("k");
+        key.__set_is_key(true);
+        TTabletSchema schema;
+        schema.__set_short_key_column_count(1);
+        schema.__set_schema_hash(3333);
+        schema.__set_keys_type(TKeysType::DUP_KEYS);
+        schema.__set_storage_type(TStorageType::COLUMN);
+        schema.__set_columns({key});
+        TCreateTabletReq req;
+        req.__set_table_id(123);
+        req.__set_partition_id(partition);
+        req.__set_tablet_id(id);
+        req.__set_replica_id(replica);
+        req.__set_tablet_schema(schema);
+        req.__set_version(version);
+        RuntimeProfile profile("CreateBase");
+        RETURN_IF_ERROR(mgr->create_tablet(req, {store}, &profile));
+        req.__set_base_tablet_id(id);
+        req.__set_base_schema_hash(3333);
+        req.__set_tablet_id(id + 1);
+        req.__set_replica_id(replica + 1);
+        req.__set_tablet_role(TTabletRole::TABLET_ROLE_CHANGELOG);
+        req.tablet_schema.__set_schema_hash(4444);
+        request->__set_job_id(11);
+        request->__set_period_id(21);
+        request->__set_base_replica_id(replica);
+        request->__set_path_hash(static_cast<int64_t>(store->path_hash()));
+        request->__set_companion(req);
+        request->__set_action(Action::PREPARE);
+        return Status::OK();
+    }
+
+    void TearDown() override {
+        ExecEnv::GetInstance()->set_storage_engine(std::move(previous));
+        dir.reset();
+        second_dir.reset();
+    }
+
+    Status open_store() {
+        auto* env = ExecEnv::GetInstance();
+        env->set_storage_engine(nullptr);
+        dir.reset();
+        second_dir.reset();
+        EngineOptions options;
+        options.backend_uid = UniqueId::gen_uid();
+        auto installed = std::make_unique<StorageEngine>(options);
+        auto& engine = *installed;
+        env->set_storage_engine(std::move(installed));
+        mgr = engine.tablet_manager();
+        dir = std::make_unique<DataDir>(engine, root.path().string(), 1000000000);
+        return dir->init();
+    }
+
+    Status open_second_dir(const std::string& name = "second") {
+        auto path = (root.path() / name).string();
+        RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(path));
+        second_dir = std::make_unique<DataDir>(ExecEnv::GetInstance()->storage_engine().to_local(),
+                                               path);
+        return second_dir->init();
+    }
+
+    struct History {
+        TabletUid uid;
+        RowsetId rowset_id {};
+        int32_t column_id = 0;
+        std::vector<int32_t> keys;
+    };
+
+    Status write_history(TChangelogPairRequest& request, History* history) {
+        auto base = mgr->get_tablet(request.companion.base_tablet_id);
+        auto version = request.companion.version + 1;
+        RowsetWriterContext context;
+        context.version = Version(version, version);
+        context.rowset_state = VISIBLE;
+        context.tablet_schema = base->tablet_schema();
+        auto writer = DORIS_TRY(base->create_rowset_writer(context, false));
+        auto block = context.tablet_schema->create_storage_block();
+        {
+            auto columns = block.mutate_columns_scoped();
+            for (int32_t key : history->keys) {
+                columns.mutable_columns()[0]->insert_data(reinterpret_cast<const char*>(&key),
+                                                          sizeof(key));
+            }
+        }
+        RETURN_IF_ERROR(writer->add_block(&block));
+        RETURN_IF_ERROR(writer->flush());
+        RowsetSharedPtr rows;
+        RETURN_IF_ERROR(writer->build(rows));
+        RETURN_IF_ERROR(base->add_rowset(rows));
+        std::lock_guard lock(base->get_header_lock());
+        base->save_meta();
+        history->column_id = context.tablet_schema->column(0).unique_id();
+        history->uid = base->tablet_uid();
+        history->rowset_id = rows->rowset_id();
+        request.companion.__set_version(version);
+        return Status::OK();
+    }
+
+    static void check_cancelled_identity(const TChangelogPairRequest& request,
+                                         const ChangelogPairPB& pair) {
+        const auto& req = request.companion;
+        EXPECT_EQ(ChangelogPairPB::CANCELLED, pair.phase());
+        EXPECT_EQ(request.job_id, pair.job_id());
+        EXPECT_EQ(request.period_id, pair.period_id());
+        EXPECT_EQ(req.base_tablet_id, pair.base_tablet_id());
+        EXPECT_EQ(request.base_replica_id, pair.base_replica_id());
+        EXPECT_EQ(req.tablet_id, pair.companion_tablet_id());
+        EXPECT_EQ(req.replica_id, pair.companion_replica_id());
+        EXPECT_EQ(req.version, pair.start_version());
+        EXPECT_EQ(request.path_hash, pair.path_hash());
+    }
+
+    void check_delayed_prepare(DataDir* store, const TChangelogPairRequest& request) {
+        const auto& req = request.companion;
+        // A delayed PREPARE must still be fenced after capacity recovers and GC runs.
+        ASSERT_FALSE(store->reach_capacity_limit(0));
+        EXPECT_FALSE(mgr->switch_changelog_pair(request).ok());
+        EXPECT_EQ(nullptr, mgr->get_tablet(req.tablet_id, true));
+        std::vector<int64_t> ids;
+        auto collect = [&](int64_t id, int32_t, std::string_view) {
+            ids.push_back(id);
+            return true;
+        };
+        ASSERT_TRUE(TabletMetaManager::traverse_headers(store->get_meta(), collect).ok());
+        EXPECT_EQ(std::vector<int64_t> {req.base_tablet_id}, ids);
+    }
+
+    static void check_base_identity(const TabletSharedPtr& base,
+                                    const TChangelogPairRequest& request, const History& history) {
+        const auto& req = request.companion;
+        EXPECT_EQ(history.uid, base->tablet_uid());
+        EXPECT_EQ(history.column_id, base->tablet_schema()->column(0).unique_id());
+        EXPECT_EQ(req.table_id, base->table_id());
+        EXPECT_EQ(req.partition_id, base->partition_id());
+        EXPECT_EQ(request.base_replica_id, base->replica_id());
+        EXPECT_EQ(req.base_schema_hash, base->schema_hash());
+        EXPECT_EQ(request.path_hash, static_cast<int64_t>(base->data_dir()->path_hash()));
+        EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
+        EXPECT_EQ(static_cast<int64_t>(history.keys.size()), base->num_rows());
+        const Version version(req.version, req.version);
+        EXPECT_EQ(version, base->max_version());
+    }
+
+    static void check_history(const TabletSharedPtr& base, const Version& version,
+                              const History& history) {
+        RowsetSharedPtr rows;
+        {
+            std::shared_lock lock(base->get_header_lock());
+            rows = base->get_rowset_by_version(version);
+        }
+        ASSERT_NE(nullptr, rows);
+        EXPECT_EQ(history.rowset_id, rows->rowset_id());
+        OlapReaderStatistics stats;
+        RowsetReaderContext context;
+        context.stats = &stats;
+        auto schema = base->tablet_schema();
+        context.read_schema = std::make_shared<ReadSchema>(schema->columns());
+        ASSERT_TRUE(context.read_schema->init_from_tablet_schema(*schema, false).ok());
+        RowsetReaderSharedPtr reader;
+        ASSERT_TRUE(rows->create_reader(&reader).ok());
+        ASSERT_TRUE(reader->init(&context).ok());
+        std::vector<int32_t> keys;
+        Status st;
+        do {
+            auto block = context.read_schema->create_read_block();
+            st = reader->next_batch(&block);
+            for (size_t i = 0; i < block.rows(); ++i) {
+                keys.push_back(static_cast<int32_t>(block.get_by_position(0).column->get_int(i)));
+            }
+        } while (st.ok());
+        ASSERT_TRUE(st.is<ErrorCode::END_OF_FILE>()) << st;
+        EXPECT_EQ(history.keys, keys);
+    }
+
+    void check_partition(DataDir* store, const TChangelogPairRequest& request,
+                         const History& history) {
+        const auto& req = request.companion;
+        auto base = mgr->get_tablet(req.base_tablet_id);
+        ASSERT_NE(nullptr, base);
+        const auto& pair = base->tablet_meta()->changelog_pair();
+        ASSERT_TRUE(pair);
+        check_cancelled_identity(request, *pair);
+        ASSERT_NO_FATAL_FAILURE(check_delayed_prepare(store, request));
+        ASSERT_EQ(base, mgr->get_tablet(req.base_tablet_id));
+        check_base_identity(base, request, history);
+        ASSERT_NO_FATAL_FAILURE(check_history(base, Version(req.version, req.version), history));
+    }
+
+    struct PartialPrepare {
+        TChangelogPairRequest other;
+        History first;
+        History second;
+        std::string staged_path;
+    };
+
+    void prepare_first(PartialPrepare* job) {
+        ASSERT_TRUE(open_second_dir().ok());
+        ASSERT_TRUE(create_base(second_dir.get(), 457, 103, 203, 9, &job->other).ok());
+        ASSERT_NE(op.path_hash, job->other.path_hash);
+        job->first.keys = {10, 11};
+        job->second.keys = {20, 21};
+        ASSERT_TRUE(write_history(op, &job->first).ok());
+        ASSERT_TRUE(write_history(job->other, &job->second).ok());
+
+        ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+        auto staged = mgr->get_tablet(102);
+        ASSERT_NE(nullptr, staged);
+        EXPECT_EQ(dir.get(), staged->data_dir());
+        EXPECT_EQ(Version(0, 6), staged->max_version());
+        EXPECT_EQ(0, staged->num_rows());
+        EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+        job->staged_path = staged->tablet_path();
+    }
+
+    Status persist_unlinked_rowset() {
+        auto staged = mgr->get_tablet(102);
+        RowsetMeta row;
+        row.set_tablet_id(102);
+        row.set_tablet_uid(staged->tablet_uid());
+        row.set_partition_id(staged->partition_id());
+        row.set_txn_id(73);
+        row.set_rowset_state(COMMITTED);
+        row.mark_changelog();
+        row.set_rowset_id(ExecEnv::GetInstance()->storage_engine().to_local().next_rowset_id());
+        return RowsetMetaManager::save(dir->get_meta(), staged->tablet_uid(), row.rowset_id(),
+                                       row.get_rowset_pb());
+    }
+
+    Status prepare_writer(bool attach) {
+        auto* txns = ExecEnv::GetInstance()->storage_engine().to_local().txn_manager();
+        auto base = mgr->get_tablet(101);
+        PUniqueId load;
+        load.set_hi(13);
+        load.set_lo(14);
+        RETURN_IF_ERROR(txns->prepare_txn(456, *base, 73, load));
+        if (attach) {
+            return txns->attach_changelog_tablet_to_txn(456, 73, base->get_tablet_info(),
+                                                        mgr->get_tablet(102));
+        }
+        return Status::OK();
+    }
+
+    Status rollback_writer() {
+        auto* txns = ExecEnv::GetInstance()->storage_engine().to_local().txn_manager();
+        return txns->rollback_txn(456, *mgr->get_tablet(101), 73);
+    }
+
+    Status cancel(TChangelogPairRequest request) {
+        request.__set_action(Action::CANCEL);
+        return mgr->switch_changelog_pair(request);
+    }
+
+    Status relocate_second_dir(const std::string& from, const std::string& to) {
+        RETURN_IF_ERROR(open_store());
+        RETURN_IF_ERROR(
+                io::global_local_filesystem()->rename(root.path() / from, root.path() / to));
+        RETURN_IF_ERROR(open_second_dir(to));
+        RETURN_IF_ERROR(dir->load());
+        return second_dir->load();
+    }
+
+    void reload_and_sweep(const std::string& staged_path) {
+        ASSERT_TRUE(open_store().ok());
+        ASSERT_TRUE(open_second_dir().ok());
+        ASSERT_TRUE(dir->load().ok());
+        ASSERT_TRUE(second_dir->load().ok());
+        ASSERT_EQ(nullptr, mgr->get_tablet(102));
+        ASSERT_NE(nullptr, mgr->get_tablet(102, true));
+        EXPECT_EQ(nullptr, mgr->get_tablet(104, true));
+        ASSERT_TRUE(mgr->start_trash_sweep().ok());
+        bool exists = true;
+        ASSERT_TRUE(io::global_local_filesystem()->exists(staged_path, &exists).ok());
+        EXPECT_FALSE(exists);
+    }
+
+    void check_cleanup_after_restart(const PartialPrepare& job) {
+        ASSERT_NO_FATAL_FAILURE(reload_and_sweep(job.staged_path));
+        ASSERT_NO_FATAL_FAILURE(check_partition(dir.get(), op, job.first));
+        ASSERT_NO_FATAL_FAILURE(check_partition(second_dir.get(), job.other, job.second));
+    }
+
+    // Reload only persisted headers. The old engine and RocksDB handle are gone.
+    Status load(int64_t id, int32_t hash) {
+        auto meta = std::make_shared<TabletMeta>();
+        RETURN_IF_ERROR(TabletMetaManager::get_meta(dir.get(), id, hash, meta));
+        std::string bytes;
+        meta->serialize(&bytes);
+        return mgr->load_tablet_from_meta(dir.get(), id, hash, bytes, false);
+    }
+
+    Status save_intent(const ChangelogPairPB& intent) {
+        auto base = mgr->get_tablet(101);
+        std::lock_guard lock(base->get_header_lock());
+        return base->tablet_meta()->save_changelog_pair(dir.get(), intent);
+    }
+
+    TChangelogPairRequest catch_up(int64_t target) const {
+        auto request = op;
+        request.__set_action(Action::CATCH_UP);
+        request.__set_catch_up_version(target);
+        return request;
+    }
+
+    Status advance(int64_t id, int64_t version, RowsetStatePB state = VISIBLE,
+                   std::optional<int64_t> tso = std::nullopt) {
+        auto tablet = mgr->get_tablet(id);
+        auto rows = std::make_shared<RowsetMeta>();
+        rows->set_version(Version(version, version));
+        rows->set_rowset_state(state);
+        if (tso.has_value()) {
+            rows->set_commit_tso(*tso);
+        }
+        rows->set_empty(true);
+        rows->set_tablet_id(id);
+        rows->set_tablet_uid(tablet->tablet_uid());
+        rows->set_rowset_id(ExecEnv::GetInstance()->storage_engine().to_local().next_rowset_id());
+        return tablet->add_inc_rowset(
+                std::make_shared<BetaRowset>(tablet->tablet_schema(), rows, tablet->tablet_path()));
+    }
+
+    void expect_relocated_companion_rejected(const TabletSharedPtr& relocated) {
+        for (auto action : {Action::PREPARE, Action::PUBLISH, Action::CANCEL}) {
+            op.__set_action(action);
+            EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+            EXPECT_EQ(relocated, mgr->get_tablet(102));
+            EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+        }
+    }
+
+    TChangelogPairRequest next_job() const {
+        auto next = op;
+        next.__set_job_id(12);
+        next.__set_period_id(22);
+        next.companion.__set_tablet_id(103);
+        next.companion.__set_replica_id(203);
+        return next;
+    }
+
+    test::ScopedTempDirectory root {"ChangelogPairManagerTest"};
+    std::unique_ptr<BaseStorageEngine> previous;
+    std::unique_ptr<DataDir> dir;
+    std::unique_ptr<DataDir> second_dir;
+    TabletManager* mgr = nullptr;
+    TChangelogPairRequest op;
+};
+
+DORIS_TEST_SUITE_CONFIG(ChangelogPairManagerTest) {
+    config::tablet_map_shard_size = 4;
+    config::txn_map_shard_size = 1;
+    config::txn_shard_size = 1;
+}
+
+TEST_F(ChangelogPairManagerTest, InspectPendingFullWriteThroughService) {
+    auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+    auto service = std::make_shared<BackendService>(engine);
+    BackendServiceProcessor processor(service);
+    auto round_trip = [&](const TChangelogInspectRequest& request) {
+        using apache::thrift::protocol::TBinaryProtocol;
+        using apache::thrift::transport::TMemoryBuffer;
+        auto input = std::make_shared<TBinaryProtocol>(std::make_shared<TMemoryBuffer>());
+        auto output = std::make_shared<TBinaryProtocol>(std::make_shared<TMemoryBuffer>());
+        BackendServiceClient client(output, input);
+        client.send_inspect_changelog_write(request);
+        processor.process(input, output, nullptr);
+        TChangelogInspectResult result;
+        client.recv_inspect_changelog_write(result);
+        return result;
+    };
+
+    op.__set_period_id(op.job_id);
+    auto columns = op.companion.tablet_schema.columns;
+    for (const auto& name : {CHANGELOG_TSO_COL, CHANGELOG_LSN_COL, CHANGELOG_OP_COL}) {
+        TColumn column;
+        column.__set_column_name(name);
+        column.column_type.type = TPrimitiveType::BIGINT;
+        column.__set_is_key(false);
+        column.__set_is_allow_null(name == CHANGELOG_TSO_COL);
+        column.__set_aggregation_type(TAggregationType::NONE);
+        columns.push_back(column);
+    }
+    op.companion.tablet_schema.__set_columns(columns);
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto base = mgr->get_tablet(101);
+    auto staged = mgr->get_tablet(102);
+    ASSERT_NE(nullptr, base);
+    ASSERT_NE(nullptr, staged);
+    TChangelogWriteColumnMapping column;
+    column.__set_source_column_unique_id(base->tablet_schema()->column(0).unique_id());
+    column.__set_current_column_unique_id(staged->tablet_schema()->column(0).unique_id());
+    TChangelogWriteColumnMappings mapping;
+    mapping.__set_entries({column});
+    mapping.__set_need_historical_value(false);
+    TStagedChangelogWrite plan;
+    plan.__set_db_id(7);
+    plan.__set_table_id(123);
+    plan.__set_schema_version(base->tablet_schema()->schema_version());
+    plan.__set_write_txn_id(73);
+    plan.__set_job_id(op.job_id);
+    plan.__set_source_period_id(0);
+    plan.__set_target_period_id(op.period_id);
+    plan.__set_source_index_id(81);
+    plan.__set_companion_index_id(82);
+    plan.__set_mapping(mapping);
+    TChangelogInspectRequest request;
+    request.__set_plan(plan);
+    request.__set_partition_id(456);
+    request.__set_base_tablet_id(101);
+    request.__set_base_replica_id(201);
+    request.__set_companion_tablet_id(102);
+    request.__set_companion_replica_id(202);
+    request.__set_base_schema_hash(3333);
+    request.__set_schema_hash(4444);
+    request.__set_path_hash(op.path_hash);
+    request.__set_start_version(5);
+    request.__set_backend_id(91);
+    EXPECT_EQ(TStatusCode::NOT_IMPLEMENTED_ERROR, round_trip(request).status.status_code);
+    const auto old_backend = BackendOptions::get_backend_id();
+    Defer restore_id([&] { BackendOptions::set_backend_id(old_backend); });
+    BackendOptions::set_backend_id(91);
+    index_storage_test::ScopedDebugPoint allow("BackendService.changelog_pair.11.11");
+    ASSERT_TRUE(prepare_writer(false).ok());
+    EXPECT_NE(TStatusCode::OK, round_trip(request).status.status_code);
+    RowsetSharedPtr rows;
+    auto write = [&]() -> Status {
+        RowsetWriterContext context;
+        context.txn_id = 73;
+        context.db_id = 7;
+        context.table_id = 123;
+        context.index_id = 81;
+        context.load_id.set_hi(13);
+        context.load_id.set_lo(14);
+        context.rowset_state = PREPARED;
+        context.tablet_schema = base->tablet_schema();
+        auto writer = DORIS_TRY(base->create_rowset_writer(context, false));
+        auto block = context.tablet_schema->create_storage_block();
+        {
+            auto cols = block.mutate_columns_scoped();
+            int32_t key = 10;
+            cols.mutable_columns()[0]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+        }
+        RETURN_IF_ERROR(writer->add_block(&block));
+        RETURN_IF_ERROR(writer->flush());
+        RETURN_IF_ERROR(writer->build(rows));
+        auto guard = engine.pending_local_rowsets().add(rows->rowset_id());
+        return engine.txn_manager()->commit_txn(456, *base, 73, context.load_id, rows,
+                                                 std::move(guard), false);
+    };
+    ASSERT_TRUE(write().ok());
+    auto result = round_trip(request);
+    ASSERT_TRUE(result.__isset.status);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code) << result.status;
+    EXPECT_EQ(request, result.observed);
+    EXPECT_EQ(rows->rowset_id().to_string(), result.rowset_id);
+    EXPECT_EQ(13, result.load_id.hi);
+    EXPECT_EQ(14, result.load_id.lo);
+    EXPECT_EQ(result, round_trip(request));
+    auto wrong = request;
+    wrong.__set_base_schema_hash(3334);
+    EXPECT_FALSE(round_trip(wrong).__isset.observed);
+    wrong = request;
+    wrong.__set_backend_id(92);
+    EXPECT_FALSE(round_trip(wrong).__isset.observed);
+    wrong = request;
+    wrong.plan.__set_write_txn_id(74);
+    EXPECT_FALSE(round_trip(wrong).__isset.observed);
+    wrong = request;
+    wrong.plan.mapping.entries.front().__set_current_column_unique_id(999);
+    EXPECT_FALSE(round_trip(wrong).__isset.observed);
+    EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
+    ASSERT_TRUE(cancel(op).ok());
+    EXPECT_FALSE(round_trip(request).__isset.observed);
+    EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
+}
+
+TEST_F(ChangelogPairManagerTest, RejectUnavailableDiskBeforeRecordingIntent) {
+    dir->set_capacity_for_test(100, 0);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(load(101, 3333).ok());
+    EXPECT_FALSE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto companion = mgr->get_tablet(102);
+    ASSERT_NE(nullptr, companion);
+    companion->set_bad(true);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    op.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    companion->set_bad(false);
+    dir->set_capacity_for_test(100, 0);
+    op.__set_action(Action::PREPARE);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    op.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    op.__set_action(Action::CANCEL);
+    EXPECT_TRUE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+}
+
+TEST_F(ChangelogPairManagerTest, CancelPartialPrepareOnFullDiskAndReloadBothPartitions) {
+    PartialPrepare job;
+    ASSERT_NO_FATAL_FAILURE(prepare_first(&job));
+    second_dir->set_capacity_for_test(100, 0);
+    auto failure = mgr->switch_changelog_pair(job.other);
+    ASSERT_TRUE(failure.is<ErrorCode::ABORTED>()) << failure;
+    EXPECT_NE(std::string::npos, failure.to_string().find("disk full")) << failure;
+    EXPECT_EQ(nullptr, mgr->get_tablet(104));
+    EXPECT_FALSE(mgr->get_tablet(103)->tablet_meta()->changelog_pair());
+
+    // Even the full destination must fence a delayed PREPARE.
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_TRUE(cancel(job.other).ok());
+    ASSERT_NO_FATAL_FAILURE(check_cleanup_after_restart(job));
+}
+
+TEST_F(ChangelogPairManagerTest, CancelPartialPrepareAfterOriginalPathReturns) {
+    PartialPrepare job;
+    ASSERT_NO_FATAL_FAILURE(prepare_first(&job));
+    // Reopen the same RocksDB and segments at a different path between requests.
+    ASSERT_TRUE(relocate_second_dir("second", "moved").ok());
+    ASSERT_NE(job.other.path_hash, static_cast<int64_t>(second_dir->path_hash()));
+    ASSERT_NE(nullptr, mgr->get_tablet(103));
+    ASSERT_EQ(job.second.uid, mgr->get_tablet(103)->tablet_uid());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    EXPECT_FALSE(mgr->switch_changelog_pair(job.other).ok());
+    EXPECT_FALSE(cancel(job.other).ok());
+    EXPECT_FALSE(mgr->get_tablet(103)->tablet_meta()->changelog_pair());
+    EXPECT_EQ(nullptr, mgr->get_tablet(104));
+    ASSERT_TRUE(cancel(op).ok());
+
+    // Retry both original requests. The first cancellation already survived a restart.
+    ASSERT_TRUE(relocate_second_dir("moved", "second").ok());
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_TRUE(cancel(job.other).ok());
+    ASSERT_NO_FATAL_FAILURE(check_cleanup_after_restart(job));
+}
+
+TEST_F(ChangelogPairManagerTest, RequireContinuousStartVersion) {
+    ASSERT_TRUE(advance(101, 7).ok());
+    op.companion.__set_version(7);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102));
+    ASSERT_TRUE(advance(101, 6).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, PublishWaitsForMissingCompanionVersion) {
+    ASSERT_TRUE(advance(101, 6).ok());
+    ASSERT_TRUE(advance(101, 7).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    op.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(advance(102, 7).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    ASSERT_TRUE(advance(102, 6).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_EQ(102, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+}
+
+TEST_F(ChangelogPairManagerTest, CatchUpPersistsEmptyRangeAndFrozenStart) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto source = op;
+    History history;
+    history.keys = {10, 11};
+    ASSERT_TRUE(write_history(source, &history).ok());
+    history.keys = {20, 21};
+    ASSERT_TRUE(write_history(source, &history).ok());
+    ASSERT_EQ(7, source.companion.version);
+    ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(7)).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    const auto base = mgr->get_tablet(101);
+    const auto staged = mgr->get_tablet(102);
+    ASSERT_NE(nullptr, base);
+    ASSERT_NE(nullptr, staged);
+    EXPECT_EQ(4, base->num_rows());
+    EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
+    ASSERT_TRUE(staged->tablet_meta()->changelog_pair());
+    EXPECT_EQ(5, staged->tablet_meta()->changelog_pair()->start_version());
+    EXPECT_EQ(Version(6, 7), staged->max_version());
+    EXPECT_EQ(0, staged->num_rows());
+}
+
+TEST_F(ChangelogPairManagerTest, CatchUpRetriesOnlyToVisibleBoundAndFencesPublication) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(advance(101, 7).ok());
+    ASSERT_FALSE(mgr->switch_changelog_pair(catch_up(7)).ok());
+    EXPECT_EQ(Version(0, 5), mgr->get_tablet(102)->max_version());
+    ASSERT_TRUE(advance(101, 6).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    EXPECT_EQ(Version(6, 6), mgr->get_tablet(102)->max_version());
+    auto publish = op;
+    publish.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(mgr->switch_changelog_pair(publish).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(7)).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(publish).ok());
+    ASSERT_TRUE(advance(101, 8).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(8)).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(7)).ok());
+    EXPECT_EQ(Version(7, 7), mgr->get_tablet(102)->max_version());
+}
+
+TEST_F(ChangelogPairManagerTest, CatchUpReplayAfterRestartPreservesRowsetAndCancelFence) {
+    auto source = op;
+    History history;
+    history.keys = {10};
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(write_history(source, &history).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    auto staged = mgr->get_tablet(102);
+    RowsetId id;
+    {
+        std::shared_lock lock(staged->get_header_lock());
+        id = staged->get_rowset_by_version(Version(6, 6))->rowset_id();
+    }
+    staged.reset();
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(5)).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    staged = mgr->get_tablet(102);
+    {
+        std::shared_lock lock(staged->get_header_lock());
+        EXPECT_EQ(2, staged->rowset_map().size());
+        EXPECT_EQ(id, staged->get_rowset_by_version(Version(6, 6))->rowset_id());
+    }
+    ASSERT_TRUE(cancel(op).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(next_job()).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    EXPECT_EQ(Version(0, 5), mgr->get_tablet(103)->max_version());
+}
+
+TEST_F(ChangelogPairManagerTest, CatchUpRequiresOriginalPreparedPairAndTarget) {
+    ASSERT_TRUE(advance(101, 6).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto wrong = op;
+    wrong.__set_action(Action::CATCH_UP);
+    EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(4)).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(std::numeric_limits<int64_t>::max())).ok());
+    wrong = catch_up(6);
+    wrong.__set_job_id(10);
+    EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+    wrong = catch_up(6);
+    wrong.__set_period_id(20);
+    EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+    wrong = catch_up(6);
+    wrong.__set_path_hash(op.path_hash ^ 1);
+    EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+    wrong = catch_up(6);
+    wrong.companion.__set_version(6);
+    EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+    wrong = catch_up(6);
+    wrong.companion.__set_replica_id(999);
+    EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+    EXPECT_EQ(Version(0, 5), mgr->get_tablet(102)->max_version());
+}
+
+TEST_F(ChangelogPairManagerTest, CatchUpRejectsIncompleteOrNonVisibleVersions) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    ASSERT_TRUE(advance(101, 6).ok());
+    ASSERT_TRUE(advance(101, 7, COMMITTED).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(7)).ok());
+    dir->set_capacity_for_test(100, 0);
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    ASSERT_TRUE(dir->update_capacity().ok());
+    ASSERT_TRUE(advance(102, 7).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    EXPECT_EQ(Version(7, 7), mgr->get_tablet(102)->max_version());
+}
+
+TEST_F(ChangelogPairManagerTest, CatchUpCannotCoverTimestampedWrite) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    // Rowset::make_visible also writes the -1 sentinel for ordinary base-only commits.
+    ASSERT_TRUE(advance(101, 6, VISIBLE, -1).ok());
+    ASSERT_TRUE(advance(101, 7, VISIBLE, 1001).ok());
+    ASSERT_TRUE(advance(101, 8, VISIBLE, -1).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(7)).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(8)).ok());
+    EXPECT_EQ(Version(6, 6), mgr->get_tablet(102)->max_version());
+    auto publish = op;
+    publish.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(mgr->switch_changelog_pair(publish).ok());
+    EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    ASSERT_TRUE(advance(101, 9).ok());
+    EXPECT_EQ(Version(9, 9), mgr->get_tablet(101)->max_version());
+}
+
+TEST_F(ChangelogPairManagerTest, RejectStaleEmptyReceiptOnFirstPublish) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(advance(101, 6, VISIBLE, 1000).ok());
+    // Simulate an empty range already persisted by an older implementation.
+    ASSERT_TRUE(advance(102, 6).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    auto publish = op;
+    publish.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(mgr->switch_changelog_pair(publish).ok());
+    EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    EXPECT_TRUE(cancel(op).ok());
+    EXPECT_EQ(Version(6, 6), mgr->get_tablet(101)->max_version());
+}
+
+TEST_F(ChangelogPairManagerTest, CatchUpIgnoresTsoBeforeFrozenStart) {
+    ASSERT_TRUE(advance(101, 6, VISIBLE, 1000).ok());
+    op.companion.__set_version(6);
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(advance(101, 7, VISIBLE, -1).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(7)).ok());
+    EXPECT_EQ(Version(7, 7), mgr->get_tablet(102)->max_version());
+}
+
+TEST_F(ChangelogPairManagerTest, CatchUpRejectsNonEmptyCompanionEvenOnRetry) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(advance(101, 6).ok());
+    ASSERT_TRUE(advance(101, 7).ok());
+    auto write = op;
+    write.companion.__set_base_tablet_id(102);
+    History history;
+    history.keys = {123};
+    ASSERT_TRUE(write_history(write, &history).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(7)).ok());
+    EXPECT_EQ(1, mgr->get_tablet(102)->num_rows());
+    EXPECT_EQ(Version(6, 6), mgr->get_tablet(102)->max_version());
+}
+
+TEST_F(ChangelogPairManagerTest, RejectUnexpectedEventOnFirstPublish) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(advance(101, 6).ok());
+    auto write = op;
+    write.companion.__set_base_tablet_id(102);
+    History history;
+    history.keys = {123};
+    ASSERT_TRUE(write_history(write, &history).ok());
+    op.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    EXPECT_EQ(1, mgr->get_tablet(102)->num_rows());
+    EXPECT_TRUE(advance(101, 7).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, CancelPreservesUnprovenCompanionData) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto write = op;
+    write.companion.__set_base_tablet_id(102);
+    History history;
+    history.keys = {123};
+    ASSERT_TRUE(write_history(write, &history).ok());
+    EXPECT_FALSE(cancel(op).ok());
+    auto retained = mgr->get_tablet(102);
+    ASSERT_TRUE(retained != nullptr);
+    if (retained) {
+        EXPECT_EQ(1, retained->num_rows());
+    }
+    EXPECT_EQ(ChangelogPairPB::PREPARED,
+              mgr->get_tablet(101)->tablet_meta()->changelog_pair()->phase());
+    EXPECT_TRUE(advance(101, 6).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, RejectTimestampedCompanionEvenWithoutRows) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(advance(101, 6, VISIBLE, -1).ok());
+    ASSERT_TRUE(advance(102, 6, VISIBLE, 1000).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    auto publish = op;
+    publish.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(mgr->switch_changelog_pair(publish).ok());
+    EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+}
+
+TEST_F(ChangelogPairManagerTest, ReplayPublishedPairAfterRealWrite) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    op.__set_action(Action::PUBLISH);
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(advance(101, 6, VISIBLE, 1000).ok());
+    auto write = op;
+    write.companion.__set_base_tablet_id(102);
+    History history;
+    history.keys = {123};
+    ASSERT_TRUE(write_history(write, &history).ok());
+    EXPECT_TRUE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_FALSE(cancel(op).ok());
+    EXPECT_EQ(102, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    EXPECT_EQ(1, mgr->get_tablet(102)->num_rows());
+}
+
+TEST_F(ChangelogPairManagerTest, PendingAttachmentDefersFirstPublish) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(prepare_writer(true).ok());
+    op.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    ASSERT_TRUE(rollback_writer().ok());
+    EXPECT_TRUE(mgr->switch_changelog_pair(op).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, PendingAttachmentDefersCancel) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(prepare_writer(true).ok());
+    EXPECT_FALSE(cancel(op).ok());
+    EXPECT_NE(nullptr, mgr->get_tablet(102));
+    ASSERT_TRUE(rollback_writer().ok());
+    EXPECT_TRUE(cancel(op).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+}
+
+TEST_F(ChangelogPairManagerTest, BaseOnlyTxnDoesNotBlockPreparation) {
+    ASSERT_TRUE(prepare_writer(false).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(advance(101, 6).ok());
+    EXPECT_TRUE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    ASSERT_TRUE(rollback_writer().ok());
+}
+
+TEST_F(ChangelogPairManagerTest, CancelRechecksLateCompanionBeforeDrop) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto staged = mgr->get_tablet(102);
+    auto* sync = SyncPoint::get_instance();
+    const bool enabled = sync->get_enable();
+    Defer restore([&] {
+        if (!enabled) {
+            sync->disable_processing();
+        }
+    });
+    SyncPoint::CallbackGuard guard;
+    bool inserted = false;
+    sync->set_call_back(
+            "TabletManager::cancel:before_drop",
+            [&](auto&&) {
+                auto rows = std::make_shared<RowsetMeta>();
+                rows->set_version(Version(6, 6));
+                rows->set_rowset_state(VISIBLE);
+                rows->set_commit_tso(1001);
+                rows->set_empty(true);
+                rows->set_tablet_id(102);
+                rows->set_tablet_uid(staged->tablet_uid());
+                rows->set_rowset_id(
+                        ExecEnv::GetInstance()->storage_engine().to_local().next_rowset_id());
+                inserted = staged->add_inc_rowset(std::make_shared<BetaRowset>(
+                        staged->tablet_schema(), rows, staged->tablet_path())).ok();
+            },
+            &guard);
+    sync->enable_processing();
+    EXPECT_FALSE(cancel(op).ok());
+    sync->clear_call_back("TabletManager::cancel:before_drop");
+    ASSERT_TRUE(inserted);
+    EXPECT_EQ(staged, mgr->get_tablet(102));
+    EXPECT_EQ(Version(6, 6), staged->max_version());
+    EXPECT_FALSE(cancel(op).ok());
+    EXPECT_TRUE(advance(101, 6).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, DurableAttachmentDefersSwitchAfterRestart) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(persist_unlinked_rowset().ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    op.__set_action(Action::PUBLISH);
+    auto failure = mgr->switch_changelog_pair(op);
+    EXPECT_FALSE(failure.ok());
+    EXPECT_NE(std::string::npos, failure.to_string().find("durable changelog rowset")) << failure;
+    EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+}
+
+TEST_F(ChangelogPairManagerTest, DurableAttachmentDefersCancelAfterRestart) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(persist_unlinked_rowset().ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    auto staged = mgr->get_tablet(102);
+    ASSERT_NE(nullptr, staged);
+    auto failure = cancel(op);
+    EXPECT_FALSE(failure.ok());
+    EXPECT_NE(std::string::npos, failure.to_string().find("durable changelog rowset")) << failure;
+    EXPECT_EQ(staged, mgr->get_tablet(102));
+}
+
+TEST_F(ChangelogPairManagerTest, WriterRegistrationDefersSwitch) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto staged = mgr->get_tablet(102);
+    std::shared_lock writer(staged->get_migration_lock());
+    op.__set_action(Action::PUBLISH);
+    auto result = std::async(std::launch::async, [&] { return mgr->switch_changelog_pair(op); });
+    auto ready = result.wait_for(std::chrono::seconds(5));
+    writer.unlock();
+    EXPECT_EQ(std::future_status::ready, ready);
+    EXPECT_FALSE(result.get().ok());
+    EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    ASSERT_TRUE(advance(101, 6).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    EXPECT_TRUE(mgr->switch_changelog_pair(op).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, WriterRegistrationDefersCancel) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto staged = mgr->get_tablet(102);
+    std::shared_lock writer(staged->get_migration_lock());
+    auto result = std::async(std::launch::async, [&] { return cancel(op); });
+    auto ready = result.wait_for(std::chrono::seconds(5));
+    writer.unlock();
+    EXPECT_EQ(std::future_status::ready, ready);
+    EXPECT_FALSE(result.get().ok());
+    EXPECT_EQ(staged, mgr->get_tablet(102));
+    EXPECT_TRUE(cancel(op).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, PublishedReplayDoesNotTakeWriterLock) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    op.__set_action(Action::PUBLISH);
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto active = mgr->get_tablet(102);
+    std::shared_lock writer(active->get_migration_lock());
+    auto result = std::async(std::launch::async, [&] { return mgr->switch_changelog_pair(op); });
+    auto ready = result.wait_for(std::chrono::seconds(5));
+    writer.unlock();
+    EXPECT_EQ(std::future_status::ready, ready);
+    EXPECT_TRUE(result.get().ok());
+    EXPECT_EQ(active, mgr->get_tablet(102));
+}
+
+TEST_F(ChangelogPairManagerTest, CatchUpSaveFailureDoesNotHoldBaseOrAdvanceMemory) {
+    op.companion.__set_tablet_id(105); // Same shard as the base.
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(advance(101, 6).ok());
+    auto* sync = SyncPoint::get_instance();
+    const bool enabled = sync->get_enable();
+    Defer restore([&] {
+        if (!enabled) {
+            sync->disable_processing();
+        }
+    });
+    std::promise<void> saving;
+    std::promise<void> written;
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "TabletManager::catch_up:before_save",
+            [&](auto&& args) {
+                saving.set_value();
+                EXPECT_EQ(std::future_status::ready,
+                          written.get_future().wait_for(std::chrono::seconds(5)));
+                *try_any_cast_ret<Status>(args) = {Status::IOError("injected save failure"), true};
+            },
+            &guard);
+    sync->enable_processing();
+    auto result =
+            std::async(std::launch::async, [&] { return mgr->switch_changelog_pair(catch_up(6)); });
+    ASSERT_EQ(std::future_status::ready, saving.get_future().wait_for(std::chrono::seconds(5)));
+    auto write = advance(101, 7);
+    written.set_value();
+    ASSERT_TRUE(write.ok());
+    EXPECT_TRUE(result.get().is<ErrorCode::IO_ERROR>());
+    EXPECT_EQ(Version(0, 5), mgr->get_tablet(105)->max_version());
+    sync->clear_call_back("TabletManager::catch_up:before_save");
+    ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(6)).ok());
+    EXPECT_EQ(Version(6, 6), mgr->get_tablet(105)->max_version());
+}
+
+TEST_F(ChangelogPairManagerTest, RecoverIntentAndLostPublishReply) {
+    // Crash after saving the intent but before the empty companion is registered.
+    ChangelogPairPB intent;
+    intent.set_job_id(11);
+    intent.set_period_id(21);
+    intent.set_base_tablet_id(101);
+    intent.set_base_replica_id(201);
+    intent.set_companion_tablet_id(102);
+    intent.set_companion_replica_id(202);
+    intent.set_schema_hash(4444);
+    intent.set_path_hash(op.path_hash);
+    intent.set_start_version(5);
+    intent.set_phase(ChangelogPairPB::PREPARED);
+    const auto uid = mgr->get_tablet(101)->tablet_uid();
+    ASSERT_TRUE(save_intent(intent).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(load(101, 3333).ok());
+    op.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    op.__set_action(Action::PREPARE);
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    const auto staged_uid = mgr->get_tablet(102)->tablet_uid();
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(load(101, 3333).ok());
+    // An unloaded persisted companion must not be recreated over its own header.
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(load(102, 4444).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_EQ(staged_uid, mgr->get_tablet(102)->tablet_uid());
+    op.__set_action(Action::PUBLISH);
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(load(102, 4444).ok());
+    ASSERT_TRUE(load(101, 3333).ok());
+    EXPECT_EQ(102, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    // The decision is final. Do not require headroom again for a lost reply.
+    dir->set_capacity_for_test(100, 0);
+    EXPECT_TRUE(mgr->switch_changelog_pair(op).ok());
+    op.__set_action(Action::CANCEL);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_EQ(uid, mgr->get_tablet(101)->tablet_uid());
+    EXPECT_EQ(staged_uid, mgr->get_tablet(102)->tablet_uid());
+}
+
+TEST_F(ChangelogPairManagerTest, ReportRespectsInterruptedCancelAndReplacementAfterRestart) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    const auto base_uid = mgr->get_tablet(101)->tablet_uid();
+    const auto staged_uid = mgr->get_tablet(102)->tablet_uid();
+    auto interrupted = *mgr->get_tablet(101)->tablet_meta()->changelog_pair();
+    interrupted.set_phase(ChangelogPairPB::CANCELLED);
+    ASSERT_TRUE(save_intent(interrupted).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    ASSERT_EQ(staged_uid, mgr->get_tablet(102)->tablet_uid());
+    std::map<TTabletId, TTablet> report;
+    mgr->build_all_report_tablets_info(&report);
+    EXPECT_EQ(1, report.count(101));
+    EXPECT_EQ(0, report.count(102));
+
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_TRUE(cancel(op).ok());
+    auto next = next_job();
+    ASSERT_TRUE(mgr->switch_changelog_pair(next).ok());
+    const auto replacement_uid = mgr->get_tablet(103)->tablet_uid();
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102, true));
+    EXPECT_FALSE(cancel(op).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(next).ok());
+    report.clear();
+    mgr->build_all_report_tablets_info(&report);
+    EXPECT_EQ(1, report.count(101));
+    EXPECT_EQ(0, report.count(102));
+    EXPECT_EQ(0, report.count(103));
+
+    // PUBLISH updates only the base. The companion still carries its PREPARED tag.
+    next.__set_action(Action::PUBLISH);
+    ASSERT_TRUE(mgr->switch_changelog_pair(next).ok());
+    report.clear();
+    mgr->build_all_report_tablets_info(&report);
+    EXPECT_EQ(1, report.count(101));
+    EXPECT_EQ(1, report.count(103));
+    EXPECT_EQ(base_uid, mgr->get_tablet(101)->tablet_uid());
+    EXPECT_EQ(replacement_uid, mgr->get_tablet(103)->tablet_uid());
+}
+
+TEST_F(ChangelogPairManagerTest, ReportCannotBypassDurableRowsetVetoAfterRestart) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(persist_unlinked_rowset().ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    auto failure = cancel(op);
+    ASSERT_NE(std::string::npos, failure.to_string().find("durable changelog rowset")) << failure;
+    std::map<TTabletId, TTablet> report;
+    mgr->build_all_report_tablets_info(&report);
+    EXPECT_EQ(1, report.count(101));
+    EXPECT_EQ(0, report.count(102));
+    EXPECT_NE(nullptr, mgr->get_tablet(102));
+}
+
+TEST_F(ChangelogPairManagerTest, ReportKeepsOrphanedCompanionVisible) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(mgr->drop_tablet(101, 201, true).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(101));
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    std::map<TTabletId, TTablet> report;
+    mgr->build_all_report_tablets_info(&report);
+    EXPECT_EQ(1, report.count(102));
+}
+
+TEST_F(ChangelogPairManagerTest, FinishInterruptedCancelBeforeNewJob) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    // Stop between writing CANCELLED and marking the old companion SHUTDOWN.
+    auto cancelled = *mgr->get_tablet(101)->tablet_meta()->changelog_pair();
+    cancelled.set_phase(ChangelogPairPB::CANCELLED);
+    ASSERT_TRUE(save_intent(cancelled).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(load(101, 3333).ok());
+    auto next = next_job();
+    op.__set_action(Action::CANCEL);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(next).ok());
+    ASSERT_TRUE(load(102, 4444).ok());
+    ASSERT_FALSE(mgr->switch_changelog_pair(next).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102));
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(load(101, 3333).ok());
+    auto old = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 102, 4444, old).ok());
+    EXPECT_EQ(TabletState::TABLET_SHUTDOWN, old->tablet_state());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(next).ok());
+    const auto replacement = mgr->get_tablet(103);
+    ASSERT_NE(nullptr, replacement);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    op.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    next.__set_action(Action::PUBLISH);
+    ASSERT_TRUE(mgr->switch_changelog_pair(next).ok());
+    EXPECT_EQ(replacement, mgr->get_tablet(103));
+    EXPECT_EQ(103, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+}
+
+TEST_F(ChangelogPairManagerTest, RejectDuplicateReplicaId) {
+    auto invalid = op;
+    invalid.companion.__set_replica_id(op.base_replica_id);
+    EXPECT_FALSE(mgr->switch_changelog_pair(invalid).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+}
+
+TEST_F(ChangelogPairManagerTest, RejectWrongOwnerAndLegacyAdoption) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    const auto companion = mgr->get_tablet(102);
+    for (auto action : {Action::PREPARE, Action::PUBLISH, Action::CANCEL}) {
+        auto wrong = op;
+        wrong.__set_action(action);
+        wrong.__set_job_id(12);
+        EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+        wrong.__set_job_id(11);
+        wrong.__set_period_id(22);
+        EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+        wrong.__set_period_id(21);
+        wrong.companion.__set_replica_id(203);
+        EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+    }
+    // A delayed legacy CREATE targets a different data tablet on the same disk.
+    auto other = op.companion;
+    other.__isset.base_tablet_id = false;
+    other.__set_tablet_role(TTabletRole::TABLET_ROLE_DATA);
+    other.__set_tablet_id(105);
+    other.__set_replica_id(205);
+    RuntimeProfile profile("LegacyCreate");
+    ASSERT_TRUE(mgr->create_tablet(other, {dir.get()}, &profile).ok());
+    auto legacy = op.companion;
+    legacy.__set_base_tablet_id(105);
+    legacy.__set_base_schema_hash(4444);
+    EXPECT_FALSE(mgr->create_tablet(legacy, {dir.get()}, &profile).ok());
+    EXPECT_EQ(0, mgr->get_tablet(105)->tablet_meta()->changelog_tablet_id());
+    EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    EXPECT_EQ(companion, mgr->get_tablet(102));
+}
+
+TEST_F(ChangelogPairManagerTest, RejectRelocatedCompanionEvenWithMatchingTag) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto moved = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 102, 4444, moved).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(load(101, 3333).ok());
+    test::ScopedTempDirectory other_root("ChangelogPairOtherDisk");
+    DataDir other(ExecEnv::GetInstance()->storage_engine().to_local(), other_root.path().string());
+    ASSERT_TRUE(other.init().ok());
+    ASSERT_NE(dir->path_hash(), other.path_hash());
+    std::string bytes;
+    moved->serialize(&bytes);
+    auto path = other.get_absolute_tablet_path(moved->shard_id(), 102, 4444);
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(path).ok());
+    ASSERT_TRUE(mgr->load_tablet_from_meta(&other, 102, 4444, bytes, true).ok());
+    Defer cleanup([&] { static_cast<void>(mgr->drop_tablet(102, 202, false)); });
+    const auto relocated = mgr->get_tablet(102);
+    ASSERT_NE(nullptr, relocated);
+    ASSERT_EQ(&other, relocated->data_dir());
+    expect_relocated_companion_rejected(relocated);
+}
+
+TEST_F(ChangelogPairManagerTest, CancelBeforePrepareSurvivesReopen) {
+    op.__set_action(Action::CANCEL);
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(load(101, 3333).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    op.__set_action(Action::PREPARE);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+    auto next = next_job();
+    next.companion.__set_tablet_id(105); // Same manager shard as 101.
+    ASSERT_TRUE(mgr->switch_changelog_pair(next).ok());
+    op.__set_action(Action::CANCEL);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    next.__set_action(Action::PUBLISH);
+    ASSERT_TRUE(mgr->switch_changelog_pair(next).ok());
+    EXPECT_EQ(105, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+}
+
+TEST_F(ChangelogPairManagerTest, LegacyRetryKeepsOriginalPair) {
+    RuntimeProfile profile("LegacyRetry");
+    ASSERT_TRUE(mgr->create_tablet(op.companion, {dir.get()}, &profile).ok());
+    const auto uid = mgr->get_tablet(102)->tablet_uid();
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(load(101, 3333).ok());
+    ASSERT_TRUE(load(102, 4444).ok());
+    ASSERT_TRUE(mgr->create_tablet(op.companion, {dir.get()}, &profile).ok());
+    for (auto action : {Action::PREPARE, Action::PUBLISH, Action::CANCEL}) {
+        op.__set_action(action);
+        EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    }
+    EXPECT_FALSE(mgr->switch_changelog_pair(next_job()).ok());
+    EXPECT_EQ(102, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    EXPECT_EQ(uid, mgr->get_tablet(102)->tablet_uid());
+    EXPECT_FALSE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+}
+
+TEST_F(ChangelogPairManagerTest, RejectInvalidLocationAndMissingFields) {
+    auto wrong = op;
+    wrong.companion.__set_storage_medium(TStorageMedium::SSD);
+    ASSERT_EQ(TStorageMedium::HDD, dir->storage_medium());
+    EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+    wrong = op;
+    wrong.__isset.path_hash = false;
+    EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+    wrong = op;
+    wrong.companion.__set_base_schema_hash(4444);
+    EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+    wrong = op;
+    wrong.companion.__set_partition_id(457);
+    EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+    wrong = op;
+    wrong.__isset.action = false;
+    EXPECT_FALSE(mgr->switch_changelog_pair(wrong).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+    EXPECT_FALSE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
 }
 
 TEST_F(TabletMgrTest, CreateTablet) {

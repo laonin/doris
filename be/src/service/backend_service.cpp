@@ -17,6 +17,8 @@
 
 #include "service/backend_service.h"
 
+#include <limits>
+
 #include <absl/strings/str_split.h>
 #include <fmt/format.h>
 #include <gen_cpp/BackendService.h>
@@ -71,6 +73,12 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/txn/txn_manager.h"
 #include "udf/python/python_env.h"
+#if defined(BE_TEST) && !defined(BE_BENCHMARK)
+#include "service/backend_options.h"
+#include "storage/changelog.h"
+#include "storage/tablet/staged_changelog_write.h"
+#include "util/debug_points.h"
+#endif
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 #include "util/thrift_server.h"
@@ -681,10 +689,137 @@ BaseBackendService::BaseBackendService(ExecEnv* exec_env)
 
 BaseBackendService::~BaseBackendService() = default;
 
+// Cloud and production backends cannot verify a preparation grant for this job.
+// A master heartbeat alone does not establish who sent this request.
+void BaseBackendService::inspect_changelog_write(TChangelogInspectResult& result,
+                                                const TChangelogInspectRequest&) {
+    result = TChangelogInspectResult();
+    TStatus status;
+    Status::NotSupported("Changelog source inspection is unavailable").to_thrift(&status);
+    result.__set_status(status);
+}
+
+void BaseBackendService::switch_changelog_pair(TStatus& result, const TChangelogPairRequest&) {
+    Status::NotSupported("Online changelog switching is unavailable").to_thrift(&result);
+}
+
 BackendService::BackendService(StorageEngine& engine, ExecEnv* exec_env)
         : BaseBackendService(exec_env), _engine(engine) {}
 
 BackendService::~BackendService() = default;
+
+#if defined(BE_TEST) && !defined(BE_BENCHMARK)
+BaseBackendService::BaseBackendService() = default;
+
+BackendService::BackendService(StorageEngine& engine) : _engine(engine) {}
+
+static Status inspect_changelog_source(TxnManager& manager, const TChangelogInspectRequest& req,
+                                       TChangelogInspectResult* result) {
+    const auto& f = req.__isset;
+    const auto& wire = req.plan;
+    const auto& fields = wire.__isset;
+    if (!f.plan || !f.backend_id || req.backend_id <= 0 ||
+        req.backend_id != BackendOptions::get_backend_id() || !f.partition_id ||
+        req.partition_id <= 0 || !f.base_tablet_id || !f.base_replica_id ||
+        !f.companion_tablet_id || !f.companion_replica_id || !f.path_hash || !f.schema_hash ||
+        !f.start_version || !f.base_schema_hash || !fields.db_id || !fields.table_id ||
+        !fields.schema_version || !fields.write_txn_id || !fields.job_id ||
+        !fields.source_period_id || !fields.target_period_id || !fields.source_index_id ||
+        !fields.companion_index_id || !fields.mapping || wire.job_id != wire.target_period_id ||
+        wire.schema_version < 0 || wire.schema_version > std::numeric_limits<int32_t>::max()) {
+        return Status::InvalidArgument("Invalid changelog source request");
+    }
+    PStagedChangelogWrite plan;
+    plan.set_db_id(wire.db_id);
+    plan.set_table_id(wire.table_id);
+    plan.set_schema_version(wire.schema_version);
+    plan.set_write_txn_id(wire.write_txn_id);
+    plan.set_job_id(wire.job_id);
+    plan.set_source_period_id(wire.source_period_id);
+    plan.set_target_period_id(wire.target_period_id);
+    plan.set_source_index_id(wire.source_index_id);
+    plan.set_companion_index_id(wire.companion_index_id);
+    RETURN_IF_ERROR(changelog::mapping_from_thrift(wire.mapping, plan.mutable_mapping()));
+    ChangelogPairPB pair;
+    pair.set_phase(ChangelogPairPB::PREPARED);
+    pair.set_job_id(plan.job_id());
+    pair.set_period_id(plan.target_period_id());
+    pair.set_base_tablet_id(req.base_tablet_id);
+    pair.set_base_replica_id(req.base_replica_id);
+    pair.set_companion_tablet_id(req.companion_tablet_id);
+    pair.set_companion_replica_id(req.companion_replica_id);
+    pair.set_path_hash(req.path_hash);
+    pair.set_schema_hash(req.schema_hash);
+    pair.set_start_version(req.start_version);
+
+    std::shared_ptr<const changelog_pair::StagedWriteSource> source;
+    RETURN_IF_ERROR(manager.inspect_staged_write(plan, pair, req.partition_id, &source));
+    PUniqueId base;
+    PUniqueId companion;
+    PUniqueId load;
+    std::string rowset;
+    if (!source || !source->describe(req.base_schema_hash, &base, &companion, &load, &rowset)) {
+        return Status::Aborted("Changed changelog source schema or identity");
+    }
+    auto to_id = [](const PUniqueId& uid) {
+        TUniqueId id;
+        id.__set_hi(uid.hi());
+        id.__set_lo(uid.lo());
+        return id;
+    };
+    result->__set_observed(req);
+    result->__set_base_uid(to_id(base));
+    result->__set_companion_uid(to_id(companion));
+    result->__set_load_id(to_id(load));
+    result->__set_rowset_id(rowset);
+    return Status::OK();
+}
+
+void BackendService::inspect_changelog_write(TChangelogInspectResult& result,
+                                            const TChangelogInspectRequest& request) {
+    if (config::is_cloud_mode() || !request.__isset.plan || !request.plan.__isset.job_id ||
+        !request.plan.__isset.target_period_id ||
+        !DebugPoints::instance()->is_enable(fmt::format("BackendService.changelog_pair.{}.{}",
+                                                        request.plan.job_id,
+                                                        request.plan.target_period_id))) {
+        BaseBackendService::inspect_changelog_write(result, request);
+        return;
+    }
+    result = TChangelogInspectResult();
+    TStatus status;
+    inspect_changelog_source(*_engine.txn_manager(), request, &result).to_thrift(&status);
+    result.__set_status(status);
+}
+
+void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPairRequest& request) {
+    // Scope the opt-in to one test job and period. Never route PUBLISH or a future
+    // action to the manager, even when the storage implementation supports it.
+    if (config::is_cloud_mode() || !request.__isset.job_id || !request.__isset.period_id ||
+        !DebugPoints::instance()->is_enable(fmt::format("BackendService.changelog_pair.{}.{}",
+                                                        request.job_id, request.period_id))) {
+        BaseBackendService::switch_changelog_pair(result, request);
+        return;
+    }
+    if (!request.__isset.action) {
+        Status::InvalidArgument("Missing changelog pair action").to_thrift(&result);
+        return;
+    }
+    switch (request.action) {
+    case TChangelogPairAction::PREPARE:
+    case TChangelogPairAction::CANCEL:
+    case TChangelogPairAction::CATCH_UP:
+        break;
+    default:
+        BaseBackendService::switch_changelog_pair(result, request);
+        return;
+    }
+    if (request.__isset.catch_up_version != (request.action == TChangelogPairAction::CATCH_UP)) {
+        Status::InvalidArgument("Only CATCH_UP requires catch_up_version").to_thrift(&result);
+        return;
+    }
+    _engine.tablet_manager()->switch_changelog_pair(request).to_thrift(&result);
+}
+#endif
 
 Status BackendService::start_thrift_dependencies() {
     _agent_server->start_workers(_engine, _exec_env);

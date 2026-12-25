@@ -150,6 +150,9 @@ public:
     static std::string construct_header_file_path(const std::string& schema_hash_path,
                                                   int64_t tablet_id);
     Status save_meta(DataDir* data_dir);
+    // Caller holds the tablet header exclusively. A failed prepare must not
+    // terminate the process or expose a partially published pair in memory.
+    Status save_changelog_pair(DataDir* data_dir, const ChangelogPairPB& pair);
 
     void serialize(std::string* meta_binary);
     Status deserialize(std::string_view meta_binary);
@@ -295,6 +298,9 @@ public:
     TabletRolePB tablet_role() const { return _tablet_role; }
     bool is_changelog_tablet() const { return _tablet_role == TabletRolePB::TABLET_ROLE_CHANGELOG; }
     void set_tablet_role(TabletRolePB tablet_role) { _tablet_role = tablet_role; }
+    const std::optional<ChangelogPairPB>& changelog_pair() const { return _changelog_pair; }
+    void set_changelog_pair(const std::optional<ChangelogPairPB>& pair) { _changelog_pair = pair; }
+
     int64_t changelog_tablet_id() const { return _changelog_tablet_id; }
     void set_changelog_tablet_id(int64_t changelog_tablet_id) {
         _changelog_tablet_id = changelog_tablet_id;
@@ -429,6 +435,7 @@ private:
     RowTtlConfigPB _row_ttl_config;
     TabletRolePB _tablet_role = TabletRolePB::TABLET_ROLE_DATA;
     int64_t _changelog_tablet_id = 0;
+    std::optional<ChangelogPairPB> _changelog_pair;
 
     // meta for compaction
     std::string _compaction_policy;

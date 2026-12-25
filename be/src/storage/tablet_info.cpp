@@ -138,7 +138,35 @@ bool VOlapTablePartKeyComparator::operator()(const BlockRowWithIndicator& lhs,
     return false;
 }
 
+// Invalid optional preparation evidence must not fail the base write. The
+// eventual writer must still resolve the actual matching tablet pair and layout.
+void OlapTableSchemaParam::_capture_staged_write(const PStagedChangelogWrite& staged) {
+    if (is_partial_update() || !_changelog_index_schemas.empty() || _db_id <= 0 || _table_id <= 0 ||
+        staged.db_id() != _db_id || staged.table_id() != _table_id ||
+        !staged.has_schema_version() || staged.schema_version() != _version ||
+        staged.write_txn_id() <= 0 || staged.job_id() <= 0 ||
+        staged.target_period_id() != staged.job_id() || !staged.has_source_period_id() ||
+        staged.source_period_id() < 0 || staged.source_period_id() == staged.target_period_id() ||
+        staged.source_index_id() <= 0 || staged.companion_index_id() <= 0 ||
+        staged.mapping().entries_size() == 0 || !changelog::validate_mapping(staged.mapping()).ok()) {
+        return;
+    }
+    int sources = 0;
+    for (const auto* index : _indexes) {
+        if (index->changelog_index_id > 0 || index->index_id == staged.companion_index_id()) {
+            return;
+        }
+        if (index->index_id == staged.source_index_id()) {
+            ++sources;
+        }
+    }
+    if (sources == 1) {
+        _staged_write = std::make_unique<const PStagedChangelogWrite>(staged);
+    }
+}
+
 Status OlapTableSchemaParam::init(const POlapTableSchemaParam& pschema) {
+    _staged_write.reset();
     _db_id = pschema.db_id();
     _table_id = pschema.table_id();
     _version = pschema.version();
@@ -267,6 +295,9 @@ Status OlapTableSchemaParam::init(const POlapTableSchemaParam& pschema) {
         _changelog_index_schemas.emplace_back(index);
     }
 
+    if (pschema.has_staged_changelog_write()) {
+        _capture_staged_write(pschema.staged_changelog_write());
+    }
     std::sort(_indexes.begin(), _indexes.end(),
               [](const OlapTableIndexSchema* lhs, const OlapTableIndexSchema* rhs) {
                   return lhs->index_id < rhs->index_id;
@@ -311,6 +342,7 @@ Status OlapTableSchemaParam::init_unique_key_update_mode(const TOlapTableSchemaP
 }
 
 Status OlapTableSchemaParam::init(const TOlapTableSchemaParam& tschema) {
+    _staged_write.reset();
     _db_id = tschema.db_id;
     _table_id = tschema.table_id;
     _version = tschema.version;
@@ -448,6 +480,27 @@ Status OlapTableSchemaParam::init(const TOlapTableSchemaParam& tschema) {
         }
     }
 
+    if (tschema.__isset.staged_changelog_write) {
+        const auto& wire = tschema.staged_changelog_write;
+        const auto& fields = wire.__isset;
+        if (fields.db_id && fields.table_id && fields.schema_version && fields.write_txn_id &&
+            fields.job_id && fields.source_period_id && fields.target_period_id &&
+            fields.source_index_id && fields.companion_index_id && fields.mapping) {
+            PStagedChangelogWrite staged;
+            staged.set_db_id(wire.db_id);
+            staged.set_table_id(wire.table_id);
+            staged.set_schema_version(wire.schema_version);
+            staged.set_write_txn_id(wire.write_txn_id);
+            staged.set_job_id(wire.job_id);
+            staged.set_source_period_id(wire.source_period_id);
+            staged.set_target_period_id(wire.target_period_id);
+            staged.set_source_index_id(wire.source_index_id);
+            staged.set_companion_index_id(wire.companion_index_id);
+            if (changelog::mapping_from_thrift(wire.mapping, staged.mutable_mapping()).ok()) {
+                _capture_staged_write(staged);
+            }
+        }
+    }
     std::sort(_indexes.begin(), _indexes.end(),
               [](const OlapTableIndexSchema* lhs, const OlapTableIndexSchema* rhs) {
                   return lhs->index_id < rhs->index_id;
@@ -456,6 +509,11 @@ Status OlapTableSchemaParam::init(const TOlapTableSchemaParam& tschema) {
 }
 
 void OlapTableSchemaParam::to_protobuf(POlapTableSchemaParam* pschema) const {
+    if (_staged_write) {
+        *pschema->mutable_staged_changelog_write() = *_staged_write;
+    } else {
+        pschema->clear_staged_changelog_write();
+    }
     pschema->set_db_id(_db_id);
     pschema->set_table_id(_table_id);
     pschema->set_version(_version);

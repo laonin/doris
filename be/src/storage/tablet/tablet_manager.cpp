@@ -28,10 +28,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <limits>
 #include <list>
 #include <mutex>
 #include <optional>
 #include <ostream>
+#include <shared_mutex>
 #include <string_view>
 
 #include "absl/strings/substitute.h"
@@ -41,6 +43,7 @@
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
 #include "common/metrics/metrics.h"
+#include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "service/backend_options.h"
@@ -55,12 +58,16 @@
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_meta_manager.h"
+#include "storage/rowset/rowset_writer.h"
+#include "storage/rowset/rowset_writer_context.h"
 #include "storage/storage_engine.h"
+#include "storage/tablet/changelog_pair.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_meta_manager.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/txn/txn_manager.h"
+#include "util/bthread_shared_mutex.h"
 #include "util/defer_op.h"
 #include "util/histogram.h"
 #include "util/path_util.h"
@@ -252,6 +259,544 @@ bool TabletManager::_check_tablet_id_exist_unlocked(TTabletId tablet_id) {
     return tablet_map.find(tablet_id) != tablet_map.end();
 }
 
+// Startup can load the base before its companion. A missing map entry alone
+// cannot authorize overwriting the persisted header or acknowledging cleanup.
+static Status check_changelog_companion_absent(DataDir* dir, const ChangelogPairPB& pair,
+                                               bool allow_shutdown) {
+    auto stored = std::make_shared<TabletMeta>();
+    auto st = TabletMetaManager::get_meta(dir, pair.companion_tablet_id(), pair.schema_hash(),
+                                          stored);
+    if (st.is<META_KEY_NOT_FOUND>()) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(st);
+    const auto& tag = stored->changelog_pair();
+    if (allow_shutdown && stored->tablet_state() == TabletState::TABLET_SHUTDOWN &&
+        stored->is_changelog_tablet() && stored->tablet_id() == pair.companion_tablet_id() &&
+        stored->replica_id() == pair.companion_replica_id() &&
+        stored->schema_hash() == pair.schema_hash() && tag &&
+        tag->phase() == ChangelogPairPB::PREPARED && changelog_pair::matches(*tag, pair)) {
+        return Status::OK();
+    }
+    return Status::Aborted("Changelog companion still present on disk");
+}
+
+static Status parse_changelog_pair(const TChangelogPairRequest& op, ChangelogPairPB* identity) {
+    const auto& req = op.companion;
+    if (!op.__isset.companion || !op.__isset.action || !op.__isset.path_hash ||
+        !op.__isset.job_id || !op.__isset.period_id || !op.__isset.base_replica_id ||
+        !req.__isset.tablet_role || req.tablet_role != TTabletRole::TABLET_ROLE_CHANGELOG ||
+        !req.__isset.base_tablet_id || !req.__isset.base_schema_hash || !req.__isset.version ||
+        !req.__isset.table_id || !req.__isset.partition_id || !req.__isset.replica_id ||
+        req.in_restore_mode || req.is_eco_mode || req.tablet_schema.columns.empty() ||
+        req.table_id <= 0 || req.partition_id <= 0) {
+        return Status::InvalidArgument("Invalid changelog companion request");
+    }
+    // The original version is part of the ownership token, even on a retry.
+    if (op.__isset.catch_up_version != (op.action == TChangelogPairAction::CATCH_UP) ||
+        (op.__isset.catch_up_version &&
+         (op.catch_up_version < req.version ||
+          op.catch_up_version == std::numeric_limits<int64_t>::max()))) {
+        return Status::InvalidArgument("Invalid changelog catch-up version");
+    }
+    identity->set_job_id(op.job_id);
+    identity->set_period_id(op.period_id);
+    identity->set_base_tablet_id(req.base_tablet_id);
+    identity->set_base_replica_id(op.base_replica_id);
+    identity->set_companion_tablet_id(req.tablet_id);
+    identity->set_companion_replica_id(req.replica_id);
+    identity->set_path_hash(op.path_hash);
+    identity->set_schema_hash(req.tablet_schema.schema_hash);
+    identity->set_start_version(req.version);
+    switch (op.action) {
+    case TChangelogPairAction::CATCH_UP:
+    case TChangelogPairAction::PREPARE:
+        identity->set_phase(ChangelogPairPB::PREPARED);
+        break;
+    case TChangelogPairAction::PUBLISH:
+        identity->set_phase(ChangelogPairPB::PUBLISHED);
+        break;
+    case TChangelogPairAction::CANCEL:
+        identity->set_phase(ChangelogPairPB::CANCELLED);
+        break;
+    default:
+        return Status::InvalidArgument("Unknown changelog pair action");
+    }
+
+    if (!changelog_pair::valid(*identity)) {
+        return Status::InvalidArgument("Invalid changelog pair identity");
+    }
+    return Status::OK();
+}
+
+// Read the previous intent without holding the base header during the disk lookup.
+// The base transition registration prevents another job from replacing it.
+static Status get_pending_changelog_cleanup(Tablet* base, int64_t destination_id,
+                                            std::optional<ChangelogPairPB>* pending) {
+    std::shared_lock lock(base->get_header_lock(), std::try_to_lock);
+    if (!lock) {
+        return Status::Aborted("Base tablet busy");
+    }
+    const auto& previous = base->tablet_meta()->changelog_pair();
+    if (previous && previous->phase() == ChangelogPairPB::CANCELLED &&
+        previous->companion_tablet_id() != destination_id) {
+        if (!changelog_pair::valid(*previous)) {
+            return Status::Aborted("Incomplete changelog cancellation");
+        }
+        *pending = previous;
+    }
+    return Status::OK();
+}
+
+// Callers pin the corresponding tablet header while checking ownership.
+static Status check_changelog_companion(const TCreateTabletReq& req,
+                                        const ChangelogPairPB& identity, DataDir* dir,
+                                        Tablet* companion) {
+    const auto& tag = companion->tablet_meta()->changelog_pair();
+    if (!companion->is_used() || !tag || !changelog_pair::matches(*tag, identity) ||
+        tag->phase() != ChangelogPairPB::PREPARED ||
+        !companion->tablet_meta()->is_changelog_tablet() ||
+        companion->tablet_meta()->changelog_tablet_id() != 0 ||
+        companion->replica_id() != req.replica_id || companion->table_id() != req.table_id ||
+        companion->partition_id() != req.partition_id ||
+        companion->schema_hash() != req.tablet_schema.schema_hash || companion->data_dir() != dir ||
+        companion->tablet_state() != TabletState::TABLET_RUNNING) {
+        return Status::Aborted("Unrelated or unavailable changelog companion");
+    }
+    return Status::OK();
+}
+
+static Status check_changelog_base(const TChangelogPairRequest& op, Tablet* base) {
+    const auto& req = op.companion;
+    if (base->tablet_state() != TabletState::TABLET_RUNNING ||
+        base->replica_id() != op.base_replica_id || base->table_id() != req.table_id ||
+        base->partition_id() != req.partition_id || base->schema_hash() != req.base_schema_hash ||
+        base->tablet_meta()->is_changelog_tablet()) {
+        return Status::Aborted("Base replica unavailable or changed");
+    }
+    return Status::OK();
+}
+
+// The preparation protocol can only certify empty history. A stamped source rowset
+// after the frozen start contradicts that claim, including a compacted range that
+// straddles the boundary. A missing stamp alone never proves event completeness.
+static bool conflicts_with_empty_history(const Version& version, const RowsetSharedPtr& rows,
+                                         int64_t start_version) {
+    if (version.second <= start_version || !rows->rowset_meta()->has_commit_tso()) {
+        return false;
+    }
+    const auto tso = rows->commit_tso();
+    return tso.start_tso() != -1 || tso.end_tso() != -1;
+}
+
+// Only the empty preparation protocol is currently supported. Even a zero-row write
+// with a commit timestamp is not proof of an empty prefix. Call with the companion
+// header locked, before taking the base header or attempting destructive cleanup.
+static Status check_empty_changelog_history(Tablet* companion, int64_t start_version,
+                                            Versions* versions = nullptr) {
+    for (const auto& [version, rowset] : companion->rowset_map()) {
+        if (rowset->rowset_meta_state() != VISIBLE || !rowset->empty() || rowset->num_rows() != 0 ||
+            rowset->num_segments() != 0 || rowset->rowset_meta()->has_delete_predicate() ||
+            conflicts_with_empty_history(version, rowset, start_version)) {
+            return Status::Aborted("Changelog companion has unverified event history");
+        }
+        if (versions != nullptr) {
+            versions->push_back(version);
+        }
+    }
+    return Status::OK();
+}
+
+static Status record_changelog_decision(const TChangelogPairRequest& op,
+                                        const ChangelogPairPB& identity, Tablet* base,
+                                        Tablet* companion, bool pending_companion_write) {
+    using changelog_pair::Decision;
+    const auto& req = op.companion;
+    auto* dir = base->data_dir();
+    // Keep the companion stable through the decision, including the version
+    // check. Release both headers before creating or dropping a tablet.
+    Status empty_history = Status::OK();
+    std::shared_lock<BthreadSharedMutex> companion_lock;
+    if (companion) {
+        companion_lock = std::shared_lock(companion->get_header_lock(), std::try_to_lock);
+        if (!companion_lock) {
+            return Status::Aborted("Changelog companion busy");
+        }
+        RETURN_IF_ERROR(check_changelog_companion(req, identity, dir, companion));
+        empty_history = check_empty_changelog_history(companion, identity.start_version());
+    }
+    std::unique_lock base_lock(base->get_header_lock(), std::try_to_lock);
+    if (!base_lock) {
+        return Status::Aborted("Base tablet busy");
+    }
+    RETURN_IF_ERROR(check_changelog_base(op, base));
+    const auto& meta = base->tablet_meta();
+    auto decision = changelog_pair::decide(meta->changelog_pair(), meta->changelog_tablet_id(),
+                                           identity, companion != nullptr);
+    if (decision == Decision::REJECT) {
+        return Status::Aborted("Stale or conflicting changelog pair");
+    }
+    // A lost publish reply may be retried after legitimate events have arrived.
+    // Only a durable, matching PUBLISHED decision can skip the empty-history check.
+    if (decision != Decision::REPLAY || op.action != TChangelogPairAction::PUBLISH) {
+        if (pending_companion_write) {
+            return Status::Aborted("Changelog companion still attached to a transaction");
+        }
+        RETURN_IF_ERROR(empty_history);
+    }
+    // Never reserve a job on a full disk. Cancellation must still be able
+    // to reclaim space, and an acknowledged publication is already final.
+    if (op.action == TChangelogPairAction::PREPARE || decision == Decision::PUBLISH) {
+        if (dir->reach_capacity_limit(0)) {
+            return Status::Aborted("Base disk full for changelog pair");
+        }
+        // E.g. versions [0,5] and [7,7] do not prove a start at 7. PREPARE
+        // may lag the base, but the first PUBLISH must have caught up.
+        const auto end = base->max_version_unlocked();
+        const auto required = decision == Decision::PUBLISH ? end : req.version;
+        if (end < req.version || !base->get_missed_versions_unlocked(required).empty()) {
+            return Status::Aborted("Base replica has not reached a continuous version");
+        }
+        // An older BE might already have acknowledged an empty range. Do not
+        // accept it on first publication. A committed decision remains replayable.
+        if (decision == Decision::PUBLISH) {
+            for (const auto& [version, rows] : base->rowset_map()) {
+                if (conflicts_with_empty_history(version, rows, identity.start_version())) {
+                    return Status::Aborted(
+                            "Timestamped write conflicts with empty changelog history");
+                }
+            }
+        }
+        if (companion) {
+            const auto staged_end = companion->max_version_unlocked();
+            if (staged_end < required || staged_end > end ||
+                !companion->get_missed_versions_unlocked(required).empty()) {
+                return Status::Aborted("Inconsistent changelog companion versions");
+            }
+        }
+    }
+    if (decision != Decision::REPLAY) {
+        RETURN_IF_ERROR(meta->save_changelog_pair(dir, identity));
+    }
+    return Status::OK();
+}
+
+// Check ranges instead of enumerating missing versions. A single out-of-order
+// rowset at version N must not allocate N entries or hide a gap before N.
+static bool covers_changelog_prefix(Versions& versions, int64_t target) {
+    std::sort(versions.begin(), versions.end(),
+              [](const Version& a, const Version& b) { return a.first < b.first; });
+    int64_t end = -1;
+    for (const auto& version : versions) {
+        if (end >= target || version.first != end + 1 || version.second < version.first) {
+            return false;
+        }
+        end = version.second;
+    }
+    return end >= target;
+}
+
+static Status check_changelog_source(const TChangelogPairRequest& op,
+                                     const ChangelogPairPB& identity, Tablet* base,
+                                     int64_t target) {
+    Versions versions;
+    {
+        std::shared_lock lock(base->get_header_lock(), std::try_to_lock);
+        if (!lock) {
+            return Status::Aborted("Base tablet busy");
+        }
+        RETURN_IF_ERROR(check_changelog_base(op, base));
+        const auto& meta = base->tablet_meta();
+        const auto& pair = meta->changelog_pair();
+        if (meta->changelog_tablet_id() != 0 || !pair ||
+            pair->phase() != ChangelogPairPB::PREPARED ||
+            !changelog_pair::matches(*pair, identity)) {
+            return Status::Aborted("Changelog pair is no longer prepared");
+        }
+        // Only snapshot visible versions. Sorting and all destination I/O happen
+        // after releasing the base header, so a writer can publish the next version.
+        versions.reserve(base->rowset_map().size());
+        for (const auto& [version, rowset] : base->rowset_map()) {
+            if (version.first <= target && rowset->rowset_meta_state() == VISIBLE) {
+                if (conflicts_with_empty_history(version, rowset, identity.start_version())) {
+                    return Status::Aborted("Cannot fill changelog over timestamped version {}",
+                                           version.second);
+                }
+                versions.push_back(version);
+            }
+        }
+    }
+    if (!covers_changelog_prefix(versions, target)) {
+        return Status::Aborted("Base replica has not reached continuous version {}", target);
+    }
+    return Status::OK();
+}
+
+// Only the unpublished companion header is held here. Persist the new range
+// before installing it in memory, so a failed save cannot become a successful retry.
+static Status append_empty_changelog_range(Tablet* companion, const Version& version) {
+    RowsetWriterContext context;
+    context.version = version;
+    context.rowset_state = VISIBLE;
+    context.segments_overlap = OVERLAP_UNKNOWN;
+    context.tablet_schema = companion->tablet_schema_unlocked();
+    context.newest_write_timestamp = UnixSeconds();
+    auto writer = DORIS_TRY(companion->create_rowset_writer(context, false));
+    RETURN_IF_ERROR(writer->flush());
+    RowsetSharedPtr empty;
+    RETURN_IF_ERROR(writer->build(empty));
+
+    TabletMetaPB header;
+    companion->tablet_meta()->to_meta_pb(&header, false);
+    empty->rowset_meta()->to_rowset_pb(header.add_rs_metas());
+    std::string bytes;
+    if (!header.SerializeToString(&bytes)) {
+        return Status::InternalError("Failed to serialize changelog catch-up header");
+    }
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("TabletManager::catch_up:before_save", Status::OK());
+    RETURN_IF_ERROR(TabletMetaManager::save(companion->data_dir(), companion->tablet_id(),
+                                            companion->schema_hash(), bytes));
+    std::vector<RowsetSharedPtr> additions {empty};
+    std::vector<RowsetSharedPtr> removals;
+    return companion->modify_rowsets(additions, removals);
+}
+
+static Status catch_up_changelog_pair(const TChangelogPairRequest& op,
+                                      const ChangelogPairPB& identity, Tablet* base,
+                                      Tablet* companion) {
+    std::unique_lock lock(companion->get_header_lock(), std::try_to_lock);
+    if (!lock) {
+        return Status::Aborted("Changelog companion busy");
+    }
+    RETURN_IF_ERROR(check_changelog_companion(op.companion, identity, base->data_dir(), companion));
+    const auto current = companion->max_version_unlocked();
+    Versions versions;
+    RETURN_IF_ERROR(check_empty_changelog_history(companion, identity.start_version(), &versions));
+    if (current < identity.start_version() || !covers_changelog_prefix(versions, current)) {
+        return Status::Aborted("Incomplete prepared changelog history");
+    }
+    // Even an old retry must prove ownership and continuity before acknowledging it.
+    RETURN_IF_ERROR(
+            check_changelog_source(op, identity, base, std::max(current, op.catch_up_version)));
+    if (current >= op.catch_up_version) {
+        return Status::OK();
+    }
+    if (companion->data_dir()->reach_capacity_limit(0)) {
+        return Status::Aborted("Companion disk full for changelog catch-up");
+    }
+    return append_empty_changelog_range(companion, Version(current + 1, op.catch_up_version));
+}
+
+// Staged companions are never created through the legacy CREATE path: it binds
+// immediately. Hold the destination shard across lookup and creation/deletion,
+// and pin the base mapping while checking the replica and path.
+Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
+    ChangelogPairPB identity;
+    RETURN_IF_ERROR(parse_changelog_pair(op, &identity));
+    const auto& req = op.companion;
+    // Serialize jobs targeting different destinations on the same base and
+    // refuse concurrent clone, migration or drop instead of waiting for them.
+    RETURN_IF_ERROR(register_transition_tablet(req.base_tablet_id, "switch changelog pair"));
+    Defer release_base(
+            [&] { unregister_transition_tablet(req.base_tablet_id, "switch changelog pair"); });
+    RETURN_IF_ERROR(register_transition_tablet(req.tablet_id, "switch changelog pair"));
+    Defer release_companion(
+            [&] { unregister_transition_tablet(req.tablet_id, "switch changelog pair"); });
+
+    auto& source = _get_tablets_shard_lock(req.base_tablet_id);
+    auto& dest = _get_tablets_shard_lock(req.tablet_id);
+    // An attached transaction can precede the first visible event, including during
+    // recovery. Consult the transaction manager outside shard and header locks. Never
+    // drain transactions from the base. The sample only vetoes unsafe switch work.
+    const bool inspect_writes = op.action == TChangelogPairAction::PUBLISH ||
+                                op.action == TChangelogPairAction::CANCEL;
+    TabletSharedPtr observed_base;
+    TabletSharedPtr observed;
+    std::unique_lock<std::shared_timed_mutex> registration;
+    bool pending_companion_write = false;
+    if (inspect_writes) {
+        bool linked = false;
+        {
+            std::shared_lock snapshot(dest, std::try_to_lock);
+            std::shared_lock origin(source, std::defer_lock);
+            if (!snapshot || (&source != &dest && !origin.try_lock())) {
+                return Status::Aborted("Changelog pair shard busy during inspection");
+            }
+            observed_base = _get_tablet_unlocked(req.base_tablet_id);
+            observed = _get_tablet_unlocked(req.tablet_id);
+            if (!observed_base) {
+                return Status::Aborted("Missing changelog base during inspection");
+            }
+            std::shared_lock header(observed_base->get_header_lock(), std::try_to_lock);
+            if (!header) {
+                return Status::Aborted("Changelog base busy during inspection");
+            }
+            RETURN_IF_ERROR(check_changelog_base(op, observed_base.get()));
+            linked = observed_base->tablet_meta()->changelog_tablet_id() != 0;
+        }
+        if (observed && !linked) {
+            {
+                std::shared_lock header(observed->get_header_lock(), std::try_to_lock);
+                if (!header) {
+                    return Status::Aborted("Changelog companion busy during inspection");
+                }
+                RETURN_IF_ERROR(check_changelog_companion(req, identity, observed_base->data_dir(),
+                                                          observed.get()));
+            }
+            // GroupRowsetBuilder holds the shared migration lock until its attachment
+            // is visible. Try only on an unpublished companion, never the base or a
+            // published replay. Retain the pin through the decision and retirement.
+            registration = std::unique_lock(observed->get_migration_lock(), std::try_to_lock);
+            if (!registration) {
+                return Status::Aborted("Changelog companion registration in progress");
+            }
+            int64_t partition_id = 0;
+            std::set<int64_t> txns;
+            _engine.txn_manager()->get_tablet_related_txns(
+                    req.tablet_id, observed->tablet_uid(), &partition_id, &txns);
+            pending_companion_write = !txns.empty();
+            // Recovery attaches committed rowsets via the published base link. A staged
+            // companion has no link yet, so a standalone record can survive a restart
+            // without appearing in either the tablet header or the transaction map.
+            // Empty catch-up ranges live in the header only. Seek just this UID and
+            // stop at the first standalone key, even if its payload is unreadable.
+            const auto prefix = ROWSET_PREFIX + observed->tablet_uid().to_string() + "_";
+            bool standalone = false;
+            RETURN_IF_ERROR(observed->data_dir()->get_meta()->iterate(
+                    ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, prefix,
+                    [&](std::string_view, std::string_view) {
+                        standalone = true;
+                        return false;
+                    }));
+            if (standalone) {
+                return Status::Aborted("Unresolved durable changelog rowset on tablet {}",
+                                       req.tablet_id);
+            }
+        }
+    }
+    // Publication and catch-up never modify the tablet map. Keep lookups running even
+    // when both tablet ids fall on the same shard.
+    std::unique_lock destination(dest, std::defer_lock);
+    std::shared_lock lookup(dest, std::defer_lock);
+    std::shared_lock origin(source, std::defer_lock);
+    const bool read_only_map = op.action == TChangelogPairAction::PUBLISH ||
+                               op.action == TChangelogPairAction::CATCH_UP;
+    const bool pinned = read_only_map ? lookup.try_lock() : destination.try_lock();
+    if (!pinned || (&source != &dest && !origin.try_lock())) {
+        return Status::Aborted("Changelog pair shard busy");
+    }
+    auto base = _get_tablet_unlocked(req.base_tablet_id);
+    auto companion = _get_tablet_unlocked(req.tablet_id);
+    if (!base || !base->is_used() ||
+        base->data_dir()->path_hash() != static_cast<size_t>(op.path_hash) ||
+        (req.__isset.storage_medium && req.storage_medium != base->data_dir()->storage_medium())) {
+        return Status::Aborted("Base tablet unavailable or disk changed");
+    }
+
+    if (op.action == TChangelogPairAction::CATCH_UP) {
+        if (!companion) {
+            return Status::Aborted("Changelog companion not loaded");
+        }
+        // Both transition registrations remain live through the save. Never hold
+        // a tablet map shard over catch-up I/O, including when both IDs share it.
+        lookup.unlock();
+        if (origin.owns_lock()) {
+            origin.unlock();
+        }
+        return catch_up_changelog_pair(op, identity, base.get(), companion.get());
+    }
+
+    auto* dir = base->data_dir();
+    const bool cancel = op.action == TChangelogPairAction::CANCEL;
+    if (!companion) {
+        RETURN_IF_ERROR(check_changelog_companion_absent(dir, identity, cancel));
+    }
+
+    // Keep the old cleanup identity until replay finishes the interrupted drop.
+    std::optional<ChangelogPairPB> previous;
+    RETURN_IF_ERROR(get_pending_changelog_cleanup(base.get(), req.tablet_id, &previous));
+    std::shared_lock<std::shared_mutex> old_shard;
+    if (previous) {
+        auto old_id = previous->companion_tablet_id();
+        auto& old = _get_tablets_shard_lock(old_id);
+        if (&old != &source && &old != &dest) {
+            old_shard = std::shared_lock(old, std::try_to_lock);
+            if (!old_shard) {
+                return Status::Aborted("Previous changelog shard busy");
+            }
+        }
+        if (_get_tablet_unlocked(old_id)) {
+            return Status::Aborted("Previous changelog cancellation still pending");
+        }
+        RETURN_IF_ERROR(check_changelog_companion_absent(dir, *previous, true));
+    }
+
+    if (inspect_writes && (observed != companion || observed_base != base)) {
+        return Status::Aborted("Changelog companion changed during transaction inspection");
+    }
+    // A skipped registration check can authorize only a durable publish replay.
+    const bool unverified = inspect_writes && companion && !registration.owns_lock();
+    RETURN_IF_ERROR(record_changelog_decision(op, identity, base.get(), companion.get(),
+                                             pending_companion_write || unverified));
+    if (cancel && companion) {
+        TEST_SYNC_POINT_RETURN_WITH_VALUE("TabletManager::cancel:before_drop", Status::OK());
+        // A previous holder of the companion pointer may have installed a rowset
+        // after the cancellation was recorded. Recheck under the exclusive header,
+        // then retire the tablet before releasing it. The regular drop clears caches
+        // and persists shutdown; it takes the header internally.
+        {
+            std::unique_lock retire(companion->get_header_lock(), std::try_to_lock);
+            if (!retire) {
+                return Status::Aborted("Changelog companion busy during cancellation");
+            }
+            RETURN_IF_ERROR(check_changelog_companion(req, identity, dir, companion.get()));
+            RETURN_IF_ERROR(check_empty_changelog_history(companion.get(), identity.start_version()));
+            RETURN_IF_ERROR(companion->set_tablet_state(TabletState::TABLET_SHUTDOWN));
+        }
+        return _drop_tablet(req.tablet_id, req.replica_id, false, false, true);
+    }
+    if (op.action == TChangelogPairAction::PREPARE && !companion) {
+        RuntimeProfile profile("PrepareChangelog");
+        // A single empty rowset covers [0, start_version]. No schema conversion
+        // or scan of the base rowsets is scheduled.
+        auto staged = _internal_create_tablet_unlocked(req, false, true, base.get(), {dir},
+                                                       &profile, &identity);
+        if (!staged || staged->num_rows() != 0 || staged->max_version().second != req.version) {
+            return Status::Aborted("Failed to initialize empty changelog companion");
+        }
+    }
+    return Status::OK();
+}
+
+// A legacy request has no job token. It cannot adopt a staged companion,
+// including one whose header has not yet been loaded during recovery.
+static Status check_legacy_changelog_target(const TCreateTabletReq& request, Tablet* base,
+                                            Tablet* existing) {
+    if (existing) {
+        std::shared_lock lock(existing->get_header_lock());
+        if (existing->tablet_meta()->changelog_pair() || !existing->is_changelog_tablet() ||
+            existing->data_dir() != base->data_dir() ||
+            existing->schema_hash() != request.tablet_schema.schema_hash ||
+            existing->table_id() != base->table_id() ||
+            existing->partition_id() != base->partition_id() ||
+            (request.replica_id != 0 && existing->replica_id() != request.replica_id)) {
+            return Status::Aborted("Legacy CREATE cannot adopt unrelated changelog tablet");
+        }
+        return Status::OK();
+    }
+    auto stored = std::make_shared<TabletMeta>();
+    auto st = TabletMetaManager::get_meta(base->data_dir(), request.tablet_id,
+                                          request.tablet_schema.schema_hash, stored);
+    if (st.is<META_KEY_NOT_FOUND>()) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(st);
+    if (stored->changelog_pair()) {
+        return Status::Aborted("Legacy CREATE conflicts with staged tablet on disk");
+    }
+    return Status::OK();
+}
+
 Status TabletManager::create_tablet(const TCreateTabletReq& request, std::vector<DataDir*> stores,
                                     RuntimeProfile* profile) {
     DorisMetrics::instance()->create_tablet_requests_total->increment(1);
@@ -270,6 +815,16 @@ Status TabletManager::create_tablet(const TCreateTabletReq& request, std::vector
     bool has_base_tablet = request.__isset.base_tablet_id && request.base_tablet_id > 0;
     bool is_colocated_changelog = has_base_tablet && request.__isset.tablet_role &&
                                   request.tablet_role == TTabletRole::TABLET_ROLE_CHANGELOG;
+    // A staged PREPARE for another destination must not slip between the
+    // legacy base check and binding, leaving an unowned tablet on disk.
+    if (is_colocated_changelog) {
+        RETURN_IF_ERROR(register_transition_tablet(request.base_tablet_id, "create changelog"));
+    }
+    Defer release_base([&] {
+        if (is_colocated_changelog) {
+            unregister_transition_tablet(request.base_tablet_id, "create changelog");
+        }
+    });
     bool is_schema_change_or_atomic_restore = has_base_tablet && !is_colocated_changelog;
     bool need_two_lock = has_base_tablet && ((_tablets_shards_mask & request.base_tablet_id) !=
                                              (_tablets_shards_mask & tablet_id));
@@ -336,20 +891,29 @@ Status TabletManager::create_tablet(const TCreateTabletReq& request, std::vector
         }
     }
 
-    auto persist_changelog_pair = [&]() {
-        CHECK(is_colocated_changelog);
+    if (is_colocated_changelog) {
+        RETURN_IF_ERROR(check_legacy_changelog_target(request, base_tablet.get(),
+                                                      _get_tablet_unlocked(tablet_id).get()));
+        std::shared_lock read_lock(base_tablet->get_header_lock());
+        const auto& meta = base_tablet->tablet_meta();
+        if (meta->changelog_pair() ||
+            (meta->changelog_tablet_id() != 0 && meta->changelog_tablet_id() != tablet_id)) {
+            return Status::Aborted("Legacy CREATE conflicts with a changelog pair");
+        }
+    }
+    auto persist_changelog_pair = [&]() -> Status {
         std::lock_guard base_tablet_wlock(base_tablet->get_header_lock());
-        CHECK(base_tablet->tablet_meta()->changelog_tablet_id() == 0 ||
-              base_tablet->tablet_meta()->changelog_tablet_id() == tablet_id)
-                << "base tablet " << base_tablet->tablet_id()
-                << " is already paired with changelog tablet "
-                << base_tablet->tablet_meta()->changelog_tablet_id() << ", new changelog tablet "
-                << tablet_id;
+        const auto& meta = base_tablet->tablet_meta();
+        if (meta->changelog_pair() ||
+            (meta->changelog_tablet_id() != 0 && meta->changelog_tablet_id() != tablet_id)) {
+            return Status::Aborted("Legacy CREATE cannot replace a changelog pair");
+        }
         base_tablet->tablet_meta()->set_changelog_tablet_id(tablet_id);
         base_tablet->save_meta();
+        return Status::OK();
     };
     if (tablet_exists) {
-        persist_changelog_pair();
+        RETURN_IF_ERROR(persist_changelog_pair());
         LOG(INFO) << "success to create tablet. tablet already exist. tablet_id=" << tablet_id;
         return Status::OK();
     }
@@ -363,7 +927,7 @@ Status TabletManager::create_tablet(const TCreateTabletReq& request, std::vector
                                                   request.tablet_id);
     }
     if (is_colocated_changelog) {
-        persist_changelog_pair();
+        RETURN_IF_ERROR(persist_changelog_pair());
     }
 
     LOG(INFO) << "success to create tablet. tablet_id=" << tablet_id
@@ -374,7 +938,8 @@ Status TabletManager::create_tablet(const TCreateTabletReq& request, std::vector
 TabletSharedPtr TabletManager::_internal_create_tablet_unlocked(
         const TCreateTabletReq& request, const bool is_schema_change,
         const bool is_colocated_changelog, const Tablet* base_tablet,
-        const std::vector<DataDir*>& data_dirs, RuntimeProfile* profile) {
+        const std::vector<DataDir*>& data_dirs, RuntimeProfile* profile,
+        const ChangelogPairPB* pair) {
     DCHECK((is_schema_change && base_tablet) ||
            (!is_schema_change && (base_tablet == nullptr || is_colocated_changelog)));
 
@@ -394,6 +959,9 @@ TabletSharedPtr TabletManager::_internal_create_tablet_unlocked(
         return nullptr;
     }
 
+    if (pair) {
+        tablet->tablet_meta()->set_changelog_pair(*pair);
+    }
     int64_t new_tablet_id = request.tablet_id;
     int32_t new_schema_hash = request.tablet_schema.schema_hash;
 
@@ -1113,6 +1681,44 @@ Status TabletManager::report_tablet_info(TTabletInfo* tablet_info) {
     return res;
 }
 
+// A report of a staged tablet absent from the FE index triggers a generic DROP.
+// That would bypass CANCEL's transaction checks, even after an interrupted cleanup.
+// Run in the handler, outside the map shard lock. Never nest the two header locks.
+static bool is_pending_changelog_companion(TabletManager& manager, Tablet* tablet) {
+    ChangelogPairPB pair;
+    int64_t table_id;
+    int64_t partition_id;
+    {
+        std::shared_lock lock(tablet->get_header_lock());
+        const auto& tag = tablet->tablet_meta()->changelog_pair();
+        // Legacy companions have no preparation tag and must still be reported.
+        if (!tag || tag->phase() != ChangelogPairPB::PREPARED || !changelog_pair::valid(*tag) ||
+            tag->companion_tablet_id() != tablet->tablet_id() ||
+            tag->companion_replica_id() != tablet->replica_id() ||
+            tag->schema_hash() != tablet->schema_hash() ||
+            static_cast<size_t>(tag->path_hash()) != tablet->data_dir()->path_hash()) {
+            return false;
+        }
+        pair = *tag;
+        table_id = tablet->table_id();
+        partition_id = tablet->partition_id();
+    }
+    auto base = manager.get_tablet(pair.base_tablet_id());
+    // A companion left behind after removal of its base needs normal orphan handling.
+    if (!base || base->data_dir() != tablet->data_dir()) {
+        return false;
+    }
+    std::shared_lock lock(base->get_header_lock());
+    const auto& meta = base->tablet_meta();
+    const auto& owner = meta->changelog_pair();
+    // Publication changes only the base header. Never hide a published companion.
+    return owner && (owner->phase() == ChangelogPairPB::PREPARED ||
+                     owner->phase() == ChangelogPairPB::CANCELLED) &&
+           meta->changelog_tablet_id() == 0 && !meta->is_changelog_tablet() &&
+           base->replica_id() == pair.base_replica_id() && base->table_id() == table_id &&
+           base->partition_id() == partition_id && changelog_pair::matches(*owner, pair);
+}
+
 void TabletManager::build_all_report_tablets_info(std::map<TTabletId, TTablet>* tablets_info,
                                                   ActiveTabletCollector* active) {
     DCHECK(tablets_info != nullptr);
@@ -1129,6 +1735,10 @@ void TabletManager::build_all_report_tablets_info(std::map<TTabletId, TTablet>* 
     HistogramStat tablet_version_num_hist;
     auto local_cache = std::make_shared<std::vector<TTabletStat>>();
     auto handler = [&](const TabletSharedPtr& tablet) {
+        // Only the owning switch can retire an unpublished companion.
+        if (tablet->is_changelog_tablet() && is_pending_changelog_companion(*this, tablet.get())) {
+            return;
+        }
         if (active) {
             active->collect(tablet);
         }

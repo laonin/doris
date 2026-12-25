@@ -47,6 +47,8 @@ class DataDir;
 class CumulativeCompactionPolicy;
 class ActiveTabletCollector;
 class MemTracker;
+class ChangelogPairPB;
+class TChangelogPairRequest;
 class TCreateTabletReq;
 class TTablet;
 class TTabletInfo;
@@ -73,6 +75,8 @@ public:
     // task to be fail, even if there is enough space on other disks
     Status create_tablet(const TCreateTabletReq& request, std::vector<DataDir*> stores,
                          RuntimeProfile* profile);
+
+    Status switch_changelog_pair(const TChangelogPairRequest& request);
 
     // Drop a tablet by description.
     // If `is_drop_table_or_partition` is true, we need to remove all remote rowsets in this tablet.
@@ -215,7 +219,8 @@ private:
                                                      const bool is_colocated_changelog,
                                                      const Tablet* base_tablet,
                                                      const std::vector<DataDir*>& data_dirs,
-                                                     RuntimeProfile* profile);
+                                                     RuntimeProfile* profile,
+                                                     const ChangelogPairPB* pair = nullptr);
     TabletSharedPtr _create_tablet_meta_and_dir_unlocked(const TCreateTabletReq& request,
                                                          const bool is_schema_change,
                                                          const Tablet* base_tablet,

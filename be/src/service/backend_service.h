@@ -62,6 +62,10 @@ public:
     // lightweight preparation hook.
     virtual Status start_thrift_dependencies() = 0;
 
+    void inspect_changelog_write(TChangelogInspectResult& result,
+                                 const TChangelogInspectRequest& request) override;
+    void switch_changelog_pair(TStatus& result, const TChangelogPairRequest& request) override;
+
     // Agent service
     void submit_tasks(TAgentResult& return_value,
                       const std::vector<TAgentTaskRequest>& tasks) override {
@@ -140,6 +144,11 @@ public:
     void stop_works() { _agent_server->stop_report_workers(); }
 
 protected:
+#if defined(BE_TEST) && !defined(BE_BENCHMARK)
+    // In-memory RPC tests must not install AgentServer's process-wide master client.
+    BaseBackendService();
+#endif
+
     void get_stream_load_record(TStreamLoadRecordResult& result, int64_t last_stream_record_time,
                                 std::shared_ptr<StreamLoadRecorder> stream_load_recorder);
 
@@ -154,6 +163,13 @@ public:
     BackendService(StorageEngine& engine, ExecEnv* exec_env);
 
     ~BackendService() override;
+
+#if defined(BE_TEST) && !defined(BE_BENCHMARK)
+    explicit BackendService(StorageEngine& engine);
+    void inspect_changelog_write(TChangelogInspectResult& result,
+                                 const TChangelogInspectRequest& request) override;
+    void switch_changelog_pair(TStatus& result, const TChangelogPairRequest& request) override;
+#endif
 
     Status start_thrift_dependencies() override;
 

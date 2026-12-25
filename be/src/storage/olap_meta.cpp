@@ -40,6 +40,7 @@
 #include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
 #include "runtime/runtime_profile.h"
+#include "storage/meta_snapshot.h"
 #include "storage/olap_define.h"
 #include "util/defer_op.h"
 
@@ -141,6 +142,30 @@ Status OlapMeta::get(ColumnFamilyIndex column_family_index, const std::string& k
     } else if (!s.ok()) {
         return Status::Error<META_GET_ERROR>("rocks db get failed, key: {}, reason: {}", key,
                                              s.ToString());
+    }
+    return Status::OK();
+}
+
+Status OlapMeta::get_snapshot(ColumnFamilyIndex column_family_index,
+                              const std::vector<std::string>& keys, const std::string& absent_key,
+                              std::vector<std::string>* values) {
+    int64_t duration_ns = 0;
+    rocksdb::Status status;
+    {
+        SCOPED_RAW_TIMER(&duration_ns);
+        status = meta_snapshot::read(*_db, get_handle(column_family_index), keys, absent_key,
+                                     values);
+    }
+    g_meta_get_latency << (duration_ns / 1000);
+    if (status.IsNotFound()) {
+        return Status::Error<META_KEY_NOT_FOUND>("Incomplete metadata snapshot");
+    }
+    if (status.IsAborted()) {
+        return Status::Aborted("Conflicting metadata during snapshot read");
+    }
+    if (!status.ok()) {
+        return Status::Error<META_GET_ERROR>("Unable to read metadata snapshot: {}",
+                                             status.ToString());
     }
     return Status::OK();
 }
