@@ -17,6 +17,8 @@
 
 package org.apache.doris.planner;
 
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.thrift.TPipelineFragmentParams;
@@ -25,8 +27,29 @@ import org.apache.doris.thrift.TQueryGlobals;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 class GroupCommitPlannerTest {
+    @Test
+    void cachedFragmentDoesNotSurviveSwitchOrCatalogReplacement() {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.getId()).thenReturn(9L);
+        Mockito.when(table.getBaseSchemaVersion()).thenReturn(3);
+        GroupCommitPlanner cached = Mockito.mock(GroupCommitPlanner.class, Mockito.CALLS_REAL_METHODS);
+        Deencapsulation.setField(cached, "table", table);
+        cached.baseSchemaVersion = 3;
+        Assertions.assertTrue(cached.canReuse(table));
+        Mockito.when(table.getChangelogPlanEpoch()).thenReturn(1L);
+        Assertions.assertFalse(cached.canReuse(table));
+        OlapTable replacement = Mockito.mock(OlapTable.class);
+        Mockito.when(replacement.getId()).thenReturn(9L);
+        Mockito.when(replacement.getBaseSchemaVersion()).thenReturn(3);
+        Assertions.assertFalse(cached.canReuse(replacement));
+        Mockito.when(table.getChangelogPlanEpoch()).thenReturn(0L);
+        Mockito.when(table.getBaseSchemaVersion()).thenReturn(4);
+        Assertions.assertFalse(cached.canReuse(table));
+    }
+
     @Test
     void testRefreshExecPlanFragmentParamsUsesCurrentSessionGlobals() {
         TQueryGlobals templateGlobals = new TQueryGlobals();

@@ -27,6 +27,7 @@ import org.apache.doris.thrift.TGroupCommitMode;
 import org.apache.doris.thrift.TOlapTableLocationParam;
 import org.apache.doris.thrift.TOlapTableSink;
 import org.apache.doris.thrift.TTabletLocation;
+import org.apache.doris.transaction.ChangelogWritePlan;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
@@ -62,6 +63,8 @@ public class GroupCommitBlockSink extends OlapTableSink {
     protected TDataSink toThrift() {
         TGroupCommitMode groupCommitMode = parseGroupCommit(groupCommit);
         Preconditions.checkNotNull(groupCommitMode, "Group commit is: " + groupCommit);
+        // Serialization can be delayed until after an inspection of the running transactions.
+        ChangelogWritePlan.observeGroupPlan(tDataSink.olap_table_sink.getDbId());
         tDataSink.olap_table_sink.setGroupCommitMode(groupCommitMode);
         tDataSink.olap_table_sink.setMaxFilterRatio(maxFilterRatio);
         return tDataSink;

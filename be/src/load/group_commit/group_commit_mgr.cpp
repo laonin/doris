@@ -510,20 +510,27 @@ Status GroupCommitTable::get_first_block_load_queue(
             }
         }
         RETURN_IF_ERROR(_check_wal_backlog(group_commit_mode));
+        // Multiple schema generations may overlap. Map iteration order cannot decide
+        // whether an insert has a compatible destination. Existing load IDs stay pinned above.
+        bool incompatible = false;
         for (const auto& [_, inner_block_queue] : _load_block_queues) {
-            if (!inner_block_queue->need_commit()) {
-                if (base_schema_version == inner_block_queue->schema_version &&
-                    index_size == inner_block_queue->index_size) {
-                    if (inner_block_queue->add_load_id(load_id, put_block_dep).ok()) {
-                        load_block_queue = inner_block_queue;
-                        return Status::OK();
-                    }
-                } else {
-                    return Status::DataQualityError<false>(
-                            "schema version not match, maybe a schema change is in process. "
-                            "Please retry this load manually.");
-                }
+            if (inner_block_queue->need_commit()) {
+                continue;
             }
+            if (base_schema_version != inner_block_queue->schema_version ||
+                index_size != inner_block_queue->index_size) {
+                incompatible = true;
+                continue;
+            }
+            if (inner_block_queue->add_load_id(load_id, put_block_dep).ok()) {
+                load_block_queue = inner_block_queue;
+                return Status::OK();
+            }
+        }
+        if (incompatible) {
+            return Status::DataQualityError<false>(
+                    "schema version not match, maybe a schema change is in process. "
+                    "Please retry this load manually.");
         }
         need_create_plan = true;
         return Status::OK();

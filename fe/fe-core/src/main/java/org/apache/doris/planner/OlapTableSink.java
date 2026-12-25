@@ -88,6 +88,7 @@ import org.apache.doris.thrift.TTabletLocation;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.thrift.TUniqueKeyUpdateMode;
 import org.apache.doris.transaction.ChangelogWriteMapping;
+import org.apache.doris.transaction.ChangelogWritePlan;
 import org.apache.doris.transaction.TxnWriteSchemaSnapshot;
 
 import com.google.common.base.Preconditions;
@@ -413,8 +414,13 @@ public class OlapTableSink extends DataSink {
     }
 
     private TOlapTableSchemaParam createSchema(long dbId, OlapTable table) throws AnalysisException {
-        writeSchemaSnapshot = TxnWriteSchemaSnapshot.capture(table,
-                uniqueKeyUpdateMode != TUniqueKeyUpdateMode.UPSERT);
+        boolean partialUpdate = uniqueKeyUpdateMode != TUniqueKeyUpdateMode.UPSERT;
+        if (getDataSinkType() == TDataSinkType.GROUP_COMMIT_BLOCK_SINK) {
+            ChangelogWritePlan.observeGroupPlan(dbId);
+            writeSchemaSnapshot = TxnWriteSchemaSnapshot.capture(table, partialUpdate);
+        } else {
+            writeSchemaSnapshot = TxnWriteSchemaSnapshot.captureForSink(dbId, txnId, table, partialUpdate);
+        }
         TOlapTableSchemaParam schemaParam = new TOlapTableSchemaParam();
         schemaParam.setDbId(dbId);
         schemaParam.setTableId(table.getId());
@@ -491,6 +497,7 @@ public class OlapTableSink extends DataSink {
 
         setPartialUpdateInfoForParam(schemaParam, table, uniqueKeyUpdateMode);
         schemaParam.setInvertedIndexFileStorageFormat(table.getInvertedIndexFileStorageFormat());
+        writeSchemaSnapshot = writeSchemaSnapshot.attachStagedWrite(schemaParam, txnId, table);
         return schemaParam;
     }
 

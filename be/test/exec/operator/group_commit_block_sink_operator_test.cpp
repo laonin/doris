@@ -56,6 +56,52 @@ TEST(GroupCommitBlockSinkTest, AsyncEosAfterInternalCancellation) {
     EXPECT_FALSE(queue->contain_load_id(id));
 }
 
+TEST(GroupCommitBlockSinkTest, KeepOwnerAndFindCompatibleQueueAcrossVersions) {
+    auto bytes = std::make_shared<std::atomic_size_t>(0);
+    GroupCommitTable table(nullptr, nullptr, 1, 2, bytes, nullptr);
+    std::string label = "overlap";
+    auto dep = std::make_shared<Dependency>(0, 0, label);
+    for (int i = 1; i <= 2; ++i) {
+        UniqueId id(1, i);
+        table._load_block_queues.emplace(
+                id, std::make_shared<LoadBlockQueue>(id, label, i, i, i, bytes, false, 60000, 1));
+    }
+    // Exercise both orders without assuming a particular unordered_map iteration order.
+    auto it = table._load_block_queues.begin();
+    auto first = it++->second;
+    auto second = it->second;
+    std::shared_ptr<LoadBlockQueue> selected;
+    auto route = [&](int64_t version, int64_t indexes, const UniqueId& id) {
+        selected.reset();
+        return table.get_first_block_load_queue(2, version, indexes, id, selected, 0,
+                                                TGroupCommitMode::SYNC_MODE, dep, dep);
+    };
+    const UniqueId old_load(2, 1);
+    const UniqueId new_load(2, 2);
+    ASSERT_TRUE(route(first->schema_version, first->index_size, old_load).ok());
+    ASSERT_EQ(selected, first);
+    ASSERT_TRUE(route(second->schema_version, second->index_size, new_load).ok());
+    ASSERT_EQ(selected, second);
+    ASSERT_FALSE(first->contain_load_id(new_load));
+    ASSERT_TRUE(route(first->schema_version, first->index_size, new_load).ok());
+    EXPECT_EQ(selected, second);
+    EXPECT_EQ(1, second->group_commit_load_count.load());
+    EXPECT_TRUE(table._create_plan_deps.empty());
+    // A version match alone cannot authorize a different index layout.
+    const UniqueId incompatible(2, 3);
+    EXPECT_FALSE(route(first->schema_version, second->index_size, incompatible).ok());
+    EXPECT_EQ(nullptr, selected);
+    EXPECT_FALSE(first->contain_load_id(incompatible));
+    EXPECT_FALSE(second->contain_load_id(incompatible));
+
+    // Opening a companion index can change just the index count.
+    second->schema_version = first->schema_version;
+    ASSERT_TRUE(route(first->schema_version, second->index_size, incompatible).ok());
+    EXPECT_EQ(selected, second);
+    EXPECT_FALSE(first->contain_load_id(incompatible));
+    EXPECT_TRUE(table._create_plan_deps.empty());
+}
+
 class GroupCommitAnnValidationTest : public testing::Test {
 protected:
     RowDescriptor row_desc;

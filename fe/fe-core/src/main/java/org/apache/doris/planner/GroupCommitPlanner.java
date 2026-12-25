@@ -61,6 +61,7 @@ import org.apache.doris.thrift.TScanRangeParams;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStreamLoadPutRequest;
 import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.ChangelogWritePlan.GroupDispatch;
 import org.apache.doris.transaction.TransactionStatus;
 
 import com.google.common.base.Preconditions;
@@ -92,6 +93,7 @@ public class GroupCommitPlanner {
     private Database db;
     private OlapTable table;
     public int baseSchemaVersion;
+    private final long changelogPlanEpoch;
     private int targetColumnSize;
     private TUniqueId loadId;
     private long backendId;
@@ -102,6 +104,9 @@ public class GroupCommitPlanner {
             throws UserException, TException {
         this.db = db;
         this.table = table;
+        // Sample before planning. A change during planning must invalidate the next use,
+        // without restarting or blocking this execution.
+        this.changelogPlanEpoch = table.getChangelogPlanEpoch();
         this.baseSchemaVersion = table.getBaseSchemaVersion();
         if (Env.getCurrentEnv().getGroupCommitManager().isBlock(this.table.getId())) {
             String msg = "insert table " + this.table.getId() + SCHEMA_CHANGE;
@@ -151,23 +156,28 @@ public class GroupCommitPlanner {
     public PGroupCommitInsertResponse executeGroupCommitInsert(ConnectContext ctx,
             List<InternalService.PDataRow> rows)
             throws DdlException, RpcException, ExecutionException, InterruptedException, LoadException, TException {
-        Backend backend = Env.getCurrentEnv().getGroupCommitManager().selectBackendForGroupCommit(table.getId(), ctx);
-        backendId = backend.getId();
-        TPipelineFragmentParamsList paramsList = refreshExecPlanFragmentParams(execPlanFragmentParams, ctx);
-        ByteString execPlanFragmentParamsBytes =
-                ByteString.copyFrom(new TSerializer().serialize(paramsList));
-        PGroupCommitInsertRequest request = PGroupCommitInsertRequest.newBuilder()
-                .setExecPlanFragmentRequest(InternalService.PExecPlanFragmentRequest.newBuilder()
-                        .setRequest(execPlanFragmentParamsBytes)
-                        .setCompact(false).setVersion(InternalService.PFragmentRequestVersion.VERSION_3).build())
-                .setLoadId(Types.PUniqueId.newBuilder().setHi(loadId.hi).setLo(loadId.lo)
-                .build()).addAllData(rows)
-                .build();
-        LOG.info("query_id={}, rows={}, reuse group commit query_id={} ", DebugUtil.printId(ctx.queryId()),
-                rows.size(), DebugUtil.printId(loadId));
-        Future<PGroupCommitInsertResponse> future = BackendServiceProxy.getInstance()
-                .groupCommitInsert(new TNetworkAddress(backend.getHost(), backend.getBrpcPort()), request);
-        return future.get();
+        // A cached fragment can be in flight before the RPC (backend selection or
+        // serialization). Closing this observation never certifies a committed BE batch.
+        try (GroupDispatch ignored = new GroupDispatch(db.getId())) {
+            Backend backend = Env.getCurrentEnv().getGroupCommitManager()
+                    .selectBackendForGroupCommit(table.getId(), ctx);
+            backendId = backend.getId();
+            TPipelineFragmentParamsList paramsList = refreshExecPlanFragmentParams(execPlanFragmentParams, ctx);
+            ByteString execPlanFragmentParamsBytes =
+                    ByteString.copyFrom(new TSerializer().serialize(paramsList));
+            PGroupCommitInsertRequest request = PGroupCommitInsertRequest.newBuilder()
+                    .setExecPlanFragmentRequest(InternalService.PExecPlanFragmentRequest.newBuilder()
+                            .setRequest(execPlanFragmentParamsBytes)
+                            .setCompact(false).setVersion(InternalService.PFragmentRequestVersion.VERSION_3).build())
+                    .setLoadId(Types.PUniqueId.newBuilder().setHi(loadId.hi).setLo(loadId.lo)
+                    .build()).addAllData(rows)
+                    .build();
+            LOG.info("query_id={}, rows={}, reuse group commit query_id={} ", DebugUtil.printId(ctx.queryId()),
+                    rows.size(), DebugUtil.printId(loadId));
+            Future<PGroupCommitInsertResponse> future = BackendServiceProxy.getInstance()
+                    .groupCommitInsert(new TNetworkAddress(backend.getHost(), backend.getBrpcPort()), request);
+            return future.get();
+        }
     }
 
     static TPipelineFragmentParamsList refreshExecPlanFragmentParams(
@@ -202,7 +212,12 @@ public class GroupCommitPlanner {
         return data;
     }
 
-    // prepare command
+    boolean canReuse(OlapTable current) {
+        // Epochs are local to a catalog object and may restart on image reload.
+        return table == current && baseSchemaVersion == current.getBaseSchemaVersion()
+                && changelogPlanEpoch == current.getChangelogPlanEpoch();
+    }
+
     public static void executeGroupCommitInsert(ConnectContext ctx, PreparedStatementContext preparedStmtCtx,
             StatementContext statementContext) throws Exception {
         PrepareCommand prepareCommand = preparedStmtCtx.command;
@@ -217,8 +232,7 @@ public class GroupCommitPlanner {
             boolean reuse = false;
             GroupCommitPlanner groupCommitPlanner;
             if (preparedStmtCtx.groupCommitPlanner.isPresent()
-                    && table.getId() == preparedStmtCtx.groupCommitPlanner.get().table.getId()
-                    && table.getBaseSchemaVersion() == preparedStmtCtx.groupCommitPlanner.get().baseSchemaVersion) {
+                    && preparedStmtCtx.groupCommitPlanner.get().canReuse(table)) {
                 groupCommitPlanner = preparedStmtCtx.groupCommitPlanner.get();
                 reuse = true;
             } else {
