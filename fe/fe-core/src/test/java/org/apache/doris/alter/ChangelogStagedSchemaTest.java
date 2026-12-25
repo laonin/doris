@@ -6339,6 +6339,35 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void duplicateCleanupReplicaCannotReleaseEvenWithAllReplies() throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        env.recordChangelogSwitchIntent(job.cancelled());
+        JsonObject image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        JsonObject placement = image.getAsJsonObject("changelogSwitchIntent").getAsJsonObject("placement");
+        var pairs = placement.getAsJsonObject("pairs").entrySet().iterator();
+        long duplicate = pairs.next().getValue().getAsJsonObject().get("replica").getAsLong();
+        pairs.next().getValue().getAsJsonObject().addProperty("replica", duplicate);
+        var restored = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        List<ChangelogSwitchInfo> writes = new ArrayList<>();
+        Env successor = journalLeader(restored, writes);
+        var cancelled = restored.getChangelogSwitchIntent();
+        Assertions.assertTrue(cancelled.getPlacement().matchesReplicaCount());
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogPreparation.resume(successor, restored,
+                (be, op) -> new TStatus(TStatusCode.OK)), "duplicate destination released cleanup");
+        Assertions.assertSame(cancelled, restored.getChangelogSwitchIntent());
+        Assertions.assertFalse(cancelled.isReleased());
+        Assertions.assertTrue(writes.isEmpty());
+        Mockito.verify(successor, Mockito.never()).recordChangelogCleanup(Mockito.any());
+        Assertions.assertThrows(IllegalStateException.class, cancelled::cleaned);
+
+        JsonObject stale = GsonUtils.GSON.toJsonTree(job.cancelled().cleaned()).getAsJsonObject();
+        stale.add("placement", placement.deepCopy());
+        Assertions.assertFalse(GsonUtils.GSON.fromJson(stale, ChangelogSwitchInfo.class).follows(cancelled));
+    }
+
+    @Test
     void frozenCountRejectsLastDestinationLossEvenWhenEveryPartitionSurvives() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();

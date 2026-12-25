@@ -966,8 +966,9 @@ public final class ChangelogStagedSchema {
         if (!destinationPartitions.equals(job.getPartitionVersions().keySet())) {
             throw new AnalysisException("Incomplete partition coverage for cancelled job " + job.getJobId());
         }
-        // A surviving pair in each partition does not prove that every frozen replica replied.
-        if (!job.getPlacement().matchesReplicaCount()) {
+        // A damaged image can retain every key and the expected count but reuse a
+        // destination. Even a full set of OK replies cannot release that placement.
+        if (!job.hasCompleteCleanupPlacement()) {
             throw new AnalysisException("Incomplete replica coverage for cancelled job " + job.getJobId());
         }
         // Legacy begin consumed a contiguous range after the job and index. An interior

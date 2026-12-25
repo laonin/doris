@@ -164,6 +164,39 @@ public final class ChangelogSwitchInfo implements Writable {
                     && (expectedReplicaCount == null || expectedReplicaCount == pairs.size());
         }
 
+        // Cancellation has no publication offsets. It still needs a distinct
+        // replica at each destination and one companion per original tablet.
+        private boolean coversPartitions(Map<Long, Long> versions, Map<Long, Long> continuousThrough) {
+            Set<Long> partitions = new HashSet<>();
+            Set<Long> ids = new HashSet<>();
+            ids.add(sourceIndexId);
+            ids.add(indexId);
+            Map<Long, ReplicaPair> tablets = new HashMap<>();
+            Map<Long, Set<Long>> backends = new HashMap<>();
+            for (Map.Entry<Long, ReplicaPair> entry : pairs.entrySet()) {
+                Long replica = entry.getKey();
+                ReplicaPair pair = entry.getValue();
+                if (replica == null || replica <= 0 || pair == null || pair.baseTabletId <= 0
+                        || pair.companionId <= 0 || pair.replicaId <= 0 || pair.backendId <= 0 || pair.pathHash == -1
+                        || !ids.add(replica) || !ids.add(pair.replicaId) || !versions.containsKey(pair.partitionId)
+                        || (continuousThrough != null
+                                && !versions.get(pair.partitionId).equals(continuousThrough.get(replica)))
+                        || !backends.computeIfAbsent(pair.baseTabletId, k -> new HashSet<>()).add(pair.backendId)) {
+                    return false;
+                }
+                ReplicaPair first = tablets.putIfAbsent(pair.baseTabletId, pair);
+                if (first == null) {
+                    if (!ids.add(pair.baseTabletId) || !ids.add(pair.companionId)) {
+                        return false;
+                    }
+                } else if (pair.partitionId != first.partitionId || pair.companionId != first.companionId) {
+                    return false;
+                }
+                partitions.add(pair.partitionId);
+            }
+            return partitions.equals(versions.keySet());
+        }
+
         public String getTemplate(long partitionId) {
             return templates.get(partitionId);
         }
@@ -348,37 +381,7 @@ public final class ChangelogSwitchInfo implements Writable {
                     return false;
                 }
             }
-            return coversPlacement(plan);
-        }
-
-        private boolean coversPlacement(Placement plan) {
-            Set<Long> partitions = new HashSet<>();
-            Set<Long> ids = new HashSet<>();
-            ids.add(baseIndexId);
-            ids.add(companionIndexId);
-            Map<Long, ReplicaPair> tablets = new HashMap<>();
-            Map<Long, Set<Long>> backends = new HashMap<>();
-            for (Map.Entry<Long, ReplicaPair> entry : plan.pairs.entrySet()) {
-                Long replica = entry.getKey();
-                ReplicaPair pair = entry.getValue();
-                if (replica == null || replica <= 0 || pair == null || pair.baseTabletId <= 0
-                        || pair.companionId <= 0 || pair.replicaId <= 0 || pair.backendId <= 0 || pair.pathHash == -1
-                        || !ids.add(replica) || !ids.add(pair.replicaId) || !committed.containsKey(pair.partitionId)
-                        || !committed.get(pair.partitionId).equals(continuousThrough.get(replica))
-                        || !backends.computeIfAbsent(pair.baseTabletId, k -> new HashSet<>()).add(pair.backendId)) {
-                    return false;
-                }
-                ReplicaPair first = tablets.putIfAbsent(pair.baseTabletId, pair);
-                if (first == null) {
-                    if (!ids.add(pair.baseTabletId) || !ids.add(pair.companionId)) {
-                        return false;
-                    }
-                } else if (pair.partitionId != first.partitionId || pair.companionId != first.companionId) {
-                    return false;
-                }
-                partitions.add(pair.partitionId);
-            }
-            return partitions.equals(committed.keySet());
+            return plan.coversPartitions(committed, continuousThrough);
         }
 
         public boolean sameActivation(ActivationDecision other) {
@@ -564,8 +567,14 @@ public final class ChangelogSwitchInfo implements Writable {
                 timeoutSeconds, cancelReason);
     }
 
+    public boolean hasCompleteCleanupPlacement() {
+        return placement != null && placement.matchesReplicaCount() && placement.templates != null
+                && partitionVersions != null && placement.templates.keySet().equals(partitionVersions.keySet())
+                && placement.coversPartitions(partitionVersions, null);
+    }
+
     public ChangelogSwitchInfo cleaned() {
-        Preconditions.checkState(state == State.CANCELLED && placement != null && placement.matchesReplicaCount());
+        Preconditions.checkState(state == State.CANCELLED && hasCompleteCleanupPlacement());
         return new ChangelogSwitchInfo(dbId, tableId, jobId, sourcePeriodId, schemaVersion,
                 partitionVersions, source, target, State.CLEANED, placement, createTimeMs,
                 System.currentTimeMillis(), timeoutSeconds, cancelReason, null, false, frozenCut);
@@ -711,8 +720,7 @@ public final class ChangelogSwitchInfo implements Writable {
                 && createTimeMs == previous.createTimeMs)
                 || (previous.isPreparing() && state == State.CANCELLED)
                 || (previous.state == State.PREPARING && state == State.PREPARED && placement != null)
-                || (previous.state == State.CANCELLED && state == State.CLEANED
-                        && placement != null && placement.matchesReplicaCount());
+                || (previous.state == State.CANCELLED && state == State.CLEANED && hasCompleteCleanupPlacement());
         return advancing && timeoutSeconds == previous.timeoutSeconds
                 && (state != State.CLEANED || cancelReason == previous.cancelReason)
                 && dbId == previous.dbId && tableId == previous.tableId
