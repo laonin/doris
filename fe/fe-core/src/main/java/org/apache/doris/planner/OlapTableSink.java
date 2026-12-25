@@ -492,6 +492,12 @@ public class OlapTableSink extends DataSink {
             TOlapTableIndexSchema changelogIndexSchema = new TOlapTableIndexSchema(
                     changelogIndexMeta.getIndexId(), changelogColumns, changelogIndexMeta.getSchemaHash());
             changelogIndexSchema.setColumnsDesc(changelogColumnsDesc);
+            if (!partialUpdate && schemaParam.getIndexesSize() == 1) {
+                int previous = table.getChangelogGroupSourceWidth(schemaParam.getVersion());
+                if (previous > 0) {
+                    schemaParam.setChangelogPreviousSlotCount(previous);
+                }
+            }
             schemaParam.addToChangelogIndexSchemas(changelogIndexSchema);
         }
 

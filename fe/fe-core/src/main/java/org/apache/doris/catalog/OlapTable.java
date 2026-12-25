@@ -310,6 +310,10 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     @SerializedName("retiredChangelogs")
     private TreeMap<Long, RetiredChangelog> retiredChangelogs;
+    // A missing value (old images) must never imply that all input columns are optional.
+    @SerializedName("changelogSourceSlotCount")
+    private int changelogSourceSlotCount;
+
     @SerializedName("installedChangelogActivation")
     private ActivationDecision installedChangelogActivation;
 
@@ -428,6 +432,32 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         } finally {
             readUnlock();
         }
+    }
+
+    // Called while constructing a sink under the table lock. No catalog scan or new lock.
+    // The activation installs a copy of the source columns, in order, with only hidden
+    // columns appended. Any later schema version invalidates this one-generation bridge.
+    public int getChangelogGroupSourceWidth(long version) {
+        ActivationDecision decision = installedChangelogActivation;
+        if (decision == null || changelogSourceSlotCount <= 0 || !hasChangelog() || isDropped
+                || version != (long) decision.getPrepared().getSchemaVersion() + 1
+                || version != getBaseSchemaVersion() || decision.getBaseIndexId() != baseIndexId
+                || decision.getPeriodId() != changelogPeriodId || decision.getStartTso() != changelogPeriodStartTso
+                || decision.getCompanionIndexId() != getBaseIndexMeta().getChangelogIndexId()) {
+            return 0;
+        }
+        List<Column> columns = getBaseIndexMeta().getSchema(true);
+        int added = columns.size() - changelogSourceSlotCount;
+        if (added < 0 || added > 2) {
+            return 0;
+        }
+        for (int i = changelogSourceSlotCount; i < columns.size(); ++i) {
+            Column c = columns.get(i);
+            if (!c.isCommitTsoColumn() && !c.isRowLsnColumn()) {
+                return 0;
+            }
+        }
+        return changelogSourceSlotCount;
     }
 
     public ChangelogSwitchInfo getChangelogSwitchIntent() {
@@ -694,6 +724,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                         partition.getVisibleVersionTime(), lastCommit);
             }
         }
+        changelogSourceSlotCount = getBaseIndexMeta().getSchema(true).size();
         indexIdToMeta.put(baseIndexId, base);
         setChangelogIndexMeta(schema.getChangelogIndex(), indexName);
         autoIncrementGenerator = stagedChangelogLsns;
@@ -902,6 +933,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             autoIncrementGenerator = null;
         }
         tableProperty.replayChangelogDisable(info.getTarget());
+        changelogSourceSlotCount = 0;
         installedChangelogActivation = null;
         changelogPeriodId = 0;
         changelogPeriodStartTso = 0;

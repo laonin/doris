@@ -1212,4 +1212,99 @@ TEST(WalReaderV2Test, MapsNestedComplexColumnsInNonEmptyWalByFieldId) {
     ASSERT_TRUE(reader.close().ok());
 }
 
+TEST(WalReaderV2Test, ChangelogActivationReplaysOriginalAndExpandedLayoutsById) {
+    const auto bigint = make_nullable(std::make_shared<DataTypeInt64>());
+    for (int added : {0, 1, 2}) {
+        SCOPED_TRACE(added);
+        const doris::test::ScopedTempDirectory temp_dir("wal_reader");
+        const auto path = temporary_wal_path(temp_dir.path());
+        const std::array<const char*, 4> names = {"old_k", "old_v", "__DORIS_COMMIT_TSO_COL__",
+                                                  "__DORIS_ROW_LSN_COL__"};
+        const std::array<int, 4> ids = {40, 7, 44, 45};
+        const int width = 2 + added;
+        std::string header;
+        for (int i = 0; i < width; ++i) {
+            if (i != 0) {
+                header += ",";
+            }
+            header += std::to_string(ids[i]);
+        }
+        {
+            WalWriter writer(path);
+            ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+            ASSERT_TRUE(writer.append_header(header).ok());
+            for (int batch = 0; batch < 2; ++batch) {
+                Block source;
+                for (int i = 0; i < width; ++i) {
+                    auto data = bigint->create_column();
+                    for (int row = 0; row < 2; ++row) {
+                        const int64_t offset = batch * 2 + row;
+                        const int64_t value = i == 0 ? 10 + offset : i == 1 ? 90 - offset : 0;
+                        data->insert(Field::create_field<TYPE_BIGINT>(value));
+                    }
+                    source.insert({std::move(data), bigint, names[i]});
+                }
+                auto payload = serialize_block(source, segment_v2::CompressionTypePB::NO_COMPRESSION);
+                ASSERT_TRUE(writer.append_blocks({&payload}).ok());
+            }
+            ASSERT_TRUE(writer.finalize().ok());
+        }
+
+        // The replay projection may have renamed, reordered base columns. It must
+        // request only IDs actually present in this WAL, never a future column.
+        std::vector<ColumnDefinition> projection {wal_projection(7, "new_v", bigint),
+                                                  wal_projection(40, "new_k", bigint)};
+        for (int i = 2; i < width; ++i) {
+            projection.emplace_back(wal_projection(ids[i], names[i], bigint));
+        }
+        std::shared_ptr<io::FileSystemProperties> properties;
+        std::unique_ptr<io::FileDescription> description;
+        WalReader reader(properties, description, nullptr, nullptr, projection);
+        ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, path, false));
+        std::vector<ColumnDefinition> schema;
+        ASSERT_TRUE(reader.get_schema(&schema).ok());
+        ASSERT_EQ(schema.size(), static_cast<size_t>(width));
+        for (int i = 0; i < width; ++i) {
+            ASSERT_EQ(schema[i].get_identifier_field_id(), ids[i]);
+        }
+        if (added == 0) {
+            auto wrong = reader.create_column_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+            auto future = wal_projection(44, names[2], bigint);
+            ASSERT_FALSE(wrong->create_mapping({future}, {}, schema).ok());
+        }
+        auto mapper = reader.create_column_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+        ASSERT_TRUE(mapper->create_mapping(projection, {}, schema).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        ASSERT_TRUE(mapper->create_scan_request({}, projection, request.get()).ok());
+        std::vector<size_t> positions;
+        for (int i = 0; i < width; ++i) {
+            positions.push_back(request->local_positions.at(LocalColumnId(i)).value());
+        }
+        ASSERT_TRUE(reader.open(std::move(request)).ok());
+        Block output;
+        for (int batch = 0; batch < 2; ++batch) {
+            output.clear();
+            for (const auto& column : projection) {
+                output.insert({column.type->create_column(), column.type, column.name});
+            }
+            size_t rows = 0;
+            bool eof = true;
+            ASSERT_TRUE(reader.get_block(&output, &rows, &eof).ok());
+            ASSERT_FALSE(eof);
+            ASSERT_EQ(rows, 2);
+            for (int i = 0; i < width; ++i) {
+                const auto& column = *output.get_by_position(positions[i]).column;
+                for (int row = 0; row < 2; ++row) {
+                    const int64_t offset = batch * 2 + row;
+                    const int64_t expected = i == 0 ? 10 + offset : i == 1 ? 90 - offset : 0;
+                    EXPECT_EQ(bigint->to_string(column, row), std::to_string(expected));
+                }
+            }
+        }
+        ASSERT_NO_FATAL_FAILURE(expect_wal_eof(&reader, &output));
+        ASSERT_TRUE(reader.close().ok());
+    }
+}
+
+
 } // namespace doris::format::wal

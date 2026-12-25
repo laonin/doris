@@ -102,6 +102,81 @@ TEST(GroupCommitBlockSinkTest, KeepOwnerAndFindCompatibleQueueAcrossVersions) {
     EXPECT_TRUE(table._create_plan_deps.empty());
 }
 
+TEST(GroupCommitBlockSinkTest, OldGroupUsesActivatedQueueWithoutReplanning) {
+    auto bytes = std::make_shared<std::atomic_size_t>(0);
+    GroupCommitTable table(nullptr, nullptr, 1, 2, bytes, nullptr);
+    std::string label = "activation";
+    auto dep = std::make_shared<Dependency>(0, 0, label);
+    UniqueId instance(1, 1);
+    auto queue = std::make_shared<LoadBlockQueue>(instance, label, 9, 12, 1, bytes, false, 60000, 1);
+    table._load_block_queues.emplace(instance, queue);
+    std::shared_ptr<LoadBlockQueue> selected;
+    auto route = [&](int64_t version, int64_t indexes, int64_t id) {
+        selected.reset();
+        return table.get_first_block_load_queue(2, version, indexes, UniqueId(2, id), selected, 0,
+                                                TGroupCommitMode::SYNC_MODE, dep, dep);
+    };
+    EXPECT_FALSE(route(11, 1, 1).ok());
+    EXPECT_EQ(nullptr, selected);
+    queue->previous_slot_count = 2;
+    queue->added_slots = {"__DORIS_COMMIT_TSO_COL__", "__DORIS_ROW_LSN_COL__"};
+    ASSERT_TRUE(route(11, 1, 2).ok());
+    ASSERT_EQ(selected, queue);
+    EXPECT_TRUE(route(12, 1, 3).ok());
+    EXPECT_EQ(selected, queue);
+    EXPECT_FALSE(route(10, 1, 4).ok());
+    EXPECT_FALSE(route(13, 1, 5).ok());
+    EXPECT_FALSE(route(11, 2, 6).ok());
+    ASSERT_TRUE(route(11, 1, 2).ok());
+    EXPECT_EQ(selected, queue);
+    EXPECT_EQ(2, queue->group_commit_load_count.load());
+    EXPECT_TRUE(table._create_plan_deps.empty());
+}
+
+
+TEST(GroupCommitBlockSinkTest, ActivationPadsOnlyTheMissingHiddenTailBeforeBuffering) {
+    RowDescriptor row_desc;
+    std::vector<TExpr> expressions;
+    GroupCommitBlockSinkOperatorX sink(0, row_desc, expressions);
+    OlapTableIndexSchema schema {};
+    sink._schema = std::make_shared<OlapTableSchemaParam>();
+    sink._schema->_indexes = {&schema};
+    sink._base_schema_version = 11;
+    RuntimeState state;
+    GroupCommitBlockSinkLocalState local(&sink, &state);
+    std::string label = "pad_tail";
+    auto queue = std::make_shared<LoadBlockQueue>(
+            UniqueId(), label, 9, 12, 1, std::make_shared<std::atomic_size_t>(0), false, 60000, 1);
+    local._load_block_queue = queue;
+    local._load_id_removed = true;
+    queue->previous_slot_count = 2;
+    queue->added_slots = {"__DORIS_COMMIT_TSO_COL__", "__DORIS_ROW_LSN_COL__"};
+    auto input = Block::create_shared();
+    input->insert({ColumnInt64::create(2, 7), std::make_shared<DataTypeInt64>(), "k"});
+    ASSERT_FALSE(local._add_block(&state, input).ok());
+    ASSERT_EQ(input->columns(), 1);
+    ASSERT_TRUE(local._blocks.empty());
+    input->insert({ColumnInt64::create(2, 10), std::make_shared<DataTypeInt64>(), "v"});
+    ASSERT_TRUE(local._add_block(&state, input).ok());
+    ASSERT_EQ(local._blocks.size(), 1);
+    const auto& result = *local._blocks.front();
+    ASSERT_EQ(result.columns(), 4);
+    ASSERT_EQ(result.rows(), 2);
+    EXPECT_EQ(result.get_by_position(2).name, queue->added_slots[0]);
+    EXPECT_EQ(result.get_by_position(3).name, queue->added_slots[1]);
+    const int64_t expected[] = {7, 10, 0, 0};
+    for (size_t col = 0; col < result.columns(); ++col) {
+        const auto& values = result.get_by_position(col);
+        ASSERT_TRUE(values.type->is_nullable());
+        const auto& data = assert_cast<const ColumnInt64&>(*remove_nullable(values.column));
+        for (size_t row = 0; row < result.rows(); ++row) {
+            EXPECT_FALSE(values.column->is_null_at(row));
+            EXPECT_EQ(data.get_data()[row], expected[col]);
+        }
+    }
+}
+
+
 class GroupCommitAnnValidationTest : public testing::Test {
 protected:
     RowDescriptor row_desc;

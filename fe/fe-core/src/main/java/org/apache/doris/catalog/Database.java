@@ -263,9 +263,16 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
     }
 
     public void setNameWithoutLock(String newName) {
-        this.fullQualifiedName = newName;
-        for (Table table : idToTable.values()) {
-            table.setQualifiedDbName(fullQualifiedName);
+        // An IVM can resolve the same qualified name to another database without a refresh.
+        consumerRegistrationsStarted.incrementAndGet();
+        changingConsumer();
+        try {
+            this.fullQualifiedName = newName;
+            for (Table table : idToTable.values()) {
+                table.setQualifiedDbName(fullQualifiedName);
+            }
+        } finally {
+            consumerRegistrationsFinished.incrementAndGet();
         }
     }
 
@@ -558,8 +565,10 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
     public void unregisterTable(Long tableId) {
         Table table = getTableNullable(tableId);
         if (table != null) {
-            // Invalidate scans even when removal finishes entirely between their two samples.
-            boolean consumer = table instanceof BaseTableStream || table instanceof MTMV;
+            // RENAME and REPLACE unregister the old name before assigning it to another
+            // OLAP table. A named IVM base can change even when the view itself never does.
+            boolean consumer = table instanceof BaseTableStream || table instanceof MTMV
+                    || (table instanceof OlapTable && !table.isTemporary());
             if (consumer) {
                 consumerRegistrationsStarted.incrementAndGet();
                 changingConsumer();

@@ -28,6 +28,8 @@
 #include "common/config.h"
 #include "core/column/column_array.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_number.h"
 #include "exec/sink/vtablet_block_convertor.h"
 #include "load/group_commit/group_commit_mgr.h"
 #include "storage/tablet/tablet_schema.h"
@@ -162,6 +164,20 @@ Status GroupCommitBlockSinkLocalState::_add_block(RuntimeState* state,
                                                   std::shared_ptr<Block> block) {
     if (block->rows() == 0) {
         return Status::OK();
+    }
+    const auto& parent = _parent->cast<GroupCommitBlockSinkOperatorX>();
+    if (parent._base_schema_version != _load_block_queue->schema_version) {
+        if (!_load_block_queue->accepts_input(parent._base_schema_version,
+                                              parent._schema->indexes().size()) ||
+            block->columns() != static_cast<size_t>(_load_block_queue->previous_slot_count)) {
+            return Status::DataQualityError<false>("Incompatible group commit input layout");
+        }
+        // Materialize the same zero defaults as a freshly planned insert, before
+        // buffering or writing a WAL record. The regular writer owns LSN and TSO.
+        for (const auto& name : _load_block_queue->added_slots) {
+            block->insert({ColumnInt64::create(block->rows(), 0),
+                           std::make_shared<DataTypeInt64>(), name});
+        }
     }
     // the insert group commit tvf always accept nullable columns, so we should convert
     // the non-nullable columns to nullable columns

@@ -121,6 +121,16 @@ public:
     int64_t txn_id;
     int64_t schema_version;
     int64_t index_size;
+
+    // Initialized before the queue becomes visible. Exact matches still take
+    // the ordinary path. Only a master-planned activation can bridge versions.
+    int32_t previous_slot_count = 0;
+    std::vector<std::string> added_slots;
+    bool accepts_input(int64_t version, int64_t indexes) const {
+        return indexes == index_size &&
+               (version == schema_version ||
+                (previous_slot_count > 0 && version >= 0 && version == schema_version - 1));
+    }
     bool wait_internal_group_commit_finish = false;
     bool data_size_condition = false;
 

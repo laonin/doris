@@ -1470,6 +1470,87 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void databaseRenameDuringLastActivityCheckInvalidatesNamedIvmBase() throws Exception {
+        rejectIvmRebinding(true);
+    }
+
+    @Test
+    void tableRenameAfterLastDependencyScanInvalidatesNamedIvmBase() throws Exception {
+        rejectIvmRebinding(false);
+    }
+
+    private void rejectIvmRebinding(boolean renameDatabase) throws Exception {
+        db = Mockito.spy(new Database(1, "source"));
+        Assertions.assertTrue(db.registerTable(table));
+        Database other = new Database(8, "original");
+        Database owner = renameDatabase ? other : db;
+        String name = renameDatabase ? "t" : "orders";
+        OlapTable original = new OlapTable(9, name, table.getBaseSchema(), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new RandomDistributionInfo(1));
+        original.setBaseIndexId(19);
+        original.setIndexMeta(19, name, table.getBaseSchema(), 7, 42, (short) 1,
+                TStorageType.COLUMN, KeysType.DUP_KEYS);
+        Assertions.assertTrue(owner.registerTable(original));
+
+        Database views = new Database(10, "views");
+        MTMV mv = new MTMV();
+        mv.setId(23);
+        mv.getIvmInfo().setEnableIvm(true);
+        BaseTableInfo base = new BaseTableInfo(original, owner.getId());
+        mv.setRelation(new MTMVRelation(Set.of(base), null, null, null, null));
+        views.getIdToTableRef().put(mv.getId(), mv);
+        InternalCatalog catalog = env.getInternalCatalog();
+        Mockito.when(catalog.getDbNullable(1L)).thenReturn(db);
+        Mockito.when(catalog.getDbs()).thenReturn(List.of(db, other, views));
+        long relation = mv.getChangelogRelationVersion();
+        Assertions.assertSame(original, owner.getTableNullable(base.getTableName()));
+
+        rejectDuringEncoding(() -> {
+            // After checkInternal, either during the next transaction scan or after
+            // even the final database version sample. Neither change refreshes the IVM.
+            AtomicInteger reads = new AtomicInteger();
+            Mockito.when(env.getGlobalTransactionMgr()).thenAnswer(call -> {
+                if (reads.incrementAndGet() == (renameDatabase ? 3 : 1)) {
+                    if (renameDatabase) {
+                        other.setNameWithLock("archived");
+                        db.setNameWithLock("original");
+                    } else {
+                        db.writeLock();
+                        try {
+                            renameBase(original, "archived");
+                            renameBase(table, name);
+                        } finally {
+                            db.writeUnlock();
+                        }
+                    }
+                }
+                return transactions;
+            });
+        }, ExternalConsumers.DETACHED, "Consumer registration changed");
+
+        Assertions.assertEquals(relation, mv.getChangelogRelationVersion());
+        Assertions.assertEquals(base.getDbName(), db.getFullName());
+        Assertions.assertSame(table, db.getTableNullable(base.getTableName()));
+        Assertions.assertSame(table, db.getTableNullable(2L));
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(stale.getMessage().contains(renameDatabase
+                ? "Cannot verify base database" : "Cannot verify base table identity"), stale.getMessage());
+    }
+
+    private void renameBase(OlapTable base, String name) throws Exception {
+        base.writeLock();
+        try {
+            base.checkNormalStateForAlter();
+            base.checkAndSetName(name, true);
+            db.unregisterTable(base.getName());
+            base.checkAndSetName(name, false);
+            Assertions.assertTrue(db.registerTable(base));
+        } finally {
+            base.writeUnlock();
+        }
+    }
+
+    @Test
     void streamJoiningDuringLastActivityCheckInvalidatesEncodedDecision() throws Exception {
         commit(4, 2, EXPIRED);
         Database other = new Database(8, "consumers");

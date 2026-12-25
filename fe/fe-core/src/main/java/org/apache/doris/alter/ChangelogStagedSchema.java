@@ -818,14 +818,25 @@ public final class ChangelogStagedSchema {
             if (!canCleanup(env, table, job) || env.getEpoch() != epoch) {
                 return false;
             }
+            TChangelogPairRequest request;
             try {
-                TChangelogPairRequest request = requestFor(job, entry.getKey());
-                destinationPartitions.add(entry.getValue().getPartitionId());
-                receipts.add(sender.cancel(entry.getValue().getBackendId(), request));
+                request = requestFor(job, entry.getKey());
             } catch (AnalysisException e) {
                 // Keep the fence and report the error after attempting the other frozen destinations.
                 if (firstFailure == null) {
                     firstFailure = e;
+                }
+                continue;
+            }
+            destinationPartitions.add(entry.getValue().getPartitionId());
+            try {
+                receipts.add(sender.cancel(entry.getValue().getBackendId(), request));
+            } catch (RuntimeException e) {
+                // Even after remote OK, returning the client can fail before we receive the endpoint check.
+                // Do not strand later replicas or allow this pass to release the cancelled placement.
+                if (firstFailure == null) {
+                    firstFailure = new AnalysisException("Missing changelog cancellation receipt for job "
+                            + job.getJobId() + ", base replica " + entry.getKey(), e);
                 }
             } catch (TException e) {
                 // No receipt. Still attempt the remaining original destinations.

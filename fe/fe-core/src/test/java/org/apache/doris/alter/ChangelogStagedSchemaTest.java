@@ -736,6 +736,64 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void cancelClientReturnFailureStillVisitsEveryFrozenReplica() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        env.recordChangelogSwitchIntent(job.cancelled());
+        ChangelogSwitchInfo cancelled = table.getChangelogSwitchIntent();
+        Map<Long, Backend> nodes = Map.of(9L, cleanupBackend(9L, 11L), 10L, cleanupBackend(10L, 12L));
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        Mockito.when(cluster.getBackend(Mockito.anyLong())).thenAnswer(call -> nodes.get(call.getArgument(0)));
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        List<Long> sent = new ArrayList<>();
+        AtomicLong failAt = new AtomicLong(1);
+        IllegalStateException lost = new IllegalStateException("client return failed after OK");
+        Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
+            TChangelogPairRequest op = call.getArgument(0);
+            Assertions.assertEquals(ChangelogStagedSchema.requestFor(cancelled, op.getBaseReplicaId()), op);
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+            sent.add(op.getBaseReplicaId());
+            return new TStatus(TStatusCode.OK);
+        });
+        Mockito.doAnswer(call -> {
+            if (sent.size() == failAt.get()) {
+                throw lost;
+            }
+            return null;
+        }).when(pool).returnObject(Mockito.any(TNetworkAddress.class), Mockito.same(client));
+        var sender = ChangelogPreparation.client(env, pool);
+        var destinations = cancelled.getPlacement().getPairs().keySet();
+        for (int failure : new int[] {1, 2}) {
+            sent.clear();
+            failAt.set(failure);
+            Exception error = Assertions.assertThrows(Exception.class,
+                    () -> ChangelogStagedSchema.cleanup(env, table, cancelled, sender));
+            Assertions.assertEquals(destinations.size(), sent.size());
+            Assertions.assertEquals(destinations, Set.copyOf(sent));
+            Assertions.assertTrue(error instanceof AnalysisException);
+            Assertions.assertSame(lost, error.getCause());
+            Assertions.assertTrue(error.getMessage().contains("base replica " + sent.get(failure - 1)));
+            Assertions.assertSame(cancelled, table.getChangelogSwitchIntent());
+            Assertions.assertEquals(2, journal.size());
+        }
+        Mockito.verify(env, Mockito.never()).recordChangelogCleanup(Mockito.any());
+        sent.clear();
+        failAt.set(0);
+        Assertions.assertTrue(ChangelogStagedSchema.cleanup(env, table, cancelled, sender));
+        Assertions.assertEquals(destinations.size(), sent.size());
+        Assertions.assertEquals(destinations, Set.copyOf(sent));
+        Assertions.assertEquals(3, journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(2).getState());
+    }
+
+    @Test
     void recycledCleanupRejectsRestartDuringFinalCatalogLookup() throws Exception {
         checkRecycledCleanupRetry(backend -> backend.setLastStartTime(99L));
     }
@@ -2124,6 +2182,14 @@ class ChangelogStagedSchemaTest {
         Assertions.assertThrows(AnalysisException.class, () -> ChangelogPublish.fromCatalog(env, 1, 2, jobId));
         Mockito.when(env.getEpoch()).thenReturn(12L);
         OlapTable afterRestart = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(restored), OlapTable.class);
+        int width = events.table.getBaseIndexMeta().getSchema(true).size();
+        int version = restored.getBaseSchemaVersion();
+        Assertions.assertTrue(width > 0);
+        Assertions.assertEquals(0, events.table.getChangelogGroupSourceWidth(version));
+        Assertions.assertEquals(width, restored.getChangelogGroupSourceWidth(version));
+        Assertions.assertEquals(width, afterRestart.getChangelogGroupSourceWidth(version));
+        Assertions.assertEquals(0, afterRestart.getChangelogGroupSourceWidth(version - 1));
+        Assertions.assertEquals(0, afterRestart.getChangelogGroupSourceWidth(version + 1));
         var recovered = ChangelogPublish.fromCatalog(leader(afterRestart), 1, 2, jobId);
         Assertions.assertEquals(projection.request(409, 9), recovered.request(409, 9));
         Assertions.assertEquals(decision.getPeriodId(), restored.getChangelogPeriodId());

@@ -429,6 +429,8 @@ struct TOlapTableSchemaParam {
     18: optional i32 row_ttl_source_column_unique_id = -1
     19: optional TColumn row_ttl_source_column
     20: optional TStagedChangelogWrite staged_changelog_write
+    // Only the immediately preceding input layout of a verified online activation.
+    21: optional i32 changelog_previous_slot_count
 }
 
 struct TTabletLocation {
