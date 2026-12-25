@@ -788,12 +788,12 @@ static void collect_cold_publications(DataDir* dir) {
 // A sweep may have detached both tablets in one batch. Look up only this
 // base's exact key prefix, rejecting ambiguous incarnations even on restart.
 // Caller holds the migration pin, no shard or header lock.
-static Status read_cleanup_owner(Tablet* tablet, const TabletMetaPB& disk, TabletMetaPB* owner) {
-    const auto& pair = disk.changelog_pair();
+static Status read_pair_owner(DataDir* dir, const ChangelogPairPB& pair, int64_t table_id,
+                              int64_t partition_id, TabletMetaPB* owner) {
     auto prefix = fmt::format("{}{}_", HEADER_PREFIX, pair.base_tablet_id());
     int count = 0;
     bool valid = false;
-    RETURN_IF_ERROR(tablet->data_dir()->get_meta()->iterate(
+    RETURN_IF_ERROR(dir->get_meta()->iterate(
             ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, prefix,
             [&](std::string_view key, std::string_view bytes) {
                 if (++count > 1) {
@@ -806,12 +806,18 @@ static Status read_cleanup_owner(Tablet* tablet, const TabletMetaPB& disk, Table
             }));
     if (!valid || count != 1 || !owner->has_tablet_uid() || owner->in_restore_mode() ||
         owner->tablet_role() != TABLET_ROLE_DATA || owner->tablet_id() != pair.base_tablet_id() ||
-        owner->replica_id() != pair.base_replica_id() || owner->table_id() != disk.table_id() ||
-        owner->partition_id() != disk.partition_id() || !owner->has_tablet_state() ||
+        owner->replica_id() != pair.base_replica_id() || owner->table_id() != table_id ||
+        owner->partition_id() != partition_id || !owner->has_tablet_state() ||
         (owner->tablet_state() != PB_SHUTDOWN && owner->tablet_state() != PB_RUNNING) ||
         !changelog_pair::valid(owner->changelog_pair())) {
         return Status::Aborted("Missing or conflicting changelog cleanup owner");
     }
+    return Status::OK();
+}
+
+static Status read_cleanup_owner(Tablet* tablet, const TabletMetaPB& disk, TabletMetaPB* owner) {
+    RETURN_IF_ERROR(read_pair_owner(tablet->data_dir(), disk.changelog_pair(), disk.table_id(),
+                                    disk.partition_id(), owner));
     return read_activation(tablet->data_dir(), disk, owner);
 }
 
@@ -2101,6 +2107,60 @@ Status TabletManager::check_migration_rowsets(Tablet* tablet) {
     return check_changelog_replacement(tablet);
 }
 
+// The transition registrations pin both tablet IDs. Neither a moved copy nor
+// the absence of its companion proves that the original CANCEL finished. Require
+// the same durable fence on both physical owners, with no live or retired child.
+static Status verify_moved_cancellation(Tablet* base, const TChangelogPairRequest& op,
+                                        const ChangelogPairPB& identity, bool retired) {
+    const auto& req = op.companion;
+    auto* dir = base->data_dir();
+    if (!base->is_used() || !base->tablet_uid().initialized() ||
+        (retired && req.__isset.storage_medium && req.storage_medium != dir->storage_medium())) {
+        return Status::Aborted("Unverified changelog cancellation disk");
+    }
+    {
+        std::shared_lock lock(base->get_header_lock(), std::try_to_lock);
+        if (!lock) {
+            return Status::Aborted("Busy changelog cancellation owner");
+        }
+        const auto& meta = base->tablet_meta();
+        const auto& fence = meta->changelog_pair();
+        if (!fence || fence->phase() != ChangelogPairPB::CANCELLED || fence->has_activation() ||
+            !changelog_pair::matches(*fence, identity) || meta->changelog_tablet_id() != 0 ||
+            meta->is_changelog_tablet() || base->schema_hash() != req.base_schema_hash ||
+            base->replica_id() != op.base_replica_id || base->table_id() != req.table_id ||
+            base->partition_id() != req.partition_id ||
+            base->tablet_state() != (retired ? TabletState::TABLET_SHUTDOWN
+                                             : TabletState::TABLET_RUNNING)) {
+            return Status::Aborted("Changelog cancellation owner changed");
+        }
+    }
+    TabletMetaPB disk;
+    RETURN_IF_ERROR(read_pair_owner(dir, identity, req.table_id, req.partition_id, &disk));
+    if (TabletUid(disk.tablet_uid()) != base->tablet_uid() ||
+        disk.schema_hash() != req.base_schema_hash || disk.changelog_tablet_id() != 0 ||
+        disk.tablet_state() != (retired ? PB_SHUTDOWN : PB_RUNNING) ||
+        disk.changelog_pair().phase() != ChangelogPairPB::CANCELLED ||
+        disk.changelog_pair().has_activation() ||
+        !changelog_pair::matches(disk.changelog_pair(), identity)) {
+        return Status::Aborted("Unverified durable changelog cancellation");
+    }
+    RETURN_IF_ERROR(check_pending_activation(dir, identity, disk.tablet_uid()));
+    // A second schema hash is also a conflict. Never delete or update either disk on replay.
+    bool found = false;
+    RETURN_IF_ERROR(dir->get_meta()->iterate(
+            ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX,
+            fmt::format("{}{}_", HEADER_PREFIX, identity.companion_tablet_id()),
+            [&](std::string_view, std::string_view) {
+                found = true;
+                return false;
+            }));
+    if (found || !base->is_used()) {
+        return Status::Aborted("Cannot prove migrated changelog companion was swept");
+    }
+    return Status::OK();
+}
+
 // Staged companions are never created through the legacy CREATE path: it binds
 // immediately. Hold the destination shard across lookup and creation/deletion,
 // and pin the base mapping while checking the replica and path.
@@ -2172,6 +2232,32 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
             }
             RETURN_IF_ERROR(check_changelog_base(op, observed_base.get()));
             linked = observed_base->tablet_meta()->changelog_tablet_id() != 0;
+        }
+        if (op.action == TChangelogPairAction::CANCEL && !observed && !linked &&
+            observed_base->data_dir()->path_hash() != static_cast<size_t>(op.path_hash)) {
+            TabletSharedPtr retired;
+            {
+                std::shared_lock lock(_shutdown_tablets_lock, std::try_to_lock);
+                if (!lock) {
+                    return Status::Aborted("Changelog shutdown list busy");
+                }
+                for (const auto& old : _shutdown_tablets) {
+                    if (old->tablet_id() == req.tablet_id) {
+                        return Status::Aborted("Changelog companion sweep pending");
+                    }
+                    if (old->tablet_id() == req.base_tablet_id) {
+                        if (retired || old->data_dir()->path_hash() != static_cast<size_t>(op.path_hash)) {
+                            return Status::Aborted("Ambiguous migrated changelog owner");
+                        }
+                        retired = old;
+                    }
+                }
+            }
+            if (!retired || retired->tablet_uid() == observed_base->tablet_uid()) {
+                return Status::Aborted("Missing original changelog cancellation owner");
+            }
+            RETURN_IF_ERROR(verify_moved_cancellation(retired.get(), op, identity, true));
+            return verify_moved_cancellation(observed_base.get(), op, identity, false);
         }
         if (observed && !linked) {
             {

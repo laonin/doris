@@ -3715,6 +3715,67 @@ TEST_F(ChangelogPairManagerTest, PreparePutFailureLeavesOnlyDurableBaseIntent) {
     EXPECT_EQ(uid, mgr->get_tablet(101)->tablet_uid());
 }
 
+TEST_F(ChangelogPairManagerTest, LostCancelReplyAfterMigrationNeedsBothDurableOwners) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    const auto original = mgr->get_tablet(101)->tablet_uid();
+    // The FE never received the response. Migration is permitted only after the sweep.
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102, true));
+    ASSERT_TRUE(open_second_dir().ok());
+    {
+        auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+        EngineStorageMigrationTask task(engine, mgr->get_tablet(101), second_dir.get());
+        auto status = task.execute();
+        ASSERT_TRUE(status.ok()) << status;
+    }
+    ASSERT_NE(nullptr, mgr->get_tablet(101));
+    ASSERT_EQ(second_dir.get(), mgr->get_tablet(101)->data_dir());
+    const auto migrated = mgr->get_tablet(101)->tablet_uid();
+    ASSERT_NE(original, migrated);
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(open_second_dir().ok());
+    ASSERT_TRUE(second_dir->load().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(101));
+    ASSERT_EQ(migrated, mgr->get_tablet(101)->tablet_uid());
+    EXPECT_FALSE(cancel(op).ok()); // The original SHUTDOWN owner has not loaded yet.
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(cancel(op).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    auto wrong = op;
+    wrong.__set_job_id(op.job_id + 1);
+    EXPECT_FALSE(cancel(wrong).ok());
+    wrong = op;
+    wrong.companion.__set_version(op.companion.version + 1);
+    EXPECT_FALSE(cancel(wrong).ok());
+
+    // A matching in-memory tag cannot override a changed fence on either disk.
+    for (auto* store : {dir.get(), second_dir.get()}) {
+        auto owner = std::make_shared<TabletMeta>();
+        ASSERT_TRUE(TabletMetaManager::get_meta(store, 101, 3333, owner).ok());
+        ASSERT_TRUE(owner->changelog_pair());
+        const auto saved = *owner->changelog_pair();
+        auto altered = saved;
+        altered.set_phase(ChangelogPairPB::PREPARED);
+        owner->set_changelog_pair(altered);
+        ASSERT_TRUE(TabletMetaManager::save(store, 101, 3333, owner).ok());
+        EXPECT_FALSE(cancel(op).ok());
+        owner->set_changelog_pair(saved);
+        ASSERT_TRUE(TabletMetaManager::save(store, 101, 3333, owner).ok());
+        ASSERT_TRUE(cancel(op).ok());
+        // A conflicting schema hash is not proof of an absent companion.
+        ASSERT_TRUE(TabletMetaManager::save(store, 102, 5555, std::string("conflict")).ok());
+        EXPECT_FALSE(cancel(op).ok());
+        ASSERT_TRUE(TabletMetaManager::remove(store, 102, 5555).ok());
+    }
+    ASSERT_TRUE(advance(101, 6).ok());
+    ASSERT_TRUE(cancel(op).ok());
+    EXPECT_EQ(migrated, mgr->get_tablet(101)->tablet_uid());
+    EXPECT_EQ(Version(6, 6), mgr->get_tablet(101)->max_version());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102, true));
+}
+
 TEST_F(ChangelogPairManagerTest, MigrationWaitsForInterruptedCancellationAndCompanionSweep) {
     ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
     auto request = op;
