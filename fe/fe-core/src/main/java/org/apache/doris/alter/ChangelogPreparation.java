@@ -25,8 +25,9 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ClientPool;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.Util;
@@ -77,7 +78,7 @@ import java.util.function.Supplier;
 import java.util.stream.LongStream;
 
 /** Resumable, pre-publication portion of a changelog enable. No ownership of the writer path. */
-final class ChangelogPreparation {
+public final class ChangelogPreparation {
     private static final Logger LOG = LogManager.getLogger(ChangelogPreparation.class);
 
     private ChangelogPreparation() {
@@ -307,6 +308,21 @@ final class ChangelogPreparation {
             }
         }
 
+        static EditLog.EditLogItem tryActivate(Env env, CatchUpPass pass) throws AnalysisException, IOException {
+            if (pass.proof == null || pass.proof.env != env || !Config.enable_feature_changelog
+                    || Config.forbid_running_alter_job || env != Env.getCurrentEnv()
+                    || !env.isReady() || !env.isMaster() || env.getEpoch() != pass.cut.epoch) {
+                return null;
+            }
+            ChangelogAlterPlan.checkCluster();
+            EditLog journal = env.getEditLog();
+            if (journal == null) {
+                return null;
+            }
+            PreparedActivation prepared = pass.prepareActivation();
+            return prepared == null ? null : journal.tryChangelogActivation(prepared);
+        }
+
         private void visit(Env env, ChangelogSwitchInfo hint, ChangelogStagedSchema.PairSender sender) {
             if (!env.isMaster() || !env.isReady()) {
                 return;
@@ -369,10 +385,15 @@ final class ChangelogPreparation {
                 }
                 if (pass != null && ChangelogStagedSchema.isCurrent(env, table, pass.job)) {
                     observations.put(hint.getTableId(), pass);
+                    // The next visit discovers the installed decision only after the flusher's
+                    // durable receipt. Keep tracking the hint even when the offer wins.
+                    if (tryActivate(env, pass) != null) {
+                        observations.remove(hint.getTableId());
+                    }
                 } else {
                     observations.remove(hint.getTableId());
                 }
-            } catch (UserException | TException | RuntimeException e) {
+            } catch (UserException | TException | IOException | RuntimeException e) {
                 observations.remove(hint.getTableId());
                 LOG.warn("Changelog job {} recovery deferred", hint.getJobId(), e);
             } finally {
@@ -955,8 +976,9 @@ final class ChangelogPreparation {
         }
     }
 
-    // The live journal is still inaccessible: BE routing and leadership recovery must be verified first.
-    static final class PreparedActivation {
+    // Only a complete, single-use observation can enter EditLog. Replay data alone
+    // cannot construct this object or obtain the live queue.
+    public static final class PreparedActivation {
         private final CatchUpPass pass;
         private final JournalBatch.Entity entity;
         private final AtomicBoolean taken = new AtomicBoolean();
@@ -983,6 +1005,16 @@ final class ChangelogPreparation {
         // Ordering-only rehearsal. Does not install a writer schema.
         EditLog.EditLogItem tryOrder(BlockingQueue<EditLog.EditLogItem> queue) throws AnalysisException {
             return order(queue, null);
+        }
+
+        public EditLog.EditLogItem tryJournalHandoff(EditLog journal, BlockingQueue<EditLog.EditLogItem> queue)
+                throws AnalysisException, IOException {
+            Env env = pass.proof.env;
+            if (env != Env.getCurrentEnv() || journal != env.getEditLog() || !Config.enable_batch_editlog
+                    || Config.forbid_running_alter_job || !Config.enable_feature_changelog) {
+                return null;
+            }
+            return tryHandoff(queue);
         }
 
         EditLog.EditLogItem tryHandoff(BlockingQueue<EditLog.EditLogItem> queue) throws AnalysisException, IOException {

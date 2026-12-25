@@ -403,6 +403,108 @@ class ChangelogConcurrentCommitTest {
         handoff("removed");
     }
 
+    @Test
+    void schedulerRechecksTheFrozenCutBeforeTheNextTransaction() throws Exception {
+        handoff("journalSchedule");
+    }
+
+    @Test
+    void liveQueueInstallsTheMappingBeforeDurableConfirmation() throws Exception {
+        handoff("journalReady");
+    }
+
+    @Test
+    void liveQueueDoesNotFallbackToSynchronousJournal() throws Exception {
+        handoff("journalSync");
+    }
+
+    @Test
+    void liveQueueRefusesAnInactiveFlusher() throws Exception {
+        handoff("journalDead");
+    }
+
+    @Test
+    void liveQueueStillChecksAllBackendCapabilities() throws Exception {
+        handoff("journalMissing");
+    }
+
+    @Test
+    void flusherWinsLiveOfferWithoutHoldingUpNextCommit() throws Exception {
+        handoff("journalDrained");
+    }
+
+    @Test
+    void leaderChangeAfterEnqueueVetoesTheActivationOnly() throws Exception {
+        handoff("journalEpoch");
+    }
+
+    private EditLog.EditLogItem offerToJournal(String mode, Env leader, ChangelogPreparation.CatchUpPass pass,
+            LinkedBlockingQueue<EditLog.EditLogItem> queue) throws Exception {
+        boolean batch = Config.enable_batch_editlog;
+        boolean stopped = Config.forbid_running_alter_job;
+        Env old = Env.getCurrentEnv();
+        var previous = Env.getCurrentSystemInfo();
+        try {
+            Config.enable_batch_editlog = !"journalSync".equals(mode);
+            Config.forbid_running_alter_job = false;
+            var journal = Mockito.mock(EditLog.class);
+            Deencapsulation.setField(journal, "logEditQueue", queue);
+            Deencapsulation.setField(journal, "flushThread",
+                    "journalDead".equals(mode) ? new Thread() : Thread.currentThread());
+            Mockito.when(journal.getNumEditStreams()).thenReturn(1);
+            Mockito.doCallRealMethod().when(journal).tryChangelogActivation(Mockito.any());
+            Mockito.when(leader.getEditLog()).thenReturn(journal);
+            var fe = Mockito.mock(org.apache.doris.system.Frontend.class);
+            Mockito.when(fe.supportsOnlineChangelog()).thenReturn(true);
+            Mockito.when(leader.getFrontends(null)).thenReturn(List.of(fe));
+            var be = Mockito.mock(org.apache.doris.system.Backend.class);
+            Mockito.when(be.supportsOnlineChangelog()).thenReturn(!"journalMissing".equals(mode));
+            var cluster = Mockito.mock(org.apache.doris.system.SystemInfoService.class);
+            Mockito.when(cluster.getAllBackendsByAllCluster()).thenReturn(
+                    com.google.common.collect.ImmutableMap.of(9L, be));
+            FakeEnv.setEnv(leader);
+            FakeEnv.setSystemInfo(cluster);
+            if ("journalSchedule".equals(mode)) {
+                var bin = Mockito.mock(org.apache.doris.catalog.CatalogRecycleBin.class);
+                Mockito.when(leader.getRecycleBin()).thenReturn(bin);
+                var recovery = new ChangelogPreparation.Recovery();
+                var calls = new java.util.concurrent.atomic.AtomicInteger();
+                ChangelogStagedSchema.PairSender sender = (backend, request) -> {
+                    Assertions.assertEquals(TChangelogPairAction.CATCH_UP, request.getAction());
+                    Assertions.assertEquals(pass.job.getJobId(), request.getJobId());
+                    calls.incrementAndGet();
+                    return new TStatus(TStatusCode.OK);
+                };
+                recovery.schedule(leader, Runnable::run, sender);
+                Assertions.assertEquals(pass.job.getPlacement().getPairs().size(), calls.get());
+                Assertions.assertEquals(1, queue.size());
+                EditLog.EditLogItem entry = queue.peek();
+                // The decision has been installed, but the flusher still owns its confirmation.
+                recovery.schedule(leader, Runnable::run, sender);
+                Mockito.verify(journal).tryChangelogActivation(Mockito.any());
+                Assertions.assertSame(entry, queue.peek());
+                Assertions.assertEquals(1, queue.size());
+                Assertions.assertEquals(pass.job.getPlacement().getPairs().size(), calls.get());
+                return entry;
+            }
+            if ("journalMissing".equals(mode)) {
+                Assertions.assertThrows(org.apache.doris.common.AnalysisException.class,
+                        () -> ChangelogPreparation.Recovery.tryActivate(leader, pass));
+                Mockito.verifyNoInteractions(journal);
+                return null;
+            }
+            EditLog.EditLogItem item = ChangelogPreparation.Recovery.tryActivate(leader, pass);
+            Mockito.verify(journal).tryChangelogActivation(Mockito.any());
+            Assertions.assertNull(ChangelogPreparation.Recovery.tryActivate(leader, pass));
+            return item;
+        } finally {
+            FakeEnv.setEnv(old);
+            FakeEnv.setSystemInfo(previous);
+            Config.enable_batch_editlog = batch;
+            Config.forbid_running_alter_job = stopped;
+        }
+    }
+
     private void handoff(String mode) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
@@ -430,8 +532,11 @@ class ChangelogConcurrentCommitTest {
             });
             Assertions.assertNotNull(pass);
             Assertions.assertNotNull(pass.activation);
-            var detached = pass.prepareActivation();
-            Assertions.assertNotNull(detached);
+            boolean live = mode.startsWith("journal");
+            var detached = live ? null : pass.prepareActivation();
+            if (!live) {
+                Assertions.assertNotNull(detached);
+            }
             var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
             Mockito.when(clock.getTSO()).thenReturn(1000L);
             Deencapsulation.setField(env, "tsoService", clock);
@@ -443,7 +548,10 @@ class ChangelogConcurrentCommitTest {
                 public boolean offer(EditLog.EditLogItem item) {
                     Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
                     boolean added = super.offer(item);
-                    if ("drained".equals(mode)) {
+                    if ("journalEpoch".equals(mode)) {
+                        Mockito.when(leader.getEpoch()).thenReturn(pass.cut.epoch + 1);
+                    }
+                    if ("drained".equals(mode) || "journalDrained".equals(mode)) {
                         ChangelogActivationDecisionTest.drain(this, null);
                     }
                     return added;
@@ -477,13 +585,14 @@ class ChangelogConcurrentCommitTest {
             long stamp = "busy".equals(mode) ? indexLock.readLock() : 0;
             EditLog.EditLogItem accepted;
             try {
-                accepted = detached.tryHandoff(queue);
+                accepted = live ? offerToJournal(mode, leader, pass, queue) : detached.tryHandoff(queue);
             } finally {
                 if (stamp != 0) {
                     indexLock.unlockRead(stamp);
                 }
             }
-            boolean successful = "delayed".equals(mode) || "confirmed".equals(mode) || "removed".equals(mode);
+            boolean successful = "delayed".equals(mode) || "confirmed".equals(mode) || "removed".equals(mode)
+                    || "journalReady".equals(mode) || "journalSchedule".equals(mode);
             Assertions.assertEquals("lastWriter".equals(mode), admitted.get() > 0);
             if (!successful) {
                 Assertions.assertNull(accepted);
@@ -499,7 +608,9 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertTrue(table.hasChangelog());
                 Assertions.assertTrue(table.hasPendingChangelogIntent());
                 Assertions.assertNull(table.captureChangelogActivation(job.getJobId()));
-                Assertions.assertNull(detached.tryHandoff(queue));
+                if (!live) {
+                    Assertions.assertNull(detached.tryHandoff(queue));
+                }
                 if ("confirmed".equals(mode)) {
                     ChangelogActivationDecisionTest.confirm(accepted);
                 }
@@ -542,7 +653,11 @@ class ChangelogConcurrentCommitTest {
                     ChangelogActivationDecisionTest.confirm(accepted);
                 }
                 Assertions.assertFalse(table.hasPendingChangelogIntent());
-                Assertions.assertSame(pass.activation, table.captureChangelogActivation(job.getJobId()));
+                if ("journalSchedule".equals(mode)) {
+                    Assertions.assertTrue(pass.activation.sameActivation(table.captureChangelogActivation(job.getJobId())));
+                } else {
+                    Assertions.assertSame(pass.activation, table.captureChangelogActivation(job.getJobId()));
+                }
                 Assertions.assertArrayEquals(pass.activation.serializeForReplay().getBinaryData(), raw);
                 var input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(raw));
                 Assertions.assertEquals(org.apache.doris.persist.OperationType.OP_CHANGELOG_ACTIVATION,

@@ -20,6 +20,7 @@ package org.apache.doris.persist;
 import org.apache.doris.alter.AlterJobV2;
 import org.apache.doris.alter.AlterJobV2.JobState;
 import org.apache.doris.alter.BatchAlterJobPersistInfo;
+import org.apache.doris.alter.ChangelogPreparation;
 import org.apache.doris.alter.IndexChangeJob;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.authentication.AuthenticationIntegrationMeta;
@@ -48,6 +49,7 @@ import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.cloud.persist.CloudMetaSyncPoint;
 import org.apache.doris.cloud.persist.UpdateCloudReplicaInfo;
 import org.apache.doris.cloud.snapshot.SnapshotState;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
@@ -215,7 +217,7 @@ public class EditLog {
             entry = new Entry(entity);
         }
 
-        // A detached queue only. The live queue remains private until writer handoff is supported.
+        // Reserve before taking table or registry locks. A faster flusher discards only this slot.
         public static ActivationSlot offer(BlockingQueue<EditLogItem> queue, JournalBatch.Entity entity) {
             if (entity.getOpCode() != OperationType.OP_CHANGELOG_ACTIVATION) {
                 throw new IllegalArgumentException("Expected an activation journal entry");
@@ -247,6 +249,16 @@ public class EditLog {
             batch.removeIf(item -> item instanceof Entry
                     && ((Entry) item).state.compareAndExchange(PENDING, DISCARDED) != ACCEPTED);
         }
+    }
+
+    // Keep the live queue private. Do not call submitEdit, wait for durability or
+    // switch to a synchronous write when the asynchronous journal is unavailable.
+    public EditLogItem tryChangelogActivation(ChangelogPreparation.PreparedActivation prepared)
+            throws AnalysisException, IOException {
+        if (!Config.enable_batch_editlog || getNumEditStreams() == 0 || !flushThread.isAlive() || isWriteFailed()) {
+            return null;
+        }
+        return prepared.tryJournalHandoff(this, logEditQueue);
     }
 
     public static boolean isWriteFailed() {
