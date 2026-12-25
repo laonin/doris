@@ -338,6 +338,19 @@ public class OlapTableStreamWrapper extends OlapTable {
                 .collect(ImmutableList.toImmutableList());
     }
 
+    // A local stream created on an empty partition records -1. It is not a consumed
+    // snapshot, but it is still a cursor from the creation period. Validate it before
+    // toExclusiveBound turns it into an omitted start. A new partition has no offset.
+    public List<Long> filterPeriodCheckPartitionIds(List<Long> partitionIds) {
+        if (hasCloudReadStates() || stream.getInitialChangelogPeriodId() == baseTable.getChangelogPeriodId()) {
+            return filterConsumedPartitionIds(partitionIds);
+        }
+        return partitionIds.stream().filter(id -> {
+            PartitionStreamState state = getConsumptionState(id);
+            return state != null && state.getOffset() != null;
+        }).collect(ImmutableList.toImmutableList());
+    }
+
     public List<Long> filterConsumedPartitionIds(List<Long> partitionIds) {
         if (hasCloudReadStates()) {
             return partitionIds.stream()
@@ -377,6 +390,19 @@ public class OlapTableStreamWrapper extends OlapTable {
         return stream.getStreamScanType();
     }
 
+    // A fresh no-initial-rows stream can have a real baseline older than the first
+    // event in its creation period. Never grant this exemption to an older stream,
+    // a restored legacy image, a committed offset or a cloud-supplied read state.
+    public boolean startsAtPeriodBoundary(long partitionId) {
+        long period = baseTable.getChangelogPeriodId();
+        if (period <= 0 || hasCloudReadStates() || stream.getInitialChangelogPeriodId() != period) {
+            return false;
+        }
+        PartitionStreamState state = getConsumptionState(partitionId);
+        return state != null && state.getConsumptionTime() == -1 && state.getOffset() != null
+                && state.getOffset() > 0 && state.getOffset() < baseTable.getChangelogPeriodStartTso();
+    }
+
     public Map<Long, Pair<Long, Long>> getPartitionOffsets(List<Long> selectedPartitionIds) {
         return partitionReadStates.entrySet().stream()
                 .filter(s -> selectedPartitionIds.contains(s.getKey()) && s.getValue().outputRange != null)
@@ -386,8 +412,12 @@ public class OlapTableStreamWrapper extends OlapTable {
                     // bounds only in this scan-facing read view. The stored output range and the offset
                     // commit path (toOlapTableStreamUpdate) stay on the real-TSO coordinate system.
                     Pair<Long, Long> v = s.getValue().outputRange;
-                    return Pair.of(TSOTimestamp.toExclusiveBound(v.first),
-                            TSOTimestamp.toExclusiveBound(v.second));
+                    // The first event at the boundary is included, even if the actual
+                    // base-table point precedes it by more than one logical tick.
+                    Long start = startsAtPeriodBoundary(s.getKey())
+                            ? Long.valueOf(baseTable.getChangelogPeriodStartTso())
+                            : TSOTimestamp.toExclusiveBound(v.first);
+                    return Pair.of(start, TSOTimestamp.toExclusiveBound(v.second));
                 }));
     }
 

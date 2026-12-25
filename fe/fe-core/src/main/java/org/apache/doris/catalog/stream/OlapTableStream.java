@@ -56,6 +56,11 @@ public class OlapTableStream extends BaseTableStream {
     @SerializedName("ps")
     private Map<Long, PartitionStreamState> partitionStates = new HashMap<>();
 
+    // A newly opened period can still expose the last base-table TSO of the previous
+    // period. Keep the actual offset for consumption checks and remember its origin.
+    @SerializedName("initialChangelogPeriodId")
+    private long initialChangelogPeriodId;
+
     // This monitor protects only the state map. Never acquire a metadata lock or call MS while holding it.
     private final transient Object partitionStatesLock = new Object();
 
@@ -290,6 +295,10 @@ public class OlapTableStream extends BaseTableStream {
         super.setProperties(properties);
     }
 
+    long getInitialChangelogPeriodId() {
+        return initialChangelogPeriodId;
+    }
+
     private void initializeLocalOffsets() {
         // set offset according to baseTable
         OlapTable baseTable = getBaseTableNullable();
@@ -298,6 +307,7 @@ public class OlapTableStream extends BaseTableStream {
         }
         Map<Long, PartitionStreamState> initial = new HashMap<>();
         if (!showInitialRows) {
+            initialChangelogPeriodId = baseTable.getChangelogPeriodId();
             // set partition offset
             baseTable.getPartitions()
                     .forEach(p -> initial.put(p.getId(), PartitionStreamState.initial().atOffset(p.getTso())));

@@ -1,0 +1,905 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+
+package org.apache.doris.alter;
+
+import org.apache.doris.alter.ChangelogDisableCheck.ExternalConsumers;
+import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.RandomDistributionInfo;
+import org.apache.doris.catalog.SinglePartitionInfo;
+import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.catalog.stream.OlapTableStream;
+import org.apache.doris.catalog.stream.TableStreamBaseTableInfo;
+import org.apache.doris.catalog.stream.TableStreamManager;
+import org.apache.doris.common.AnalysisException;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mtmv.MTMVCacheManager;
+import org.apache.doris.mtmv.MTMVRelation;
+import org.apache.doris.mtmv.ivm.IvmInfo;
+import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.thrift.TStorageType;
+import org.apache.doris.transaction.ChangelogWritePlan;
+import org.apache.doris.transaction.DatabaseTransactionMgr;
+import org.apache.doris.transaction.GlobalTransactionMgr;
+import org.apache.doris.transaction.GlobalTransactionMgrIface;
+import org.apache.doris.transaction.TransactionState;
+import org.apache.doris.transaction.TransactionState.LoadJobSourceType;
+import org.apache.doris.transaction.TransactionStatus;
+import org.apache.doris.transaction.TxnWriteSchemaSnapshot;
+import org.apache.doris.tso.TSOService;
+import org.apache.doris.tso.TSOTimestamp;
+
+import com.google.gson.JsonObject;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+class ChangelogDisableCheckTest {
+    private static final long NOW = TSOTimestamp.composeTimestamp(90000L, 15);
+    private static final long EXPIRED = TSOTimestamp.composeTimestamp(80000L, TSOTimestamp.MAX_LOGICAL_COUNTER);
+    private static final long LIVE = TSOTimestamp.nextTso(EXPIRED);
+
+    private OlapTable table;
+    private Database db;
+    private Env env;
+    private GlobalTransactionMgrIface transactions;
+    private TSOService clock;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        Column key = new Column("k", PrimitiveType.INT);
+        key.setIsKey(true);
+        table = new OlapTable(2, "t", List.of(key), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new RandomDistributionInfo(1));
+        table.setBaseIndexId(3);
+        table.setIndexMeta(3, "t", List.of(key), 7, 42, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS);
+        table.setChangelogConfig(new ChangelogConfig(true, 10, false));
+        table.setIndexMeta(16, "changes", List.of(key), 7, 43, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS);
+        table.setChangelogIndexMeta(table.getIndexMetaByIndexId(16), "changes");
+        addPartition(4);
+        addPartition(5);
+
+        env = Mockito.mock(Env.class);
+        db = Mockito.mock(Database.class);
+        clock = Mockito.mock(TSOService.class);
+        GlobalTransactionMgr global = new GlobalTransactionMgr(env);
+        global.addDatabaseTransactionMgr(1L);
+        transactions = Mockito.spy(global);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getDbNullable(1L)).thenReturn(db);
+        Mockito.when(catalog.getDbs()).thenReturn(List.of(db));
+        Mockito.when(env.getTSOService()).thenReturn(clock);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(clock.getTSO()).thenReturn(NOW);
+        Mockito.when(db.getId()).thenReturn(1L);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table);
+        Mockito.when(db.getTables()).thenReturn(List.of(table));
+        Mockito.when(env.getGlobalTransactionMgr()).thenReturn(transactions);
+        Mockito.when(transactions.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of())).thenReturn(List.of());
+    }
+
+    private void addPartition(long id) {
+        Partition partition = new Partition(id, "p" + id,
+                new MaterializedIndex(3, MaterializedIndex.IndexState.NORMAL), new RandomDistributionInfo(1));
+        MaterializedIndex companion = new MaterializedIndex(16, MaterializedIndex.IndexState.NORMAL);
+        companion.setIsChangelog(true);
+        partition.createRollupIndex(companion);
+        partition.recordEmptyChangelogPeriod(0, Partition.PARTITION_INIT_VERSION);
+        table.addPartition(partition);
+    }
+
+    private void commit(long id, long version, long tso) {
+        Partition partition = table.getPartition(id);
+        partition.setVisibleVersionAndTime(version, 123456, tso);
+        partition.setNextVersion(version + 1);
+    }
+
+    private ChangelogDisableCheck check() throws Exception {
+        return ChangelogDisableCheck.check(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
+    void emptyAndExpiredPartitionsNeedNoPhysicalCleanup() throws Exception {
+        check();
+        commit(4, 8, EXPIRED);
+        commit(5, 6, EXPIRED - 1);
+        table.getPartition(4).getIndex(16).setRowCount(120);
+        table.getPartition(4).getBaseIndex().setRowCount(9000);
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+        Assertions.assertEquals(120, table.getPartition(4).getIndex(16).getRowCount());
+        Assertions.assertEquals(9000, table.getPartition(4).getBaseIndex().getRowCount());
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void missingOrReplacedCompanionDoesNotProveAnEmptyPeriod() throws Exception {
+        ChangelogDisableCheck first = check();
+        table.getPartition(5).deleteRollupIndex(16);
+        Assertions.assertThrows(AnalysisException.class, () -> first.recheck(env, db, table, ExternalConsumers.DETACHED));
+        table.getPartition(5).createRollupIndex(new MaterializedIndex(16, MaterializedIndex.IndexState.NORMAL));
+        Assertions.assertThrows(AnalysisException.class, this::check);
+        table.setChangelogIndexMeta(null, "changes");
+        Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void replacingEvenAnIdenticallyTaggedCompanionInvalidatesEmptyProof() throws Exception {
+        ChangelogDisableCheck first = check();
+        Partition partition = table.getPartition(5);
+        partition.deleteRollupIndex(16);
+        MaterializedIndex replacement = new MaterializedIndex(16, MaterializedIndex.IndexState.NORMAL);
+        replacement.setIsChangelog(true);
+        partition.createRollupIndex(replacement);
+        Assertions.assertFalse(partition.hasEmptyChangelogPeriod(0));
+        Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertThrows(AnalysisException.class, () -> first.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void overwritingVisibleCompanionCannotReuseEmptyProof() throws Exception {
+        check();
+        MaterializedIndex replacement = new MaterializedIndex(16, MaterializedIndex.IndexState.NORMAL);
+        replacement.setIsChangelog(true);
+        table.getPartition(4).createRollupIndex(replacement);
+        Assertions.assertThrows(AnalysisException.class, this::check);
+    }
+
+    @Test
+    void unrelatedRollupDoesNotInvalidateEmptyCompanion() throws Exception {
+        Partition partition = table.getPartition(4);
+        partition.createRollupIndex(new MaterializedIndex(22, MaterializedIndex.IndexState.NORMAL));
+        partition.deleteRollupIndex(22);
+        Assertions.assertTrue(partition.hasEmptyChangelogPeriod(0));
+        check();
+    }
+
+    @Test
+    void versionResetDoesNotRecreateEmptyProof() {
+        commit(4, 9, LIVE);
+        Partition partition = table.getPartition(4);
+        partition.updateVisibleVersion(Partition.PARTITION_INIT_VERSION);
+        partition.setNextVersion(Partition.PARTITION_INIT_VERSION + 1);
+        Assertions.assertFalse(partition.hasEmptyChangelogPeriod(0));
+        Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void activationWithoutSubsequentWritesSurvivesImageReload() throws Exception {
+        commit(4, 8, EXPIRED);
+        commit(5, 5, -1);
+        JsonObject image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        image.addProperty("changelogPeriodId", 27);
+        image.addProperty("changelogPeriodStartTso", LIVE);
+        OlapTable reopened = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogDisableCheck.inspect(1, reopened, NOW));
+        for (Partition partition : reopened.getPartitions()) {
+            partition.recordEmptyChangelogPeriod(27, partition.getVisibleVersion());
+        }
+        OlapTable restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(reopened), OlapTable.class);
+        ChangelogDisableCheck.inspect(1, restored, NOW);
+        Partition changed = restored.getPartition(4);
+        changed.setVisibleVersionAndTime(9, 12345, LIVE);
+        changed.setNextVersion(10);
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogDisableCheck.inspect(1, restored, NOW));
+        Assertions.assertFalse(changed.hasEmptyChangelogPeriod(27));
+    }
+
+    @Test
+    void legacyOrMissingProofAndUnsettledActivationFailClosed() {
+        Partition partition = table.getPartition(4);
+        partition.updateVersionForRestore(1);
+        Assertions.assertThrows(AnalysisException.class, this::check);
+        partition.setNextVersion(3);
+        Assertions.assertThrows(IllegalStateException.class, () -> partition.recordEmptyChangelogPeriod(10, 1));
+    }
+
+    @Test
+    void oneLivePartitionRejectsRepeatedAttemptsEvenWithZeroRows() {
+        commit(4, 9, EXPIRED);
+        commit(5, 2, LIVE);
+        for (int i = 0; i < 3; i++) {
+            AnalysisException failure = Assertions.assertThrows(AnalysisException.class, this::check);
+            Assertions.assertTrue(failure.getMessage().contains("partition 5"));
+            Assertions.assertTrue(table.hasChangelog());
+            Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+        }
+    }
+
+    @Test
+    void unknownTimeVersionOrLeaderCannotAuthorizeDisable() {
+        for (long tso : new long[] {-1, 0, NOW + 1, Long.MAX_VALUE}) {
+            commit(4, 2, tso);
+            Assertions.assertThrows(AnalysisException.class, this::check);
+        }
+        commit(4, 2, EXPIRED);
+        table.getPartition(4).setNextVersion(4);
+        Assertions.assertThrows(AnalysisException.class, this::check);
+        table.getPartition(4).setNextVersion(3);
+        Mockito.when(clock.getTSO()).thenThrow(new IllegalStateException("uncalibrated"));
+        Assertions.assertThrows(AnalysisException.class, this::check);
+    }
+
+    @Test
+    void ttlOverflowDoesNotExpireHistory() {
+        commit(4, 2, EXPIRED);
+        table.setChangelogConfig(new ChangelogConfig(true, Long.MAX_VALUE, false));
+        Assertions.assertThrows(AnalysisException.class, this::check);
+        table.setChangelogConfig(new ChangelogConfig(true, 0, false));
+        Assertions.assertThrows(AnalysisException.class, this::check);
+    }
+
+    @Test
+    void externalConsumersMustBeProvenDetached() throws Exception {
+        commit(4, 2, EXPIRED);
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogDisableCheck.preflight(env, db, table));
+        ChangelogDisableCheck before = check();
+        for (ExternalConsumers state : List.of(ExternalConsumers.ACTIVE, ExternalConsumers.UNKNOWN)) {
+            Assertions.assertThrows(AnalysisException.class, () -> before.recheck(env, db, table, state));
+        }
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void newTableStreamAndInFlightTransactionInvalidateEarlierCheck() throws Exception {
+        ChangelogDisableCheck before = check();
+        TransactionState load = Mockito.mock(TransactionState.class);
+        Mockito.when(load.getTableIdList()).thenReturn(List.of(2L));
+        Mockito.when(load.getTransactionStatus()).thenReturn(TransactionStatus.COMMITTED);
+        Mockito.when(load.getSourceType()).thenReturn(LoadJobSourceType.FRONTEND);
+        Mockito.when(transactions.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of())).thenReturn(List.of(load));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Mockito.when(transactions.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of())).thenReturn(List.of());
+        OlapTableStream stream = Mockito.mock(OlapTableStream.class);
+        TableStreamBaseTableInfo base = Mockito.mock(TableStreamBaseTableInfo.class);
+        Mockito.when(stream.getBaseTableInfo()).thenReturn(base);
+        Mockito.when(base.isInternalTable()).thenReturn(true);
+        Mockito.when(base.getDbId()).thenReturn(1L);
+        Mockito.when(base.getTableId()).thenReturn(2L);
+        Mockito.when(db.getTables()).thenReturn(List.of(table, stream));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Mockito.when(db.getTables()).thenReturn(List.of(table));
+        check();
+    }
+
+    @Test
+    void writerCanCommitDuringDependencyScanAndInvalidatePreflight() throws Exception {
+        Mockito.when(db.getTables()).thenAnswer(invocation -> {
+            // The dependency scan must not retain the source table lock.
+            CompletableFuture.runAsync(() -> {
+                table.writeLock();
+                try {
+                    commit(4, 2, LIVE);
+                } finally {
+                    table.writeUnlock();
+                }
+            }).get(5, TimeUnit.SECONDS);
+            return List.of(table);
+        });
+        ChangelogDisableCheck stale = check();
+        Assertions.assertEquals(2, table.getPartition(4).getVisibleVersion());
+        AnalysisException failure = Assertions.assertThrows(AnalysisException.class,
+                () -> stale.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(failure.getMessage().contains("still retained"));
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+    }
+
+    @Test
+    void writerCanCommitDuringFinalScanAndPreventDisable() throws Exception {
+        ChangelogDisableCheck before = check();
+        Mockito.when(db.getTables()).thenAnswer(invocation -> {
+            CompletableFuture.runAsync(() -> {
+                table.writeLock();
+                try {
+                    commit(4, 2, LIVE);
+                } finally {
+                    table.writeUnlock();
+                }
+            }).get(5, TimeUnit.SECONDS);
+            return List.of(table);
+        });
+        AnalysisException failure = Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(failure.getMessage().contains("still retained"));
+        Assertions.assertEquals(2, table.getPartition(4).getVisibleVersion());
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void leaderLossDuringFinalScanInvalidatesDecision() throws Exception {
+        ChangelogDisableCheck before = check();
+        Mockito.when(db.getTables()).thenAnswer(invocation -> {
+            Mockito.when(env.isMaster()).thenReturn(false);
+            return List.of(table);
+        });
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+    }
+
+    @Test
+    void consumerDatabaseDropIsUnknownEvenWhenBothScansSeeTheSameRemainingDatabase() throws Exception {
+        InternalCatalog catalog = env.getInternalCatalog();
+        ChangelogDisableCheck prior = check();
+        Mockito.when(catalog.getConsumerDbDropVersion()).thenReturn(-1L);
+        AnalysisException pending = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(pending.getMessage().contains("unresolved database drop"));
+        Mockito.when(catalog.getConsumerDbDropVersion()).thenReturn(1L);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> prior.recheck(env, db, table, ExternalConsumers.DETACHED));
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
+    void newLeaderEpochInvalidatesPreflightEvenWhenReadyAgain() throws Exception {
+        Mockito.when(env.getEpoch()).thenReturn(7L);
+        ChangelogDisableCheck prior = check();
+        Mockito.when(env.getEpoch()).thenReturn(8L);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> prior.recheck(env, db, table, ExternalConsumers.DETACHED));
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
+    void databaseReplacementDuringFinalScanInvalidatesDecision() throws Exception {
+        ChangelogDisableCheck before = check();
+        Database replacement = Mockito.mock(Database.class);
+        Mockito.when(replacement.getId()).thenReturn(1L);
+        Mockito.when(db.getTables()).thenAnswer(invocation -> {
+            Mockito.when(env.getInternalCatalog().getDbNullable(1L)).thenReturn(replacement);
+            return List.of(table);
+        });
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+    }
+
+    @Test
+    void companionReplacementCannotReuseExpiredEvidence() throws Exception {
+        commit(4, 2, EXPIRED);
+        ChangelogDisableCheck before = check();
+        Partition partition = table.getPartition(4);
+        MaterializedIndex replacement = new MaterializedIndex(16, MaterializedIndex.IndexState.NORMAL);
+        replacement.setIsChangelog(true);
+        partition.createRollupIndex(replacement);
+        Assertions.assertSame(replacement, partition.getIndex(16));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+    }
+
+    @Test
+    void streamRegisteredInAnotherDatabaseDuringLastTransactionScanPreventsDisable() throws Exception {
+        Database other = new Database(8, "consumers");
+        Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(db, other));
+        ChangelogDisableCheck before = check();
+        OlapTableStream stream = Mockito.mock(OlapTableStream.class);
+        TableStreamBaseTableInfo base = Mockito.mock(TableStreamBaseTableInfo.class);
+        Mockito.when(stream.getId()).thenReturn(12L);
+        Mockito.when(stream.getName()).thenReturn("late");
+        Mockito.when(stream.getBaseTableInfo()).thenReturn(base);
+        Mockito.when(base.isInternalTable()).thenReturn(true);
+        Mockito.when(base.getDbId()).thenReturn(1L);
+        Mockito.when(base.getTableId()).thenReturn(2L);
+        Mockito.when(transactions.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of()))
+                .thenReturn(List.of()).thenReturn(List.of()).thenAnswer(invocation -> {
+                    Assertions.assertTrue(other.registerTable(stream));
+                    return List.of();
+                });
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertSame(stream, other.getTableNullable(12L));
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+    }
+
+    private OlapTableStream sourceStream() {
+        InternalCatalog catalog = env.getInternalCatalog();
+        Mockito.when(db.getCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getId()).thenReturn(InternalCatalog.INTERNAL_CATALOG_ID);
+        OlapTable base = Mockito.spy(table);
+        Mockito.doReturn(db).when(base).getDatabase();
+        return new OlapTableStream(12L, "late", base);
+    }
+
+    @Test
+    void streamAddedToAnAlreadyVerifiedDatabaseInvalidatesDisable() throws Exception {
+        Database other = new Database(8, "consumers");
+        Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(other, db));
+        OlapTableStream stream = sourceStream();
+        ChangelogDisableCheck before = check();
+        EditLog log = Mockito.mock(EditLog.class);
+        Mockito.when(env.getEditLog()).thenReturn(log);
+        TableStreamManager streams = Mockito.mock(TableStreamManager.class);
+        Mockito.when(env.getTableStreamManager()).thenReturn(streams);
+        // Verify the consumer DB first. Its version has already been read when the
+        // source DB is sampled for the second time, before the locked source snapshot.
+        Mockito.when(db.getConsumerRegistrationVersion()).thenReturn(0L).thenAnswer(call -> {
+            try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+                current.when(Env::getCurrentEnv).thenReturn(env);
+                Assertions.assertTrue(other.createTableWithLock(stream, false, false).first);
+            }
+            return 0L;
+        }).thenReturn(0L);
+
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(stale.getMessage().contains("Consumer registration changed"), stale.getMessage());
+        Mockito.verify(streams).addTableStream(stream);
+        Mockito.verify(log).logCreateTable(Mockito.argThat(info ->
+                info.getDbId() == other.getId() && info.getTable() == stream));
+        Assertions.assertFalse(other.isWriteLocked());
+        Assertions.assertSame(stream, other.getTableNullable(12L));
+        AnalysisException active = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(active.getMessage().contains("consumers.late"), active.getMessage());
+        other.unregisterTable(12L);
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void registerAndUnregisterDuringFinalIdentityCheckInvalidateEmptyScan() throws Exception {
+        Database other = new Database(8, "consumers");
+        Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(db, other));
+        OlapTableStream stream = sourceStream();
+        ChangelogDisableCheck before = check();
+        long version = other.getConsumerRegistrationVersion();
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table).thenAnswer(call -> {
+            Assertions.assertTrue(other.registerTable(stream));
+            other.unregisterTable(12L);
+            return table;
+        }).thenReturn(table);
+
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(stale.getMessage().contains("Consumer registration changed"), stale.getMessage());
+        Assertions.assertTrue(other.getTables().isEmpty());
+        Assertions.assertNotEquals(version, other.getConsumerRegistrationVersion());
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+        AnalysisException unknown = Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogDisableCheck.preflight(env, db, table));
+        Assertions.assertTrue(unknown.getMessage().contains("external changelog consumers"), unknown.getMessage());
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void ivmRefreshDuringLastTransactionScanPreventsDisable() throws Exception {
+        Database other = new Database(8, "consumers");
+        MTMV mv = new MTMV();
+        mv.setId(23);
+        mv.getIvmInfo().setEnableIvm(true);
+        BaseTableInfo unrelated = new BaseTableInfo(new TableNameInfo("other_catalog", "db", "items"));
+        MTMVRelation original = new MTMVRelation(Set.of(unrelated), null, null, null, null);
+        mv.setRelation(original);
+        other.getIdToTableRef().put(mv.getId(), mv);
+        Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(db, other));
+        long version = other.getConsumerRegistrationVersion();
+        ChangelogDisableCheck before = check();
+        before.recheck(env, db, table, ExternalConsumers.DETACHED);
+
+        table.setQualifiedDbName("source");
+        MTMVRelation refreshed = new MTMVRelation(Set.of(new BaseTableInfo(table, 1L)), null, null, null, null);
+        Mockito.when(transactions.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of()))
+                .thenReturn(List.of()).thenReturn(List.of()).thenAnswer(invocation -> {
+                    mv.setRelation(refreshed);
+                    return List.of();
+                });
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(error.getMessage().contains("IVM relation"), error.getMessage());
+        Assertions.assertSame(refreshed, mv.getRelation());
+        Assertions.assertEquals(version, other.getConsumerRegistrationVersion());
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+        Mockito.doReturn(List.of()).when(transactions).getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of());
+        Assertions.assertThrows(AnalysisException.class, this::check);
+        mv.setRelation(original);
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
+    void cacheInvalidationInvalidatesGuardEvenWithSameRelation() throws Exception {
+        MTMV mv = new MTMV();
+        mv.setId(23);
+        mv.getIvmInfo().setEnableIvm(true);
+        Database other = new Database(8, "consumers");
+        other.getIdToTableRef().put(mv.getId(), mv);
+        ChangelogDependencies.Registrations guard = new ChangelogDependencies.Registrations(List.of(other));
+        MTMVCacheManager cache = Mockito.mock(MTMVCacheManager.class);
+        Mockito.when(env.getMtmvCacheManager()).thenReturn(cache);
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            mv.invalidateRewriteCache();
+        }
+        Assertions.assertThrows(AnalysisException.class, () -> guard.verify(List.of(other)));
+    }
+
+    @Test
+    void replayEnablingIvmDoesNotRequireNewRegistrationToInvalidateDisable() throws Exception {
+        MTMV mv = new MTMV();
+        mv.setId(23);
+        Database other = new Database(8, "consumers");
+        other.getIdToTableRef().put(mv.getId(), mv);
+        long generation = other.getConsumerRegistrationVersion();
+        ChangelogDependencies.Registrations guard = new ChangelogDependencies.Registrations(List.of(other));
+        guard.verify(List.of(other));
+        IvmInfo enabled = new IvmInfo();
+        enabled.setEnableIvm(true);
+        mv.alterIvmInfo(enabled);
+        Assertions.assertEquals(generation, other.getConsumerRegistrationVersion());
+        Assertions.assertThrows(AnalysisException.class, () -> guard.verify(List.of(other)));
+    }
+
+    @Test
+    void busyIvmCannotSupplyAStableRelationVersion() throws Exception {
+        MTMV mv = new MTMV();
+        mv.setId(23);
+        mv.getIvmInfo().setEnableIvm(true);
+        Database other = new Database(8, "consumers");
+        other.getIdToTableRef().put(mv.getId(), mv);
+        ChangelogDependencies.Registrations guard = new ChangelogDependencies.Registrations(List.of(other));
+        mv.writeMvLock();
+        try {
+            CompletableFuture.runAsync(() -> {
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> new ChangelogDependencies.Registrations(List.of(other)));
+                Assertions.assertThrows(AnalysisException.class, () -> guard.verify(List.of(other)));
+            }).get(5, TimeUnit.SECONDS);
+        } finally {
+            mv.writeMvUnlock();
+        }
+        guard.verify(List.of(other));
+    }
+
+    @Test
+    void streamRegisteredDuringTransactionRecheckPreventsDisable() throws Exception {
+        ChangelogDisableCheck before = check();
+        OlapTableStream stream = Mockito.mock(OlapTableStream.class);
+        TableStreamBaseTableInfo base = Mockito.mock(TableStreamBaseTableInfo.class);
+        Mockito.when(stream.getBaseTableInfo()).thenReturn(base);
+        Mockito.when(base.isInternalTable()).thenReturn(true);
+        Mockito.when(base.getDbId()).thenReturn(1L);
+        Mockito.when(base.getTableId()).thenReturn(2L);
+        Mockito.when(transactions.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of()))
+                .thenReturn(List.of()).thenAnswer(invocation -> {
+                    Mockito.when(db.getTables()).thenReturn(List.of(table, stream));
+                    return List.of();
+                });
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+    }
+
+    @Test
+    void groupDispatchBeforeTransactionRegistrationPreventsDisable() throws Exception {
+        ChangelogDisableCheck before = check();
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(transactions);
+            try (ChangelogWritePlan.GroupDispatch dispatch = new ChangelogWritePlan.GroupDispatch(1)) {
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+            }
+            before.recheck(env, db, table, ExternalConsumers.DETACHED);
+        }
+    }
+
+    @Test
+    void groupPlanBetweenEmptyScansInvalidatesDisable() throws Exception {
+        ChangelogDisableCheck before = check();
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(transactions);
+            Mockito.when(db.getTables()).thenAnswer(call -> {
+                ChangelogWritePlan.observeGroupPlan(1);
+                return List.of(table);
+            });
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        }
+    }
+
+    @Test
+    void transactionManagerReplacementInvalidatesDisable() throws Exception {
+        ChangelogDisableCheck before = check();
+        GlobalTransactionMgr replacement = new GlobalTransactionMgr(env);
+        replacement.addDatabaseTransactionMgr(1L);
+        Mockito.when(db.getTables()).thenAnswer(call -> {
+            Mockito.when(env.getGlobalTransactionMgr()).thenReturn(replacement);
+            return List.of(table);
+        });
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+    }
+
+    @Test
+    void missingDatabaseActivityCannotAuthorizeDisable() throws Exception {
+        ChangelogDisableCheck before = check();
+        Mockito.when(env.getGlobalTransactionMgr()).thenReturn(Mockito.mock(GlobalTransactionMgrIface.class));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+    }
+
+    @Test
+    void pendingLoadDuringFinalScanInvalidatesDecision() throws Exception {
+        ChangelogDisableCheck before = check();
+        TransactionState load = Mockito.mock(TransactionState.class);
+        Mockito.when(load.getTableIdList()).thenReturn(List.of(2L));
+        Mockito.when(load.getTransactionStatus()).thenReturn(TransactionStatus.COMMITTED);
+        Mockito.when(load.getSourceType()).thenReturn(LoadJobSourceType.FRONTEND);
+        Mockito.when(db.getTables()).thenAnswer(invocation -> {
+            Mockito.when(transactions.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of()))
+                    .thenReturn(List.of(load));
+            return List.of(table);
+        });
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+    }
+
+    @Test
+    void lateBoundStreamsMayStillAddTheSourceTable() throws Exception {
+        TransactionState load = Mockito.mock(TransactionState.class);
+        Mockito.when(transactions.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of())).thenReturn(List.of(load));
+        Mockito.when(load.getTableIdList()).thenReturn(List.of(99L));
+        Mockito.when(load.getTransactionStatus()).thenReturn(TransactionStatus.PREPARE);
+        for (LoadJobSourceType type : List.of(LoadJobSourceType.INSERT_STREAMING, LoadJobSourceType.BACKEND_STREAMING)) {
+            Mockito.when(load.getSourceType()).thenReturn(type);
+            Assertions.assertThrows(AnalysisException.class, this::check);
+        }
+        Mockito.when(load.getTransactionStatus()).thenReturn(TransactionStatus.COMMITTED);
+        check();
+        Mockito.when(load.getSourceType()).thenReturn(null);
+        Assertions.assertThrows(AnalysisException.class, this::check);
+        Mockito.when(load.getSourceType()).thenReturn(LoadJobSourceType.BACKEND_STREAMING);
+        Mockito.when(load.getTableIdList()).thenReturn(List.of(-1L));
+        Assertions.assertThrows(AnalysisException.class, this::check);
+        Mockito.when(load.getTableIdList()).thenReturn(List.of());
+        Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    private TransactionState unrelatedParent() {
+        return new TransactionState(1, new ArrayList<>(List.of(99L)), 31L, "forwarded", null,
+                LoadJobSourceType.FRONTEND,
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1),
+                -1, 60000);
+    }
+
+    @Test
+    void forwardedChildrenInvalidateParentOnlyExclusionEvenAfterReplay() throws Exception {
+        TransactionState load = unrelatedParent();
+        Mockito.when(transactions.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of())).thenReturn(List.of(load));
+        ChangelogDisableCheck before = check();
+        load.setSubTxnIds(List.of(32L, 33L));
+        load.setTransactionStatus(TransactionStatus.COMMITTED);
+        TransactionState replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(load), TransactionState.class);
+        Assertions.assertEquals(List.of(99L), replay.getTableIdList());
+        Assertions.assertEquals(List.of(32L, 33L), replay.getSubTxnIds());
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Mockito.when(transactions.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of())).thenReturn(List.of(replay));
+        Assertions.assertThrows(AnalysisException.class, this::check);
+        Mockito.when(transactions.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of())).thenReturn(List.of());
+        before.recheck(env, db, table, ExternalConsumers.DETACHED);
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void registeredWriterCanPrecedeForwardingTheChildList() throws Exception {
+        TransactionState load = unrelatedParent();
+        Mockito.when(transactions.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of())).thenReturn(List.of(load));
+        load.registerWriteSchema(31L, new TxnWriteSchemaSnapshot(99L, Map.of(100L, 1), Map.of(), false));
+        ChangelogDisableCheck before = check();
+        load.registerWriteSchema(32L, new TxnWriteSchemaSnapshot(2L, Map.of(3L, 7), Map.of(), false));
+        Assertions.assertNull(load.getSubTxnIds());
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void databaseManagerSeesLateBindingBeforeTheTableFilterDoes() throws Exception {
+        DatabaseTransactionMgr manager = new DatabaseTransactionMgr(1, env, null);
+        Mockito.when(transactions.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of()))
+                .thenAnswer(call -> manager.getUnFinishedPreviousLoad(Long.MAX_VALUE, List.of()));
+        ChangelogDisableCheck before = check();
+        TransactionState load = Mockito.spy(new TransactionState(1, new ArrayList<>(List.of(99L)), 31L,
+                "open-insert", null, LoadJobSourceType.INSERT_STREAMING,
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1),
+                -1, 60000));
+        // No global callback registry in this unit test. Use the real manager's
+        // replay, table intersection, running transaction index and final removal.
+        Mockito.doNothing().when(load).replaySetTransactionStatus();
+        manager.replayUpsertTransactionState(load);
+        Assertions.assertTrue(manager.isPreviousTransactionsFinished(31, List.of(2L)));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        load.addTableId(2L);
+        Assertions.assertFalse(manager.isPreviousTransactionsFinished(31, List.of(2L)));
+        Assertions.assertThrows(AnalysisException.class, this::check);
+        load.setTransactionStatus(TransactionStatus.ABORTED);
+        manager.replayUpsertTransactionState(load);
+        before.recheck(env, db, table, ExternalConsumers.DETACHED);
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void lateChildDuringFinalCatalogCheckRequiresRetryAfterAbort() throws Exception {
+        GlobalTransactionMgr manager = new GlobalTransactionMgr(env);
+        manager.addDatabaseTransactionMgr(1L);
+        Mockito.when(env.getGlobalTransactionMgr()).thenReturn(manager);
+        TransactionState load = Mockito.spy(unrelatedParent());
+        Mockito.doNothing().when(load).replaySetTransactionStatus();
+        manager.replayUpsertTransactionState(load);
+        ChangelogDisableCheck before = check();
+
+        // The original guard, fresh snapshot and its verification precede the final catalog read.
+        InternalCatalog catalog = env.getInternalCatalog();
+        Mockito.when(catalog.getConsumerDbDropVersion()).thenReturn(0L, 0L, 0L).thenAnswer(call -> {
+            load.registerWriteSchema(32L, new TxnWriteSchemaSnapshot(2L, Map.of(3L, 7), Map.of(), false));
+            return 0L;
+        }).thenReturn(0L);
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(stale.getMessage().contains("stable transaction activity"), stale.getMessage());
+        Assertions.assertEquals(List.of(99L), load.getTableIdList());
+        Assertions.assertNotNull(load.getWriteSchema(32L, 2L));
+        Assertions.assertThrows(AnalysisException.class, this::check);
+
+        load.setTransactionStatus(TransactionStatus.ABORTED);
+        manager.replayUpsertTransactionState(load);
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void expiredVersionAdvanceDuringRegistrationCheckInvalidatesOldSnapshot() throws Exception {
+        ChangelogDisableCheck before = check();
+        Mockito.when(db.getConsumerRegistrationVersion()).thenReturn(0L).thenAnswer(call -> {
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                commit(4, 2, EXPIRED);
+            } finally {
+                table.writeUnlock();
+            }
+            return 0L;
+        }).thenReturn(0L);
+
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(stale.getMessage().contains("state changed since preflight"), stale.getMessage());
+        Assertions.assertEquals(2, table.getPartition(4).getVisibleVersion());
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void ttlPublishedDuringFinalCatalogCheckInvalidatesExpiryWithoutTransaction() throws Exception {
+        commit(4, 2, EXPIRED);
+        ChangelogDisableCheck before = check();
+        InternalCatalog catalog = env.getInternalCatalog();
+        Mockito.when(catalog.getConsumerDbDropVersion()).thenReturn(0L, 0L, 0L).thenAnswer(call -> {
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                ChangelogConfig extended = new ChangelogConfig(table.getChangelogConfig());
+                extended.setTtlSeconds(11);
+                table.setChangelogConfig(extended);
+            } finally {
+                table.writeUnlock();
+            }
+            return 0L;
+        }).thenReturn(0L);
+
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(stale.getMessage().contains("retention changed"), stale.getMessage());
+        Assertions.assertEquals(11, table.getChangelogConfig().getTtlSeconds());
+        Assertions.assertThrows(AnalysisException.class, this::check);
+    }
+
+    private void publishRetention(ChangelogConfig config) {
+        table.writeLock();
+        try {
+            env.updateChangelogConfig(db, table, config);
+        } finally {
+            table.writeUnlock();
+        }
+    }
+
+    @Test
+    void sameGenerationTtlExtensionDuringFinalRegistrationCheckInvalidatesExpiry() throws Exception {
+        commit(4, 2, EXPIRED);
+        Mockito.when(clock.getTSO()).thenReturn(NOW, TSOTimestamp.nextTso(NOW),
+                TSOTimestamp.composeTimestamp(90500L, 1), TSOTimestamp.composeTimestamp(91000L, 1),
+                TSOTimestamp.composeTimestamp(91000L, 2));
+        EditLog log = Mockito.mock(EditLog.class);
+        Mockito.doCallRealMethod().when(env).setEditLog(log);
+        env.setEditLog(log);
+        Mockito.doCallRealMethod().when(env).updateChangelogConfig(
+                Mockito.same(db), Mockito.same(table), Mockito.any(ChangelogConfig.class));
+
+        // SchemaChangeHandler first journals the next generation with the old TTL.
+        ChangelogConfig staged = new ChangelogConfig(table.getChangelogConfig());
+        staged.setConfigVersion(staged.getConfigVersion() + 1);
+        publishRetention(staged);
+        ChangelogDisableCheck before = check();
+        ChangelogConfig extended = new ChangelogConfig(staged);
+        extended.setTtlSeconds(11);
+        // Finish publication on a separate thread during the second registration sample
+        // so a source lock held across the catalog check would fail the test.
+        Mockito.when(db.getConsumerRegistrationVersion()).thenReturn(0L).thenAnswer(call -> {
+            CompletableFuture.runAsync(() -> publishRetention(extended)).get(5, TimeUnit.SECONDS);
+            return 0L;
+        }).thenReturn(0L);
+
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(stale.getMessage().contains("retention changed"), stale.getMessage());
+        Mockito.verify(log, Mockito.times(2)).logUpdateBinlogConfig(Mockito.any());
+        Assertions.assertEquals(staged.getConfigVersion(), table.getChangelogConfig().getConfigVersion());
+        Assertions.assertEquals(11, table.getChangelogConfig().getTtlSeconds());
+        Assertions.assertTrue(table.hasChangelog());
+        AnalysisException live = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(live.getMessage().contains("still retained for partition 4"), live.getMessage());
+
+        // The same last commit reaches the longer TTL exactly one second later.
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
+    void changesToTtlGenerationTopologyAndCommitInvalidateSnapshot() throws Exception {
+        ChangelogDisableCheck first = check();
+        table.getChangelogConfig().setConfigVersion(4);
+        Assertions.assertThrows(AnalysisException.class, () -> first.recheck(env, db, table, ExternalConsumers.DETACHED));
+        ChangelogDisableCheck second = check();
+        addPartition(6);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> second.recheck(env, db, table, ExternalConsumers.DETACHED));
+        ChangelogDisableCheck third = check();
+        commit(6, 2, EXPIRED);
+        Assertions.assertThrows(AnalysisException.class, () -> third.recheck(env, db, table, ExternalConsumers.DETACHED));
+        ChangelogDisableCheck fourth = check();
+        commit(6, 3, LIVE);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> fourth.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(table.hasChangelog());
+    }
+}

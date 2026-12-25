@@ -212,6 +212,24 @@ public class MTMV extends OlapTable {
         }
     }
 
+    // Successful ADD_TASK (including replay) invalidates the rewrite cache and replaces
+    // the relation under the same MV write lock. Schema version alone misses those refreshes.
+    // Observe the mode under the same lock. A replay can enable IVM on an existing view.
+    // Non-incremental views have no changelog relation, even when their cache changes.
+    public long getChangelogRelationVersion() throws AnalysisException {
+        if (mvRwLock.isWriteLocked() || !mvRwLock.readLock().tryLock()) {
+            throw new AnalysisException("Cannot verify busy IVM relation for view " + getId());
+        }
+        try {
+            if (ivmInfo == null || rewriteCacheGeneration < 0) {
+                throw new AnalysisException("Cannot verify IVM relation for view " + getId());
+            }
+            return isIvm() ? rewriteCacheGeneration : -1;
+        } finally {
+            readMvUnlock();
+        }
+    }
+
     public MTMVRelation getRelation() {
         readMvLock();
         try {
@@ -1833,7 +1851,14 @@ public class MTMV extends OlapTable {
 
     // for test
     public void setRelation(MTMVRelation relation) {
-        this.relation = relation;
+        writeMvLock();
+        try {
+            // Mirror the successful refresh generation change without a global cache in tests.
+            rewriteCacheGeneration++;
+            this.relation = relation;
+        } finally {
+            writeMvUnlock();
+        }
     }
 
     // for test
