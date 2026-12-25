@@ -42,7 +42,9 @@ import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.rules.analysis.BindRelation;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.persist.ChangelogSwitchInfo;
@@ -172,10 +174,14 @@ class ChangelogPeriodTest {
     }
 
     private static boolean disable(OlapTable table) throws Exception {
+        return disableAtVersions(table, Map.of(4L, 40L));
+    }
+
+    private static boolean disableAtVersions(OlapTable table, Map<Long, Long> versions) throws Exception {
         ChangelogConfig off = new ChangelogConfig(table.getChangelogConfig());
         off.mergeFromProperties(Map.of("changelog.enable", "false"));
         ChangelogSwitchInfo close = new ChangelogSwitchInfo(1, 2, 102, 101, table.getBaseSchemaVersion(),
-                Map.of(4L, 40L), table.getChangelogConfig(), off);
+                versions, table.getChangelogConfig(), off);
         table.writeLock();
         try {
             apply(table, close);
@@ -222,23 +228,28 @@ class ChangelogPeriodTest {
 
     private static boolean activateAt(OlapTable table, Map<Long, Long> versions, Map<Long, Long> replicas,
             long startTso) throws Exception {
+        return activateAt(table, versions, replicas, startTso, 103, 21, 500);
+    }
+
+    private static boolean activateAt(OlapTable table, Map<Long, Long> versions, Map<Long, Long> replicas,
+            long startTso, long period, long index, long firstId) throws Exception {
         Object plan = Deencapsulation.invoke(Class.forName("org.apache.doris.alter.ChangelogAlterPlan"),
                 "analyze", table.getName(), table.getChangelogConfig(),
                 Map.of("changelog.enable", "true", "changelog.ttl_seconds", "10"));
-        ChangelogSwitchInfo job = new ChangelogSwitchInfo(1, 2, 103, 0, table.getBaseSchemaVersion(),
+        ChangelogSwitchInfo job = new ChangelogSwitchInfo(1, 2, period, 0, table.getBaseSchemaVersion(),
                 versions, table.getChangelogConfig(), Deencapsulation.invoke(plan, "getTarget"));
         ChangelogStagedSchema schema;
         table.readLock();
         try {
-            schema = Deencapsulation.invoke(ChangelogStagedSchema.class, "prepare", table, plan, 21L, 1235);
+            schema = Deencapsulation.invoke(ChangelogStagedSchema.class, "prepare", table, plan, index, 1235);
         } finally {
             table.readUnlock();
         }
-        LongSupplier ids = new AtomicLong(500)::incrementAndGet;
+        LongSupplier ids = new AtomicLong(firstId)::incrementAndGet;
         ChangelogSwitchInfo intent = Deencapsulation.invoke(schema, "freezePlacement", table, job, ids);
         var prepared = intent.prepared();
         var frozen = prepared.withFrozenCut(startTso, versions);
-        var decision = Deencapsulation.newInstance(ActivationDecision.class, frozen, 3L, 21L, versions,
+        var decision = Deencapsulation.newInstance(ActivationDecision.class, frozen, 3L, index, versions,
                 replicas, Map.of());
         table.writeLock();
         try {
@@ -258,15 +269,18 @@ class ChangelogPeriodTest {
     private static OlapChangelogTableWrapper bind(OlapTable table, TableScanParams args, long reference) {
         var relation = new UnboundRelation(new RelationId(1), List.of("t"), List.of(), false,
                 List.of(), List.of(), Optional.empty(), Optional.empty(), args, Optional.empty());
+        return (OlapChangelogTableWrapper) bindScan(table, relation, reference).getTable();
+    }
+
+    private static LogicalOlapScan bindScan(OlapTable table, UnboundRelation relation, long reference) {
         var context = Mockito.mock(CascadesContext.class);
         var statement = Mockito.mock(StatementContext.class);
         Mockito.when(context.getStatementContext()).thenReturn(statement);
         Mockito.when(statement.getChangelogReferenceTso()).thenReturn(reference);
         table.readLock();
         try {
-            LogicalOlapScan scan = Deencapsulation.invoke(new BindRelation(), "makeOlapScan",
+            return Deencapsulation.invoke(new BindRelation(), "makeOlapScan",
                     table, relation, List.of("internal", "db"), context);
-            return (OlapChangelogTableWrapper) scan.getTable();
         } finally {
             table.readUnlock();
         }
@@ -280,6 +294,67 @@ class ChangelogPeriodTest {
     private static void rejected(OlapTable table, Map<String, String> params, long reference, String reason) {
         AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> scan(table, params, reference));
         Assertions.assertTrue(error.getMessage().contains(reason), error.getMessage());
+    }
+
+    private static UnboundRelation partitionRead(long partition, long period, long start, long end) {
+        String sql = "SELECT k,v FROM t@incr('incrementType'='DETAIL', 'periodId'='" + period
+                + "', 'startTso'='" + start + "', 'endTso'='" + end + "') PARTITION (p" + partition + ") ORDER BY k";
+        Plan plan = new NereidsParser().parseSingle(sql);
+        while (plan.arity() == 1) {
+            plan = plan.child(0);
+        }
+        return (UnboundRelation) plan;
+    }
+
+    @Test
+    void partitionReplayRechecksTheSameCheckpointAtExpiryAndAfterReopen() throws Exception {
+        Object fixture = Deencapsulation.newInstance(Class.forName("org.apache.doris.alter.ChangelogStagedSchemaTest"));
+        OlapTable table = Deencapsulation.invoke(fixture, "existingTable");
+        var versions = Map.of(4L, 40L, 5L, 50L);
+        var replicas = Map.of(409L, 40L, 410L, 40L, 509L, 50L, 510L, 50L);
+        // Period and next inclusive TSO from the saved legacy checkpoint. The partition names,
+        // exclusive end and statement clocks are test inputs.
+        long lower = 445644800000000001L;
+        long next = 445644800000000005L;
+        long end = TSOTimestamp.nextTso(next);
+        Assertions.assertTrue(activateAt(table, versions, replicas, lower, 101, 20, 300));
+        long expiry = TSOTimestamp.composePhysicalTimestamp(TSOTimestamp.extractPhysicalTime(next) + 10_000);
+        var left = partitionRead(4, 101, next, end);
+        var right = partitionRead(5, 101, next, end);
+        LogicalOlapScan bound = bindScan(table, left, expiry - 1);
+        Assertions.assertEquals(List.of(4L), bound.getSelectedPartitionIds());
+        var first = (OlapChangelogTableWrapper) bound.getTable();
+        Assertions.assertEquals(Pair.of(next, end), first.getPartitionOffset(4));
+        Assertions.assertNull(first.getPartitionOffset(5));
+        var second = (OlapChangelogTableWrapper) bindScan(table, right, expiry - 1).getTable();
+        Assertions.assertEquals(Pair.of(next, end), second.getPartitionOffset(5));
+        Assertions.assertNull(second.getPartitionOffset(4));
+
+        // TTL belongs to the table. Separate reader statements can straddle the inclusive cutoff.
+        AnalysisException expired = Assertions.assertThrows(AnalysisException.class,
+                () -> bindScan(table, right, expiry));
+        Assertions.assertTrue(expired.getMessage().contains(ChangelogUtils.CHANGELOG_OFFSET_EXPIRED));
+
+        // Keep the very same table, partition IDs and names. Construct the physical node only
+        // after replay to ensure it cannot capture the new binding for the old logical scan.
+        Assertions.assertTrue(disableAtVersions(table, versions));
+        activate(table, versions, replicas);
+        var tuple = new TupleDescriptor(new TupleId(1));
+        tuple.setTable(first);
+        var node = new OlapScanNode(new PlanNodeId(1), tuple, "resume", ScanContext.EMPTY);
+        node.setSelectedPartitionIds(bound.getSelectedPartitionIds());
+        node.setSelectedIndexInfo(bound.getSelectedIndexId(), false, "DETAIL");
+        node.setScanParams(left.getScanParams());
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> node.getScanRangeLocations(0));
+        Assertions.assertTrue(stale.getMessage().contains("Stale changelog scan"), stale.getMessage());
+        Assertions.assertTrue(stale.getMessage().contains("period_id=101"), stale.getMessage());
+        AnalysisException mismatch = Assertions.assertThrows(AnalysisException.class,
+                () -> bindScan(table, right, FOLLOWING));
+        Assertions.assertTrue(mismatch.getMessage().contains("period mismatch"), mismatch.getMessage());
+        var current = partitionRead(5, 103, REOPEN, REOPEN + 1);
+        var fresh = (OlapChangelogTableWrapper) bindScan(table, current, FOLLOWING).getTable();
+        Assertions.assertEquals(Pair.of(REOPEN, REOPEN + 1), fresh.getPartitionOffset(5));
     }
 
     @Test
