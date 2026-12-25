@@ -359,17 +359,45 @@ public class EditLog {
         }
     }
 
+    // Only the flusher owns this reference. A writer arriving behind a pending
+    // activation wakes the normal queue poll and never waits on that activation.
+    private EditLogItem activationTail;
+
+    private static boolean isPendingActivation(EditLogItem item) {
+        return item instanceof ActivationSlot.Entry
+                && ((ActivationSlot.Entry) item).state.get() == ActivationSlot.PENDING;
+    }
+
+    static EditLogItem collectEdits(BlockingQueue<EditLogItem> queue, List<EditLogItem> batch,
+            EditLogItem previous, int limit) throws InterruptedException {
+        if (previous != null) {
+            batch.add(previous);
+        }
+        // Preserve the existing idle poll. An already accepted entry is ready now.
+        if (previous == null || isPendingActivation(previous)) {
+            EditLogItem first = queue.poll(100, TimeUnit.MILLISECONDS);
+            if (first != null) {
+                batch.add(first);
+            }
+        }
+        if (batch.isEmpty()) {
+            return null;
+        }
+        queue.drainTo(batch, Math.max(0, limit - batch.size()));
+        // A fast flusher can win every race against a producer validating a large
+        // placement. Carry only a fresh trailing slot into the next poll. Never
+        // carry the same slot twice or defer anything with a writer behind it.
+        EditLogItem last = batch.get(batch.size() - 1);
+        EditLogItem tail = last != previous && isPendingActivation(last) && queue.isEmpty()
+                ? batch.remove(batch.size() - 1) : null;
+        ActivationSlot.filter(batch);
+        return tail;
+    }
+
     private void flushEditLog() {
         List<EditLogItem> batch = new ArrayList<>();
         try {
-            batch.clear();
-            EditLogItem first = logEditQueue.poll(100, TimeUnit.MILLISECONDS);
-            if (first == null) {
-                return;
-            }
-            batch.add(first);
-            logEditQueue.drainTo(batch, Config.batch_edit_log_max_item_num - 1);
-            ActivationSlot.filter(batch);
+            activationTail = collectEdits(logEditQueue, batch, activationTail, Config.batch_edit_log_max_item_num);
             if (batch.isEmpty()) {
                 return;
             }

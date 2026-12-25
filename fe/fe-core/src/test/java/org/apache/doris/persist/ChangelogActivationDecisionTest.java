@@ -134,6 +134,67 @@ public class ChangelogActivationDecisionTest {
     }
 
     @Test
+    void idleFlushDoesNotPreemptTheOnlyActivationBeforeItsWriterArrives() throws Exception {
+        var queue = new ArrayBlockingQueue<EditLog.EditLogItem>(2);
+        var activation = JournalBatch.serialize(OperationType.OP_CHANGELOG_ACTIVATION, out -> out.writeLong(1));
+        var ordinary = JournalBatch.serialize(OperationType.OP_CHANGELOG_SWITCH_INTENT, out -> out.writeLong(2));
+        var first = new EditLog.EditLogItem(ordinary.getOpCode(), ordinary);
+        var next = new EditLog.EditLogItem(ordinary.getOpCode(), ordinary);
+        var batch = new ArrayList<EditLog.EditLogItem>();
+        queue.add(first);
+        try (var slot = EditLog.ActivationSlot.offer(queue, activation)) {
+            var tail = EditLog.collectEdits(queue, batch, null, 2);
+            Assertions.assertEquals(List.of(first), batch);
+            Assertions.assertNotNull(tail);
+            Assertions.assertSame(tail, slot.accept());
+            Assertions.assertFalse(slot.receipt().isDurable());
+            queue.add(next);
+            batch.clear();
+            Assertions.assertNull(EditLog.collectEdits(queue, batch, tail, 2));
+            Assertions.assertEquals(List.of(tail, next), batch);
+            Journal journal = Mockito.mock(Journal.class);
+            Mockito.when(journal.write(Mockito.any(JournalBatch.class))).thenReturn(101L);
+            EditLog.persistEditBatch(journal, batch);
+            Assertions.assertTrue(slot.receipt().isDurable());
+            Assertions.assertEquals(101, tail.await());
+            Assertions.assertEquals(102, next.await());
+        }
+    }
+
+    @Test
+    void arrivingWriterDiscardsPendingTailWithoutWaitingForActivation() throws Exception {
+        var queue = new ArrayBlockingQueue<EditLog.EditLogItem>(1);
+        var activation = JournalBatch.serialize(OperationType.OP_CHANGELOG_ACTIVATION, out -> out.writeLong(1));
+        var ordinary = JournalBatch.serialize(OperationType.OP_CHANGELOG_SWITCH_INTENT, out -> out.writeLong(2));
+        var writer = new EditLog.EditLogItem(ordinary.getOpCode(), ordinary);
+        var batch = new ArrayList<EditLog.EditLogItem>();
+        try (var slot = EditLog.ActivationSlot.offer(queue, activation)) {
+            var tail = EditLog.collectEdits(queue, batch, null, 1);
+            Assertions.assertNotNull(tail);
+            Assertions.assertTrue(batch.isEmpty());
+            queue.add(writer);
+            Assertions.assertNull(EditLog.collectEdits(queue, batch, tail, 1));
+            Assertions.assertEquals(List.of(writer), batch);
+            Assertions.assertNull(slot.accept());
+            Assertions.assertFalse(slot.receipt().isDurable());
+        }
+    }
+
+    @Test
+    void idleTailExpiresAfterOneEmptyPollAndCannotResurrect() throws Exception {
+        var queue = new ArrayBlockingQueue<EditLog.EditLogItem>(1);
+        var activation = JournalBatch.serialize(OperationType.OP_CHANGELOG_ACTIVATION, out -> out.writeLong(1));
+        var batch = new ArrayList<EditLog.EditLogItem>();
+        try (var slot = EditLog.ActivationSlot.offer(queue, activation)) {
+            var tail = EditLog.collectEdits(queue, batch, null, 1);
+            Assertions.assertNotNull(tail);
+            Assertions.assertNull(EditLog.collectEdits(queue, batch, tail, 1));
+            Assertions.assertTrue(batch.isEmpty());
+            Assertions.assertNull(slot.accept());
+        }
+    }
+
+    @Test
     void flusherCancelsOnlyUnconfirmedEntriesAndPreservesWriterOrder() throws Exception {
         var queue = new ArrayBlockingQueue<EditLog.EditLogItem>(5);
         var activation = JournalBatch.serialize(OperationType.OP_CHANGELOG_ACTIVATION, out -> out.writeLong(1));
