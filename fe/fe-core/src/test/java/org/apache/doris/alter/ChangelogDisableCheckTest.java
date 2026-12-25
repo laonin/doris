@@ -1719,6 +1719,50 @@ class ChangelogDisableCheckTest {
         }
     }
 
+    private void rejectCatalogChangeDuringLastActivityCheck(Runnable change) throws Exception {
+        rejectDuringEncoding(() -> {
+            // After encoding, let both transaction scans finish. Change the catalog
+            // evidence only when verifyFinalState reads the manager for ActivityCheck.
+            Mockito.when(env.getGlobalTransactionMgr()).thenReturn(transactions, transactions).thenAnswer(call -> {
+                change.run();
+                return transactions;
+            }).thenReturn(transactions);
+        }, ExternalConsumers.DETACHED, "Leader or consumer database changed");
+    }
+
+    @Test
+    void consumerDbDropDuringLastActivityCheckInvalidatesEncodedDecision() throws Exception {
+        InternalCatalog catalog = env.getInternalCatalog();
+        Database other = new Database(8, "consumers");
+        MTMV view = new MTMV();
+        view.setId(23);
+        other.getIdToTableRef().put(view.getId(), view);
+        Mockito.when(catalog.getDbs()).thenReturn(List.of(db, other));
+        long version = other.getConsumerRegistrationVersion();
+
+        // dropDb has advanced consumerDbDropsStarted, but unprotectDropDb has
+        // not yet unregistered the view. Neither DB membership nor the table map changed.
+        rejectCatalogChangeDuringLastActivityCheck(
+                () -> Mockito.when(catalog.getConsumerDbDropVersion()).thenReturn(-1L));
+        Assertions.assertEquals(version, other.getConsumerRegistrationVersion());
+        Assertions.assertSame(view, other.getTableNullable(view.getId()));
+        AnalysisException pending = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(pending.getMessage().contains("unresolved database drop"), pending.getMessage());
+
+        Mockito.when(catalog.getDbs()).thenReturn(List.of(db));
+        Mockito.when(catalog.getConsumerDbDropVersion()).thenReturn(1L);
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogDisableCheck.preflight(env, db, table));
+    }
+
+    @Test
+    void newLeaderDuringLastActivityCheckInvalidatesEncodedDecision() throws Exception {
+        Mockito.when(env.getEpoch()).thenReturn(7L);
+        rejectCatalogChangeDuringLastActivityCheck(() -> Mockito.when(env.getEpoch()).thenReturn(8L));
+        Assertions.assertTrue(env.isMaster() && env.isReady());
+        Assertions.assertEquals(8L, env.getEpoch());
+    }
+
     @Test
     void streamJoiningDuringLastActivityCheckInvalidatesEncodedDecision() throws Exception {
         commit(4, 2, EXPIRED);

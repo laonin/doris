@@ -507,6 +507,10 @@ public final class ChangelogDisableCheck {
             if (!activity.unchanged(env.getGlobalTransactionMgr())) {
                 throw new AnalysisException("Cannot verify stable transaction activity during changelog disable");
             }
+            // DROP DATABASE marks the catalog before unregistering its first consumer.
+            // Recheck the original leader and drop marker after the last activity read.
+            // This only reads local state and does not enumerate the catalog under the lock.
+            catalogCheck.verify(env);
             if (changes != Database.getConsumerChangeSequence()) {
                 throw new AnalysisException("Consumer registration changed or IVM relation updated during disable");
             }
