@@ -132,6 +132,15 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
     }
 
     @Override
+    public ChangelogSourceWindow.Batch readChangelogWindow(ChangelogSwitchInfo job, ChangelogSourceWindow window)
+            throws AnalysisException {
+        if (job == null) {
+            throw new AnalysisException("Missing changelog preparation");
+        }
+        return getDatabaseTransactionMgr(job.getDbId()).readChangelogWindow(job, window);
+    }
+
+    @Override
     public CommitCheck inspectChangelogCommits(ChangelogSwitchInfo job) throws AnalysisException {
         if (job == null) {
             throw new AnalysisException("Missing changelog preparation");

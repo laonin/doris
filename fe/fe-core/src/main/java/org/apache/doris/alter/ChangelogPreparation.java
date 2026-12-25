@@ -44,6 +44,7 @@ import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.transaction.ChangelogSourceWindow;
 import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
 import org.apache.doris.transaction.ChangelogWritePlan.CommitStatus;
 import org.apache.doris.transaction.ChangelogWritePlan.Published;
@@ -101,7 +102,8 @@ final class ChangelogPreparation {
                             + ", partitions advanced after sample " + pass.cut.advancedThrough.size()
                             + ", ordered source transactions " + pass.cut.ordered.size()
                             + ", privately derived transactions " + pass.derivedTransactions
-                            + ", partitions missing source versions " + pass.cut.missing.size());
+                            + ", page range complete " + pass.cursor.isComplete()
+                            + ", partitions missing sampled versions " + pass.cut.missing.size());
         }
 
         void track(ChangelogSwitchInfo job) {
@@ -474,7 +476,7 @@ final class ChangelogPreparation {
         }
     }
 
-    // Caller holds the table read lock. Recompute after failover rather than persisting observations.
+    // Caller holds the table read lock. These live observations never extend the journaled prefix.
     static Map<Long, CatchUpTarget> catchUpTargets(OlapTable table, ChangelogSwitchInfo job)
             throws AnalysisException {
         if (table.getChangelogSwitchIntent() != job || job.getState() != State.PREPARED
@@ -518,9 +520,37 @@ final class ChangelogPreparation {
         }
     }
 
-    // Capture committed versions, including commits awaiting visibility, under the
-    // same table read lock as the clock observation. Neither the earlier inspection
-    // nor a later RPC acknowledgement determines which side a commit belongs to.
+    // Sample commits awaiting visibility as well. The clock observation is local and
+    // nonblocking. Copying the journal record and waiting for it must not hold the table.
+    private static ChangelogSwitchInfo freezeCut(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch)
+            throws UserException {
+        Map<Long, CatchUpTarget> targets;
+        long lowerBound;
+        table.readLock();
+        try {
+            if (table.getChangelogSwitchIntent() != job || env.getEpoch() != epoch) {
+                return null;
+            }
+            targets = catchUpTargets(table, job);
+            TSOService clock = env.getTSOService();
+            lowerBound = clock == null ? -1 : clock.tryChangelogLowerBound(env);
+        } finally {
+            table.readUnlock();
+        }
+        if (lowerBound <= 0 || lowerBound > TSOTimestamp.MAX_REAL_TSO) {
+            return null;
+        }
+        Map<Long, Long> committed = new HashMap<>();
+        targets.forEach((id, target) -> committed.put(id, target.committed));
+        ChangelogSwitchInfo frozen = job.withFrozenCut(lowerBound, committed);
+        if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+            return null;
+        }
+        env.recordChangelogSwitchIntent(frozen);
+        return env.getEpoch() == epoch && ChangelogStagedSchema.isCurrent(env, table, frozen) ? frozen : null;
+    }
+
+    // Per-pass evidence. Only the journaled lower bound and committed versions are reusable.
     static final class CommitCut {
         enum Side { BEFORE, AFTER, UNKNOWN }
 
@@ -603,6 +633,11 @@ final class ChangelogPreparation {
         // The original prefix stays fixed even if publication advances during an
         // RPC. Only the portion already visible may be installed as empty history.
         Map<Long, CatchUpTarget> prefix(Map<Long, CatchUpTarget> sample) throws AnalysisException {
+            return prefix(sample, committed, advancedThrough);
+        }
+
+        private static Map<Long, CatchUpTarget> prefix(Map<Long, CatchUpTarget> sample,
+                Map<Long, Long> committed, Map<Long, Long> advancedThrough) throws AnalysisException {
             if (!committed.keySet().equals(sample.keySet())) {
                 throw new AnalysisException("Commit cut lost its partition set");
             }
@@ -651,10 +686,14 @@ final class ChangelogPreparation {
         final int publishedSources;
         final int derivedTransactions;
         final CommitCut cut;
+        // Scheduling hints only. Never infer publishability from a completed window.
+        final ChangelogSourceWindow cursor;
+        final Map<Long, BooleanSupplier> pinned;
 
         CatchUpPass(ChangelogSwitchInfo job, int requested, int acknowledged, Map<Long, Long> confirmedVersions,
                 CommitStatus commitStatus, boolean prefixAdvanced, int unverifiedTransactions,
-                int observedSources, int publishedSources, int derivedTransactions, CommitCut cut) {
+                int observedSources, int publishedSources, int derivedTransactions, CommitCut cut,
+                ChangelogSourceWindow cursor, Map<Long, BooleanSupplier> pinned) {
             this.job = job;
             this.requested = requested;
             this.acknowledged = acknowledged;
@@ -666,26 +705,43 @@ final class ChangelogPreparation {
             this.publishedSources = publishedSources;
             this.derivedTransactions = derivedTransactions;
             this.cut = cut;
+            this.cursor = cursor;
+            this.pinned = Map.copyOf(pinned);
         }
     }
 
     private static CatchUpPass catchUp(Env env, OlapTable table, ChangelogSwitchInfo job,
-            ChangelogStagedSchema staged, Map<Long, CatchUpTarget> sample, CommitCut previous,
-            long epoch, long lowerBound, CommitCheck check,
-            ChangelogStagedSchema.PairSender sender)
-            throws AnalysisException {
-        if (!staged.checkRollingPlacement(table, job)) {
+            ChangelogStagedSchema staged, Map<Long, CatchUpTarget> sample, CatchUpPass prior,
+            long epoch, CommitCheck check, ChangelogStagedSchema.PairSender sender) throws AnalysisException {
+        CommitCut previous = prior == null ? null : prior.cut;
+        Map<Long, CatchUpTarget> targets = CommitCut.prefix(sample, job.getFrozenCut().getCommitted(),
+                previous == null ? Map.of() : previous.advancedThrough);
+        if (env.getEpoch() != epoch || !staged.checkRollingPlacement(table, job)
+                || !ChangelogStagedSchema.isCurrent(env, table, job)) {
             return null;
         }
         // Never hold a writer or table lock during inspection. A positive observation
         // cannot remove a pending transaction or establish durable event coverage.
         int sources = ChangelogInspection.inspect(env, table, job, check, sender);
         int published = ChangelogInspection.inspectPublished(env, table, job, check, sample, sender);
-        Map<Long, CatchUpTarget> targets = previous == null ? sample : previous.prefix(sample);
         int requested = 0;
         int acknowledged = 0;
-        // Only a later pass can observe committed sources beyond the original cut.
-        boolean candidate = previous != null && !check.getPublished().isEmpty();
+        // A newly elected leader may already see a suffix on its first pass.
+        // Freeze a finite range before the first RPC. Later commits cannot move the
+        // finish line. Wait only in the background if visibility trails this range.
+        Map<Long, Long> upper = new HashMap<>();
+        sample.forEach((id, part) -> upper.put(id, part.committed));
+        ChangelogSourceWindow cursor = prior == null ? null : prior.cursor;
+        if (cursor != null && !prior.pinned.values().stream().allMatch(BooleanSupplier::getAsBoolean)) {
+            cursor = null;
+        }
+        if (cursor == null) {
+            cursor = ChangelogSourceWindow.freeze(job, job.getFrozenCut().getCommitted(), upper,
+                    job.getFrozenCut().getLowerBound());
+        } else if (cursor.isComplete() && !cursor.getAfter().equals(upper)) {
+            cursor = cursor.extend(upper);
+        }
+        boolean candidate = !cursor.isComplete();
         Map<Long, BooleanSupplier> endpoints = new HashMap<>();
         Map<Long, Long> confirmed = new HashMap<>();
         for (Map.Entry<Long, CatchUpTarget> entry : targets.entrySet()) {
@@ -732,7 +788,7 @@ final class ChangelogPreparation {
             return null;
         }
         CommitStatus status;
-        Map<Long, CatchUpTarget> current = sample;
+        Map<Long, CatchUpTarget> current;
         boolean advanced = false;
         table.readLock();
         try {
@@ -743,14 +799,12 @@ final class ChangelogPreparation {
             if (status == null || status == CommitStatus.STALE_JOB) {
                 return null;
             }
-            if (requested > 0 || lowerBound > 0) {
-                current = catchUpTargets(table, job);
-                for (Map.Entry<Long, CatchUpTarget> entry : sample.entrySet()) {
-                    CatchUpTarget now = current.get(entry.getKey());
-                    advanced |= now.visible > entry.getValue().visible;
-                    if (now.visible < entry.getValue().visible || now.committed < entry.getValue().committed) {
-                        throw new AnalysisException("Base version regressed during changelog catch-up");
-                    }
+            current = catchUpTargets(table, job);
+            for (Map.Entry<Long, CatchUpTarget> entry : sample.entrySet()) {
+                CatchUpTarget now = current.get(entry.getKey());
+                advanced |= now.visible > entry.getValue().visible;
+                if (now.visible < entry.getValue().visible || now.committed < entry.getValue().committed) {
+                    throw new AnalysisException("Base version regressed during changelog catch-up");
                 }
             }
         } finally {
@@ -761,27 +815,48 @@ final class ChangelogPreparation {
         if (env.getEpoch() != epoch || !env.isMaster() || !env.isReady()) {
             return null;
         }
-        CommitCut cut = lowerBound > 0
-                ? new CommitCut(epoch, lowerBound, targets, confirmed, current, check) : null;
+        CommitCut cut = new CommitCut(epoch, job.getFrozenCut().getLowerBound(), targets, confirmed, current, check);
         int derived = 0;
-        if (candidate && cut != null && cut.completeOrder && !cut.ordered.isEmpty() && cut.prefixDebt.isEmpty()
-                && requested == acknowledged && status == CommitStatus.BE_UNVERIFIED
-                && check.getPendingWrites().isEmpty() && staged.checkRollingPlacement(table, job)) {
-            boolean complete = ChangelogInspection.derive(job, cut, sender, endpoints,
-                    () -> currentSample(env, table, job, epoch, check));
-            if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
-                return null;
+        Map<Long, BooleanSupplier> pins = prior == null ? Map.of() : prior.pinned;
+        if (!pins.values().stream().allMatch(BooleanSupplier::getAsBoolean)) {
+            // An endpoint changed during this pass. Restart from the journal next time.
+            return null;
+        }
+        if (candidate && cut.prefixDebt.isEmpty() && requested == acknowledged
+                && visibleThrough(cursor, current) && staged.checkRollingPlacement(table, job)) {
+            ChangelogSourceWindow.Batch page = null;
+            try {
+                page = env.getGlobalTransactionMgr().readChangelogWindow(job, cursor);
+            } catch (AnalysisException unavailable) {
+                // A missing manifest can race visibility or expiry. Do not advance any
+                // leg. The existing deadline still cancels a permanently lost source.
+                LOG.debug("Waiting for changelog sources for job {}", job.getJobId(), unavailable);
             }
-            // Private materialization is diagnostic only. Never promote the commit check or publish a pair.
-            if (complete && staged.checkRollingPlacement(table, job)
-                    && endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
-                    && currentSample(env, table, job, epoch, check)) {
-                derived = cut.ordered.size();
+            if (page != null && !page.getOrdered().isEmpty()
+                    && page.getOrdered().keySet().stream().noneMatch(check.getPendingWrites()::containsKey)) {
+                boolean complete = ChangelogInspection.derive(job, cut, page.getOrdered(), sender, endpoints,
+                        () -> currentSample(env, table, job, epoch, check));
+                if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+                    return null;
+                }
+                if (complete && staged.checkRollingPlacement(table, job)
+                        && pins.values().stream().allMatch(BooleanSupplier::getAsBoolean)
+                        && endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
+                        && currentSample(env, table, job, epoch, check)) {
+                    cursor = page.getNext();
+                    derived = page.getOrdered().size();
+                    pins = endpoints;
+                }
             }
         }
         return new CatchUpPass(job, requested, acknowledged, confirmed, status, advanced,
                 status == CommitStatus.PENDING_WRITES ? check.getProbes().size() : 0,
-                status == CommitStatus.PENDING_WRITES ? sources : 0, published, derived, cut);
+                status == CommitStatus.PENDING_WRITES ? sources : 0, published, derived, cut, cursor, pins);
+    }
+
+    private static boolean visibleThrough(ChangelogSourceWindow cursor, Map<Long, CatchUpTarget> current) {
+        return cursor.getUpper().entrySet().stream().allMatch(entry ->
+                current.get(entry.getKey()).visible >= entry.getValue());
     }
 
     private static boolean currentSample(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
@@ -792,9 +867,11 @@ final class ChangelogPreparation {
         }
         table.readLock();
         try {
+            // A later writer cannot invalidate an already visible, bounded page.
+            // Keep CHANGED and PENDING_WRITES in the report. Neither allows activation.
+            CommitStatus live = env.getGlobalTransactionMgr().recheckChangelogCommits(table, check);
             return table.getChangelogSwitchIntent() == job && env.getEpoch() == epoch
-                    && env.getGlobalTransactionMgr().recheckChangelogCommits(table, check)
-                            == CommitStatus.BE_UNVERIFIED;
+                    && live != null && live != CommitStatus.STALE_JOB;
         } catch (AnalysisException e) {
             LOG.debug("Cannot revalidate private event sources for job {}", job.getJobId(), e);
             return false;
@@ -856,17 +933,28 @@ final class ChangelogPreparation {
             cancel(env, table, job, sender, CancelReason.TIMEOUT);
             return null;
         }
-        // A transaction may join this table while an RPC is outstanding. Never make
-        // writers wait for the observation or use a quiet scan as a publication point.
-        CommitCheck check = job.getState() == State.PREPARED
-                ? env.getGlobalTransactionMgr().inspectChangelogCommits(job) : null;
         ChangelogStagedSchema.PrepareResult prepared;
         try {
+            CommitCheck check = null;
+            if (job.getState() == State.PREPARED) {
+                if (job.isAwaitingCut()) {
+                    job = freezeCut(env, table, job, epoch);
+                    if (job == null) {
+                        return null;
+                    }
+                }
+                // A legacy PREPARED record may have derived private events before restart.
+                // Never infer their boundary from today's visible or committed versions.
+                if (!job.hasValidFrozenCut()) {
+                    return null;
+                }
+                // The journal replaces the intent object. Inspect only its durable successor.
+                check = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
+            }
             ChangelogStagedSchema staged;
             Map<Long, CatchUpTarget> targets = null;
-            CommitCut previous = prior != null && prior.job == job && prior.cut != null
-                    && prior.cut.epoch == epoch ? prior.cut : null;
-            long lowerBound = previous == null ? -1 : previous.lowerBound;
+            CatchUpPass previous = prior != null && prior.job == job && prior.cut != null
+                    && prior.cut.epoch == epoch ? prior : null;
             table.readLock();
             try {
                 if (table.getChangelogSwitchIntent() != job) {
@@ -876,16 +964,12 @@ final class ChangelogPreparation {
                 staged = ChangelogStagedSchema.restoreDescriptor(table, job);
                 if (job.getState() == State.PREPARED) {
                     targets = catchUpTargets(table, job);
-                    TSOService clock = env.getTSOService();
-                    if (previous == null && clock != null) {
-                        lowerBound = clock.tryChangelogLowerBound(env);
-                    }
                 }
             } finally {
                 table.readUnlock();
             }
             if (targets != null) {
-                return catchUp(env, table, job, staged, targets, previous, epoch, lowerBound, check, sender);
+                return catchUp(env, table, job, staged, targets, previous, epoch, check, sender);
             }
             prepared = staged.prepareAll(env, table, job, sender);
         } catch (AnalysisException e) {

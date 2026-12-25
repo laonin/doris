@@ -192,6 +192,7 @@ public class OlapScanNode extends ScanNode {
     private long selectedIndexId = -1;
     // Fragment serialization may follow a DDL. Capture physical columns and final slot mappings together.
     private ScanSchema plannedChangelogSchema;
+    private final OlapChangelogTableWrapper.ScanBinding changelogBinding;
     private Collection<Long> selectedPartitionIds = Lists.newArrayList();
 
     private final Map<Long, Long> sqlCachePartitionVersions = Maps.newHashMap();
@@ -269,15 +270,27 @@ public class OlapScanNode extends ScanNode {
         Set<String> distColumnName = getDistributionColumnNames();
         // use for Nereids to generate uniqueId set for inverted index to avoid scan unnecessary big size column
 
+        boolean readsCommitTso = false;
         int columnId = 0;
         for (SlotDescriptor slotDescriptor : desc.getSlots()) {
             if (slotDescriptor.getColumn() != null) {
+                readsCommitTso |= Column.COMMIT_TSO_COL.equals(slotDescriptor.getColumn().getName());
                 outputColumnUniqueIds.add(slotDescriptor.getColumn().getUniqueId());
                 if (distColumnName.contains(slotDescriptor.getColumn().getName().toLowerCase())) {
                     distributionColumnIds.add(columnId);
                 }
                 columnId++;
             }
+        }
+        if (olapTable instanceof OlapChangelogTableWrapper wrapper) {
+            changelogBinding = wrapper.getScanBinding();
+        } else if (olapTable instanceof OlapTableWrapper snapshot && snapshot.getOriginTable().hasChangelog()) {
+            changelogBinding = new OlapChangelogTableWrapper.ScanBinding(snapshot.getOriginTable());
+        } else if (readsCommitTso && olapTable.hasChangelog()) {
+            // DUP AS OF is translated to a commit-TSO predicate on a plain base scan.
+            changelogBinding = new OlapChangelogTableWrapper.ScanBinding(olapTable);
+        } else {
+            changelogBinding = null;
         }
     }
 
@@ -1150,6 +1163,9 @@ public class OlapScanNode extends ScanNode {
      */
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
+        if (changelogBinding != null) {
+            changelogBinding.validateForDispatch();
+        }
         return scanRangeLocations;
     }
 
@@ -1469,6 +1485,9 @@ public class OlapScanNode extends ScanNode {
 
     @Override
     protected void toThrift(TPlanNode msg) {
+        if (changelogBinding != null) {
+            changelogBinding.validateForDispatch();
+        }
         ScanSchema schema = olapTable instanceof OlapChangelogTableWrapper
                 ? plannedChangelogSchema : buildScanSchema();
         msg.node_type = TPlanNodeType.OLAP_SCAN_NODE;

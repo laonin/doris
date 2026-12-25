@@ -17,6 +17,7 @@
 
 package org.apache.doris.changelog;
 
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.tso.TSOTimestamp;
@@ -36,6 +37,16 @@ public class ChangelogUtils {
 
     public static String wrapChangelogIndexName(String originTableName) {
         return CHANGELOG_INDEX_NAME + "(" + originTableName + ")";
+    }
+
+    /** A matching checkpoint alone cannot make a retired period readable again. */
+    public static void validateReadPeriod(OlapTable table) {
+        if (table.conflictsWithRetiredChangelog()) {
+            throw new AnalysisException("Changelog period conflicts with a retired recording. Re-snapshot the table"
+                    + " after a new recording starts: period_id=" + table.getChangelogPeriodId()
+                    + ", period_start_tso=" + table.getChangelogPeriodStartTso());
+        }
+        validatePeriodBounds(null, null, table.getChangelogPeriodId(), table.getChangelogPeriodStartTso());
     }
 
     /**

@@ -19,6 +19,7 @@
 package org.apache.doris.changelog;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.stream.OlapTableStream;
@@ -32,6 +33,7 @@ import org.apache.doris.nereids.rules.rewrite.NormalizeOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.tso.TSOTimestamp;
 import org.apache.doris.utframe.TestWithFeService;
@@ -135,6 +137,73 @@ public class ChangelogPeriodPlanTest extends TestWithFeService {
         } finally {
             connectContext.setStatementContext(previous);
         }
+    }
+
+    @Test
+    void materializedRangesCannotSurviveReopenOrSwap() throws Exception {
+        String definition = " (k int) duplicate key(k) distributed by hash(k) buckets 1 "
+                + "properties('replication_num'='1', 'changelog.enable'='true')";
+        createTable("create table period_test.planned" + definition);
+        createTable("create table period_test.replacement" + definition);
+        OlapTable original = table("planned");
+        OlapTable replacement = table("replacement");
+        String sql = "explain select k from period_test.planned@incr('incrementType'='DETAIL')";
+        // Keep physical ranges without changing the process-wide empty partition setting.
+        for (OlapTable source : List.of(original, replacement)) {
+            for (var partition : source.getPartitions()) {
+                partition.setVisibleVersionAndTime(2, MILLIS, START + 2);
+                partition.setNextVersion(3);
+                for (var index : partition.getMaterializedIndices(IndexExtState.VISIBLE, true)) {
+                    for (var tablet : index.getTablets()) {
+                        tablet.getReplicas().forEach(replica -> replica.updateVersion(2));
+                    }
+                }
+            }
+        }
+        OlapScanNode old = plannedScan(sql);
+        String asOf = "explain select k from period_test.planned for version as of " + (START + 2);
+        OlapScanNode oldSnapshot = (OlapScanNode) getSQLPlanner(asOf).getScanNodes().get(0);
+        Assertions.assertSame(original, oldSnapshot.getOlapTable());
+        Assertions.assertNotNull(oldSnapshot.treeToThrift());
+        reopen(original, START);
+        Assertions.assertSame(original, table("planned"));
+        assertStaleScan(old);
+        assertStaleScan(oldSnapshot);
+        OlapScanNode current = plannedScan(sql);
+        // Change only the lower bound. The table, index and numeric period still match.
+        reopen(original, START + 1);
+        assertStaleScan(current);
+        OlapScanNode beforeSwap = plannedScan(sql);
+        // Same start and a valid TSO on both tables. Only the old period distinguishes this cursor.
+        String resume = "select k from period_test.planned@incr('incrementType'='DETAIL', 'periodId'='101', "
+                + "'startTso'='" + (START + 2) + "')";
+        Assertions.assertDoesNotThrow(() -> plan(resume));
+        reopen(replacement, 102, START + 1);
+        executeNereidsSql("alter table period_test.planned replace with table replacement "
+                + "properties('swap'='true')");
+        Assertions.assertSame(original, table("replacement"));
+        Assertions.assertSame(replacement, table("planned"));
+        Assertions.assertTrue(original.hasChangelog());
+        assertStaleScan(beforeSwap);
+        AnalysisException mismatch = Assertions.assertThrows(AnalysisException.class, () -> plan(resume));
+        Assertions.assertTrue(mismatch.getMessage().contains("requested_period_id=101"), mismatch.getMessage());
+        Assertions.assertDoesNotThrow(() -> plan(resume.replace("'101'", "'102'")));
+        plannedScan(sql);
+    }
+
+    private OlapScanNode plannedScan(String sql) throws Exception {
+        OlapScanNode scan = (OlapScanNode) getSQLPlanner(sql).getScanNodes().get(0);
+        Assertions.assertInstanceOf(OlapChangelogTableWrapper.class, scan.getOlapTable());
+        Assertions.assertFalse(scan.getScanRangeLocations(0).isEmpty());
+        Assertions.assertNotNull(scan.treeToThrift());
+        return scan;
+    }
+
+    private void assertStaleScan(OlapScanNode scan) {
+        AnalysisException failure = Assertions.assertThrows(AnalysisException.class,
+                () -> scan.getScanRangeLocations(0));
+        Assertions.assertTrue(failure.getMessage().contains("Re-snapshot"), failure.getMessage());
+        Assertions.assertThrows(AnalysisException.class, scan::treeToThrift);
     }
 
     @Test
@@ -435,13 +504,17 @@ public class ChangelogPeriodPlanTest extends TestWithFeService {
     }
 
     private static void reopen(OlapTable table, long startTso) throws Exception {
+        reopen(table, 101, startTso);
+    }
+
+    private static void reopen(OlapTable table, long periodId, long startTso) throws Exception {
         Field period = OlapTable.class.getDeclaredField("changelogPeriodId");
         Field start = OlapTable.class.getDeclaredField("changelogPeriodStartTso");
         period.setAccessible(true);
         start.setAccessible(true);
         table.writeLock();
         try {
-            period.setLong(table, 101);
+            period.setLong(table, periodId);
             start.setLong(table, startTso);
         } finally {
             table.writeUnlock();

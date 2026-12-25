@@ -191,6 +191,12 @@ public interface GlobalTransactionMgrIface extends Writable {
 
     public TransactionState getTransactionState(long dbId, long transactionId);
 
+    /** Background lookup only. Use the same PREPARED intent and frozen bounds across pages. */
+    default ChangelogSourceWindow.Batch readChangelogWindow(ChangelogSwitchInfo job, ChangelogSourceWindow window)
+            throws AnalysisException {
+        throw new AnalysisException("Changelog source windows require shared-nothing transactions");
+    }
+
     /** Start before reading catch-up targets. Run the transaction scan outside table locks. */
     default CommitCheck inspectChangelogCommits(ChangelogSwitchInfo job) throws AnalysisException {
         throw new AnalysisException("Changelog commit inspection requires shared-nothing transactions");

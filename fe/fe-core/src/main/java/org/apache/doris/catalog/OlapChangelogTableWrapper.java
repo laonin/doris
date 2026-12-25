@@ -18,9 +18,11 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.catalog.stream.StreamReadMode;
+import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.cloud.catalog.CloudPartition;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 
 import com.google.common.base.Preconditions;
 
@@ -31,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -42,6 +45,73 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
 
     private final MaterializedIndexMeta changelogIndexMeta;
     private final boolean streamScan;
+    private final ScanBinding binding;
+
+    /** Shared by changelog scans and the base-table branch of a time-travel or stream snapshot. */
+    public static final class ScanBinding {
+        private final OlapTable origin;
+        private final long tableId;
+        private final String database;
+        private final String name;
+        private final long period;
+        private final long start;
+        private final long baseIndex;
+        private final long companionId;
+
+        public ScanBinding(OlapTable origin) {
+            ChangelogUtils.validateReadPeriod(origin);
+            this.origin = origin;
+            tableId = origin.getId();
+            database = origin.getQualifiedDbName();
+            name = origin.getName();
+            period = origin.getChangelogPeriodId();
+            start = origin.getChangelogPeriodStartTso();
+            baseIndex = origin.getBaseIndexId();
+            MaterializedIndexMeta meta = origin.getChangelogIndexMeta();
+            if (meta == null) {
+                throw staleScan();
+            }
+            companionId = meta.getIndexId();
+        }
+
+        private AnalysisException staleScan() {
+            return new AnalysisException("Stale changelog scan. Re-snapshot the table before resuming: table_id="
+                    + tableId + ", period_id=" + period + ", period_start_tso=" + start);
+        }
+
+        // The origin object is mutable. Its current values cannot stand in for the binding.
+        private void validateLocal() {
+            if (origin.isDropped || !origin.hasChangelog() || origin.getId() != tableId
+                    || !Objects.equals(name, origin.getName()) || !Objects.equals(database, origin.getQualifiedDbName())
+                    || origin.getChangelogPeriodId() != period || origin.getChangelogPeriodStartTso() != start
+                    || origin.getBaseIndexId() != baseIndex) {
+                throw staleScan();
+            }
+            // A light schema change can replace the metadata while preserving the physical index.
+            MaterializedIndexMeta current = origin.getChangelogIndexMeta();
+            if (current == null || current.getIndexId() != companionId) {
+                throw staleScan();
+            }
+        }
+
+        // Precomputed ranges can outlive planning. Never wait for DDL or hold a lock over RPC.
+        public void validateForDispatch() {
+            if (!origin.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                throw new AnalysisException("Cannot verify changelog scan during table change. Retry the query.");
+            }
+            try {
+                validateLocal();
+                ChangelogUtils.validateReadPeriod(origin);
+                Database db = Env.getCurrentInternalCatalog().getDbNullable(database);
+                if (db == null || db.isDropped() || db.getTableNullable(tableId) != origin
+                        || db.getTableNullable(name) != origin) {
+                    throw staleScan();
+                }
+            } finally {
+                origin.readUnlock();
+            }
+        }
+    }
 
     public OlapChangelogTableWrapper(OlapTable originTable) {
         this(originTable, Collections.emptyMap());
@@ -61,10 +131,21 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             boolean streamScan) {
         super(originTable, originTable.getName(), originTable.getChangelogIndexMeta().getSchema(), KeysType.DUP_KEYS,
                 partitionScanStates);
+        this.binding = new ScanBinding(originTable);
         this.changelogIndexMeta = originTable.getChangelogIndexMeta();
         this.streamScan = streamScan;
         Preconditions.checkNotNull(changelogIndexMeta, "changelog meta is null, table=%s", originTable.getName());
         this.setBaseIndexId(changelogIndexMeta.getIndexId());
+    }
+
+    public ScanBinding getScanBinding() {
+        return binding;
+    }
+
+    @Override
+    public Pair<Long, Long> getPartitionOffset(long partitionId) {
+        binding.validateLocal();
+        return super.getPartitionOffset(partitionId);
     }
 
     public boolean isStreamScan() {
@@ -105,13 +186,19 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
 
     @Override
     public MaterializedIndex getPartitionIndex(Partition partition, long indexId) {
+        binding.validateLocal();
+        if (originTable.getPartition(partition.getId()) != partition) {
+            throw binding.staleScan();
+        }
         MaterializedIndex index = partition.getIndex(indexId);
         if (index != null) {
             return index;
         }
-        // The changelog index meta does not exist as a partition index.
-        // For scan range generation, reuse the base index's tablets.
+        // Only legacy metadata can represent a changelog without a physical companion.
         if (indexId == changelogIndexMeta.getIndexId()) {
+            if (binding.period != 0) {
+                throw binding.staleScan();
+            }
             return partition.getIndex(originTable.getBaseIndexId());
         }
         return null;
@@ -144,11 +231,14 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             return false;
         }
         OlapChangelogTableWrapper other = (OlapChangelogTableWrapper) obj;
-        return streamScan == other.streamScan && changelogIndexMeta.equals(other.changelogIndexMeta);
+        return streamScan == other.streamScan && binding.period == other.binding.period
+                && binding.start == other.binding.start && binding.baseIndex == other.binding.baseIndex
+                && changelogIndexMeta.equals(other.changelogIndexMeta);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), changelogIndexMeta.getChangelogIndexId(), streamScan);
+        return Objects.hash(super.hashCode(), changelogIndexMeta.getChangelogIndexId(), streamScan,
+                binding.period, binding.start, binding.baseIndex);
     }
 }

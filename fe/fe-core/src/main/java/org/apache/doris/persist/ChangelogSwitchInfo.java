@@ -150,6 +150,48 @@ public final class ChangelogSwitchInfo implements Writable {
         }
     }
 
+    // Only the boundary survives a change of leader. Replica receipts and transaction
+    // observations must be collected again against the current table and placement.
+    @EqualsAndHashCode
+    public static final class FrozenCut {
+        @Getter
+        @SerializedName("lowerBound")
+        private final long lowerBound;
+        @SerializedName("committed")
+        private final Map<Long, Long> committed;
+
+        private FrozenCut(long lowerBound, Map<Long, Long> committed) {
+            this.lowerBound = lowerBound;
+            this.committed = Map.copyOf(committed);
+        }
+
+        public Map<Long, Long> getCommitted() {
+            return Collections.unmodifiableMap(committed);
+        }
+
+        private boolean validFor(Map<Long, Long> starts) {
+            if (lowerBound <= 0 || lowerBound > TSOTimestamp.MAX_REAL_TSO || committed == null
+                    || starts == null || starts.isEmpty() || !committed.keySet().equals(starts.keySet())) {
+                return false;
+            }
+            for (Map.Entry<Long, Long> entry : starts.entrySet()) {
+                Long end = committed.get(entry.getKey());
+                if (entry.getKey() == null || entry.getKey() <= 0 || entry.getValue() == null
+                        || entry.getValue() < 1 || end == null || end < entry.getValue() || end == Long.MAX_VALUE) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    // Legacy PREPARED records have neither field and may already have materialized private events.
+    @SerializedName("awaitingCut")
+    private final boolean awaitingCut;
+    @Getter
+    @SerializedName("frozenCut")
+    private final FrozenCut frozenCut;
+
     @SerializedName("placement")
     @Getter
     private final Placement placement;
@@ -196,14 +238,16 @@ public final class ChangelogSwitchInfo implements Writable {
             Map<Long, Long> partitionVersions, ChangelogConfig source, ChangelogConfig target, State state,
             Placement placement, long createTimeMs, long finishTimeMs, int timeoutSeconds, CancelReason cancelReason) {
         this(dbId, tableId, jobId, sourcePeriodId, schemaVersion, partitionVersions, source, target, state,
-                placement, createTimeMs, finishTimeMs, timeoutSeconds, cancelReason, null);
+                placement, createTimeMs, finishTimeMs, timeoutSeconds, cancelReason, null, false, null);
     }
 
     private ChangelogSwitchInfo(long dbId, long tableId, long jobId, long sourcePeriodId, int schemaVersion,
             Map<Long, Long> partitionVersions, ChangelogConfig source, ChangelogConfig target, State state,
             Placement placement, long createTimeMs, long finishTimeMs, int timeoutSeconds, CancelReason cancelReason,
-            ClosedPeriod closedPeriod) {
+            ClosedPeriod closedPeriod, boolean awaitingCut, FrozenCut frozenCut) {
         this.closedPeriod = closedPeriod;
+        this.awaitingCut = awaitingCut;
+        this.frozenCut = frozenCut;
         Preconditions.checkArgument(dbId > 0 && tableId > 0 && jobId > 0 && sourcePeriodId >= 0);
         Preconditions.checkArgument(source.isEnable() != target.isEnable());
         Preconditions.checkArgument(!target.isEnable() || target.getTtlSeconds() > 0);
@@ -235,7 +279,7 @@ public final class ChangelogSwitchInfo implements Writable {
         Preconditions.checkState(state == State.CANCELLED && placement != null);
         return new ChangelogSwitchInfo(dbId, tableId, jobId, sourcePeriodId, schemaVersion,
                 partitionVersions, source, target, State.CLEANED, placement, createTimeMs,
-                System.currentTimeMillis(), timeoutSeconds, cancelReason);
+                System.currentTimeMillis(), timeoutSeconds, cancelReason, null, false, frozenCut);
     }
 
     public boolean isPreparing() {
@@ -250,7 +294,24 @@ public final class ChangelogSwitchInfo implements Writable {
         Preconditions.checkState(state == State.PREPARING && placement != null && target.isEnable());
         return new ChangelogSwitchInfo(dbId, tableId, jobId, sourcePeriodId, schemaVersion,
                 partitionVersions, source, target, State.PREPARED, placement, createTimeMs, -1,
-                timeoutSeconds, null);
+                timeoutSeconds, null, null, true, null);
+    }
+
+    public boolean isAwaitingCut() {
+        return state == State.PREPARED && awaitingCut && frozenCut == null;
+    }
+
+    public boolean hasValidFrozenCut() {
+        return state == State.PREPARED && !awaitingCut && frozenCut != null && frozenCut.validFor(partitionVersions);
+    }
+
+    public ChangelogSwitchInfo withFrozenCut(long lowerBound, Map<Long, Long> committed) {
+        Preconditions.checkState(isAwaitingCut());
+        FrozenCut cut = new FrozenCut(lowerBound, committed);
+        Preconditions.checkArgument(cut.validFor(partitionVersions));
+        return new ChangelogSwitchInfo(dbId, tableId, jobId, sourcePeriodId, schemaVersion,
+                partitionVersions, source, target, state, placement, createTimeMs, finishTimeMs,
+                timeoutSeconds, null, null, false, cut);
     }
 
     public boolean expiredAt(long nowMs) {
@@ -267,7 +328,8 @@ public final class ChangelogSwitchInfo implements Writable {
         Preconditions.checkState(isPreparing());
         return new ChangelogSwitchInfo(dbId, tableId, jobId, sourcePeriodId, schemaVersion,
                 partitionVersions, source, target, State.CANCELLED, placement, createTimeMs,
-                placement == null ? System.currentTimeMillis() : -1, timeoutSeconds, Objects.requireNonNull(reason));
+                placement == null ? System.currentTimeMillis() : -1, timeoutSeconds,
+                Objects.requireNonNull(reason), null, false, frozenCut);
     }
 
     public long getDbId() {
@@ -311,7 +373,7 @@ public final class ChangelogSwitchInfo implements Writable {
         Preconditions.checkState(state == State.PREPARING && !target.isEnable() && placement == null);
         ChangelogSwitchInfo decision = new ChangelogSwitchInfo(dbId, tableId, jobId, sourcePeriodId,
                 schemaVersion, partitionVersions, source, target, State.DISABLED, null, createTimeMs,
-                TSOTimestamp.extractPhysicalTime(period.endTso), timeoutSeconds, null, period);
+                TSOTimestamp.extractPhysicalTime(period.endTso), timeoutSeconds, null, period, false, null);
         Preconditions.checkArgument(decision.follows(this));
         return decision;
     }
@@ -337,6 +399,10 @@ public final class ChangelogSwitchInfo implements Writable {
         if (jobId <= 0 || state == null || (state == State.DISABLED ? !validDisable() : closedPeriod != null)) {
             return false;
         }
+        if ((awaitingCut && !isAwaitingCut()) || (frozenCut != null
+                && (state == State.PREPARING || state == State.DISABLED || !frozenCut.validFor(partitionVersions)))) {
+            return false;
+        }
         if (previous == null) {
             return state == State.PREPARING;
         }
@@ -345,7 +411,13 @@ public final class ChangelogSwitchInfo implements Writable {
             return previous.isReleased() && jobId > previous.jobId && state == State.PREPARING
                     && dbId == previous.dbId && tableId == previous.tableId;
         }
-        boolean advancing = (state == State.DISABLED && previous.state == State.PREPARING
+        boolean freezing = previous.isAwaitingCut() && state == State.PREPARED && frozenCut != null
+                && placement != null && target.isEnable() && createTimeMs == previous.createTimeMs
+                && finishTimeMs == previous.finishTimeMs && cancelReason == null;
+        if (!freezing && !Objects.equals(frozenCut, previous.frozenCut)) {
+            return false;
+        }
+        boolean advancing = freezing || (state == State.DISABLED && previous.state == State.PREPARING
                 && createTimeMs == previous.createTimeMs)
                 || (previous.isPreparing() && state == State.CANCELLED)
                 || (previous.state == State.PREPARING && state == State.PREPARED && placement != null)

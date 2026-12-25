@@ -104,6 +104,10 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
     }
 
     private Plan normalize(LogicalOlapTableStreamScan scan, CascadesContext cascadesContext) {
+        // A pruned scan can still carry a stored position, even with no physical scan node.
+        if (!scan.isReset()) {
+            ChangelogUtils.validateReadPeriod(scan.getTable().getBaseTable());
+        }
         // short-cut for empty partition
         if (scan.getSelectedPartitionIds().isEmpty()) {
             return new LogicalEmptyRelation(cascadesContext.getStatementContext().getNextRelationId(),

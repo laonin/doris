@@ -855,11 +855,54 @@ void DataDir::_perform_rowset_gc(const std::string& tablet_schema_hash_path) {
         LOG(INFO) << "[path gc] delete garbage path: " << path; // Audit log
     };
 
+    // A private event is installed by a synchronous tablet-header write before
+    // the in-memory map update. It has no independent rowset key. Read the raw
+    // header lazily, only if the other checks found a possible orphan.
+    std::set<std::string> header_ids;
+    std::optional<bool> readable_header;
+    auto unreferenced_by_companion = [&](const RowsetId& id) {
+        if (!tablet->is_changelog_tablet()) {
+            return true;
+        }
+        if (!readable_header.has_value()) {
+            readable_header = false;
+            if (tablet_schema_hash_path != tablet->tablet_path()) {
+                return false;
+            }
+            const auto key = fmt::format("{}{}_{}", HEADER_PREFIX, tablet_id, schema_hash);
+            std::string bytes;
+            TabletMetaPB header;
+            if (!get_meta()->get(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, key, &bytes).ok() ||
+                !header.ParseFromString(bytes) || header.tablet_role() != TABLET_ROLE_CHANGELOG ||
+                header.tablet_state() != PB_RUNNING || header.tablet_id() != tablet_id ||
+                header.schema_hash() != schema_hash || header.replica_id() != tablet->replica_id() ||
+                !(tablet->tablet_uid() == header.tablet_uid()) ||
+                header.shard_id() != tablet->tablet_meta()->shard_id()) {
+                return false;
+            }
+            for (const auto* list : {&header.rs_metas(), &header.stale_rs_metas(),
+                                     &header.inc_rs_metas()}) {
+                for (const auto& row : *list) {
+                    if (row.rowset_id_v2().empty()) {
+                        return false;
+                    }
+                    header_ids.insert(row.rowset_id_v2());
+                    if (row.has_staged_event()) {
+                        header_ids.insert(row.staged_event().event_rowset_id());
+                    }
+                }
+            }
+            readable_header = true;
+        }
+        return *readable_header && !header_ids.contains(id.to_string());
+    };
+
     auto should_reclaim = [&, this](const RowsetId& rowset_id) {
         return !rowsets_in_version_map.contains(rowset_id) &&
                !_engine.check_rowset_id_in_unused_rowsets(rowset_id) &&
                RowsetMetaManager::exists(get_meta(), tablet->tablet_uid(), rowset_id)
-                       .is<META_KEY_NOT_FOUND>();
+                       .is<META_KEY_NOT_FOUND>() &&
+               unreferenced_by_companion(rowset_id);
     };
 
     // rowset_id -> is_garbage

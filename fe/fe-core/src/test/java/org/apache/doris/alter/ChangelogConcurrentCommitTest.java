@@ -307,6 +307,10 @@ class ChangelogConcurrentCommitTest {
             // Simulate only the first visibility report. The next two commits stay in flight.
             first.updateVisibleVersion(first.getCommittedVersion());
             second.updateVisibleVersion(second.getCommittedVersion());
+            // Restore the durable boundary that covers the first visible commit on both partitions.
+            env.replayChangelogSwitchIntent(job.withFrozenCut(500,
+                    Map.of(first.getId(), first.getCommittedVersion(), second.getId(), second.getCommittedVersion())));
+            Assertions.assertTrue(table.getChangelogSwitchIntent().hasValidFrozenCut());
             Env leader = Mockito.mock(Env.class);
             Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
             Mockito.when(leader.isReady()).thenReturn(true);

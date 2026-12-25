@@ -600,6 +600,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
             TableSnapshot snapshot, UnboundRelation unboundRelation, List<String> qualifier,
             List<Long> partIds, List<Long> tabletIds, CascadesContext cascadesContext) {
         validateTimeTravel(olapTable);
+        ChangelogUtils.validateReadPeriod(olapTable);
         long targetTso = resolveSnapshotTso(snapshot);
         // The snapshot ends just after the requested point. An end equal to the period start
         // still describes the previous period, even though the MoW before-image scan starts there.
@@ -817,6 +818,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
         if (!olapTable.hasChangelog()) {
             throw new AnalysisException("INCR query requires changelog enabled on base table.");
         }
+        ChangelogUtils.validateReadPeriod(olapTable);
         HashSet<String> keys = new HashSet(scanParams.getMapParams().keySet());
         keys.remove(OlapScanNode.OLAP_INCREMENT_TYPE);
         keys.remove(OlapScanNode.OLAP_START_TIMESTAMP);

@@ -25,7 +25,9 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.LocalReplica;
 import org.apache.doris.catalog.LocalTablet;
 import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTableWrapper.PartitionScanState;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RandomDistributionInfo;
@@ -33,8 +35,10 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.journal.JournalEntity;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.thrift.TAutoIncrementRangeRequest;
@@ -382,6 +386,42 @@ class ChangelogSwitchInfoTest {
         Assertions.assertEquals(END, twice.getRetiredChangelogPeriod(41).getClosedPeriod().getEndTso());
         Assertions.assertEquals(END + 1, twice.getRetiredChangelogPeriod(60).getClosedPeriod().getStartTso());
         Assertions.assertEquals(List.of(614L), twice.getRetiredChangelogTabletIds(60, 4));
+    }
+
+    @Test
+    void replayCannotRedirectAnOldScanToBaseTabletsOrReviveArchivedBounds() throws Exception {
+        OlapTable active = recording(table, 41, START, 16);
+        OlapChangelogTableWrapper old = new OlapChangelogTableWrapper(active,
+                Map.of(4L, new PartitionScanState(Pair.of(START, LAST + 1), null, null)));
+        Partition partition = active.getPartition(4L);
+        Assertions.assertSame(partition.getIndex(16), old.getPartitionIndex(partition, 16));
+        Assertions.assertEquals(Pair.of(START, LAST + 1), old.getPartitionOffset(4));
+        ChangelogSwitchInfo job = stopping(active, 50);
+        EditLog.loadJournal(env, 1L, roundTrip(job));
+        EditLog.loadJournal(env, 2L, roundTrip(job.disabled(
+                new ChangelogSwitchInfo.ClosedPeriod(START, END, 3, 16, Map.of(4L, LAST)))));
+        Assertions.assertNull(partition.getIndex(16));
+        Assertions.assertNotNull(partition.getIndex(3));
+        Assertions.assertThrows(AnalysisException.class, () -> old.getPartitionIndex(partition, 16));
+        Assertions.assertThrows(AnalysisException.class, () -> old.getPartitionOffset(4));
+
+        // These images have no latest intent. Only the independently archived close can reject them.
+        OlapTable reusedId = recording(active, 41, END + 1, 61);
+        OlapTable overlap = recording(active, 60, END - 1, 61);
+        OlapTable reusedBoundary = recording(active, 60, END, 61);
+        for (OlapTable invalid : List.of(reusedId, overlap, reusedBoundary)) {
+            Assertions.assertNull(invalid.getChangelogSwitchIntent());
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> new OlapChangelogTableWrapper(invalid));
+            Assertions.assertTrue(error.getMessage().contains("Re-snapshot"));
+        }
+        OlapTable fresh = recording(active, 60, END + 1, 61);
+        OlapChangelogTableWrapper current = new OlapChangelogTableWrapper(fresh);
+        Partition live = fresh.getPartition(4L);
+        Assertions.assertSame(live.getIndex(61), current.getPartitionIndex(live, 61));
+        Assertions.assertThrows(AnalysisException.class, () -> current.getPartitionIndex(partition, 61));
+        live.deleteRollupIndex(61);
+        Assertions.assertThrows(AnalysisException.class, () -> current.getPartitionIndex(live, 61));
     }
 
     @Test

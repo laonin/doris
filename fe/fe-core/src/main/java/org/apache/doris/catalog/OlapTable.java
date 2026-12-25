@@ -469,17 +469,26 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return retired == null ? Map.of() : Map.copyOf(retired.replicas.getOrDefault(tabletId, Map.of()));
     }
 
+    // Under the table lock. A restored active period must follow both the last close job
+    // and its commit TSO, even if the image no longer has that job as its latest intent.
+    public boolean conflictsWithRetiredChangelog() {
+        if (retiredChangelogs == null || retiredChangelogs.isEmpty()) {
+            return false;
+        }
+        ChangelogSwitchInfo last = retiredChangelogs.lastEntry().getValue().decision;
+        return changelogPeriodId <= last.getJobId()
+                || changelogPeriodStartTso <= last.getClosedPeriod().getEndTso();
+    }
+
     private boolean acceptsChangelogIntent(ChangelogSwitchInfo info) {
         if (info.getSourcePeriodId() != changelogPeriodId || !info.follows(changelogSwitchIntent)) {
             return false;
         }
         if (retiredChangelogs != null && !retiredChangelogs.isEmpty()) {
-            ChangelogSwitchInfo last = retiredChangelogs.lastEntry().getValue().decision;
-            long lastClose = last.getJobId();
+            long lastClose = retiredChangelogs.lastEntry().getValue().decision.getJobId();
             // This fence survives replacement of the last intent, even for a legacy source (period 0).
             if (info.getJobId() <= lastClose
-                    || (changelogPeriodId == 0 ? hasChangelog() : changelogPeriodId <= lastClose)
-                    || (changelogPeriodId > 0 && changelogPeriodStartTso < last.getClosedPeriod().getEndTso())
+                    || (changelogPeriodId == 0 ? hasChangelog() : conflictsWithRetiredChangelog())
                     || (info.getState() == ChangelogSwitchInfo.State.PREPARING
                             && !info.matchesSource(changelogPeriodId, getBaseSchemaVersion(), getChangelogConfig()))) {
                 return false;

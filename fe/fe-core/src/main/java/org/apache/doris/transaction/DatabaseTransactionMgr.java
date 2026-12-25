@@ -159,6 +159,7 @@ public class DatabaseTransactionMgr {
 
     // transactionId -> final status TransactionState
     private final Map<Long, TransactionState> idToFinalStatusTransactionState = Maps.newConcurrentMap();
+    private final ChangelogSourceWindow.Index changelogSources = new ChangelogSourceWindow.Index();
     private final Map<Long, Long> subTxnIdToTxnId = new ConcurrentHashMap<>();
 
     // The following 2 queues are to store transactionStates with final status
@@ -2036,7 +2037,12 @@ public class DatabaseTransactionMgr {
             if (idToRunningTransactionState.remove(transactionState.getTransactionId()) != null) {
                 runningTxnNums.decrementAndGet();
             }
-            idToFinalStatusTransactionState.put(transactionState.getTransactionId(), transactionState);
+            TransactionState previous = idToFinalStatusTransactionState.put(
+                    transactionState.getTransactionId(), transactionState);
+            if (previous != null) {
+                changelogSources.remove(previous.getTransactionId());
+            }
+            changelogSources.add(transactionState, idToFinalStatusTransactionState);
             if (transactionState.isShortTxn()) {
                 finalStatusTransactionStateDequeShort.add(transactionState);
             } else {
@@ -2441,8 +2447,16 @@ public class DatabaseTransactionMgr {
         return Pair.of(latestTxnId, numOfClearedTransaction);
     }
 
+    private TransactionState removeFinalTransaction(long txnId) {
+        TransactionState removed = idToFinalStatusTransactionState.remove(txnId);
+        if (removed != null) {
+            changelogSources.remove(txnId);
+        }
+        return removed;
+    }
+
     private void clearTransactionState(long txnId) {
-        TransactionState transactionState = idToFinalStatusTransactionState.remove(txnId);
+        TransactionState transactionState = removeFinalTransaction(txnId);
         if (transactionState != null) {
             Set<Long> txnIds = unprotectedGetTxnIdsByLabel(transactionState.getLabel());
             txnIds.remove(transactionState.getTransactionId());
@@ -2832,6 +2846,14 @@ public class DatabaseTransactionMgr {
         return changelogActivity;
     }
 
+    public ChangelogSourceWindow.Batch readChangelogWindow(ChangelogSwitchInfo job, ChangelogSourceWindow window)
+            throws AnalysisException {
+        if (job == null || job.getDbId() != dbId || window == null) {
+            throw new AnalysisException("Missing or stale changelog window for database " + dbId);
+        }
+        return window.read(job, changelogSources, idToFinalStatusTransactionState);
+    }
+
     private Map<Long, ChangelogWritePlan.Published> publishedSources(ChangelogSwitchInfo job) {
         Map<Long, ChangelogWritePlan.Published> result = new HashMap<>();
         synchronized (publishedCursors) {
@@ -3091,7 +3113,7 @@ public class DatabaseTransactionMgr {
                     Iterator<Long> innerIter = txnIds.iterator();
                     while (innerIter.hasNext()) {
                         long txnId = innerIter.next();
-                        if (idToFinalStatusTransactionState.remove(txnId) != null) {
+                        if (removeFinalTransaction(txnId) != null) {
                             cleanSubTransactions(txnId);
                             innerIter.remove();
                             removedTxnIds.add(txnId);
@@ -3109,7 +3131,7 @@ public class DatabaseTransactionMgr {
                 Iterator<Long> iter = txnIds.iterator();
                 while (iter.hasNext()) {
                     long txnId = iter.next();
-                    if (idToFinalStatusTransactionState.remove(txnId) != null) {
+                    if (removeFinalTransaction(txnId) != null) {
                         cleanSubTransactions(txnId);
                         iter.remove();
                         removedTxnIds.add(txnId);

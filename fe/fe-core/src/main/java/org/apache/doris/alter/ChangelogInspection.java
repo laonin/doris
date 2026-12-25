@@ -154,19 +154,20 @@ final class ChangelogInspection {
     // Discard the entire observation on any error. A retry must inspect again, including
     // replicas whose installation may have succeeded before a lost reply.
     static boolean derive(ChangelogSwitchInfo job, ChangelogPreparation.CommitCut cut,
+            Map<Long, Published> ordered,
             ChangelogStagedSchema.PairSender sender, Map<Long, BooleanSupplier> endpoints,
             BooleanSupplier current) throws AnalysisException {
         Map<Long, Integer> counts = new HashMap<>();
         job.getPlacement().getPairs().values().forEach(pair -> counts.merge(pair.getPartitionId(), 1, Integer::sum));
         if (!endpoints.keySet().equals(job.getPlacement().getPairs().keySet())
                 || !endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
-                || !cut.ordered.values().stream().allMatch(source -> coversReplicas(job, source, counts))) {
+                || !ordered.values().stream().allMatch(source -> coversReplicas(job, source, counts))) {
             return false;
         }
         Map<Long, TUniqueId> baseUids = new HashMap<>();
         Map<Long, TUniqueId> companionUids = new HashMap<>();
         Set<String> events = new HashSet<>();
-        for (Map.Entry<Long, Published> entry : cut.ordered.entrySet()) {
+        for (Map.Entry<Long, Published> entry : ordered.entrySet()) {
             Published source = entry.getValue();
             Probe probe = source.getProbe();
             TStagedChangelogWrite plan = probe.toThrift();

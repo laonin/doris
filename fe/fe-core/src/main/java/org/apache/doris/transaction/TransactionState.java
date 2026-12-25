@@ -349,6 +349,12 @@ public class TransactionState implements Writable, GsonPostProcessable {
         return subTxnIds != null || writeSchemas.values().stream().anyMatch(tables -> tables.containsKey(tableId));
     }
 
+    // Do not acquire the transaction monitor during replay or label cleanup.
+    boolean hasStagedSource(long tableId) {
+        TxnWriteSchemaSnapshot snapshot = writeSchemas.getOrDefault(transactionId, Map.of()).get(tableId);
+        return snapshot != null && snapshot.hasStagedReports();
+    }
+
     public boolean hasChangelogWriteMappings() {
         return writeSchemas.values().stream().flatMap(tables -> tables.values().stream())
                 .anyMatch(snapshot -> !snapshot.getChangelogMappings().isEmpty());
