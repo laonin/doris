@@ -254,13 +254,63 @@ public final class ChangelogStagedSchema {
 
     private void verifyReplica(Replica replica, long start, long replicaId, boolean replay)
             throws AnalysisException {
-        if (replica == null || replica.getId() <= 0 || replica.getId() == replicaId
-                || (!replay && replica.getPathHash() == -1)
-                || replica.getState() != Replica.ReplicaState.NORMAL || replica.getVersion() < start
-                || (replica.getSchemaHash() != baseSchemaHash && !(replay && replica.getSchemaHash() == -1))
-                || replica.isBad() || replica.getLastFailedVersion() > 0) {
+        if (!replicaReady(replica, start, replicaId, replay)) {
             throw new AnalysisException("Base replica is not ready for changelog preparation");
         }
+    }
+
+    private boolean replicaReady(Replica replica, long start, long replicaId, boolean replay) {
+        return replica != null && replica.getId() > 0 && replica.getId() != replicaId
+                && (replay || replica.getPathHash() != -1)
+                && replica.getState() == Replica.ReplicaState.NORMAL && replica.getVersion() >= start
+                && (replica.getSchemaHash() == baseSchemaHash || (replay && replica.getSchemaHash() == -1))
+                && !replica.isBad() && replica.getLastFailedVersion() <= 0;
+    }
+
+    // The last rolling scan precedes serialization. A local replica can move without advancing
+    // any partition version or the transaction generation. Do not repeat RPCs or build Thrift
+    // templates in the commit section. Abandon the observation if another writer arrives.
+    boolean matchesActivationPlacement(OlapTable table, ChangelogSwitchInfo job,
+            Map<Long, ReplicaPair> unverified) throws AnalysisException {
+        if (!table.isWriteLockHeldByCurrentThread() || table.hasChangelogLockWaiters()
+                || table.getState() != OlapTable.OlapTableState.NORMAL || !table.getAllTempPartitions().isEmpty()
+                || table.getChangelogSwitchIntent() != job || table.getBaseIndexId() != sourceIndexId
+                || table.getPartitions().size() != partitionVersions.size()) {
+            return false;
+        }
+        verifySource(table, job);
+        for (var part : partitionVersions.entrySet()) {
+            long id = part.getKey();
+            Partition partition = table.getPartition(id);
+            if (partition == null || partition.getIndex(changelogIndex.getIndexId()) != null
+                    || partition.getBaseIndex().getState() != MaterializedIndex.IndexState.NORMAL
+                    || partition.getBaseIndex().getId() != sourceIndexId) {
+                return false;
+            }
+            int expected = table.getPartitionInfo().getReplicaAllocation(id).getTotalReplicaNum();
+            List<Tablet> tablets = partition.getBaseIndex().getTablets();
+            if (expected <= 0 || tablets.isEmpty()
+                    || tablets.size() != partition.getDistributionInfo().getBucketNum()) {
+                return false;
+            }
+            for (Tablet tablet : tablets) {
+                List<Replica> replicas = tablet.getReplicas();
+                if (table.hasChangelogLockWaiters() || tablet.hasChangelogTabletId()
+                        || tablet.hasChangelogBaseTabletId() || replicas.size() != expected) {
+                    return false;
+                }
+                for (Replica replica : replicas) {
+                    ReplicaPair saved = unverified.remove(replica.getId());
+                    if (saved == null || saved.getPartitionId() != id || saved.getBaseTabletId() != tablet.getId()
+                            || saved.getBackendId() != replica.getBackendIdWithoutException()
+                            || saved.getPathHash() != replica.getPathHash()
+                            || !replicaReady(replica, part.getValue(), saved.getReplicaId(), false)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return unverified.isEmpty() && !table.hasChangelogLockWaiters();
     }
 
     // The supplied ids must be reserved before acquiring the table lock.

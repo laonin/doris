@@ -384,6 +384,11 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         getOrCreatTableProperty().setBinlogConfig(binlogConfig);
     }
 
+    // A scheduling hint only. It must never substitute for validating the commit generation.
+    public boolean hasChangelogLockWaiters() {
+        return rwLock.hasQueuedThreads();
+    }
+
     public long getChangelogPlanEpoch() {
         return changelogPlanEpoch;
     }

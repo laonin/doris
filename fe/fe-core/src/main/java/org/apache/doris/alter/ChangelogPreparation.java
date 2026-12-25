@@ -832,15 +832,19 @@ final class ChangelogPreparation {
         private final CatchUpPass pass;
         private final JournalBatch.Entity entity;
         private final AtomicBoolean taken = new AtomicBoolean();
+        // Allocate outside commit order. Removing an id twice rejects duplicate replicas.
+        private final Map<Long, ReplicaPair> unverified;
 
         private PreparedActivation(CatchUpPass pass, JournalBatch.Entity entity) {
             this.pass = pass;
             this.entity = entity;
+            this.unverified = new HashMap<>(pass.job.getPlacement().getPairs());
         }
 
         JournalBatch.Entity takeForReplay() throws AnalysisException {
             return pass.proof.table.isWriteLockHeldByCurrentThread() && taken.compareAndSet(false, true)
-                    && pass.matchesLocked() ? entity : null;
+                    && pass.proof.staged.matchesActivationPlacement(pass.proof.table, pass.job, unverified)
+                    && pass.matchesLocked() && !pass.proof.table.hasChangelogLockWaiters() ? entity : null;
         }
     }
 

@@ -4192,4 +4192,90 @@ class ChangelogStagedSchemaTest {
         Assertions.assertThrows(AnalysisException.class, () -> stage(table, false));
         Assertions.assertEquals(1, table.getIndexIdToMeta(true).size());
     }
+
+    @Test
+    void activationRejectsLateReplicaMoveWithoutACommit() throws Exception {
+        QuietPass quiet = new QuietPass();
+        var prepared = quiet.observe().prepareActivation();
+        Assertions.assertNotNull(prepared);
+        quiet.table.writeLock();
+        try {
+            var moved = quiet.table.getPartition(5).getBaseIndex().getTablet(105).getReplicaByBackendId(10);
+            long original = moved.getPathHash();
+            moved.setPathHash(1111L);
+            Assertions.assertNull(prepared.takeForReplay());
+            moved.setPathHash(original);
+            Assertions.assertNull(prepared.takeForReplay());
+        } finally {
+            quiet.table.writeUnlock();
+        }
+        Assertions.assertFalse(quiet.table.hasChangelog());
+    }
+
+    @Test
+    void activationRejectsLateReplicaFailureWithoutACommit() throws Exception {
+        QuietPass quiet = new QuietPass();
+        var prepared = quiet.observe().prepareActivation();
+        Assertions.assertNotNull(prepared);
+        quiet.table.writeLock();
+        try {
+            quiet.table.getPartition(4).getBaseIndex().getTablet(104).getReplicaByBackendId(9)
+                    .setState(Replica.ReplicaState.CLONE);
+            Assertions.assertNull(prepared.takeForReplay());
+        } finally {
+            quiet.table.writeUnlock();
+        }
+        Assertions.assertFalse(quiet.table.hasChangelog());
+    }
+
+    @Test
+    void activationRejectsRestoreAfterTheLastObservation() throws Exception {
+        QuietPass quiet = new QuietPass();
+        var prepared = quiet.observe().prepareActivation();
+        Assertions.assertNotNull(prepared);
+        quiet.table.writeLock();
+        try {
+            quiet.table.setState(OlapTable.OlapTableState.RESTORE);
+            Assertions.assertNull(prepared.takeForReplay());
+        } finally {
+            quiet.table.writeUnlock();
+        }
+        Assertions.assertFalse(quiet.table.hasChangelog());
+    }
+
+    @Test
+    void activationYieldsToAQueuedWriterAndNeverReusesTheAttempt() throws Exception {
+        QuietPass quiet = new QuietPass();
+        var prepared = quiet.observe().prepareActivation();
+        Assertions.assertNotNull(prepared);
+        CompletableFuture<Void> writer;
+        quiet.table.writeLock();
+        try {
+            writer = CompletableFuture.runAsync(() -> {
+                quiet.table.writeLock();
+                try {
+                    commitBase(quiet.table, 4, 41);
+                } finally {
+                    quiet.table.writeUnlock();
+                }
+            });
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (!quiet.table.hasChangelogLockWaiters() && System.nanoTime() < until) {
+                Thread.yield();
+            }
+            Assertions.assertTrue(quiet.table.hasChangelogLockWaiters());
+            Assertions.assertNull(prepared.takeForReplay());
+        } finally {
+            quiet.table.writeUnlock();
+        }
+        writer.get(3, TimeUnit.SECONDS);
+        Assertions.assertEquals(41, quiet.table.getPartition(4).getCommittedVersion());
+        Assertions.assertFalse(quiet.table.hasChangelog());
+        quiet.table.writeLock();
+        try {
+            Assertions.assertNull(prepared.takeForReplay());
+        } finally {
+            quiet.table.writeUnlock();
+        }
+    }
 }
