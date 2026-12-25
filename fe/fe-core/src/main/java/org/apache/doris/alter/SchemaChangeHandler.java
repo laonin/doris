@@ -2353,12 +2353,20 @@ public class SchemaChangeHandler extends AlterHandler {
             OlapTable table = (OlapTable) entry;
             ChangelogSwitchInfo job;
             ChangelogSwitchInfo.ActivationDecision installed = null;
+            boolean awaitingConfirmation;
+            boolean prepared;
             String name;
             long baseIndexId;
             String targets;
             table.readLock();
             try {
-                job = table.getChangelogSwitchIntent();
+                // Sample pending first. The flusher can confirm without the table lock.
+                // If it already did, the durable lookup below sees the same job.
+                job = table.getChangelogPreparationAwaitingConfirmation();
+                awaitingConfirmation = job != null;
+                if (!awaitingConfirmation) {
+                    job = table.getChangelogSwitchIntent();
+                }
                 if (job == null) {
                     installed = table.captureChangelogActivation(table.getChangelogPeriodId());
                     if (installed != null) {
@@ -2371,8 +2379,9 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
                 name = table.getName();
                 baseIndexId = table.getBaseIndexId();
-                targets = installed == null && job.getState() == ChangelogSwitchInfo.State.PREPARED
-                        ? ChangelogPreparation.describeTargets(table, job) : "";
+                prepared = !awaitingConfirmation && installed == null
+                        && job.getState() == ChangelogSwitchInfo.State.PREPARED;
+                targets = prepared ? ChangelogPreparation.describeTargets(table, job) : "";
             } finally {
                 table.readUnlock();
             }
@@ -2380,7 +2389,6 @@ public class SchemaChangeHandler extends AlterHandler {
                     InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), name, PrivPredicate.ALTER)) {
                 continue;
             }
-            boolean prepared = installed == null && job.getState() == ChangelogSwitchInfo.State.PREPARED;
             String progress = installed == null ? "N/A" : "100%";
             if (prepared) {
                 int count = job.getPlacement().getPairs().size();
@@ -2397,7 +2405,10 @@ public class SchemaChangeHandler extends AlterHandler {
             info.add(baseIndexId);
             info.add(Integer.toString(job.getSchemaVersion()));
             info.add(-1L);
-            if (installed != null) {
+            if (awaitingConfirmation) {
+                info.add("RUNNING");
+                info.add("Awaiting changelog activation journal confirmation");
+            } else if (installed != null) {
                 info.add("FINISHED");
                 info.add("ACTIVE period " + installed.getPeriodId() + " start TSO " + installed.getStartTso());
             } else {

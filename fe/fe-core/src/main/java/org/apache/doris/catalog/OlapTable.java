@@ -412,6 +412,14 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return changelogSwitchIntent != null || installedChangelogActivation != null;
     }
 
+    // SHOW only, under the table read lock. Expose the last durable preparation,
+    // never the unconfirmed activation boundary or a projection usable by PUBLISH.
+    public ChangelogSwitchInfo getChangelogPreparationAwaitingConfirmation() {
+        return activationReceipt != null && !activationReceipt.isDurable() && installedChangelogActivation != null
+                && pendingChangelogIntent == null && changelogSwitchIntent == null
+                ? installedChangelogActivation.getPrepared() : null;
+    }
+
     // Only the installed catalog image may supply a publish projection. Capture its
     // identity without holding the table lock during validation, decoding or any RPC.
     public ActivationDecision captureChangelogActivation(long jobId) {

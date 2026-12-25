@@ -1106,6 +1106,16 @@ class ChangelogConcurrentCommitTest {
                 if (!live) {
                     Assertions.assertNull(detached.tryHandoff(queue));
                 }
+                if ("delayed".equals(mode) || "confirmed".equals(mode)) {
+                    var rows = env.getSchemaChangeHandler().getAlterJobInfosByDb(db);
+                    Assertions.assertEquals(1, rows.size(), "ordered activation vanished before journal confirmation");
+                    var pending = rows.get(0);
+                    Assertions.assertEquals(job.getJobId(), pending.get(0));
+                    Assertions.assertEquals("RUNNING", pending.get(9));
+                    Assertions.assertEquals("Awaiting changelog activation journal confirmation", pending.get(10));
+                    Assertions.assertNotEquals("100%", pending.get(11));
+                    Assertions.assertNull(table.captureChangelogActivation(job.getJobId()));
+                }
                 if ("confirmed".equals(mode)) {
                     ChangelogActivationDecisionTest.confirm(accepted);
                 }
@@ -1148,6 +1158,16 @@ class ChangelogConcurrentCommitTest {
                     ChangelogActivationDecisionTest.confirm(accepted);
                 }
                 Assertions.assertFalse(table.hasPendingChangelogIntent());
+                if ("delayed".equals(mode) || "confirmed".equals(mode)) {
+                    var rows = env.getSchemaChangeHandler().getAlterJobInfosByDb(db);
+                    Assertions.assertEquals(1, rows.size());
+                    var finished = rows.get(0);
+                    Assertions.assertEquals(job.getJobId(), finished.get(0));
+                    Assertions.assertEquals("FINISHED", finished.get(9));
+                    Assertions.assertEquals("ACTIVE period " + pass.activation.getPeriodId()
+                            + " start TSO " + pass.activation.getStartTso(), finished.get(10));
+                    Assertions.assertEquals("100%", finished.get(11));
+                }
                 if (mode.startsWith("journalSchedule")) {
                     Assertions.assertTrue(pass.activation.sameActivation(table.captureChangelogActivation(job.getJobId())));
                 } else {
