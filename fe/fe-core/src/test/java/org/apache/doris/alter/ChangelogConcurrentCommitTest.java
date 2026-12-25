@@ -530,6 +530,16 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void leadershipChangeDuringRegistryValidationOnlyDiscardsActivation() throws Exception {
+        handoff("journalRegistryEpoch");
+    }
+
+    @Test
+    void pauseDuringRegistryValidationOnlyDiscardsActivation() throws Exception {
+        handoff("journalRegistryPaused");
+    }
+
+    @Test
     void discardedJournalSlotStopsRegistryAtFirstTablet() throws Exception {
         handoff("journalDrainRegistry");
     }
@@ -1176,7 +1186,13 @@ class ChangelogConcurrentCommitTest {
                     }).when(observed).getTso();
                 }
             }
-            if ("queued".equals(mode) || drainRegistry) {
+            boolean changeEpoch = "journalRegistryEpoch".equals(mode);
+            boolean pause = "journalRegistryPaused".equals(mode);
+            if (changeEpoch) {
+                Mockito.when(leader.getEpoch()).thenAnswer(call ->
+                        examined.get() == 0 ? pass.cut.epoch : pass.cut.epoch + 1);
+            }
+            if ("queued".equals(mode) || drainRegistry || changeEpoch || pause) {
                 Map<Long, TabletMeta> metas = Deencapsulation.getField(registry, "tabletMetaMap");
                 for (var part : table.getPartitions()) {
                     for (var tablet : part.getBaseIndex().getTablets()) {
@@ -1184,7 +1200,11 @@ class ChangelogConcurrentCommitTest {
                         Mockito.doAnswer(call -> {
                             if (table.isWriteLockHeldByCurrentThread() && examined.incrementAndGet() == 1) {
                                 // Arrive after the last placement check, during the first registry lookup.
-                                interruptScan.run();
+                                if (pause) {
+                                    Config.forbid_running_alter_job = true;
+                                } else if (!changeEpoch) {
+                                    interruptScan.run();
+                                }
                             }
                             return call.callRealMethod();
                         }).when(meta).getStorageMedium();
@@ -1202,6 +1222,10 @@ class ChangelogConcurrentCommitTest {
                 if (stamp != 0) {
                     indexLock.unlockRead(stamp);
                 }
+            }
+            if (changeEpoch || pause) {
+                Assertions.assertTrue(examined.get() > 0, "did not reach registry validation");
+                Assertions.assertNull(accepted, "stale authority installed the mapping");
             }
             if (drainDraft || drainRegistry) {
                 Assertions.assertEquals(1, examined.get(), "discarded slot scanned another destination");

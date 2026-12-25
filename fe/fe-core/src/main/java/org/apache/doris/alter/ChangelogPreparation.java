@@ -1442,6 +1442,15 @@ public final class ChangelogPreparation {
                     && !Config.forbid_running_alter_job && Config.enable_feature_changelog;
         }
 
+        // Registry validation runs after the earlier leadership check. Keep this last
+        // check local: no placement scans, journal I/O or waiting behind a writer.
+        private boolean canAccept(EditLog journal) {
+            Env env = pass.proof.env;
+            return env.isReady() && env.isMaster() && env.getEpoch() == pass.cut.epoch
+                    && !pass.job.expiredAt(System.currentTimeMillis())
+                    && (journal == null || (liveJournal(journal) && !EditLog.isWriteFailed()));
+        }
+
         // Detached queue used to rehearse installation without a live journal.
         EditLog.EditLogItem tryHandoff(BlockingQueue<EditLog.EditLogItem> queue) throws AnalysisException, IOException {
             return tryHandoff(queue, null);
@@ -1489,7 +1498,8 @@ public final class ChangelogPreparation {
                     }
                     return draft == null ? slot.accept()
                             : draft.tryInstall(pass.proof.env.getTabletInvertedIndex(),
-                                    new ChangelogStagedSchema.WriteOrder(pass.activation, pass.proof.check, slot));
+                                    new ChangelogStagedSchema.WriteOrder(pass.activation, pass.proof.check, slot,
+                                            () -> canAccept(journal)));
                 } finally {
                     table.writeUnlock();
                 }

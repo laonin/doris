@@ -119,11 +119,14 @@ public final class ChangelogStagedSchema {
         private final ActivationDecision decision;
         private final CommitCheck check;
         private final EditLog.ActivationSlot slot;
+        private final BooleanSupplier canAccept;
 
-        WriteOrder(ActivationDecision decision, CommitCheck check, EditLog.ActivationSlot slot) {
+        WriteOrder(ActivationDecision decision, CommitCheck check, EditLog.ActivationSlot slot,
+                BooleanSupplier canAccept) {
             this.decision = decision;
             this.check = check;
             this.slot = slot;
+            this.canAccept = canAccept;
         }
 
         // A hint for abandoning expensive checks. Only tryAccept can claim the slot.
@@ -140,7 +143,8 @@ public final class ChangelogStagedSchema {
         }
 
         public EditLog.EditLogItem tryAccept() {
-            return check.stillClearFor(decision.getPrepared()) ? slot.accept() : null;
+            return isPending() && canAccept.getAsBoolean() && check.stillClearFor(decision.getPrepared())
+                    ? slot.accept() : null;
         }
     }
 
