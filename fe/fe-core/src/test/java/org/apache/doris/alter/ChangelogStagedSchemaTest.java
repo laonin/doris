@@ -89,6 +89,7 @@ import com.google.gson.JsonObject;
 import org.apache.thrift.TException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockSettings;
 import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
@@ -421,13 +422,17 @@ class ChangelogStagedSchemaTest {
     }
 
     private Env leader(OlapTable table) throws Exception {
-        Env env = Mockito.mock(Env.class);
-        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
-        Database db = Mockito.mock(Database.class);
+        return leader(table, Mockito.withSettings());
+    }
+
+    private Env leader(OlapTable table, MockSettings settings) throws Exception {
+        Env env = Mockito.mock(Env.class, settings);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class, settings);
+        Database db = Mockito.mock(Database.class, settings);
         Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
         Mockito.when(env.getRecycleBin()).thenReturn(new CatalogRecycleBin());
-        GlobalTransactionMgrIface txns = Mockito.mock(GlobalTransactionMgrIface.class);
-        ChangelogWritePlan.CommitCheck check = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        GlobalTransactionMgrIface txns = Mockito.mock(GlobalTransactionMgrIface.class, settings);
+        ChangelogWritePlan.CommitCheck check = Mockito.mock(ChangelogWritePlan.CommitCheck.class, settings);
         Mockito.when(env.getGlobalTransactionMgr()).thenReturn(txns);
         Mockito.when(txns.inspectChangelogCommits(Mockito.any())).thenReturn(check);
         Mockito.when(txns.recheckChangelogCommits(table, check))
@@ -450,7 +455,11 @@ class ChangelogStagedSchemaTest {
 
     private Env journalLeader(OlapTable table, List<ChangelogSwitchInfo> journal, Runnable preparingCleanup)
             throws Exception {
-        Env env = leader(table);
+        return journalLeader(table, journal, preparingCleanup, leader(table));
+    }
+
+    private Env journalLeader(OlapTable table, List<ChangelogSwitchInfo> journal, Runnable preparingCleanup,
+            Env env) throws Exception {
         TSOService clock = Mockito.mock(TSOService.class);
         Mockito.when(env.getTSOService()).thenReturn(clock);
         Mockito.when(clock.tryChangelogLowerBound(env)).thenReturn(500L);
@@ -1844,7 +1853,10 @@ class ChangelogStagedSchemaTest {
     private final class EventPass implements ChangelogStagedSchema.PairSender {
         final OlapTable table = existingTable();
         final List<ChangelogSwitchInfo> journal = new ArrayList<>();
-        final Env env = journalLeader(table, journal);
+        // EventPass checks the requests, responses and journal directly. Recording
+        // every catalog lookup as well retains hundreds of thousands of invocations
+        // across chunk retries in the 1 GiB FE test JVM.
+        final Env env = journalLeader(table, journal, () -> { }, leader(table, Mockito.withSettings().stubOnly()));
         final ChangelogPreparation.Recovery recovery = new ChangelogPreparation.Recovery();
         final ChangelogSwitchInfo job;
         final ChangelogWritePlan.CommitCheck check;
