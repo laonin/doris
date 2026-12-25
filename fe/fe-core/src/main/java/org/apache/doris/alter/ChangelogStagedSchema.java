@@ -346,7 +346,10 @@ public final class ChangelogStagedSchema {
     }
 
     void verifyTableSource(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
+        Placement saved = job.getPlacement();
         if (!job.isPreparing() || job.getTableId() != tableId
+                || table.getBaseIndexId() != sourceIndexId
+                || (saved != null && saved.getSourceIndexId() != sourceIndexId)
                 || table.hasChangelog() || table.getIndexIdToMeta(true).containsKey(changelogIndex.getIndexId())
                 || table.getId() != tableId || !target.equals(job.getTarget())
                 || !job.matchesSource(table.getChangelogPeriodId(), table.getBaseSchemaVersion(),
@@ -635,7 +638,7 @@ public final class ChangelogStagedSchema {
         TCreateTabletReq template = null;
         Partition partition = table.getPartition(partitionId);
         if (partition == null || partition.getBaseIndex().getState() != MaterializedIndex.IndexState.NORMAL
-                || partition.getBaseIndex().getId() != table.getBaseIndexId()) {
+                || table.getBaseIndexId() != sourceIndexId || partition.getBaseIndex().getId() != sourceIndexId) {
             throw new AnalysisException("Missing or changed base index for partition " + partitionId);
         }
         List<Tablet> tablets = partition.getBaseIndex().getTablets();

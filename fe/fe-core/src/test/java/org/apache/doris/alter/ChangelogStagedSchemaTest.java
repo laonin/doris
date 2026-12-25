@@ -1552,6 +1552,21 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void sameSchemaReplacementCannotReuseStagedSource() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        new QuietPass(table);
+        var job = table.getChangelogSwitchIntent();
+        var staged = ChangelogStagedSchema.restoreDescriptor(table, job);
+        staged.verifyTableSource(table, job);
+        // Preserve schema hash, versions and placement while changing only the catalog identity.
+        Mockito.doReturn(78L).when(table).getBaseIndexId();
+        Assertions.assertThrows(AnalysisException.class, () -> staged.verifyTableSource(table, job),
+                "replacement accepted by live descriptor");
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogStagedSchema.restoreDescriptor(table, job),
+                "replacement accepted after descriptor reload");
+    }
+
+    @Test
     void rollingScanComparesFrozenVersionsOutsideTableLocks() throws Exception {
         OlapTable table = Mockito.spy(existingTable());
         new QuietPass(table);
