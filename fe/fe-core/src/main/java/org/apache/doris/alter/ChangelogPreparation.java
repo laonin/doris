@@ -1672,6 +1672,14 @@ public final class ChangelogPreparation {
                         if (head.completeOrder && head.prefixDebt.isEmpty()) {
                             ready = Verification.completePage(job, cursor, page, head, upper, published);
                         }
+                    } else if (!page.getNext().isComplete() && !visibleThrough(cursor, sample)
+                            && cursor.getAfter().equals(job.getFrozenCut().getCommitted())
+                            && !check.getPendingWrites().isEmpty()
+                            && (status == CommitStatus.PENDING_WRITES || status == CommitStatus.CHANGED)) {
+                        // A delayed publication may finish during the first page RPCs. Keep
+                        // the scheduling cursor intact and certify only the visible head here.
+                        ready = Verification.publishedHead(env, job, page, cut, targets, confirmed, sample,
+                                check, manifest, published);
                     }
                     cursor = page.getNext();
                     derived = page.getOrdered().size();
@@ -1700,6 +1708,9 @@ public final class ChangelogPreparation {
             // older candidate when a new source, receipt or endpoint cannot be verified.
             Map<Long, Published> retained = null;
             int refreshes = 0;
+            // Charge every suffix transaction from the end actually inspected, including
+            // versions already committed but not yet visible when this visit began.
+            Map<Long, Long> inspectedThrough = ready.end.getUpper();
             while (true) {
                 // A collecting writer may finish without committing. Always recheck
                 // the complete range against the latest writer generation before activation.
@@ -1729,8 +1740,8 @@ public final class ChangelogPreparation {
                     break;
                 }
                 CommitCheck fresh = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
-                Verification extension = ready.extend(env, table, job, epoch, finalCheck, fresh, upper,
-                        targets, confirmed, evidence, endpoints, sender);
+                Verification extension = ready.extend(env, table, job, epoch, finalCheck, fresh,
+                        inspectedThrough, targets, confirmed, evidence, endpoints, sender);
                 if (extension == null) {
                     break;
                 }
@@ -1806,6 +1817,35 @@ public final class ChangelogPreparation {
             result.windows.add(start);
             result.end = page.getNext();
             return result;
+        }
+
+        private static Verification publishedHead(Env env, ChangelogSwitchInfo job, ChangelogSourceWindow.Batch page,
+                CommitCut cut, Map<Long, CatchUpTarget> targets, Map<Long, Long> confirmed,
+                Map<Long, CatchUpTarget> sample, CommitCheck check, Map<Long, Published> manifest, int published)
+                throws AnalysisException {
+            // The original sample stays pending. It cannot activate: extend() must observe
+            // a new generation, re-read the entire ordered range and derive the remaining legs.
+            for (var pending : check.getPendingWrites().entrySet()) {
+                if (pending.getValue() != Status.BE_UNVERIFIED || !check.getProbes().containsKey(pending.getKey())) {
+                    return null;
+                }
+            }
+            Map<Long, Long> through = page.getNext().getAfter();
+            Map<Long, CatchUpTarget> visible = new HashMap<>();
+            for (var entry : sample.entrySet()) {
+                CatchUpTarget part = entry.getValue();
+                if (part.visible != through.getOrDefault(entry.getKey(), -1L)) {
+                    return null;
+                }
+                visible.put(entry.getKey(), new CatchUpTarget(part.start, part.visible, part.visible));
+            }
+            CommitCut head = new CommitCut(cut.epoch, cut.lowerBound, targets, confirmed, visible, check, manifest);
+            if (!head.completeOrder || !head.prefixDebt.isEmpty()) {
+                return null;
+            }
+            var start = ChangelogSourceWindow.freeze(job, head.committed, through, cut.lowerBound);
+            var bounded = readWindow(env, job, start);
+            return bounded == null ? null : completePage(job, start, bounded, head, through, published);
         }
 
         static Verification collect(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,

@@ -623,6 +623,21 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void delayedPublicationFinishingDuringDerivationCatchesBothWriters() throws Exception {
+        handoff("journalPublishedDelayedFinish");
+    }
+
+    @Test
+    void delayedPublicationNeedsTheLastReceiptBeforeHandoff() throws Exception {
+        handoff("journalPublishedDelayedLost");
+    }
+
+    @Test
+    void publishingOnlyTheFirstPendingWriteCannotAuthorizeTheNext() throws Exception {
+        handoff("journalPublishedDelayedPartial");
+    }
+
+    @Test
     void streamBurstOutrunsOneVisitThenHandsOffWithoutResubmission() throws Exception {
         handoff("journalPublishedBurst");
     }
@@ -707,7 +722,10 @@ class ChangelogConcurrentCommitTest {
     private ChangelogPreparation.CatchUpPass movingPublication(Env leader, GlobalTransactionMgr global,
             Database db, OlapTable table, String mode) throws Exception {
         boolean loseReceipt = "journalPublishedLost".equals(mode);
-        boolean delayed = "journalPublishedDelayed".equals(mode);
+        boolean delayed = mode.startsWith("journalPublishedDelayed");
+        boolean partial = "journalPublishedDelayedPartial".equals(mode);
+        boolean lostFinal = "journalPublishedDelayedLost".equals(mode);
+        boolean publishBoth = lostFinal || "journalPublishedDelayedFinish".equals(mode);
         long first = commitBase(global, db, table, "base_before_inspection");
         finishBase(global, db, table, first);
         long pending = delayed ? commitBase(global, db, table, "base_waiting_to_publish") : -1;
@@ -772,7 +790,7 @@ class ChangelogConcurrentCommitTest {
                     long lastTso = burst ? 501L + writers.indexOf(txn) : (delayed ? 503L : 502L);
                     Assertions.assertEquals(txn == first ? 501L : (txn == pending ? 502L : lastTso),
                             request.getEventTso());
-                    if (loseReceipt && derived.size() == 4) {
+                    if ((loseReceipt && derived.size() == 4) || (lostFinal && derived.size() == 6)) {
                         return null;
                     }
                     return new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.OK))
@@ -792,7 +810,10 @@ class ChangelogConcurrentCommitTest {
                 } else if (joining && !open) {
                     commitBase(global, db, table, stream);
                 }
-                if (!delayed && !open) {
+                if (partial || publishBoth) {
+                    finishBase(global, db, table, pending);
+                }
+                if ((!delayed && !open) || publishBoth) {
                     finishBase(global, db, table, writer);
                 }
                 Assertions.assertFalse(attempt.isDone());
@@ -835,16 +856,33 @@ class ChangelogConcurrentCommitTest {
                 finishBase(global, db, table, stream);
                 pass = ChangelogPreparation.resume(leader, table, sender);
                 Assertions.assertEquals(List.of(first, first, first, first, stream, stream), derived);
+            } else if (publishBoth) {
+                List<Long> all = List.of(first, first, pending, pending, second, second);
+                Assertions.assertEquals(all, derived);
+                for (long id : List.of(first, pending, second)) {
+                    Assertions.assertEquals(TransactionStatus.VISIBLE,
+                            global.getTransactionState(db.getId(), id).getTransactionStatus());
+                }
+                if (lostFinal) {
+                    Assertions.assertNull(pass.prepareActivation());
+                    Assertions.assertFalse(table.hasChangelog());
+                    pass = ChangelogPreparation.resume(leader, table, sender);
+                    Assertions.assertEquals(all, derived.subList(6, derived.size()));
+                    Assertions.assertEquals(attempts.subList(0, 6), attempts.subList(6, 12));
+                }
             } else if (delayed) {
                 Assertions.assertEquals(List.of(first, first), derived);
                 Assertions.assertNull(pass.activation);
                 Assertions.assertFalse(table.hasChangelog());
                 for (var part : table.getPartitions()) {
-                    Assertions.assertEquals(part.getVisibleVersion(), pass.cursor.getAfter().get(part.getId()));
+                    long head = pass.cursor.getAfter().get(part.getId());
+                    Assertions.assertEquals(head + (partial ? 1 : 0), part.getVisibleVersion());
                     Assertions.assertEquals(part.getCommittedVersion() - 1, pass.cursor.getUpper().get(part.getId()));
-                    Assertions.assertEquals(part.getVisibleVersion() + 2, part.getCommittedVersion());
+                    Assertions.assertEquals(head + 2, part.getCommittedVersion());
                 }
-                finishBase(global, db, table, pending);
+                if (!partial) {
+                    finishBase(global, db, table, pending);
+                }
                 finishBase(global, db, table, second);
                 // Rebuild from a fresh visit with no local cursor, as after a leader restart.
                 pass = ChangelogPreparation.resume(leader, table, sender);
@@ -927,7 +965,7 @@ class ChangelogConcurrentCommitTest {
                 Config.enable_feature_changelog = true;
                 pass = movingPublication(leader, global, db, table, mode);
                 int committed = "journalPublishedBurst".equals(mode) ? 6
-                        : ("journalPublishedDelayed".equals(mode) ? 3 : 2);
+                        : (mode.startsWith("journalPublishedDelayed") ? 3 : 2);
                 a += committed;
                 b += committed;
             } else {
