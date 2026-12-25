@@ -1838,14 +1838,14 @@ public final class ChangelogPreparation {
             // Missing live metadata alone cannot authorize cancellation.
             if (env.isMaster() && env.isReady()
                     && env.getRecycleBin().getRecycledTable(job.getDbId(), job.getTableId()) == table) {
-                cancel(env, table, job, sender, CancelReason.PREPARATION_FAILED);
+                cancel(env, table, job, epoch, sender, CancelReason.PREPARATION_FAILED);
             }
             return null;
         }
         // A legacy enable journaled before placement allocation cannot have sent PREPARE.
         // Never reconstruct replica ownership from the current table or contact a backend here.
         if (undispatchedEnable(job)) {
-            cancel(env, table, job, sender, job.expiredAt(nowMs)
+            cancel(env, table, job, epoch, sender, job.expiredAt(nowMs)
                     ? CancelReason.TIMEOUT : CancelReason.PREPARATION_FAILED);
             return null;
         }
@@ -1855,14 +1855,14 @@ public final class ChangelogPreparation {
         // Only the uncommitted switch expires. A cancelled placement must keep retrying
         // cleanup after the deadline, even when no catch-up attempt ever succeeded.
         if (job.expiredAt(nowMs)) {
-            cancel(env, table, job, sender, CancelReason.TIMEOUT);
+            cancel(env, table, job, epoch, sender, CancelReason.TIMEOUT);
             return null;
         }
         // Retry the journal transition for this exact intent before any further PREPARE.
         // A replayed intent or a new leader must decide from the durable state alone.
         if (recovery != null && recovery.rejected.get(job.getTableId()) == job) {
             if (recovery.discoveredEpoch == epoch && env.getEpoch() == epoch) {
-                cancel(env, table, job, sender, CancelReason.PREPARATION_FAILED);
+                cancel(env, table, job, epoch, sender, CancelReason.PREPARATION_FAILED);
             }
             return null;
         }
@@ -1908,7 +1908,7 @@ public final class ChangelogPreparation {
             }
             prepared = staged.prepareAll(env, table, job, sender);
         } catch (AnalysisException e) {
-            cancel(env, table, job, sender, CancelReason.PREPARATION_FAILED);
+            cancel(env, table, job, epoch, sender, CancelReason.PREPARATION_FAILED);
             throw e;
         }
         // Remember a definite negative result before the nonblocking ownership check.
@@ -1917,21 +1917,23 @@ public final class ChangelogPreparation {
                 && recovery.discoveredEpoch == epoch && env.getEpoch() == epoch) {
             recovery.rejected.put(job.getTableId(), job);
         }
+        // Returning the last client or rechecking placement may outlive the RPC's term.
+        // A new leader must obtain its own result, even for the same installed intent.
         if (prepared == ChangelogStagedSchema.PrepareResult.DEFERRED
-                || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+                || !ChangelogStagedSchema.isCurrent(env, table, job) || env.getEpoch() != epoch) {
             return null;
         }
         if (prepared == ChangelogStagedSchema.PrepareResult.READY) {
             env.recordChangelogSwitchIntent(job.prepared());
         } else {
-            cancel(env, table, job, sender, CancelReason.PREPARATION_FAILED);
+            cancel(env, table, job, epoch, sender, CancelReason.PREPARATION_FAILED);
         }
         return null;
     }
 
-    private static void cancel(Env env, OlapTable table, ChangelogSwitchInfo job,
+    private static void cancel(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
             ChangelogStagedSchema.PairSender sender, CancelReason reason) throws UserException {
-        if (!job.isPreparing() || !ChangelogStagedSchema.canCleanup(env, table, job)) {
+        if (!job.isPreparing() || !ChangelogStagedSchema.canCleanup(env, table, job) || env.getEpoch() != epoch) {
             return;
         }
         ChangelogSwitchInfo cancelled = job.cancelled(reason);

@@ -4483,6 +4483,107 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void oldPrepareRejectionCannotCancelInNewTerm() throws Exception {
+        checkTermChangeOnPrepareReturn(true);
+    }
+
+    @Test
+    void oldPrepareSuccessCannotAdvanceInNewTerm() throws Exception {
+        checkTermChangeOnPrepareReturn(false);
+    }
+
+    private void checkTermChangeOnPrepareReturn(boolean reject) throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        var keys = job.getPlacement().getPairs().keySet();
+        AtomicLong epoch = new AtomicLong(11L);
+        Mockito.when(env.getEpoch()).thenAnswer(call -> epoch.get());
+        List<Long> prepares = new ArrayList<>();
+        List<Long> cancels = new ArrayList<>();
+        var pool = pairPool(env, (be, op) -> {
+            Assertions.assertEquals(job.getJobId(), op.getJobId());
+            if (op.getAction() == TChangelogPairAction.CANCEL) {
+                cancels.add(op.getBaseReplicaId());
+                return new TStatus(TStatusCode.OK);
+            }
+            Assertions.assertEquals(TChangelogPairAction.PREPARE, op.getAction());
+            prepares.add(op.getBaseReplicaId());
+            boolean fail = epoch.get() == 11L ? reject : !reject;
+            return new TStatus(fail ? TStatusCode.INTERNAL_ERROR : TStatusCode.OK);
+        });
+        // The one-shot lookup and both transport checks have succeeded. Change
+        // term while returning the last client, before resumeAt acts on its status.
+        int sent = reject ? 1 : keys.size();
+        Mockito.doAnswer(call -> {
+            if (prepares.size() == sent) {
+                epoch.compareAndSet(11L, 12L);
+            }
+            return null;
+        }).when(pool).returnObject(Mockito.any(TNetworkAddress.class), Mockito.any(BackendService.Client.class));
+        var recovery = new ChangelogPreparation.Recovery();
+        recovery.schedule(env, Runnable::run, ChangelogPreparation.client(env, pool));
+        Assertions.assertEquals(12L, epoch.get());
+        Assertions.assertEquals(sent, prepares.size());
+        Assertions.assertEquals(1, journal.size());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertTrue(cancels.isEmpty());
+
+        // The next leader must decide from a fresh pass, even with the same table and job.
+        prepares.clear();
+        recovery.schedule(env, Runnable::run, ChangelogPreparation.client(env, pool));
+        if (reject) {
+            Assertions.assertEquals(keys.size(), prepares.size());
+            Assertions.assertEquals(keys, Set.copyOf(prepares));
+            Assertions.assertTrue(cancels.isEmpty());
+            Assertions.assertEquals(2, journal.size());
+            Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARED, journal.get(1).getState());
+        } else {
+            Assertions.assertEquals(1, prepares.size());
+            Assertions.assertEquals(keys.size(), cancels.size());
+            Assertions.assertEquals(keys, Set.copyOf(cancels));
+            Assertions.assertEquals(3, journal.size());
+            Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, journal.get(1).getState());
+            Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(2).getState());
+        }
+        Assertions.assertEquals(job.getSourcePeriodId(), table.getChangelogPeriodId());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void cancelledIntentCannotGrantEarlierPrepareOrCatchUp() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        List<Long> cancelled = new ArrayList<>();
+        var pool = pairPool(env, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            cancelled.add(op.getBaseReplicaId());
+            return new TStatus(TStatusCode.OK);
+        });
+        var sender = ChangelogPreparation.client(env, pool);
+        var prepare = sender.bind(table, job);
+        var request = ChangelogStagedSchema.requestFor(job, 409L);
+        env.recordChangelogSwitchIntent(job.prepared());
+        env.recordChangelogSwitchIntent(table.getChangelogSwitchIntent().withFrozenCut(500L,
+                job.getPartitionVersions()));
+        var frozen = table.getChangelogSwitchIntent();
+        var catchUp = sender.bind(table, frozen);
+        var prefix = request.deepCopy().setAction(TChangelogPairAction.CATCH_UP)
+                .setCatchUpVersion(request.getCompanion().getVersion());
+        env.recordChangelogSwitchIntent(frozen.cancelled());
+        Assertions.assertThrows(TException.class, () -> prepare.send(9L, request));
+        Assertions.assertThrows(TException.class, () -> catchUp.send(9L, prefix));
+        Assertions.assertTrue(cancelled.isEmpty());
+        ChangelogPreparation.resume(env, table, sender);
+        Assertions.assertEquals(job.getPlacement().getPairs().keySet(), Set.copyOf(cancelled));
+        Assertions.assertEquals(job.getPlacement().getPairs().size(), cancelled.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, table.getChangelogSwitchIntent().getState());
+    }
+
+    @Test
     void rejectedPreparationIsOnlyAHintForTheCurrentLeader() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
