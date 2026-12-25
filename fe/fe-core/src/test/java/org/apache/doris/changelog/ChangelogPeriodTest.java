@@ -735,6 +735,32 @@ class ChangelogPeriodTest {
     }
 
     @Test
+    void restoredPeriodWithoutRetentionCannotServeStreamOrUnboundedHistory() throws Exception {
+        OlapTable table = closed();
+        reopen(table);
+        var detail = Map.of("incrementType", "DETAIL");
+        Assertions.assertEquals(Pair.of(REOPEN, null), scan(table, detail, FOLLOWING));
+        Assertions.assertTrue(OlapChangelogTableWrapper.forStream(table, Map.of()).isStreamScan());
+        for (long ttl : List.of(0L, -1L)) {
+            var broken = new ChangelogConfig(table.getChangelogConfig());
+            broken.setTtlSeconds(ttl);
+            table.writeLock();
+            try {
+                table.setChangelogConfig(broken);
+            } finally {
+                table.writeUnlock();
+            }
+            var restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+            Assertions.assertAll(
+                    () -> rejected(restored, detail, FOLLOWING, "Cannot verify changelog retention"),
+                    () -> Assertions.assertThrows(AnalysisException.class,
+                            () -> OlapChangelogTableWrapper.forStream(restored, Map.of())),
+                    () -> Assertions.assertThrows(AnalysisException.class,
+                            () -> new OlapChangelogTableWrapper(restored)));
+        }
+    }
+
+    @Test
     void exactResumeCannotTreatInvalidRestoredTtlAsUnlimitedHistory() throws Exception {
         OlapTable table = closed();
         reopen(table);

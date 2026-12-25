@@ -78,6 +78,12 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             // A shorter TTL can delete history before dispatch. Restoring the old TTL
             // cannot restore those rows, so retain the policy generation as well.
             retention = readsChangelog && period > 0 ? new ChangelogConfig(origin.getChangelogConfig()) : null;
+            // All recorded periods require a positive TTL. A missing cutoff in a
+            // restored image cannot turn a stream or an unbounded scan into a full history.
+            if (retention != null && !retention.isTtlEnabled()) {
+                throw new AnalysisException("Cannot verify changelog retention without positive changelog.ttl_seconds"
+                        + " for period_id=" + period);
+            }
             baseIndex = origin.getBaseIndexId();
             MaterializedIndexMeta meta = origin.getChangelogIndexMeta();
             if (meta == null) {
