@@ -1961,11 +1961,20 @@ public final class ChangelogPreparation {
         private CommitCut extendedCut;
 
         private static boolean canVerifyPrefix(CommitCheck check) {
-            // A stream without a registered sink may still join this table. It cannot
-            // contribute to the visible prefix yet. Keep its id pending: a fresh sample
-            // must exclude it and independently verify any new tail before activation.
-            return check.getProbes().isEmpty() && check.getPendingWrites().values().stream()
-                    .allMatch(value -> value == Status.COLLECTING || value == Status.MAY_JOIN);
+            // A joining, collecting or precommitted stream cannot contribute to the
+            // visible prefix yet. Keep it pending until a fresh sample proves completion
+            // and independently verifies the tail. A probe alone cannot establish this.
+            for (var entry : check.getPendingWrites().entrySet()) {
+                Status status = entry.getValue();
+                if (status == Status.COLLECTING || status == Status.MAY_JOIN) {
+                    continue;
+                }
+                if (status != Status.BE_UNVERIFIED || !check.isPrecommitted(entry.getKey())
+                        || !check.getProbes().containsKey(entry.getKey())) {
+                    return false;
+                }
+            }
+            return check.getProbes().keySet().stream().allMatch(check::isPrecommitted);
         }
 
         private static CommitStatus expectedStatus(CommitCheck check) {

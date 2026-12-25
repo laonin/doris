@@ -637,6 +637,16 @@ class ChangelogConcurrentCommitTest {
         handoff("journalPublishedOpen");
     }
 
+    @Test
+    void precommittedStreamCanFinishWhileTheVisiblePrefixIsBeingVerified() throws Exception {
+        handoff("journalPublishedPrecommit");
+    }
+
+    @Test
+    void precommittedStreamCannotAuthorizeThePrefixBeforeFinalCommit() throws Exception {
+        handoff("journalPublishedPrecommitOpen");
+    }
+
     private long beginStream(GlobalTransactionMgr global, Database db, OlapTable table, String label)
             throws Exception {
         var coordinator = new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1);
@@ -651,6 +661,17 @@ class ChangelogConcurrentCommitTest {
 
     private long commitBase(GlobalTransactionMgr global, Database db, OlapTable table, long id)
             throws Exception {
+        registerBase(global, db, table, id);
+        commit(global, db, table, id);
+        var state = global.getTransactionState(db.getId(), id);
+        Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+        Assertions.assertEquals(-1L, state.getCommitTSO());
+        Assertions.assertTrue(state.getChangelogWriteMappings(id).isEmpty());
+        return id;
+    }
+
+    private void registerBase(GlobalTransactionMgr global, Database db, OlapTable table, long id)
+            throws Exception {
         var wire = new TOlapTableSchemaParam().setDbId(db.getId()).setTableId(table.getId())
                 .setVersion(table.getBaseSchemaVersion());
         TxnWriteSchemaSnapshot snapshot;
@@ -663,12 +684,6 @@ class ChangelogConcurrentCommitTest {
         }
         Assertions.assertEquals(id, wire.getStagedChangelogWrite().getWriteTxnId());
         global.registerWriteSchema(db.getId(), id, snapshot);
-        commit(global, db, table, id);
-        var state = global.getTransactionState(db.getId(), id);
-        Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
-        Assertions.assertEquals(-1L, state.getCommitTSO());
-        Assertions.assertTrue(state.getChangelogWriteMappings(id).isEmpty());
-        return id;
     }
 
     private void finishBase(GlobalTransactionMgr global, Database db, OlapTable table, long id) throws Exception {
@@ -696,12 +711,25 @@ class ChangelogConcurrentCommitTest {
         long first = commitBase(global, db, table, "base_before_inspection");
         finishBase(global, db, table, first);
         long pending = delayed ? commitBase(global, db, table, "base_waiting_to_publish") : -1;
-        boolean open = "journalPublishedOpen".equals(mode);
-        boolean joining = open || "journalPublishedJoining".equals(mode);
+        boolean precommitted = mode.startsWith("journalPublishedPrecommit");
+        boolean open = "journalPublishedOpen".equals(mode) || "journalPublishedPrecommitOpen".equals(mode);
+        boolean joining = open || precommitted || "journalPublishedJoining".equals(mode);
         long stream = joining ? beginStream(global, db, table, "stream_before_registration") : -1;
         if (joining) {
             Assertions.assertEquals(ChangelogWritePlan.Status.MAY_JOIN, global.getTransactionState(db.getId(), stream)
                     .getChangelogWriteStatus(table.getChangelogSwitchIntent()));
+        }
+        if (precommitted) {
+            registerBase(global, db, table, stream);
+            long be = CatalogTestUtil.testBackendId1;
+            global.preCommitTransaction2PC(db, List.of(table), stream, List.of(
+                    new TabletCommitInfo(CatalogTestUtil.testTabletId2, be),
+                    new TabletCommitInfo(SECOND_TABLET, be)), 1000, null);
+            var sample = global.inspectChangelogCommits(table.getChangelogSwitchIntent());
+            Assertions.assertEquals(ChangelogWritePlan.Status.BE_UNVERIFIED, sample.getPendingWrites().get(stream));
+            Assertions.assertTrue(sample.getProbes().containsKey(stream));
+            Assertions.assertEquals(ChangelogWritePlan.CommitStatus.PENDING_WRITES,
+                    global.recheckChangelogCommits(table, sample));
         }
         List<Long> derived = new ArrayList<>();
         List<TChangelogDeriveRequest> attempts = new ArrayList<>();
@@ -759,7 +787,9 @@ class ChangelogConcurrentCommitTest {
                     Assertions.fail("No derivation request reached the transport for arrival " + i);
                 }
                 long writer = joining ? stream : commitBase(global, db, table, "base_during_derivation_" + i);
-                if (joining && !open) {
+                if (precommitted && !open) {
+                    global.commitTransaction2PC(db, List.of(table), stream, 1000);
+                } else if (joining && !open) {
                     commitBase(global, db, table, stream);
                 }
                 if (!delayed && !open) {
@@ -794,9 +824,14 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertNull(pass.activation);
                 Assertions.assertFalse(table.hasChangelog());
                 Assertions.assertEquals(List.of(first, first), derived);
-                Assertions.assertEquals(TransactionStatus.PREPARE,
-                        global.getTransactionState(db.getId(), stream).getTransactionStatus());
-                commitBase(global, db, table, stream);
+                Assertions.assertNull(pass.prepareActivation());
+                var status = precommitted ? TransactionStatus.PRECOMMITTED : TransactionStatus.PREPARE;
+                Assertions.assertEquals(status, global.getTransactionState(db.getId(), stream).getTransactionStatus());
+                if (precommitted) {
+                    global.commitTransaction2PC(db, List.of(table), stream, 1000);
+                } else {
+                    commitBase(global, db, table, stream);
+                }
                 finishBase(global, db, table, stream);
                 pass = ChangelogPreparation.resume(leader, table, sender);
                 Assertions.assertEquals(List.of(first, first, first, first, stream, stream), derived);

@@ -28,6 +28,7 @@ import lombok.EqualsAndHashCode;
 
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 
@@ -238,15 +239,17 @@ public final class ChangelogWritePlan {
         private final long before;
         private final Map<Long, Status> pendingWrites;
         private final Map<Long, Probe> probes;
+        private final Set<Long> precommitted;
         private final Map<Long, Published> published;
 
         CommitCheck(ChangelogSwitchInfo job, Activity activity, long before, Map<Long, Status> pendingWrites,
-                Map<Long, Probe> probes, Map<Long, Published> published) {
+                Map<Long, Probe> probes, Set<Long> precommitted, Map<Long, Published> published) {
             this.job = job;
             this.activity = activity;
             this.before = before;
             this.pendingWrites = Map.copyOf(pendingWrites);
             this.probes = Map.copyOf(probes);
+            this.precommitted = Set.copyOf(precommitted);
             this.published = Map.copyOf(published);
         }
 
@@ -256,6 +259,10 @@ public final class ChangelogWritePlan {
 
         public Map<Long, Probe> getProbes() {
             return probes;
+        }
+
+        public boolean isPrecommitted(long txnId) {
+            return precommitted.contains(txnId);
         }
 
         public Map<Long, Status> getPendingWrites() {

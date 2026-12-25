@@ -2956,16 +2956,22 @@ public class DatabaseTransactionMgr {
         long before = changelogActivity.completedFor(job.getTableId());
         Map<Long, ChangelogWritePlan.Status> pending = getPendingChangelogWrites(job);
         Map<Long, ChangelogWritePlan.Probe> probes = new HashMap<>();
+        Set<Long> precommitted = new HashSet<>();
         pending.forEach((id, status) -> {
             if (status == ChangelogWritePlan.Status.BE_UNVERIFIED) {
                 TransactionState txn = idToRunningTransactionState.get(id);
                 ChangelogWritePlan.Probe probe = txn == null ? null : txn.getChangelogProbe(job);
                 if (probe != null) {
                     probes.put(id, probe);
+                    // Final commit assigns partition versions. Until then this transaction
+                    // may overlap private verification, but it must remain in the pending set.
+                    if (txn.getTransactionStatus() == TransactionStatus.PRECOMMITTED) {
+                        precommitted.add(id);
+                    }
                 }
             }
         });
-        return new CommitCheck(job, changelogActivity, before, pending, probes, publishedSources(job));
+        return new CommitCheck(job, changelogActivity, before, pending, probes, precommitted, publishedSources(job));
     }
 
     public CommitStatus recheckChangelogCommits(OlapTable table, CommitCheck check) {
