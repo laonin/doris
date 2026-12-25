@@ -17,6 +17,7 @@
 
 #include "service/backend_service.h"
 
+#include <exception>
 #include <limits>
 
 #include <absl/strings/str_split.h>
@@ -73,12 +74,12 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/txn/txn_manager.h"
 #include "udf/python/python_env.h"
+#include "service/changelog_activation.h"
+#include "util/client_cache.h"
 #if defined(BE_TEST) && !defined(BE_BENCHMARK)
 #include <gen_cpp/FrontendService.h>
 
 #include "service/backend_options.h"
-#include "service/changelog_activation.h"
-#include "util/client_cache.h"
 #include "util/thrift_rpc_helper.h"
 #include "storage/changelog.h"
 #include "storage/tablet/staged_changelog_write.h"
@@ -907,6 +908,39 @@ void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPair
         return;
     }
     _engine.tablet_manager()->switch_changelog_pair(request).to_thrift(&result);
+}
+#else
+void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPairRequest& request) {
+    // Only preparation is enabled here. In particular, a grant cannot open PUBLISH.
+    if (config::is_cloud_mode() || !config::enable_feature_changelog ||
+        !request.__isset.action || request.action == TChangelogPairAction::PUBLISH) {
+        BaseBackendService::switch_changelog_pair(result, request);
+        return;
+    }
+    auto fetch = [this](const TNetworkAddress& master, const TChangelogReplicaLookup& ask,
+                        TChangelogPreparationGrant& grant) -> Status {
+        auto* cache = _exec_env->frontend_client_cache();
+        if (!cache) {
+            return Status::RpcError("Missing frontend client cache");
+        }
+        // ThriftRpcHelper retries transport errors. This lookup consumes a single dispatch.
+        Status status;
+        FrontendServiceConnection client(cache, master, config::thrift_rpc_timeout_ms, &status,
+                                         /*max_retries=*/0);
+        if (!status.ok()) {
+            return status;
+        }
+        try {
+            client->lookupChangelogPreparation(grant, ask);
+        } catch (const std::exception&) {
+            client.discard();
+            return Status::RpcError("Changelog preparation RPC failed");
+        }
+        return Status::OK();
+    };
+    changelog_pair::apply_preparation(*_engine.tablet_manager(),
+                                      _exec_env ? _exec_env->cluster_info() : nullptr, request, fetch)
+            .to_thrift(&result);
 }
 #endif
 

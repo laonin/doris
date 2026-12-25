@@ -20,10 +20,67 @@
 #include <gen_cpp/BackendService_types.h>
 #include <gen_cpp/FrontendService_types.h>
 
+#include <cstdint>
+#include <limits>
+
 #include "runtime/cluster_info.h"
 #include "storage/tablet/tablet_manager.h"
 
 namespace doris::changelog_pair {
+
+// A preparation grant covers one request, never a published activation. Consume it
+// before registering either tablet. Even a valid grant must pass all local checks.
+template <typename Fetch>
+Status apply_preparation(TabletManager& manager, const ClusterInfo* cluster,
+                         const TChangelogPairRequest& op, Fetch&& fetch) {
+    const auto& f = op.__isset;
+    if (!f.action || (op.action != TChangelogPairAction::PREPARE &&
+                      op.action != TChangelogPairAction::CANCEL &&
+                      op.action != TChangelogPairAction::CATCH_UP)) {
+        return Status::InvalidArgument("Expected a changelog preparation action");
+    }
+    const bool catch_up = op.action == TChangelogPairAction::CATCH_UP;
+    if (f.catch_up_version != catch_up || !f.companion || !op.companion.__isset.version ||
+        (catch_up && (op.catch_up_version < op.companion.version ||
+                      op.catch_up_version == std::numeric_limits<int64_t>::max()))) {
+        return Status::InvalidArgument("Invalid changelog preparation range");
+    }
+    if (!cluster || !f.dispatch_id || (op.dispatch_id.hi == 0 && op.dispatch_id.lo == 0) ||
+        !f.leader_epoch || !f.dispatch_db_id || op.dispatch_db_id <= 0 || !f.job_id ||
+        op.job_id <= 0 || !f.period_id || op.period_id != op.job_id || !f.base_replica_id ||
+        op.base_replica_id <= 0 || !f.path_hash || op.path_hash == -1) {
+        return Status::RpcError("Missing changelog preparation identity or route");
+    }
+    const auto route = cluster->changelog_route();
+    if (!route || route->leader_epoch != op.leader_epoch) {
+        return Status::RpcError("No matching changelog leader heartbeat");
+    }
+    TChangelogReplicaLookup ask;
+    ask.__set_dispatch_id(op.dispatch_id);
+    ask.__set_leader_epoch(route->leader_epoch);
+    ask.__set_backend_id(route->backend);
+    ask.__set_process_epoch(route->process_epoch);
+    ask.__set_base_replica_id(op.base_replica_id);
+    ask.__set_path_hash(op.path_hash);
+    TChangelogPreparationGrant grant;
+    if (!fetch(route->master, ask, grant).ok()) {
+        return Status::RpcError("Changelog preparation lookup failed");
+    }
+    const auto& g = grant.__isset;
+    if (!g.dispatch_id || !(grant.dispatch_id == op.dispatch_id) || !g.leader_epoch ||
+        grant.leader_epoch != route->leader_epoch || !g.backend_id ||
+        grant.backend_id != route->backend || !g.process_epoch ||
+        grant.process_epoch != route->process_epoch || !g.path_hash ||
+        grant.path_hash != op.path_hash || !g.db_id || grant.db_id != op.dispatch_db_id ||
+        !g.job_id || grant.job_id != op.job_id || !g.period_id || grant.period_id != op.period_id ||
+        !g.base_replica_id || grant.base_replica_id != op.base_replica_id || !g.action ||
+        grant.action != static_cast<int32_t>(op.action) || g.catch_up_version != catch_up ||
+        (catch_up && grant.catch_up_version != op.catch_up_version) || !g.companion ||
+        !(grant.companion == op.companion) || cluster->changelog_route() != route) {
+        return Status::RpcError("Unconfirmed or stale changelog preparation grant");
+    }
+    return manager.switch_changelog_pair(op);
+}
 
 // The sender cannot select the callback address or supply its own activation.
 // TabletManager invokes this before acquiring any tablet or migration lock.

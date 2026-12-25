@@ -2623,6 +2623,170 @@ TEST_F(ChangelogPairManagerTest, PublishWaitsForMissingCompanionVersion) {
     EXPECT_EQ(102, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
 }
 
+// The fixture has real base/companion storage. Substitute only the FE callback.
+struct PreparationLeader {
+    ClusterInfo cluster;
+    TNetworkAddress master;
+    TChangelogPreparationGrant grant;
+    int calls = 0;
+
+    PreparationLeader() {
+        master.__set_hostname("leader");
+        master.__set_port(9020);
+    }
+
+    TChangelogPairRequest dispatch(TChangelogPairRequest request, int64_t serial) {
+        TUniqueId id;
+        id.__set_hi(41);
+        id.__set_lo(serial);
+        request.__set_dispatch_id(id);
+        request.__set_leader_epoch(31);
+        request.__set_dispatch_db_id(7);
+        request.__set_period_id(request.job_id);
+        grant = TChangelogPreparationGrant();
+        grant.__set_dispatch_id(id);
+        grant.__set_leader_epoch(31);
+        grant.__set_backend_id(91);
+        grant.__set_process_epoch(5001);
+        grant.__set_path_hash(request.path_hash);
+        grant.__set_db_id(7);
+        grant.__set_job_id(request.job_id);
+        grant.__set_period_id(request.period_id);
+        grant.__set_base_replica_id(request.base_replica_id);
+        grant.__set_action(static_cast<int32_t>(request.action));
+        grant.__set_companion(request.companion);
+        if (request.__isset.catch_up_version) {
+            grant.__set_catch_up_version(request.catch_up_version);
+        }
+        return request;
+    }
+
+    Status run(TabletManager* manager, const TChangelogPairRequest& request) {
+        return changelog_pair::apply_preparation(
+                *manager, &cluster, request,
+                [&](const TNetworkAddress& dest, const TChangelogReplicaLookup& ask,
+                    TChangelogPreparationGrant& answer) {
+                    ++calls;
+                    EXPECT_EQ(master, dest);
+                    EXPECT_EQ(request.dispatch_id, ask.dispatch_id);
+                    EXPECT_EQ(31, ask.leader_epoch);
+                    EXPECT_EQ(91, ask.backend_id);
+                    EXPECT_EQ(5001, ask.process_epoch);
+                    EXPECT_EQ(201, ask.base_replica_id);
+                    EXPECT_EQ(request.path_hash, ask.path_hash);
+                    answer = grant;
+                    grant = TChangelogPreparationGrant(); // the FE consumes this dispatch once
+                    return Status::OK();
+                });
+    }
+};
+
+TEST_F(ChangelogPairManagerTest, PreparationGrantRequiresExactDispatchAndFullTemplate) {
+    PreparationLeader leader;
+    auto request = leader.dispatch(op, 1);
+    const auto expected = leader.grant;
+    auto retry = [&] {
+        EXPECT_EQ(TStatusCode::THRIFT_RPC_ERROR, leader.run(mgr, request).to_thrift().status_code);
+        EXPECT_FALSE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+        EXPECT_FALSE(mgr->get_tablet(102));
+    };
+    retry();
+    leader.cluster.update_changelog_route(leader.master, 31, 91, 5001);
+    request.__isset.dispatch_db_id = false;
+    retry();
+    request.__isset.dispatch_db_id = true;
+    request.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(leader.run(mgr, request).ok());
+    request.__set_action(Action::PREPARE);
+    EXPECT_EQ(0, leader.calls);
+
+    auto reject = [&](auto change) {
+        leader.grant = expected;
+        change(leader.grant);
+        int before = leader.calls;
+        retry();
+        EXPECT_EQ(before + 1, leader.calls);
+    };
+    reject([](auto& g) { g.__isset.dispatch_id = false; });
+    reject([](auto& g) { g.dispatch_id.lo++; });
+    reject([](auto& g) { g.leader_epoch++; });
+    reject([](auto& g) { g.backend_id++; });
+    reject([](auto& g) { g.process_epoch++; });
+    reject([](auto& g) { g.path_hash ^= 1; });
+    reject([](auto& g) { g.db_id++; });
+    reject([](auto& g) { g.job_id++; });
+    reject([](auto& g) { g.period_id++; });
+    reject([](auto& g) { g.base_replica_id++; });
+    reject([](auto& g) { g.__isset.action = false; });
+    reject([](auto& g) { g.action = static_cast<int32_t>(Action::CANCEL); });
+    reject([](auto& g) { g.__isset.companion = false; });
+    reject([](auto& g) { g.__set_catch_up_version(5); });
+    reject([](auto& g) { g.companion.__set_in_restore_mode(false); });
+    reject([](auto& g) { g.companion.tablet_schema.columns.front().__set_column_name("other"); });
+    reject([](auto& g) { g.companion.replica_id++; });
+    reject([](auto& g) { g.companion.version++; });
+}
+
+TEST_F(ChangelogPairManagerTest, PreparationGrantLostReplyAndHeartbeatChangeDoNotWrite) {
+    PreparationLeader leader;
+    leader.cluster.update_changelog_route(leader.master, 31, 91, 5001);
+    const auto request = leader.dispatch(op, 1);
+    int calls = 0;
+    auto attempt = [&](bool lost) {
+        return changelog_pair::apply_preparation(
+                *mgr, &leader.cluster, request, [&](const auto&, const auto&, auto& answer) {
+                    ++calls;
+                    answer = leader.grant;
+                    if (lost) {
+                        return Status::InternalError("lost callback response");
+                    }
+                    leader.cluster.update_changelog_route(leader.master, 32, 91, 5001);
+                    return Status::OK();
+                });
+    };
+    EXPECT_EQ(TStatusCode::THRIFT_RPC_ERROR, attempt(true).to_thrift().status_code);
+    EXPECT_EQ(1, calls);
+    EXPECT_EQ(TStatusCode::THRIFT_RPC_ERROR, attempt(false).to_thrift().status_code);
+    EXPECT_EQ(TStatusCode::THRIFT_RPC_ERROR, attempt(false).to_thrift().status_code);
+    EXPECT_EQ(2, calls);
+    EXPECT_FALSE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    EXPECT_FALSE(mgr->get_tablet(102));
+}
+
+TEST_F(ChangelogPairManagerTest, PreparationGrantPreservesVersionAndCancellationFences) {
+    PreparationLeader leader;
+    leader.cluster.update_changelog_route(leader.master, 31, 91, 5001);
+    auto prepare = leader.dispatch(op, 1);
+    ASSERT_TRUE(leader.run(mgr, prepare).ok());
+    ASSERT_TRUE(mgr->get_tablet(102));
+    EXPECT_EQ(TStatusCode::THRIFT_RPC_ERROR, leader.run(mgr, prepare).to_thrift().status_code);
+    ASSERT_TRUE(leader.run(mgr, leader.dispatch(op, 2)).ok());
+    ASSERT_TRUE(leader.run(mgr, leader.dispatch(catch_up(5), 3)).ok());
+    // Matching FE authorization cannot substitute for missing local base history.
+    EXPECT_FALSE(leader.run(mgr, leader.dispatch(catch_up(6), 4)).ok());
+    ASSERT_TRUE(advance(101, 6).ok());
+    auto next = leader.dispatch(catch_up(6), 5);
+    leader.grant.__set_catch_up_version(5);
+    EXPECT_EQ(TStatusCode::THRIFT_RPC_ERROR, leader.run(mgr, next).to_thrift().status_code);
+    next = leader.dispatch(catch_up(6), 6);
+    leader.grant.__isset.catch_up_version = false;
+    EXPECT_EQ(TStatusCode::THRIFT_RPC_ERROR, leader.run(mgr, next).to_thrift().status_code);
+    EXPECT_EQ(Version(0, 5), mgr->get_tablet(102)->max_version());
+    ASSERT_TRUE(leader.run(mgr, leader.dispatch(catch_up(6), 7)).ok());
+    EXPECT_EQ(Version(6, 6), mgr->get_tablet(102)->max_version());
+
+    auto cancel = op;
+    cancel.__set_action(Action::CANCEL);
+    auto wrong = leader.dispatch(cancel, 8);
+    leader.grant.__set_action(static_cast<int32_t>(Action::PREPARE));
+    EXPECT_EQ(TStatusCode::THRIFT_RPC_ERROR, leader.run(mgr, wrong).to_thrift().status_code);
+    ASSERT_TRUE(mgr->get_tablet(102));
+    ASSERT_TRUE(leader.run(mgr, leader.dispatch(cancel, 9)).ok());
+    EXPECT_FALSE(mgr->get_tablet(102));
+    EXPECT_FALSE(leader.run(mgr, leader.dispatch(op, 10)).ok());
+    EXPECT_FALSE(mgr->get_tablet(102));
+}
+
 TEST_F(ChangelogPairManagerTest, CatchUpAtStartConfirmsEachPartitionThroughPairRpc) {
     TChangelogPairRequest other;
     ASSERT_TRUE(create_base(dir.get(), 457, 103, 203, 9, &other).ok());
