@@ -115,4 +115,14 @@ std::shared_ptr<const TabletManager::ChangelogActivation> lookup_dispatched(
     return cluster.changelog_route() == route ? result : nullptr;
 }
 
+// Route PUBLISH exclusively through the durable-decision overload. The lookup
+// runs before either tablet is reserved, including on a retry after a lost reply.
+template <typename Fetch>
+Status apply_publication(TabletManager& manager, const ClusterInfo& cluster,
+                         const TChangelogPairRequest& op, Fetch&& fetch) {
+    return manager.switch_changelog_pair(op, [&](int64_t, int64_t) {
+        return lookup_dispatched(cluster, op, fetch);
+    });
+}
+
 } // namespace doris::changelog_pair

@@ -896,6 +896,43 @@ protected:
         placement.continuous_through = 6;
     }
 
+    static TChangelogReplicaActivation activation_reply(const Activation& d) {
+        const auto& entry = d.mapping.entries(0);
+        TChangelogWriteColumnMapping column;
+        column.__set_source_column_unique_id(entry.source_column_unique_id());
+        column.__set_current_column_unique_id(entry.current_column_unique_id());
+        TChangelogWriteColumnMappings mapping;
+        mapping.__set_entries({column});
+        mapping.__set_need_historical_value(false);
+        TChangelogReplicaActivation wire;
+        wire.__set_activation_version(2);
+        wire.__set_leader_epoch(31);
+        wire.__set_backend_id(91);
+        wire.__set_process_epoch(5001);
+        wire.__set_path_hash(d.base_replicas.at(201).prepared.path_hash());
+        wire.__set_db_id(7);
+        wire.__set_table_id(123);
+        wire.__set_job_id(11);
+        wire.__set_source_period_id(0);
+        wire.__set_start_tso(500);
+        wire.__set_base_index_id(81);
+        wire.__set_companion_index_id(82);
+        wire.__set_base_replica_id(201);
+        wire.__set_base_tablet_id(101);
+        wire.__set_mapping(mapping);
+        wire.__set_frozen(5);
+        wire.__set_committed(6);
+        wire.__set_continuous_through(6);
+        wire.__set_last_event_tso(500);
+        wire.__set_partition_id(456);
+        wire.__set_companion_tablet_id(102);
+        wire.__set_companion_replica_id(202);
+        wire.__set_base_schema_hash(3333);
+        wire.__set_companion_schema_hash(4444);
+        wire.__set_start_version(5);
+        return wire;
+    }
+
     // Publish via the transaction manager with an independently supplied mapping.
     // Keep the standalone keys until a normal checkpoint. Zero-row transactions
     // are still versions; neither tablet may be inferred from the other.
@@ -1055,6 +1092,75 @@ DORIS_TEST_SUITE_CONFIG(ChangelogPairManagerTest) {
     config::txn_shard_size = 1;
 }
 
+TEST_F(ChangelogPairManagerTest, DispatchPublicationRequiresLiveDecisionAndSurvivesLostReply) {
+    Activation d;
+    ASSERT_NO_FATAL_FAILURE(activation_fixture(&d, true));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    ClusterInfo cluster;
+    TNetworkAddress leader;
+    leader.__set_hostname("localhost");
+    leader.__set_port(9020);
+    cluster.update_changelog_route(leader, 31, 91, 5001);
+    auto wire = activation_reply(d);
+    auto request = op;
+    request.__set_action(Action::PUBLISH);
+    request.__set_dispatch_db_id(7);
+    request.__set_leader_epoch(31);
+    int calls = 0;
+    auto apply = [&](int64_t dispatch, bool change_leader = false) {
+        TUniqueId id;
+        id.__set_hi(71);
+        id.__set_lo(dispatch);
+        request.__set_dispatch_id(id);
+        return changelog_pair::apply_publication(
+                *mgr, cluster, request, [&](const auto& target, const auto& ask, auto& answer) {
+                    ++calls;
+                    EXPECT_EQ(leader, target);
+                    EXPECT_EQ(id, ask.dispatch_id);
+                    EXPECT_EQ(91, ask.backend_id);
+                    EXPECT_EQ(5001, ask.process_epoch);
+                    EXPECT_EQ(201, ask.base_replica_id);
+                    answer = wire;
+                    if (change_leader) {
+                        cluster.update_changelog_route(leader, 32, 91, 5001);
+                    }
+                    return Status::OK();
+                });
+    };
+    request.__set_catch_up_version(6);
+    EXPECT_FALSE(apply(1).ok());
+    request.__isset.catch_up_version = false;
+    EXPECT_EQ(0, calls);
+    wire.__set_process_epoch(5002);
+    EXPECT_FALSE(apply(2).ok());
+    wire.__set_process_epoch(5001);
+    EXPECT_FALSE(apply(3, true).ok());
+    EXPECT_FALSE(apply(4).ok());
+    EXPECT_EQ(2, calls);
+    EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+
+    request.__set_leader_epoch(32);
+    wire.__set_leader_epoch(32);
+    ASSERT_TRUE(prepare_writer(false).ok());
+    EXPECT_FALSE(apply(5).ok());
+    ASSERT_TRUE(rollback_writer().ok());
+    const auto uid = mgr->get_tablet(102)->tablet_uid();
+    ASSERT_TRUE(apply(6).ok());
+    // Lose the response and restart before the FE sends a fresh dispatch.
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(apply(7).ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    EXPECT_TRUE(uid == mgr->get_tablet(102)->tablet_uid());
+    EXPECT_EQ(102, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+    EXPECT_FALSE(cancel(op).ok());
+    wire.__set_start_tso(499);
+    EXPECT_FALSE(apply(8).ok());
+    EXPECT_EQ(6, calls);
+}
+
 TEST_F(ChangelogPairManagerTest, DecodeInstalledReplicaOnlyForCurrentProcessAndRequest) {
     Activation d;
     ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
@@ -1063,39 +1169,7 @@ TEST_F(ChangelogPairManagerTest, DecodeInstalledReplicaOnlyForCurrentProcessAndR
     BackendOptions::set_backend_id(91);
     auto request = op;
     request.__set_action(Action::PUBLISH);
-    const auto& entry = d.mapping.entries(0);
-    TChangelogWriteColumnMapping column;
-    column.__set_source_column_unique_id(entry.source_column_unique_id());
-    column.__set_current_column_unique_id(entry.current_column_unique_id());
-    TChangelogWriteColumnMappings mapping;
-    mapping.__set_entries({column});
-    mapping.__set_need_historical_value(false);
-    TChangelogReplicaActivation wire;
-    wire.__set_activation_version(2);
-    wire.__set_leader_epoch(31);
-    wire.__set_backend_id(91);
-    wire.__set_process_epoch(5001);
-    wire.__set_path_hash(d.base_replicas.at(201).prepared.path_hash());
-    wire.__set_db_id(7);
-    wire.__set_table_id(123);
-    wire.__set_job_id(11);
-    wire.__set_source_period_id(0);
-    wire.__set_start_tso(500);
-    wire.__set_base_index_id(81);
-    wire.__set_companion_index_id(82);
-    wire.__set_base_replica_id(201);
-    wire.__set_base_tablet_id(101);
-    wire.__set_mapping(mapping);
-    wire.__set_frozen(5);
-    wire.__set_committed(6);
-    wire.__set_continuous_through(6);
-    wire.__set_last_event_tso(500);
-    wire.__set_partition_id(456);
-    wire.__set_companion_tablet_id(102);
-    wire.__set_companion_replica_id(202);
-    wire.__set_base_schema_hash(3333);
-    wire.__set_companion_schema_hash(4444);
-    wire.__set_start_version(5);
+    auto wire = activation_reply(d);
     {
         ClusterInfo cluster;
         TNetworkAddress leader;

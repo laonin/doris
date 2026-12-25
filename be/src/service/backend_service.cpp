@@ -25,6 +25,7 @@
 #include <gen_cpp/BackendService.h>
 #include <gen_cpp/BackendService_types.h>
 #include <gen_cpp/Data_types.h>
+#include <gen_cpp/FrontendService.h>
 #include <gen_cpp/FrontendService_types.h>
 #include <gen_cpp/Metrics_types.h>
 #include <gen_cpp/PaloInternalService_types.h>
@@ -77,10 +78,7 @@
 #include "service/changelog_activation.h"
 #include "util/client_cache.h"
 #if defined(BE_TEST) && !defined(BE_BENCHMARK)
-#include <gen_cpp/FrontendService.h>
-
 #include "service/backend_options.h"
-#include "util/thrift_rpc_helper.h"
 #include "storage/changelog.h"
 #include "storage/tablet/staged_changelog_write.h"
 #include "util/debug_points.h"
@@ -855,7 +853,10 @@ void BackendService::inspect_changelog_write(TChangelogInspectResult& result,
     result.__set_status(status);
 }
 
+#endif
+
 void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPairRequest& request) {
+#if defined(BE_TEST) && !defined(BE_BENCHMARK)
     // Scope the opt-in to one test job and period. Publication additionally
     // requires an in-flight lookup against the heartbeat-selected master.
     if (config::is_cloud_mode() || !request.__isset.job_id || !request.__isset.period_id ||
@@ -868,27 +869,50 @@ void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPair
         Status::InvalidArgument("Missing changelog pair action").to_thrift(&result);
         return;
     }
+#else
+    if (config::is_cloud_mode() || !config::enable_feature_changelog || !request.__isset.action) {
+        BaseBackendService::switch_changelog_pair(result, request);
+        return;
+    }
+#endif
+    auto lookup_once = [this](const TNetworkAddress& master, auto&& lookup) -> Status {
+        auto* cache = _exec_env->frontend_client_cache();
+        if (!cache) {
+            return Status::RpcError("Missing frontend client cache");
+        }
+        // Each callback consumes a single dispatch. Only the FE may start a new attempt.
+        Status status;
+        FrontendServiceConnection client(cache, master, config::thrift_rpc_timeout_ms, &status,
+                                         /*max_retries=*/0);
+        if (!status.ok()) {
+            return status;
+        }
+        try {
+            lookup(client);
+        } catch (const std::exception&) {
+            client.discard();
+            return Status::RpcError("Changelog decision lookup failed");
+        }
+        return Status::OK();
+    };
     if (request.action == TChangelogPairAction::PUBLISH) {
         if (!_exec_env || !_exec_env->cluster_info() || !request.__isset.dispatch_id ||
             !request.__isset.leader_epoch || !request.__isset.dispatch_db_id) {
             BaseBackendService::switch_changelog_pair(result, request);
             return;
         }
-        auto lookup = [&](int64_t, int64_t) {
-            return changelog_pair::lookup_dispatched(
-                    *_exec_env->cluster_info(), request,
-                    [](const TNetworkAddress& master, const TChangelogReplicaLookup& ask,
-                       TChangelogReplicaActivation& answer) {
-                        return ThriftRpcHelper::rpc<FrontendServiceClient>(
-                                master.hostname, master.port, [&](FrontendServiceConnection& client) {
-                                    answer = TChangelogReplicaActivation();
-                                    client->lookupChangelogReplica(answer, ask);
-                                });
-                    });
+        auto fetch = [&](const TNetworkAddress& master, const TChangelogReplicaLookup& ask,
+                         TChangelogReplicaActivation& answer) {
+            return lookup_once(master, [&](FrontendServiceConnection& client) {
+                client->lookupChangelogReplica(answer, ask);
+            });
         };
-        _engine.tablet_manager()->switch_changelog_pair(request, lookup).to_thrift(&result);
+        changelog_pair::apply_publication(*_engine.tablet_manager(), *_exec_env->cluster_info(),
+                                          request, fetch)
+                .to_thrift(&result);
         return;
     }
+#if defined(BE_TEST) && !defined(BE_BENCHMARK)
     if (request.__isset.dispatch_id || request.__isset.leader_epoch ||
         request.__isset.dispatch_db_id) {
         Status::InvalidArgument("Unexpected changelog dispatch fields").to_thrift(&result);
@@ -908,41 +932,18 @@ void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPair
         return;
     }
     _engine.tablet_manager()->switch_changelog_pair(request).to_thrift(&result);
-}
 #else
-void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPairRequest& request) {
-    // Only preparation is enabled here. In particular, a grant cannot open PUBLISH.
-    if (config::is_cloud_mode() || !config::enable_feature_changelog ||
-        !request.__isset.action || request.action == TChangelogPairAction::PUBLISH) {
-        BaseBackendService::switch_changelog_pair(result, request);
-        return;
-    }
-    auto fetch = [this](const TNetworkAddress& master, const TChangelogReplicaLookup& ask,
-                        TChangelogPreparationGrant& grant) -> Status {
-        auto* cache = _exec_env->frontend_client_cache();
-        if (!cache) {
-            return Status::RpcError("Missing frontend client cache");
-        }
-        // ThriftRpcHelper retries transport errors. This lookup consumes a single dispatch.
-        Status status;
-        FrontendServiceConnection client(cache, master, config::thrift_rpc_timeout_ms, &status,
-                                         /*max_retries=*/0);
-        if (!status.ok()) {
-            return status;
-        }
-        try {
+    auto fetch = [&](const TNetworkAddress& master, const TChangelogReplicaLookup& ask,
+                     TChangelogPreparationGrant& grant) {
+        return lookup_once(master, [&](FrontendServiceConnection& client) {
             client->lookupChangelogPreparation(grant, ask);
-        } catch (const std::exception&) {
-            client.discard();
-            return Status::RpcError("Changelog preparation RPC failed");
-        }
-        return Status::OK();
+        });
     };
     changelog_pair::apply_preparation(*_engine.tablet_manager(),
                                       _exec_env ? _exec_env->cluster_info() : nullptr, request, fetch)
             .to_thrift(&result);
-}
 #endif
+}
 
 Status BackendService::start_thrift_dependencies() {
     _agent_server->start_workers(_engine, _exec_env);
