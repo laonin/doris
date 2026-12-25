@@ -106,6 +106,24 @@ public:
         return verify(plan, pair, partition_id, path_hash, base, companion, rows);
     }
 
+    // The base marker is never an event time. A separate transaction-journal
+    // stamp and the frozen version cut must both place this write after B.
+    static std::optional<StagedWriteSource> capture_ordered(
+            const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
+            int64_t partition_id, int64_t path_hash, const TabletMetaPB& base,
+            const TabletMetaPB& companion, const RowsetMetaPB& rows, int64_t version,
+            int64_t prefix, int64_t lower_bound, int64_t event_tso) {
+        if (!pair.has_start_version() || prefix < pair.start_version() || version <= prefix ||
+            lower_bound <= 0 || event_tso < lower_bound ||
+            event_tso == std::numeric_limits<int64_t>::max() || rows.rowset_state() != VISIBLE ||
+            rows.start_version() != version || rows.end_version() != version ||
+            !rows.commit_tso().has_start_tso() || !rows.commit_tso().has_end_tso() ||
+            rows.commit_tso().start_tso() != -1 || rows.commit_tso().end_tso() != -1) {
+            return std::nullopt;
+        }
+        return verify(plan, pair, partition_id, path_hash, base, companion, rows);
+    }
+
     // A base publish can outrun the preparation worker. Only a single original
     // version at the independently recorded commit TSO can extend the same proof.
     static std::optional<StagedWriteSource> capture_visible(

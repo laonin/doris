@@ -153,8 +153,10 @@ public final class ChangelogWritePlan {
         private final Probe probe;
         private final Map<Long, Long> versions;
         private final long commitTso;
+        private final long stagedCommitTso;
 
-        Published(Probe probe, Map<Long, Long> versions, long commitTso) {
+        Published(Probe probe, Map<Long, Long> versions, long commitTso, long stagedCommitTso) {
+            this.stagedCommitTso = stagedCommitTso;
             this.probe = probe;
             this.versions = Map.copyOf(versions);
             this.commitTso = commitTso;
@@ -170,6 +172,14 @@ public final class ChangelogWritePlan {
 
         public boolean isBaseOnly() {
             return commitTso == -1;
+        }
+
+        public Map<Long, Long> getVersions() {
+            return versions;
+        }
+
+        public long getEventTso() {
+            return isBaseOnly() ? stagedCommitTso : commitTso;
         }
 
         public long getCommitTso() {

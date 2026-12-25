@@ -24,6 +24,7 @@ import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.LocalReplica;
@@ -47,6 +48,7 @@ import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.system.Backend;
+import org.apache.doris.system.BackendHbResponse;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.BackendService;
 import org.apache.doris.thrift.TChangelogInspectRequest;
@@ -69,6 +71,7 @@ import org.apache.doris.transaction.TransactionStatus;
 import org.apache.doris.transaction.TxnWriteSchemaSnapshot;
 import org.apache.doris.tso.TSOService;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.gson.JsonObject;
 import org.apache.thrift.TException;
 import org.junit.jupiter.api.Assertions;
@@ -577,6 +580,125 @@ class ChangelogStagedSchemaTest {
         Mockito.verify(pool, Mockito.times(2)).borrowObject(address);
     }
 
+    private Backend cleanupBackend(long id, long process) {
+        Backend backend = new Backend(id, "be" + id, 9050);
+        backend.setBePort(9060);
+        BackendHbResponse heartbeat = new BackendHbResponse(id, 9060, 8040, 8060, System.currentTimeMillis(),
+                process, "new", "mix", 0, 0, false, 0);
+        heartbeat.setOnlineChangelogSupported(true);
+        backend.handleHbResponse(heartbeat, false);
+        DiskInfo disk = new DiskInfo("/data");
+        disk.setPathHash(300 + id);
+        backend.setDisks(ImmutableMap.of("/data", disk));
+        return backend;
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void cancellationRejectsOldClientAfterBackendReuseRestartAndDiskChange() throws Exception {
+        Env env = leader(existingTable());
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        Backend original = cleanupBackend(9L, 11L);
+        Backend replacement = cleanupBackend(9L, 11L);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(original);
+        DiskInfo disk = replacement.getDisks().get("/data");
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        TNetworkAddress address = new TNetworkAddress("be9", 9060);
+        Mockito.when(pool.borrowObject(address)).thenReturn(client);
+        TChangelogPairRequest op = new TChangelogPairRequest().setAction(TChangelogPairAction.CANCEL)
+                .setPathHash(309L);
+        AtomicLong calls = new AtomicLong();
+        Mockito.when(client.switchChangelogPair(op)).thenAnswer(call -> {
+            long n = calls.incrementAndGet();
+            if (n == 1) {
+                Mockito.when(cluster.getBackend(9L)).thenReturn(replacement);
+            } else if (n == 2) {
+                replacement.setLastStartTime(12L);
+            } else if (n == 3) {
+                disk.setPathHash(999L);
+            } else if (n == 4) {
+                replacement.setBePort(9061);
+            }
+            return new TStatus(TStatusCode.OK);
+        });
+        for (int attempt = 0; attempt < 3; attempt++) {
+            Assertions.assertThrows(TException.class, () -> ChangelogPreparation.send(env, pool, 9L, op));
+        }
+        Assertions.assertThrows(TException.class, () -> ChangelogPreparation.send(env, pool, 9L, op));
+        Assertions.assertEquals(3, calls.get(), "a different disk must not receive the retry");
+        disk.setPathHash(309L);
+        Assertions.assertThrows(TException.class, () -> ChangelogPreparation.send(env, pool, 9L, op));
+        Mockito.verify(pool, Mockito.times(4)).invalidateObject(address, client);
+        replacement.setBePort(9060);
+        Assertions.assertEquals(TStatusCode.OK, ChangelogPreparation.send(env, pool, 9L, op).getStatusCode());
+        Mockito.verify(pool).returnObject(address, client);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void cleanupRechecksEarlierRepliesAndRetriesFrozenPairsAfterOfflineDiskReturns() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        env.recordChangelogSwitchIntent(job.cancelled());
+        table.getPartition(4).getBaseIndex().getTablet(104).getReplicaByBackendId(9).setPathHash(999);
+        Map<Long, Backend> nodes = new HashMap<>();
+        nodes.put(9L, cleanupBackend(9L, 11L));
+        nodes.put(10L, cleanupBackend(10L, 12L));
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        Mockito.when(cluster.getBackend(Mockito.anyLong())).thenAnswer(call -> nodes.get(call.getArgument(0)));
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        List<Long> sent = new ArrayList<>();
+        AtomicLong calls = new AtomicLong();
+        Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
+            TChangelogPairRequest op = call.getArgument(0);
+            var pair = job.getPlacement().getPairs().get(op.getBaseReplicaId());
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(job.getJobId(), op.getJobId());
+            Assertions.assertEquals(pair.getPathHash(), op.getPathHash());
+            Assertions.assertEquals(pair.getCompanionId(), op.getCompanion().getTabletId());
+            Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+            sent.add(op.getBaseReplicaId());
+            if (calls.incrementAndGet() == 4) {
+                // Invalidate only a previous destination. The last RPC endpoint stays unchanged.
+                long other = pair.getBackendId() == 9 ? 10L : 9L;
+                nodes.put(other, cleanupBackend(other, 13L));
+            }
+            return new TStatus(TStatusCode.OK);
+        });
+        var sender = ChangelogPreparation.client(env, pool);
+        ChangelogPreparation.Recovery recovery = new ChangelogPreparation.Recovery();
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertEquals(4, sent.size());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, table.getChangelogSwitchIntent().getState());
+
+        Backend returning = nodes.get(9L);
+        returning.setAlive(false);
+        sent.clear();
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertEquals(Set.of(410L, 510L), Set.copyOf(sent));
+        returning.setAlive(true);
+        DiskInfo disk = returning.getDisks().get("/data");
+        disk.setState(DiskInfo.DiskState.OFFLINE);
+        sent.clear();
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertEquals(Set.of(410L, 510L), Set.copyOf(sent));
+        Assertions.assertEquals(2, journal.size());
+        disk.setState(DiskInfo.DiskState.ONLINE);
+        sent.clear();
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertEquals(job.getPlacement().getPairs().keySet(), Set.copyOf(sent));
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(2).getState());
+        Mockito.verify(pool, Mockito.never()).invalidateObject(Mockito.any(), Mockito.any());
+    }
+
     @Test
     void independentlyTracksVisibleAndPendingCommitsWithoutPublishing() throws Exception {
         OlapTable table = existingTable();
@@ -881,6 +1003,90 @@ class ChangelogStagedSchemaTest {
             return new TStatus(TStatusCode.INTERNAL_ERROR);
         });
         Assertions.assertEquals(List.of(43L, 43L), targets);
+    }
+
+    @Test
+    void movingWritesCannotAdvanceAnExistingCutUntilLeadershipChanges() throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        ChangelogPreparation.begin(env, db, table, plan);
+        ChangelogPreparation.resume(env, table, (be, op) -> new TStatus(TStatusCode.OK));
+        ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+        ChangelogPreparation.Recovery recovery = new ChangelogPreparation.Recovery();
+        recovery.track(job);
+        TSOService clock = Mockito.mock(TSOService.class);
+        Mockito.when(env.getTSOService()).thenReturn(clock);
+        Mockito.when(clock.tryChangelogLowerBound(env)).thenReturn(500L, 700L);
+        Mockito.when(env.getEpoch()).thenReturn(3L);
+        commitBase(table, 4, 42);
+        table.getPartition(4).setVisibleVersionAndTime(41, 123457);
+        List<Long> targets = new ArrayList<>();
+        ChangelogStagedSchema.PairSender moving = (be, op) -> {
+            targets.add(op.getCatchUpVersion());
+            if (targets.size() == 1) {
+                table.writeLock();
+                try {
+                    commitBase(table, 4, 45);
+                    table.getPartition(4).setVisibleVersionAndTime(45, 123458);
+                } finally {
+                    table.writeUnlock();
+                }
+            }
+            return new TStatus(TStatusCode.OK);
+        };
+        recovery.schedule(env, Runnable::run, moving);
+        Assertions.assertEquals(List.of(41L, 41L, 42L, 42L), targets);
+        recovery.schedule(env, Runnable::run, moving);
+        Assertions.assertEquals(List.of(41L, 41L, 42L, 42L, 42L, 42L), targets);
+        Assertions.assertTrue(recovery.lastPass(job).contains("sampled lower bound 500"));
+        Assertions.assertTrue(recovery.lastPass(job).contains("partitions missing source versions 1"));
+        Mockito.verify(clock).tryChangelogLowerBound(env);
+        Mockito.when(env.getEpoch()).thenReturn(4L);
+        recovery.schedule(env, Runnable::run, moving);
+        Assertions.assertEquals(List.of(45L, 45L), targets.subList(6, targets.size()));
+        Assertions.assertTrue(recovery.lastPass(job).contains("sampled lower bound 700"));
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    private ChangelogWritePlan.Published source(Map<Long, Long> versions, long tso) {
+        ChangelogWritePlan.Published result = Mockito.mock(ChangelogWritePlan.Published.class);
+        Mockito.when(result.getVersions()).thenReturn(versions);
+        Mockito.when(result.getEventTso()).thenReturn(tso);
+        return result;
+    }
+
+    @Test
+    void cutOrdersWholeTransactionsAndRefusesMissingOrConflictingVersions() throws Exception {
+        var check = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var original = Map.of(4L, new ChangelogPreparation.CatchUpTarget(40, 41, 41),
+                5L, new ChangelogPreparation.CatchUpTarget(50, 50, 50));
+        var latest = Map.of(4L, new ChangelogPreparation.CatchUpTarget(40, 43, 43),
+                5L, new ChangelogPreparation.CatchUpTarget(50, 51, 51));
+        var first = source(Map.of(4L, 42L, 5L, 51L), 500);
+        var second = source(Map.of(4L, 43L), 501);
+        var confirmed = Map.of(4L, 41L);
+        Mockito.when(check.getPublished()).thenReturn(Map.of(13L, first, 2L, second));
+        CommitCut cut = new CommitCut(1, 500, original, confirmed, latest, check);
+        Assertions.assertEquals(List.of(13L, 2L), List.copyOf(cut.ordered.keySet()));
+        Assertions.assertTrue(cut.missing.isEmpty());
+        Assertions.assertThrows(UnsupportedOperationException.class, cut.ordered::clear);
+        Assertions.assertThrows(AnalysisException.class, () -> cut.prefix(original));
+        Mockito.when(check.getPublished()).thenReturn(Map.of(2L, second));
+        CommitCut gap = new CommitCut(1, 500, original, confirmed, latest, check);
+        Assertions.assertTrue(gap.ordered.isEmpty());
+        Assertions.assertEquals(Map.of(4L, 42L, 5L, 51L), gap.missing);
+        var duplicate = source(Map.of(4L, 43L), 500);
+        Mockito.when(check.getPublished()).thenReturn(Map.of(13L, first, 2L, duplicate));
+        Assertions.assertTrue(new CommitCut(1, 500, original, confirmed, latest, check).ordered.isEmpty());
+        var split = source(Map.of(4L, 42L, 5L, 50L), 500);
+        Mockito.when(check.getPublished()).thenReturn(Map.of(13L, split));
+        Assertions.assertTrue(new CommitCut(1, 500, original, confirmed, latest, check).ordered.isEmpty());
+        Mockito.when(check.getPublished()).thenReturn(Map.of(13L, first));
+        Mockito.when(check.getPendingWrites()).thenReturn(Map.of(13L, ChangelogWritePlan.Status.BE_UNVERIFIED));
+        Assertions.assertTrue(new CommitCut(1, 500, original, confirmed, latest, check).ordered.isEmpty());
     }
 
     @Test

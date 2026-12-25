@@ -18,6 +18,7 @@
 package org.apache.doris.alter;
 
 import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MetaIdGenerator.IdGeneratorBuffer;
 import org.apache.doris.catalog.OlapTable;
@@ -43,6 +44,7 @@ import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
 import org.apache.doris.transaction.ChangelogWritePlan.CommitStatus;
+import org.apache.doris.transaction.ChangelogWritePlan.Published;
 import org.apache.doris.tso.TSOService;
 import org.apache.doris.tso.TSOTimestamp;
 
@@ -51,11 +53,14 @@ import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.PrimitiveIterator;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.stream.LongStream;
 
 /** Resumable, pre-publication portion of a changelog enable. No ownership of the writer path. */
@@ -79,7 +84,8 @@ final class ChangelogPreparation {
 
         String lastPass(ChangelogSwitchInfo job) {
             CatchUpPass pass = observations.get(job.getTableId());
-            if (pass == null || pass.job != job || (pass.requested == 0 && pass.unverifiedTransactions == 0)) {
+            if (pass == null || pass.job != job
+                    || (pass.requested == 0 && pass.unverifiedTransactions == 0 && pass.cut == null)) {
                 return "";
             }
             return ", last catch-up " + pass.acknowledged + "/" + pass.requested
@@ -90,7 +96,9 @@ final class ChangelogPreparation {
                     + (pass.cut == null ? ", commit boundary unavailable"
                             : ", sampled lower bound " + pass.cut.lowerBound
                             + ", partitions awaiting prefix " + pass.cut.prefixDebt.size()
-                            + ", partitions advanced after sample " + pass.cut.advancedThrough.size());
+                            + ", partitions advanced after sample " + pass.cut.advancedThrough.size()
+                            + ", ordered source transactions " + pass.cut.ordered.size()
+                            + ", partitions missing source versions " + pass.cut.missing.size());
         }
 
         void track(ChangelogSwitchInfo job) {
@@ -206,17 +214,19 @@ final class ChangelogPreparation {
                 table.readUnlock();
             }
             try {
-                observations.remove(hint.getTableId());
-                CatchUpPass pass = resume(env, table, sender);
+                CatchUpPass previous = observations.get(hint.getTableId());
+                CatchUpPass pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous);
                 // A complete pass may already trail the writers. Take one fresh
                 // observation now, without combining receipts or waiting for quiet.
                 // Bound this work so one hot table cannot monopolize recovery.
                 if (pass != null && pass.prefixAdvanced && pass.requested == pass.acknowledged
                         && ChangelogStagedSchema.isCurrent(env, table, pass.job)) {
-                    pass = resume(env, table, sender);
+                    pass = resumeAt(env, table, sender, System.currentTimeMillis(), pass);
                 }
                 if (pass != null && ChangelogStagedSchema.isCurrent(env, table, pass.job)) {
                     observations.put(hint.getTableId(), pass);
+                } else {
+                    observations.remove(hint.getTableId());
                 }
             } catch (UserException | TException | RuntimeException e) {
                 LOG.warn("Changelog job {} recovery deferred", hint.getJobId(), e);
@@ -243,15 +253,27 @@ final class ChangelogPreparation {
             }
 
             @Override
+            public BooleanSupplier cancel(long backendId, TChangelogPairRequest request) throws TException {
+                if (request.getAction() != TChangelogPairAction.CANCEL || !request.isSetPathHash()) {
+                    throw new TException("Missing frozen changelog cancellation destination");
+                }
+                return withClient(env, pool, backendId, request.getPathHash(), (client, current) -> {
+                    TStatus status = client.switchChangelogPair(request);
+                    return status != null && status.getStatusCode() == TStatusCode.OK ? current : () -> false;
+                });
+            }
+
+            @Override
             public TChangelogInspectResult inspect(TChangelogInspectRequest request) throws TException {
-                return withClient(env, pool, request.getBackendId(), client -> client.inspectChangelogWrite(request));
+                return withClient(env, pool, request.getBackendId(), null,
+                        (client, current) -> client.inspectChangelogWrite(request));
             }
         };
     }
 
     @FunctionalInterface
     private interface Call<T> {
-        T invoke(BackendService.Client client) throws TException;
+        T invoke(BackendService.Client client, BooleanSupplier current) throws TException;
     }
 
     static TStatus send(Env env, GenericPool<BackendService.Client> pool, long backendId,
@@ -261,16 +283,50 @@ final class ChangelogPreparation {
                 && request.getAction() != TChangelogPairAction.CATCH_UP) {
             throw new TException("Invalid action for changelog preparation");
         }
-        return withClient(env, pool, backendId, client -> client.switchChangelogPair(request));
+        Long cancelPath = request.getAction() == TChangelogPairAction.CANCEL ? request.getPathHash() : null;
+        if (cancelPath != null && !request.isSetPathHash()) {
+            throw new TException("Missing frozen changelog cancellation path");
+        }
+        return withClient(env, pool, backendId, cancelPath, (client, current) -> client.switchChangelogPair(request));
+    }
+
+    // Disk reports are a veto, never a substitute for the BE's durable pair checks.
+    private static DiskInfo onlineDisk(Backend backend, long pathHash) {
+        Map<String, DiskInfo> disks = backend.getDisks();
+        if (disks == null) {
+            return null;
+        }
+        DiskInfo match = null;
+        for (DiskInfo disk : disks.values()) {
+            if (disk.getPathHash() == pathHash) {
+                if (match != null || !disk.hasPathHash() || !disk.isAlive()) {
+                    return null;
+                }
+                match = disk;
+            }
+        }
+        return match;
     }
 
     private static <T> T withClient(Env env, GenericPool<BackendService.Client> pool, long backendId,
-            Call<T> call) throws TException {
+            Long cancelPath, Call<T> call) throws TException {
+        long epoch = env.getEpoch();
         Backend backend = env.getClusterInfo().getBackend(backendId);
         if (!env.isMaster() || !env.isReady() || backend == null || !backend.supportsOnlineChangelog()) {
             throw new TException("Changelog endpoint unavailable for backend " + backendId);
         }
         TNetworkAddress address = new TNetworkAddress(backend.getHost(), backend.getBePort());
+        long process = backend.getProcessEpoch();
+        DiskInfo disk = cancelPath == null ? null : onlineDisk(backend, cancelPath);
+        if (cancelPath != null && (backend.getId() != backendId || process <= 0
+                || cancelPath == -1 || disk == null)) {
+            throw new TException("Unverified changelog cancellation destination " + backendId);
+        }
+        BooleanSupplier current = () -> env.isMaster() && env.isReady() && env.getEpoch() == epoch
+                && env.getClusterInfo().getBackend(backendId) == backend && backend.supportsOnlineChangelog()
+                && address.getHostname().equals(backend.getHost()) && address.getPort() == backend.getBePort()
+                && backend.getProcessEpoch() == process
+                && (cancelPath == null || onlineDisk(backend, cancelPath) == disk);
         BackendService.Client client;
         try {
             client = pool.borrowObject(address);
@@ -279,12 +335,13 @@ final class ChangelogPreparation {
         }
         boolean completed = false;
         try {
-            if (!env.isMaster() || !env.isReady() || env.getClusterInfo().getBackend(backendId) != backend
-                    || !backend.supportsOnlineChangelog() || !address.getHostname().equals(backend.getHost())
-                    || address.getPort() != backend.getBePort()) {
+            if (!current.getAsBoolean()) {
                 throw new TException("Changelog endpoint changed while borrowing client");
             }
-            T status = call.invoke(client);
+            T status = call.invoke(client, current);
+            if (!current.getAsBoolean()) {
+                throw new TException("Changelog endpoint changed during RPC");
+            }
             completed = true;
             return status;
         } finally {
@@ -445,13 +502,18 @@ final class ChangelogPreparation {
     static final class CommitCut {
         enum Side { BEFORE, AFTER, UNKNOWN }
 
+        final long epoch;
         final long lowerBound;
         final Map<Long, Long> committed;
         final Map<Long, Long> prefixDebt;
         final Map<Long, Long> advancedThrough;
 
-        CommitCut(long lowerBound, Map<Long, CatchUpTarget> sample, Map<Long, Long> confirmed,
-                Map<Long, CatchUpTarget> latest) {
+        final Map<Long, Published> ordered;
+        final Map<Long, Long> missing;
+
+        CommitCut(long epoch, long lowerBound, Map<Long, CatchUpTarget> sample, Map<Long, Long> confirmed,
+                Map<Long, CatchUpTarget> latest, CommitCheck check) {
+            this.epoch = epoch;
             this.lowerBound = lowerBound;
             Map<Long, Long> versions = new HashMap<>();
             Map<Long, Long> debt = new HashMap<>();
@@ -470,6 +532,66 @@ final class ChangelogPreparation {
             committed = Map.copyOf(versions);
             prefixDebt = Map.copyOf(debt);
             advancedThrough = Map.copyOf(after);
+
+            // Rebuild from this inspection alone. Never merge receipts from other
+            // leaders or infer an event from an absent transaction. One incomplete
+            // partition invalidates the entire transaction, including its other legs.
+            Map<Long, Long> through = new HashMap<>(committed);
+            Map<Long, Published> sources = new LinkedHashMap<>();
+            Map<Long, Long> byTime = new TreeMap<>();
+            boolean conflict = false;
+            for (Map.Entry<Long, Published> entry : check.getPublished().entrySet()) {
+                Published source = entry.getValue();
+                Side side = classify(source.getVersions(), source.getEventTso());
+                if (side == Side.BEFORE) {
+                    continue;
+                }
+                if (side != Side.AFTER || check.getPendingWrites().containsKey(entry.getKey())
+                        || byTime.put(source.getEventTso(), entry.getKey()) != null) {
+                    conflict = true;
+                    break;
+                }
+            }
+            if (!conflict) {
+                for (long txnId : byTime.values()) {
+                    Published source = check.getPublished().get(txnId);
+                    boolean contiguous = source.getVersions().entrySet().stream().allMatch(entry ->
+                            entry.getValue() == through.get(entry.getKey()) + 1
+                                    && entry.getValue() <= latest.get(entry.getKey()).visible);
+                    if (!contiguous) {
+                        break;
+                    }
+                    through.putAll(source.getVersions());
+                    sources.put(txnId, source);
+                }
+            }
+            ordered = java.util.Collections.unmodifiableMap(sources);
+            Map<Long, Long> holes = new HashMap<>();
+            after.forEach((id, last) -> {
+                if (through.get(id) < last) {
+                    holes.put(id, through.get(id) + 1);
+                }
+            });
+            missing = Map.copyOf(holes);
+        }
+
+        // The original prefix stays fixed even if publication advances during an
+        // RPC. Only the portion already visible may be installed as empty history.
+        Map<Long, CatchUpTarget> prefix(Map<Long, CatchUpTarget> sample) throws AnalysisException {
+            if (!committed.keySet().equals(sample.keySet())) {
+                throw new AnalysisException("Commit cut lost its partition set");
+            }
+            Map<Long, CatchUpTarget> result = new HashMap<>();
+            for (Map.Entry<Long, CatchUpTarget> entry : sample.entrySet()) {
+                long id = entry.getKey();
+                long end = committed.get(id);
+                CatchUpTarget now = entry.getValue();
+                if (end < now.start || now.committed < advancedThrough.getOrDefault(id, end)) {
+                    throw new AnalysisException("Changelog commit cut regressed");
+                }
+                result.put(id, new CatchUpTarget(now.start, Math.min(now.visible, end), end));
+            }
+            return result;
         }
 
         // Classify all touched partitions together. A mixed or preallocated timestamp
@@ -521,7 +643,8 @@ final class ChangelogPreparation {
     }
 
     private static CatchUpPass catchUp(Env env, OlapTable table, ChangelogSwitchInfo job,
-            ChangelogStagedSchema staged, Map<Long, CatchUpTarget> targets, long lowerBound, CommitCheck check,
+            ChangelogStagedSchema staged, Map<Long, CatchUpTarget> sample, CommitCut previous,
+            long epoch, long lowerBound, CommitCheck check,
             ChangelogStagedSchema.PairSender sender)
             throws AnalysisException {
         if (!staged.checkRollingPlacement(table, job)) {
@@ -530,7 +653,8 @@ final class ChangelogPreparation {
         // Never hold a writer or table lock during inspection. A positive observation
         // cannot remove a pending transaction or establish durable event coverage.
         int sources = ChangelogInspection.inspect(env, table, job, check, sender);
-        int published = ChangelogInspection.inspectPublished(env, table, job, check, targets, sender);
+        int published = ChangelogInspection.inspectPublished(env, table, job, check, sample, sender);
+        Map<Long, CatchUpTarget> targets = previous == null ? sample : previous.prefix(sample);
         int requested = 0;
         int acknowledged = 0;
         Map<Long, Long> confirmed = new HashMap<>();
@@ -545,7 +669,7 @@ final class ChangelogPreparation {
             if (target.visible == target.start) {
                 continue;
             }
-            if (!ChangelogStagedSchema.isCurrent(env, table, job)) {
+            if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
                 return null;
             }
             // Use the visible prefix sampled before the first RPC. New commits belong to
@@ -570,7 +694,7 @@ final class ChangelogPreparation {
             return null;
         }
         CommitStatus status;
-        Map<Long, CatchUpTarget> current = targets;
+        Map<Long, CatchUpTarget> current = sample;
         boolean advanced = false;
         table.readLock();
         try {
@@ -583,7 +707,7 @@ final class ChangelogPreparation {
             }
             if (requested > 0 || lowerBound > 0) {
                 current = catchUpTargets(table, job);
-                for (Map.Entry<Long, CatchUpTarget> entry : targets.entrySet()) {
+                for (Map.Entry<Long, CatchUpTarget> entry : sample.entrySet()) {
                     CatchUpTarget now = current.get(entry.getKey());
                     advanced |= now.visible > entry.getValue().visible;
                     if (now.visible < entry.getValue().visible || now.committed < entry.getValue().committed) {
@@ -596,8 +720,11 @@ final class ChangelogPreparation {
         }
         // Construct the immutable ranges outside the table lock. Even a fully
         // acknowledged prefix cannot establish event coverage for the new suffix.
-        CommitCut cut = lowerBound > 0 && env.isMaster() && env.isReady()
-                ? new CommitCut(lowerBound, targets, confirmed, current) : null;
+        if (env.getEpoch() != epoch || !env.isMaster() || !env.isReady()) {
+            return null;
+        }
+        CommitCut cut = lowerBound > 0
+                ? new CommitCut(epoch, lowerBound, targets, confirmed, current, check) : null;
         return new CatchUpPass(job, requested, acknowledged, confirmed, status, advanced,
                 status == CommitStatus.PENDING_WRITES ? check.getProbes().size() : 0,
                 status == CommitStatus.PENDING_WRITES ? sources : 0, published, cut);
@@ -612,6 +739,12 @@ final class ChangelogPreparation {
 
     static CatchUpPass resumeAt(Env env, OlapTable table, ChangelogStagedSchema.PairSender sender, long nowMs)
             throws UserException, TException {
+        return resumeAt(env, table, sender, nowMs, null);
+    }
+
+    private static CatchUpPass resumeAt(Env env, OlapTable table, ChangelogStagedSchema.PairSender sender,
+            long nowMs, CatchUpPass prior) throws UserException, TException {
+        long epoch = env.getEpoch();
         ChangelogSwitchInfo job;
         table.readLock();
         try {
@@ -658,7 +791,9 @@ final class ChangelogPreparation {
         try {
             ChangelogStagedSchema staged;
             Map<Long, CatchUpTarget> targets = null;
-            long lowerBound = -1;
+            CommitCut previous = prior != null && prior.job == job && prior.cut != null
+                    && prior.cut.epoch == epoch ? prior.cut : null;
+            long lowerBound = previous == null ? -1 : previous.lowerBound;
             table.readLock();
             try {
                 if (table.getChangelogSwitchIntent() != job) {
@@ -669,7 +804,7 @@ final class ChangelogPreparation {
                 if (job.getState() == State.PREPARED) {
                     targets = catchUpTargets(table, job);
                     TSOService clock = env.getTSOService();
-                    if (clock != null) {
+                    if (previous == null && clock != null) {
                         lowerBound = clock.tryChangelogLowerBound(env);
                     }
                 }
@@ -677,7 +812,7 @@ final class ChangelogPreparation {
                 table.readUnlock();
             }
             if (targets != null) {
-                return catchUp(env, table, job, staged, targets, lowerBound, check, sender);
+                return catchUp(env, table, job, staged, targets, previous, epoch, lowerBound, check, sender);
             }
             prepared = staged.prepareAll(env, table, job, sender);
         } catch (AnalysisException e) {

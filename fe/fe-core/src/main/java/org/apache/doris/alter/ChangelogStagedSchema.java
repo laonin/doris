@@ -62,6 +62,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
 /** Detached metadata only. Preparing a schema does not install an index or schedule historical row copies. */
@@ -501,6 +502,13 @@ final class ChangelogStagedSchema {
     interface PairSender {
         TStatus send(long backendId, TChangelogPairRequest request) throws TException;
 
+        // A receipt is valid only for this pass. The RPC sender also rechecks its endpoint.
+        default BooleanSupplier cancel(long backendId, TChangelogPairRequest request) throws TException {
+            TStatus status = send(backendId, request);
+            boolean accepted = status != null && status.getStatusCode() == TStatusCode.OK;
+            return () -> accepted;
+        }
+
         default TChangelogInspectResult inspect(TChangelogInspectRequest request) throws TException {
             throw new TException("No staged source inspection endpoint");
         }
@@ -575,7 +583,7 @@ final class ChangelogStagedSchema {
             throw new AnalysisException("Missing cancelled changelog placement");
         }
         long epoch = env.getEpoch();
-        boolean complete = true;
+        List<BooleanSupplier> receipts = new ArrayList<>();
         AnalysisException firstFailure = null;
         for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
             if (!canCleanup(env, table, job) || env.getEpoch() != epoch) {
@@ -583,23 +591,23 @@ final class ChangelogStagedSchema {
             }
             try {
                 TChangelogPairRequest request = requestFor(job, entry.getKey());
-                TStatus status = sender.send(entry.getValue().getBackendId(), request);
-                if (status == null || status.getStatusCode() != TStatusCode.OK) {
-                    complete = false;
-                }
+                receipts.add(sender.cancel(entry.getValue().getBackendId(), request));
             } catch (AnalysisException e) {
                 // Keep the fence and report the error after attempting the other frozen destinations.
                 if (firstFailure == null) {
                     firstFailure = e;
                 }
             } catch (TException e) {
-                complete = false;
+                // No receipt. Still attempt the remaining original destinations.
             }
         }
         if (firstFailure != null) {
             throw firstFailure;
         }
-        if (!complete || !canCleanup(env, table, job) || env.getEpoch() != epoch) {
+        // A backend that already replied may have changed during a later replica's RPC.
+        if (receipts.size() != job.getPlacement().getPairs().size()
+                || !receipts.stream().allMatch(BooleanSupplier::getAsBoolean)
+                || !canCleanup(env, table, job) || env.getEpoch() != epoch) {
             return false;
         }
         env.recordChangelogSwitchIntent(job.cleaned());

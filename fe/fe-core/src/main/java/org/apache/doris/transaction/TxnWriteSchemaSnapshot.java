@@ -203,6 +203,12 @@ public final class TxnWriteSchemaSnapshot implements GsonPostProcessable {
         }
     }
 
+    // Constant work under the original commit locks. Background inspection
+    // separately revalidates every report and all partition versions.
+    boolean hasStagedReports() {
+        return stagedAttached && stagedPlan != null && stagedReports != null && !stagedReports.isEmpty();
+    }
+
     ChangelogWritePlan.Probe probe(long txnId, ChangelogSwitchInfo job) {
         if (!stagedAttached || stagedReports == null || stagedReports.isEmpty()
                 || job.getState() != ChangelogSwitchInfo.State.PREPARED || !stagedPlan.matches(txnId, job)

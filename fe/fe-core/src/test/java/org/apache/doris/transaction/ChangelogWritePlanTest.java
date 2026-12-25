@@ -44,6 +44,7 @@ import org.apache.doris.thrift.TStagedChangelogWrite;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.ChangelogWritePlan.Status;
 import org.apache.doris.transaction.TransactionState.LoadJobSourceType;
+import org.apache.doris.tso.TSOService;
 
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TSerializer;
@@ -403,7 +404,11 @@ class ChangelogWritePlanTest {
             }
             TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
                     TransactionState.TxnSourceType.FE, 0, "localhost", 1);
-            for (String mode : List.of("normal", "two_phase", "observed", "wrong_disk", "mixed")) {
+            TSOService clock = Mockito.mock(TSOService.class);
+            Deencapsulation.setField(env, "tsoService", clock);
+            Mockito.when(clock.tryAllocateStagedCommitTso(env)).thenReturn(701L, 702L, -1L)
+                    .thenThrow(new IllegalStateException("clock unavailable"));
+            for (String mode : List.of("normal", "two_phase", "busy", "failed", "observed", "wrong_disk", "mixed")) {
                 long id = global.beginTransaction(db.getId(), List.of(dup.getId()), mode, coordinator,
                         LoadJobSourceType.BACKEND_STREAMING, 600);
                 OlapTableSink sink = new OlapTableSink(dup, new TupleDescriptor(new TupleId(1)), List.of());
@@ -449,17 +454,34 @@ class ChangelogWritePlanTest {
                 restored.unprotectUpdateInMemoryState(visible, true);
                 ChangelogWritePlan.CommitCheck after = restored.inspectChangelogCommits(prepared);
                 Assertions.assertTrue(after.getPendingWrites().isEmpty());
-                if (mode.equals("normal") || mode.equals("two_phase")) {
+                if (List.of("normal", "two_phase", "busy", "failed").contains(mode)) {
                     ChangelogWritePlan.Published history = after.getPublished().get(id);
                     Assertions.assertNotNull(history, mode);
                     Assertions.assertTrue(history.isBaseOnly());
+                    long assigned = mode.equals("normal") ? 701L : mode.equals("two_phase") ? 702L : -1L;
+                    Assertions.assertEquals(assigned, history.getEventTso(), mode);
+                    Assertions.assertEquals(-1L, history.getCommitTso());
+                    Assertions.assertEquals(-1L, committed.getCommitTSO());
+                    Assertions.assertEquals(-1L, committed.getTableCommitInfo(dup.getId())
+                            .generateTPartitionVersionInfos().get(0).getCommitTso());
+                    TransactionState old = GsonUtils.GSON.fromJson(json.replace("stagedCommitTso", "unknownTime"),
+                            TransactionState.class);
+                    old.setTransactionStatus(TransactionStatus.VISIBLE);
+                    Assertions.assertEquals(-1L, old.getPublishedChangelogSource(prepared).getEventTso());
+                    TransactionState incomplete = GsonUtils.GSON.fromJson(json, TransactionState.class);
+                    incomplete.setTransactionStatus(TransactionStatus.VISIBLE);
+                    incomplete.getTableCommitInfo(dup.getId()).addPartitionCommitInfo(
+                            new PartitionCommitInfo(999999, "", 1, 1, false, -1));
+                    Assertions.assertNull(incomplete.getPublishedChangelogSource(prepared));
                     Assertions.assertEquals(Map.of(replica, pair), history.getProbe().getTargets());
                     TableCommitInfo tableCommit = visible.getTableCommitInfo(dup.getId());
                     PartitionCommitInfo part = tableCommit.getPartitionCommitInfo(partition.getId());
                     long version = part.getVersion();
                     Assertions.assertEquals(version, history.getVersion(partition.getId()));
                     Assertions.assertEquals(0, history.getVersion(-1));
+                    Assertions.assertEquals(assigned, tableCommit.getStagedCommitTso());
                     tableCommit.markBaseOnly(0);
+                    Assertions.assertEquals(-1L, tableCommit.getStagedCommitTso());
                     Assertions.assertNull(visible.getPublishedChangelogSource(prepared));
                     part.setTso(900);
                     tableCommit.setCommitTSO(900);
@@ -482,7 +504,7 @@ class ChangelogWritePlanTest {
                 } else {
                     Assertions.assertTrue(after.getPublished().isEmpty());
                 }
-                if (mode.equals("normal") || mode.equals("two_phase")) {
+                if (List.of("normal", "two_phase", "busy", "failed").contains(mode)) {
                     Assertions.assertEquals(Status.BE_UNVERIFIED, check.getPendingWrites().get(id));
                     ChangelogWritePlan.Probe probe = check.getProbes().get(id);
                     Assertions.assertNotNull(probe, mode);
@@ -503,6 +525,7 @@ class ChangelogWritePlanTest {
                 }
                 Assertions.assertFalse(dup.hasChangelog());
             }
+            Mockito.verify(clock, Mockito.times(4)).tryAllocateStagedCommitTso(env);
         }
     }
 

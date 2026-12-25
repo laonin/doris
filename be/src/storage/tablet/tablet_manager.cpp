@@ -1163,14 +1163,20 @@ static bool read_staged_companion(Tablet* tablet, StagedCompanionIdentity* id) {
 }
 
 // Caller holds only the base header. The pair identity includes both replicas.
+static bool matches_companion_owner(Tablet* base, const StagedCompanionIdentity& id) {
+    const auto& meta = base->tablet_meta();
+    const auto& owner = meta->changelog_pair();
+    return owner && !meta->is_changelog_tablet() && base->replica_id() == id.pair.base_replica_id() &&
+           base->table_id() == id.table_id && base->partition_id() == id.partition_id &&
+           changelog_pair::matches(*owner, id.pair);
+}
+
 static bool owns_staged_companion(Tablet* base, const StagedCompanionIdentity& id) {
     const auto& meta = base->tablet_meta();
     const auto& owner = meta->changelog_pair();
-    return owner && (owner->phase() == ChangelogPairPB::PREPARED ||
-                     owner->phase() == ChangelogPairPB::CANCELLED) &&
-           meta->changelog_tablet_id() == 0 && !meta->is_changelog_tablet() &&
-           base->replica_id() == id.pair.base_replica_id() && base->table_id() == id.table_id &&
-           base->partition_id() == id.partition_id && changelog_pair::matches(*owner, id.pair);
+    return matches_companion_owner(base, id) && meta->changelog_tablet_id() == 0 &&
+           (owner->phase() == ChangelogPairPB::PREPARED ||
+            owner->phase() == ChangelogPairPB::CANCELLED);
 }
 
 Status TabletManager::drop_tablet(TTabletId tablet_id, TReplicaId replica_id,
@@ -1241,8 +1247,11 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
                     (replica_id != 0 && to_drop_tablet->replica_id() != replica_id)) {
                     return Status::Aborted("Changelog companion changed or busy during drop");
                 }
-            }
-            if (read_staged_companion(to_drop_tablet.get(), &id)) {
+                // A relocated or inconsistent tag is not an untagged orphan. A queued
+                // generic DROP must not bypass the frozen path check in CANCEL.
+                if (!read_staged_companion(to_drop_tablet.get(), &id)) {
+                    return Status::Aborted("Unverified changelog companion identity or path");
+                }
                 tag_lock.unlock();
                 auto& shard = _get_tablets_shard_lock(id.pair.base_tablet_id());
                 std::shared_lock owner_shard(shard, std::defer_lock);
@@ -1250,11 +1259,38 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
                     return Status::Aborted("Changelog base shard busy during drop");
                 }
                 auto base = _get_tablet_unlocked(id.pair.base_tablet_id());
-                if (base && base->data_dir() == to_drop_tablet->data_dir()) {
-                    std::shared_lock owner(base->get_header_lock(), std::try_to_lock);
-                    if (!owner || owns_staged_companion(base.get(), id)) {
-                        return Status::Aborted("Changelog preparation may still own companion");
+                const bool retired = !base;
+                if (retired) {
+                    // A companion can load first. Only a matching shutdown header proves
+                    // the original owner was dropped. Never wait for GC under the shards.
+                    std::shared_lock shutdown(_shutdown_tablets_lock, std::try_to_lock);
+                    if (!shutdown) {
+                        return Status::Aborted("Changelog shutdown list busy");
                     }
+                    for (const auto& candidate : _shutdown_tablets) {
+                        if (candidate->tablet_id() == id.pair.base_tablet_id()) {
+                            if (base) {
+                                return Status::Aborted("Ambiguous retired changelog owner");
+                            }
+                            base = candidate;
+                        }
+                    }
+                }
+                if (!base || base->data_dir() != to_drop_tablet->data_dir()) {
+                    return Status::Aborted("Missing or relocated changelog owner");
+                }
+                std::shared_lock owner(base->get_header_lock(), std::try_to_lock);
+                if (!owner || !matches_companion_owner(base.get(), id) ||
+                    (retired && base->tablet_state() != TabletState::TABLET_SHUTDOWN)) {
+                    return Status::Aborted("Unverified changelog owner");
+                }
+                // A published companion retains its PREPARED tag. Preserve normal DROP
+                // for the matching published link, or a proven retired staged owner.
+                const auto& meta = base->tablet_meta();
+                const bool published = meta->changelog_pair()->phase() == ChangelogPairPB::PUBLISHED &&
+                                       meta->changelog_tablet_id() == tablet_id;
+                if (!published && !(retired && owns_staged_companion(base.get(), id))) {
+                    return Status::Aborted("Changelog preparation may still own companion");
                 }
             }
         }

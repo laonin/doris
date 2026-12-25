@@ -282,6 +282,17 @@ public:
 
     // Owned by the preparation worker only. A failed recheck or an abandoned
     // attempt retires its private files, without changing either tablet header.
+    // Supplied only by the preparation worker from an ordered FE transaction.
+    // The base tablet carries no event timestamp or new public schema yet.
+    struct StagedCommitOrder {
+        int64_t txn_id;
+        int64_t partition_id;
+        int64_t version;
+        int64_t prefix;
+        int64_t lower_bound;
+        int64_t event_tso;
+    };
+
     struct PendingChangelogEvents {
         explicit PendingChangelogEvents(StorageEngine& owner) : engine(owner) {}
         PendingChangelogEvents(const PendingChangelogEvents&) = delete;
@@ -295,12 +306,15 @@ public:
         std::shared_ptr<const changelog_pair::StagedWriteSource> identity;
         int64_t version = 0;
         int64_t commit_tso = 0;
+        int64_t prefix = 0;
+        int64_t lower_bound = 0;
     };
 
     Status build_staged_changelog_events(const PStagedChangelogWrite& plan,
                                          const ChangelogPairPB& pair, TPartitionId partition_id,
                                          int64_t version, int64_t commit_tso,
-                                         std::unique_ptr<PendingChangelogEvents>* result);
+                                         std::unique_ptr<PendingChangelogEvents>* result,
+                                         const StagedCommitOrder* order = nullptr);
 
     void get_all_commit_tablet_txn_info_by_tablet(
             const Tablet& tablet, CommitTabletTxnInfoVec* commit_tablet_txn_info_vec);
@@ -319,7 +333,8 @@ private:
             const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
             TPartitionId partition_id, int64_t version, int64_t commit_tso,
             std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
-            RowsetSharedPtr* pinned, PendingChangelogEvents* draft = nullptr);
+            RowsetSharedPtr* pinned, PendingChangelogEvents* draft = nullptr,
+            const StagedCommitOrder* order = nullptr);
 
     using TxnKey = std::pair<int64_t, int64_t>; // partition_id, transaction_id;
 

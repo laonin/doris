@@ -1829,11 +1829,13 @@ public class DatabaseTransactionMgr {
             MetricRepo.HISTO_TXN_EXEC_LATENCY.update(commitTime - transactionState.getPrepareTime());
         }
         transactionState.setErrorReplicas(errorReplicaIds);
+        long stagedTime = 0;
         for (long tableId : tableToPartition.keySet()) {
             OlapTable table = (OlapTable) db.getTableNullable(tableId);
             TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
             transactionState.markBaseOnlyCommit(transactionState.getTransactionId(),
                     tableCommitInfo, table.getBaseOnlyChangelogJob());
+            stagedTime = transactionState.tryStageCommitTime(env, table, tableCommitInfo, stagedTime);
             if (Config.enable_feature_changelog && table.enableTso()) {
                 tableCommitInfo.setCommitTSO(commitTSO);
             }
@@ -1949,6 +1951,7 @@ public class DatabaseTransactionMgr {
 
         transactionState.setTransactionStatus(TransactionStatus.COMMITTED);
 
+        long stagedTime = 0;
         Iterator<TableCommitInfo> tableCommitInfoIterator
                 = transactionState.getIdToTableCommitInfos().values().iterator();
         while (tableCommitInfoIterator.hasNext()) {
@@ -1969,6 +1972,7 @@ public class DatabaseTransactionMgr {
             // Two-phase commit chooses the period at final version allocation, not at precommit.
             transactionState.markBaseOnlyCommit(transactionState.getTransactionId(),
                     tableCommitInfo, table.getBaseOnlyChangelogJob());
+            stagedTime = transactionState.tryStageCommitTime(env, table, tableCommitInfo, stagedTime);
             Iterator<PartitionCommitInfo> partitionCommitInfoIterator
                     = tableCommitInfo.getIdToPartitionCommitInfo().values().iterator();
             while (partitionCommitInfoIterator.hasNext()) {

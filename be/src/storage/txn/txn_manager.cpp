@@ -730,7 +730,14 @@ static Status build_private_events(const PStagedChangelogWrite& plan,
 
 Status TxnManager::build_staged_changelog_events(
         const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
-        int64_t version, int64_t commit_tso, std::unique_ptr<PendingChangelogEvents>* result) {
+        int64_t version, int64_t commit_tso, std::unique_ptr<PendingChangelogEvents>* result,
+        const StagedCommitOrder* order) {
+    if (order && (order->txn_id != plan.write_txn_id() || order->partition_id != partition_id ||
+                  order->version != version || order->event_tso != commit_tso ||
+                  order->lower_bound <= 0 || order->event_tso < order->lower_bound ||
+                  order->prefix < pair.start_version() || order->prefix >= version)) {
+        return Status::InvalidArgument("Staged commit is outside its journal order");
+    }
     if (!result || version <= pair.start_version() || version <= 0 || commit_tso <= 0) {
         return Status::InvalidArgument("Invalid staged event request");
     }
@@ -741,6 +748,8 @@ Status TxnManager::build_staged_changelog_events(
         const auto& saved = **result;
         if (&saved.engine != &_engine || !saved.identity || !saved.events ||
             saved.version != version || saved.commit_tso != commit_tso ||
+            saved.prefix != (order ? order->prefix : 0) ||
+            saved.lower_bound != (order ? order->lower_bound : 0) ||
             saved.events->rowset_meta_state() != COMMITTED ||
             !saved.events->rowset_meta()->is_changelog() ||
             !_engine.pending_local_rowsets().contains(saved.events->rowset_id())) {
@@ -748,8 +757,8 @@ Status TxnManager::build_staged_changelog_events(
         }
         RowsetSharedPtr source;
         std::shared_ptr<const changelog_pair::StagedWriteSource> current;
-        RETURN_IF_ERROR(inspect_visible_staged_write(plan, pair, partition_id, version,
-                                                      commit_tso, &current, &source));
+        RETURN_IF_ERROR(_inspect_staged_write(plan, pair, partition_id, version, commit_tso,
+                                              &current, &source, nullptr, order));
         if (source != saved.source || !current || *current != *saved.identity ||
             !saved.events->check_rowset_segment()) {
             return Status::Aborted("Staged event retry lost its original source or files");
@@ -758,7 +767,11 @@ Status TxnManager::build_staged_changelog_events(
     }
     auto draft = std::make_unique<PendingChangelogEvents>(_engine);
     RETURN_IF_ERROR(_inspect_staged_write(plan, pair, partition_id, version, commit_tso,
-                                          &draft->identity, &draft->source, draft.get()));
+                                          &draft->identity, &draft->source, draft.get(), order));
+    if (order) {
+        draft->prefix = order->prefix;
+        draft->lower_bound = order->lower_bound;
+    }
     draft->version = version;
     draft->commit_tso = commit_tso;
     *result = std::move(draft);
@@ -769,7 +782,7 @@ Status TxnManager::_inspect_staged_write(
         const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
         int64_t version, int64_t commit_tso,
         std::shared_ptr<const changelog_pair::StagedWriteSource>* result, RowsetSharedPtr* pinned,
-        PendingChangelogEvents* draft) {
+        PendingChangelogEvents* draft, const StagedCommitOrder* order) {
     result->reset();
     const auto txn_id = plan.write_txn_id();
     if (txn_id <= 0 || partition_id <= 0 || !changelog_pair::valid(pair) ||
@@ -867,6 +880,10 @@ Status TxnManager::_inspect_staged_write(
     std::optional<Source> observed;
     if (!pinned) {
         observed = Source::capture(plan, pair, partition_id, path, source, destination, rows);
+    } else if (order) {
+        observed = Source::capture_ordered(plan, pair, partition_id, path, source, destination,
+                                           rows, version, order->prefix, order->lower_bound,
+                                           commit_tso);
     } else if (commit_tso == -1) {
         observed = Source::capture_base_only(plan, pair, partition_id, path, source, destination,
                                              rows, version);

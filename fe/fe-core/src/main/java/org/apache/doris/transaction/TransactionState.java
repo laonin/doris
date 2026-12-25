@@ -33,6 +33,7 @@ import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.ChangelogWritePlan.Status;
 import org.apache.doris.transaction.TxnWriteSchemaSnapshot.PartialUpdateSchema;
 import org.apache.doris.transaction.TxnWriteSchemaSnapshot.Reports;
+import org.apache.doris.tso.TSOService;
 import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.base.Joiner;
@@ -353,6 +354,42 @@ public class TransactionState implements Writable, GsonPostProcessable {
                 .anyMatch(snapshot -> !snapshot.getChangelogMappings().isEmpty());
     }
 
+    // Called during final version assignment, under the existing transaction and
+    // table locks. Zero means no attempt yet, -1 means the single attempt missed.
+    // Never infer eligibility from a positive TSO belonging to another table.
+    long tryStageCommitTime(Env env, OlapTable table, TableCommitInfo info, long sharedTime) {
+        if (info.getBaseOnlyJob() <= 0 || sharedTime == -1 || subTxnIds != null
+                || !table.isWriteLockHeldByCurrentThread() || !Thread.holdsLock(this)) {
+            return sharedTime;
+        }
+        TxnWriteSchemaSnapshot snapshot = writeSchemas.getOrDefault(transactionId, Map.of()).get(info.getTableId());
+        ChangelogSwitchInfo job = table.getChangelogSwitchIntent();
+        if (snapshot == null || !snapshot.hasStagedReports() || snapshot.isPartialUpdate()
+                || !snapshot.getChangelogMappings().isEmpty() || job == null
+                || job.getState() != ChangelogSwitchInfo.State.PREPARED || job.getDbId() != dbId
+                || job.getJobId() != info.getBaseOnlyJob() || job.getTableId() != info.getTableId()
+                || !snapshot.getChangelogWritePlan().matches(transactionId, job)) {
+            return sharedTime;
+        }
+        if (sharedTime == 0) {
+            if (commitTSO > 0) {
+                sharedTime = commitTSO;
+            } else {
+                try {
+                    TSOService clock = env.getTSOService();
+                    sharedTime = clock == null ? -1 : clock.tryAllocateStagedCommitTso(env);
+                } catch (RuntimeException unavailable) {
+                    return -1;
+                }
+            }
+        }
+        if (sharedTime <= 0 || sharedTime > TSOTimestamp.MAX_REAL_TSO) {
+            return -1;
+        }
+        info.stageCommitTime(sharedTime);
+        return sharedTime;
+    }
+
     // Consult the same per-child, per-table snapshot used by PublishVersionDaemon.
     // A mapping is evidence against empty history, not a receipt for a durable event.
     // Never suppress publication or make a writer retry on account of the switch.
@@ -480,7 +517,17 @@ public class TransactionState implements Writable, GsonPostProcessable {
             }
             versions.put(partitionId, partition.getVersion());
         }
-        return new ChangelogWritePlan.Published(probe, versions, timestamp);
+        // An unreported partition cannot be silently dropped from a multi-partition
+        // transaction. The per-replica scan is necessary but not sufficient.
+        if (!versions.keySet().equals(info.getIdToPartitionCommitInfo().keySet())) {
+            return null;
+        }
+        long staged = info.getStagedCommitTso();
+        if (staged != -1 && (staged <= 0 || staged > TSOTimestamp.MAX_REAL_TSO
+                || (commitTSO != -1 && commitTSO != staged))) {
+            return null;
+        }
+        return new ChangelogWritePlan.Published(probe, versions, timestamp, staged);
     }
 
     private void putWriteSchema(long writeTxnId, TxnWriteSchemaSnapshot snapshot) {

@@ -26,11 +26,13 @@ import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.rewrite.NormalizeOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.tso.TSOTimestamp;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -82,6 +84,57 @@ public class ChangelogPeriodPlanTest extends TestWithFeService {
     protected void runAfterAll() {
         Config.enable_feature_changelog = originalChangelog;
         Config.enable_table_stream = originalTableStream;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cachedEmptyResultCannotBypassReopen(boolean incremental) throws Exception {
+        String name = incremental ? "incr_cache" : "snapshot_cache";
+        createTable("create table period_test." + name + " (k int) duplicate key(k) "
+                + "distributed by hash(k) buckets 1 properties('replication_num'='1', 'changelog.enable'='true')");
+        OlapTable base = table(name);
+        if (incremental) {
+            // Legacy metadata can have no cutoff, so TTL clock registration does not guard this scan.
+            base.getChangelogConfig().setTtlSeconds(0);
+        }
+        long id = base.getId();
+        long version = base.getVisibleVersion();
+        int schema = base.getBaseSchemaVersion();
+        String from = "select k from period_test." + name;
+        // Fold to an FE result only after binding. No rows or BE cache entries are needed.
+        String control = from + " where 1 = 0";
+        String sql = from + (incremental ? "@incr('incrementType'='DETAIL', 'startTimestamp'='0')"
+                : " for version as of " + (START - 1)) + " where 1 = 0";
+        boolean enabled = connectContext.getSessionVariable().isEnableSqlCache();
+        StatementContext previous = connectContext.getStatementContext();
+        try {
+            connectContext.getSessionVariable().setEnableSqlCache(true);
+            Assertions.assertTrue(executeNereidsSql(control).isHandleQueryInFe(), control);
+            Assertions.assertTrue(cacheHit(control), control);
+            Assertions.assertTrue(executeNereidsSql(sql).isHandleQueryInFe(), sql);
+            reopen(base, START);
+            Assertions.assertEquals(id, table(name).getId());
+            Assertions.assertEquals(version, base.getVisibleVersion());
+            Assertions.assertEquals(schema, base.getBaseSchemaVersion());
+            Assertions.assertFalse(cacheHit(sql), sql);
+            Exception failure = Assertions.assertThrows(Exception.class,
+                    () -> executeNereidsSql(sql));
+            Assertions.assertTrue(failure.getMessage().contains("Re-snapshot"), failure.getMessage());
+            Assertions.assertTrue(failure.getMessage().contains("period_start_tso=" + START), failure.getMessage());
+        } finally {
+            connectContext.setStatementContext(previous);
+            connectContext.getSessionVariable().setEnableSqlCache(enabled);
+        }
+    }
+
+    private boolean cacheHit(String sql) {
+        StatementContext previous = connectContext.getStatementContext();
+        try (StatementContext lookup = new StatementContext(connectContext, new OriginStatement(sql, 0))) {
+            connectContext.setStatementContext(lookup);
+            return Env.getCurrentEnv().getSqlCacheManager().tryParseSql(connectContext, sql).isPresent();
+        } finally {
+            connectContext.setStatementContext(previous);
+        }
     }
 
     @Test

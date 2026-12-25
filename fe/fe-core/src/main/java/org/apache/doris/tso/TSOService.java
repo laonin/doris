@@ -328,6 +328,16 @@ public class TSOService extends MasterDaemon {
      * A missing sample defers the switch, never a transaction.
      */
     public long tryChangelogLowerBound(Env env) {
+        return tryChangelogTime(env, false);
+    }
+
+    // Local FE only. Assign from the same serialized clock as ordinary commits.
+    // Reserve no future range and never exhaust the last tick for an optional write.
+    public long tryAllocateStagedCommitTso(Env env) {
+        return tryChangelogTime(env, true);
+    }
+
+    private long tryChangelogTime(Env env, boolean allocate) {
         if (env == null || env.getTSOService() != this || !env.isReady() || !env.isMaster()
                 || Config.isCloudMode() || !lock.tryLock()) {
             return -1;
@@ -342,7 +352,16 @@ public class TSOService extends MasterDaemon {
                 return -1;
             }
             long current = globalTimestamp.composeTimestamp();
-            return current < TSOTimestamp.MAX_REAL_TSO ? TSOTimestamp.nextTso(current) : -1;
+            if (current >= TSOTimestamp.MAX_REAL_TSO) {
+                return -1;
+            }
+            if (allocate) {
+                if (logical + 1 >= TSOTimestamp.MAX_LOGICAL_COUNTER || current + 1 >= TSOTimestamp.MAX_REAL_TSO) {
+                    return -1;
+                }
+                globalTimestamp.setLogicalCounter(logical + 1);
+            }
+            return TSOTimestamp.nextTso(current);
         } finally {
             lock.unlock();
         }

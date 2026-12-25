@@ -178,6 +178,14 @@ public class TSOServiceTest {
         Assertions.assertEquals(bound, tsoService.tryChangelogLowerBound(env));
         Assertions.assertEquals(previous, tsoService.getCurrentTSO());
         Assertions.assertEquals(bound, tsoService.getTSO());
+        long second = tsoService.tryChangelogLowerBound(env);
+        Assertions.assertEquals(second, tsoService.tryAllocateStagedCommitTso(env));
+        Assertions.assertEquals(second, tsoService.getCurrentTSO());
+        Assertions.assertEquals(TSOTimestamp.nextTso(second), tsoService.getTSO());
+        setGlobalTimestamp(tsoService, 100L, TSOTimestamp.MAX_LOGICAL_COUNTER - 1);
+        Assertions.assertEquals(-1L, tsoService.tryAllocateStagedCommitTso(env));
+        Assertions.assertEquals(TSOTimestamp.composeRealTso(100L, TSOTimestamp.MAX_LOGICAL_COUNTER),
+                tsoService.getTSO());
         setGlobalTimestamp(tsoService, 100L, TSOTimestamp.MAX_LOGICAL_COUNTER);
         Assertions.assertEquals(-1L, tsoService.tryChangelogLowerBound(env));
         setGlobalTimestamp(tsoService, 101L, 1L);
@@ -206,6 +214,8 @@ public class TSOServiceTest {
         try {
             Future<Long> sample = worker.submit(() -> tsoService.tryChangelogLowerBound(env));
             Assertions.assertEquals(-1L, sample.get(2, TimeUnit.SECONDS).longValue());
+            Future<Long> commit = worker.submit(() -> tsoService.tryAllocateStagedCommitTso(env));
+            Assertions.assertEquals(-1L, commit.get(2, TimeUnit.SECONDS).longValue());
         } finally {
             lock.unlock();
             worker.shutdownNow();

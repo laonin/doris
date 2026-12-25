@@ -46,7 +46,25 @@ public class TableCommitInfo {
     @SerializedName("baseOnlyJob")
     private Long baseOnlyJob;
 
+    // An optional time for the private companion only. Ordinary version publication
+    // and replay must still carry the original base rowset timestamp (-1).
+    @SerializedName("stagedCommitTso")
+    private Long stagedCommitTso;
+
+    void stageCommitTime(long tso) {
+        if (getBaseOnlyJob() > 0 && tso > 0) {
+            stagedCommitTso = tso;
+        }
+    }
+
+    long getStagedCommitTso() {
+        return getBaseOnlyJob() > 0 && stagedCommitTso != null ? stagedCommitTso : -1;
+    }
+
     void markBaseOnly(long jobId) {
+        if (baseOnlyJob == null || baseOnlyJob != jobId) {
+            stagedCommitTso = null;
+        }
         baseOnlyJob = jobId > 0 ? jobId : null;
     }
 

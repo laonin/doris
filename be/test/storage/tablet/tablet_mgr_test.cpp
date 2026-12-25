@@ -749,6 +749,10 @@ TEST_F(ChangelogPairManagerTest, RecoverPrivateEventsAfterBaseCheckpoint) {
     check_published_source(false, false, false, true);
 }
 
+TEST_F(ChangelogPairManagerTest, RecoverOrderedEventsFromUnstampedBase) {
+    check_published_source(true, false, false, true);
+}
+
 void ChangelogPairManagerTest::check_published_source(bool history, bool incomplete, bool overlap,
                                                       bool derive) {
     auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
@@ -841,7 +845,7 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
             int32_t key = 10;
             cols.mutable_columns()[0]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
         }
-        if (history || incomplete) {
+        if ((history && !derive) || incomplete) {
             RETURN_IF_ERROR(writer->add_block(&block));
             RETURN_IF_ERROR(writer->flush());
         } else {
@@ -943,11 +947,17 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         EXPECT_FALSE(pinned);
     }
     std::unique_ptr<TxnManager::PendingChangelogEvents> draft;
+    TxnManager::StagedCommitOrder order {73, 456, 6, 5, 500, 500};
     auto build_events = [&](int64_t tso) {
-        return txns->build_staged_changelog_events(received, pair, 456, 6, tso, &draft);
+        return txns->build_staged_changelog_events(received, pair, 456, 6, tso, &draft,
+                                                    history && derive ? &order : nullptr);
     };
     if (history || incomplete || overlap) {
-        EXPECT_FALSE(build_events(500).ok());
+        EXPECT_FALSE(txns->build_staged_changelog_events(received, pair, 456, 6, 500, &draft).ok());
+        if (!derive) {
+            EXPECT_FALSE(txns->build_staged_changelog_events(received, pair, 456, 6, 500, &draft,
+                                                             &order).ok());
+        }
         EXPECT_FALSE(draft);
     }
     if (incomplete || overlap) {
@@ -986,10 +996,31 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     if (derive) {
         ASSERT_FALSE(build_events(501).ok());
         ASSERT_FALSE(draft);
+        if (history) {
+            order.prefix = 6;
+            EXPECT_FALSE(build_events(500).ok());
+            order.prefix = 5;
+            order.lower_bound = 501;
+            EXPECT_FALSE(build_events(500).ok());
+            order.lower_bound = 500;
+            order.txn_id = 74;
+            EXPECT_FALSE(build_events(500).ok());
+            order.txn_id = 73;
+            ASSERT_FALSE(draft);
+        }
         auto st = build_events(500);
         ASSERT_TRUE(st.ok()) << st;
         ASSERT_TRUE(draft);
         ASSERT_NO_FATAL_FAILURE(verify_private_events(*draft, staged));
+        if (history) {
+            EXPECT_EQ(-1, rows->rowset_meta()->commit_tso().start_tso());
+            EXPECT_EQ(500, draft->lower_bound);
+            EXPECT_EQ(5, draft->prefix);
+            order.lower_bound = 499;
+            EXPECT_FALSE(build_events(500).ok());
+            order.lower_bound = 500;
+            EXPECT_FALSE(txns->build_staged_changelog_events(received, pair, 456, 6, 500, &draft).ok());
+        }
         auto id = draft->events->rowset_id();
         EXPECT_TRUE(engine.pending_local_rowsets().contains(id));
         EXPECT_FALSE(build_events(501).ok());
@@ -1064,6 +1095,32 @@ TEST_F(ChangelogPairManagerTest, CancelPartialPrepareOnFullDiskAndReloadBothPart
     ASSERT_TRUE(cancel(op).ok());
     ASSERT_TRUE(cancel(job.other).ok());
     ASSERT_NO_FATAL_FAILURE(check_cleanup_after_restart(job));
+}
+
+TEST_F(ChangelogPairManagerTest, MovedPreparedDiskRejectsGenericDropUntilOriginalPathReturns) {
+    PartialPrepare job;
+    ASSERT_NO_FATAL_FAILURE(prepare_first(&job));
+    ASSERT_TRUE(mgr->switch_changelog_pair(job.other).ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(104));
+    const auto uid = mgr->get_tablet(104)->tablet_uid();
+    ASSERT_TRUE(relocate_second_dir("second", "moved").ok());
+    ASSERT_NE(job.other.path_hash, static_cast<int64_t>(second_dir->path_hash()));
+    ASSERT_NE(nullptr, mgr->get_tablet(104));
+    ASSERT_FALSE(cancel(job.other).ok());
+    EXPECT_FALSE(mgr->drop_tablet(104, 204, false).ok());
+    EXPECT_FALSE(mgr->drop_tablet(104, 0, true).ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(104));
+    EXPECT_EQ(uid, mgr->get_tablet(104)->tablet_uid());
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_TRUE(relocate_second_dir("moved", "second").ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(104));
+    EXPECT_EQ(uid, mgr->get_tablet(104)->tablet_uid());
+    ASSERT_TRUE(cancel(job.other).ok());
+    ASSERT_TRUE(cancel(job.other).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(job.other).ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(103));
+    ASSERT_NO_FATAL_FAILURE(check_base_identity(mgr->get_tablet(103), job.other, job.second));
+    EXPECT_EQ(nullptr, mgr->get_tablet(104));
 }
 
 TEST_F(ChangelogPairManagerTest, CancelPartialPrepareAfterOriginalPathReturns) {
@@ -1559,6 +1616,37 @@ TEST_F(ChangelogPairManagerTest, RecoverIntentAndLostPublishReply) {
     EXPECT_EQ(staged_uid, mgr->get_tablet(102)->tablet_uid());
 }
 
+TEST_F(ChangelogPairManagerTest, CompanionLoadedFirstDoesNotProveBaseRetired) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    const auto uid = mgr->get_tablet(102)->tablet_uid();
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(load(102, 4444).ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(101, true));
+    EXPECT_FALSE(mgr->drop_tablet(102, 202, false).ok());
+    EXPECT_FALSE(mgr->drop_tablet(102, 0, true).ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    EXPECT_EQ(uid, mgr->get_tablet(102)->tablet_uid());
+    ASSERT_TRUE(load(101, 3333).ok());
+    EXPECT_FALSE(mgr->drop_tablet(102, 202, false).ok());
+    ASSERT_TRUE(cancel(op).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+}
+
+TEST_F(ChangelogPairManagerTest, RetiredBaseWithDifferentJobCannotAuthorizeGenericDrop) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto staged = mgr->get_tablet(102);
+    ASSERT_NE(nullptr, staged);
+    auto other = *mgr->get_tablet(101)->tablet_meta()->changelog_pair();
+    other.set_job_id(op.job_id + 1);
+    ASSERT_TRUE(save_intent(other).ok());
+    EXPECT_FALSE(mgr->drop_tablet(102, 202, false).ok());
+    ASSERT_TRUE(mgr->drop_tablet(101, 201, true).ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(101, true));
+    EXPECT_FALSE(mgr->drop_tablet(102, 202, false).ok());
+    EXPECT_FALSE(mgr->drop_tablet(102, 0, true).ok());
+    EXPECT_EQ(staged, mgr->get_tablet(102));
+}
+
 TEST_F(ChangelogPairManagerTest, QueuedGenericDropCannotRetireOwnedCompanion) {
     ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
     auto original = mgr->get_tablet(102);
@@ -1780,20 +1868,20 @@ TEST_F(ChangelogPairManagerTest, RejectRelocatedCompanionEvenWithMatchingTag) {
     ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 102, 4444, moved).ok());
     ASSERT_TRUE(open_store().ok());
     ASSERT_TRUE(load(101, 3333).ok());
-    test::ScopedTempDirectory other_root("ChangelogPairOtherDisk");
-    DataDir other(ExecEnv::GetInstance()->storage_engine().to_local(), other_root.path().string());
-    ASSERT_TRUE(other.init().ok());
+    ASSERT_TRUE(open_second_dir().ok());
+    auto& other = *second_dir;
     ASSERT_NE(dir->path_hash(), other.path_hash());
     std::string bytes;
     moved->serialize(&bytes);
     auto path = other.get_absolute_tablet_path(moved->shard_id(), 102, 4444);
     ASSERT_TRUE(io::global_local_filesystem()->create_directory(path).ok());
     ASSERT_TRUE(mgr->load_tablet_from_meta(&other, 102, 4444, bytes, true).ok());
-    Defer cleanup([&] { static_cast<void>(mgr->drop_tablet(102, 202, false)); });
     const auto relocated = mgr->get_tablet(102);
     ASSERT_NE(nullptr, relocated);
     ASSERT_EQ(&other, relocated->data_dir());
     expect_relocated_companion_rejected(relocated);
+    EXPECT_FALSE(mgr->drop_tablet(102, 202, false).ok());
+    EXPECT_EQ(relocated, mgr->get_tablet(102));
 }
 
 TEST_F(ChangelogPairManagerTest, CancelBeforePrepareSurvivesReopen) {

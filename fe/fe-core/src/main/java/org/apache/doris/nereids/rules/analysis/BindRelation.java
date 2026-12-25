@@ -1068,7 +1068,15 @@ public class BindRelation extends OneAnalysisRuleFactory {
                         if (table.isTemporary()) {
                             sqlCacheContext.setHasUnsupportedTables(true);
                         } else if (table instanceof OlapTable) {
-                            sqlCacheContext.addUsedTable(table);
+                            // A cache hit skips binding. The OLAP cache version cannot distinguish
+                            // recording periods, even for a DUP snapshot or an INCR read without TTL.
+                            TableScanParams params = unboundRelation.getScanParams();
+                            if (unboundRelation.getTableSnapshot().isPresent()
+                                    || (params != null && params.incrementalRead())) {
+                                sqlCacheContext.setHasUnsupportedTables(true);
+                            } else {
+                                sqlCacheContext.addUsedTable(table);
+                            }
                         } else if (table instanceof ExternalTable && table instanceof MTMVRelatedTableIf
                                 && cascadesContext.getConnectContext().getSessionVariable().enableHiveSqlCache) {
                             // Record a connector's lightweight SQL-cache version when available, otherwise
