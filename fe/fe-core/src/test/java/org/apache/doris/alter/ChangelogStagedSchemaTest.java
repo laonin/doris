@@ -4835,6 +4835,82 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void newlyPublishedHeadResumesTheSavedPageDuringTheSameVisit() throws Exception {
+        resumePublishedHead(false, false);
+    }
+
+    @Test
+    void newlyPublishedHeadCannotSkipALostReplyOrRetryWithinTheVisit() throws Exception {
+        resumePublishedHead(true, false);
+    }
+
+    @Test
+    void newlyPublishedHeadRespectsTheVisitBudget() throws Exception {
+        resumePublishedHead(false, true);
+    }
+
+    private void resumePublishedHead(boolean lose, boolean exhausted) throws Exception {
+        EventPass pass = new EventPass();
+        commitBase(pass.table, 5, 52);
+        var next = pass.published(74, Map.of(5L, 52L), 502);
+        var manager = pass.env.getGlobalTransactionMgr();
+        var fresh = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of(74L, ChangelogWritePlan.Status.BE_UNVERIFIED));
+        var probe = next.getProbe();
+        Mockito.when(pass.check.getProbes()).thenReturn(Map.of(74L, probe));
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenAnswer(call -> pass.manifests.containsKey(74L)
+                        ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        Mockito.when(manager.inspectChangelogCommits(pass.job))
+                .thenAnswer(call -> pass.manifests.containsKey(74L) ? fresh : pass.check);
+        Mockito.when(fresh.getPublished()).thenReturn(pass.manifests);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, fresh))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        pass.run(1, ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        var saved = pass.recovery.lastObservation(pass.job).cursor;
+        Assertions.assertFalse(saved.isComplete());
+        pass.calls.clear();
+        pass.prefixes = 0;
+        pass.starts.clear();
+        pass.loseReplyAt = lose ? 4 : 0;
+        pass.firstRead = reply -> {
+            if (!pass.manifests.containsKey(74L)) {
+                Assertions.assertEquals(74, reply.getObserved().getPlan().getWriteTxnId());
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    pass.table.getPartition(5).setVisibleVersionAndTime(52, 123470);
+                    pass.manifests.put(74L, next);
+                } finally {
+                    pass.table.writeUnlock();
+                }
+            }
+        };
+        pass.recovery.schedule(pass.env, Runnable::run, pass, exhausted ? 0 : Long.MAX_VALUE);
+        var resumed = pass.recovery.lastObservation(pass.job);
+        Assertions.assertTrue(pass.manifests.containsKey(74L));
+        Assertions.assertNull(resumed.prepareActivation());
+        Assertions.assertFalse(pass.table.hasChangelog());
+        Assertions.assertEquals(3, pass.journal.size());
+        Assertions.assertEquals(exhausted ? 0 : 4, pass.calls.size());
+        if (!exhausted) {
+            Assertions.assertEquals(List.of(saved.getAfter()), pass.starts);
+            Assertions.assertEquals(List.of(501L, 501L, 502L, 502L),
+                    pass.calls.stream().map(TChangelogDeriveRequest::getEventTso).toList());
+        }
+        if (lose || exhausted) {
+            Assertions.assertSame(saved, resumed.cursor);
+            pass.loseReplyAt = 0;
+            pass.run(2);
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        }
+        Assertions.assertTrue(pass.recovery.lastObservation(pass.job).cursor.isComplete());
+        pass.run(0);
+        Assertions.assertEquals(8, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void pendingWriterProbesDoNotReplayHistoryBehindAnUnpublishedHead() throws Exception {
         EventPass pass = new EventPass();
         commitBase(pass.table, 5, 52);

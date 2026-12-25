@@ -336,7 +336,7 @@ public final class ChangelogPreparation {
         }
 
         private static boolean hasPrivatePage(Env env, long epoch, ChangelogSwitchInfo hint, CatchUpPass pass) {
-            return pass != null && pass.derivedTransactions == Verification.PAGE_SIZE
+            return pass != null && (pass.derivedTransactions == Verification.PAGE_SIZE || pass.headPublished)
                     && hasPrivatePosition(env, epoch, hint, pass);
         }
 
@@ -415,7 +415,9 @@ public final class ChangelogPreparation {
                 long start = System.nanoTime();
                 CatchUpPass pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous, this);
                 // Make progress on a finite range without waiting for another scheduler tick.
-                // Admit only whole new pages. Never chase a moving upper bound, retry a lost
+                // A probe-only visit can observe the last missing head becoming visible.
+                // Resume the saved page with a fresh check, under the same time and page limits.
+                // Never chase a moving upper bound, retry a lost
                 // acknowledgement or reuse these receipts for the separate verification pass.
                 for (int pages = 1; pages < MAX_PAGES_PER_VISIT && System.nanoTime() - start < pageBudgetNanos
                         && pass != previous && hasPrivatePage(env, epoch, hint, pass)
@@ -1295,6 +1297,7 @@ public final class ChangelogPreparation {
         final Map<Long, Long> confirmedVersions;
         final CommitStatus commitStatus;
         final boolean prefixAdvanced;
+        private final boolean headPublished;
         final int unverifiedTransactions;
         final int observedSources;
         final int publishedSources;
@@ -1311,13 +1314,14 @@ public final class ChangelogPreparation {
                 CommitStatus commitStatus, boolean prefixAdvanced, int unverifiedTransactions,
                 int observedSources, int publishedSources, int derivedTransactions, CommitCut cut,
                 ChangelogSourceWindow cursor, Map<Long, BooleanSupplier> pinned, ActivationDecision activation,
-                ActivationProof proof) {
+                ActivationProof proof, boolean headPublished) {
             this.job = job;
             this.requested = requested;
             this.acknowledged = acknowledged;
             this.confirmedVersions = Map.copyOf(confirmedVersions);
             this.commitStatus = commitStatus;
             this.prefixAdvanced = prefixAdvanced;
+            this.headPublished = headPublished;
             this.unverifiedTransactions = unverifiedTransactions;
             this.observedSources = observedSources;
             this.publishedSources = publishedSources;
@@ -1877,7 +1881,8 @@ public final class ChangelogPreparation {
                 status == CommitStatus.PENDING_WRITES ? check.getProbes().size() : 0,
                 status == CommitStatus.PENDING_WRITES ? sources : 0, published, derived, cut, cursor,
                 activation == null ? pins : endpoints, activation, activation == null ? null
-                        : new ActivationProof(env, table, staged, verifiedBy));
+                        : new ActivationProof(env, table, staged, verifiedBy),
+                awaitingHead && advanced && status == CommitStatus.CHANGED && !awaitingPublication(cursor, current));
     }
 
     // A separate, bounded verification pass. No page, receipt or endpoint from an earlier
