@@ -550,6 +550,11 @@ public final class ChangelogDisableCheck {
 
     private void verifySourceAt(OlapTable table, ChangelogSwitchInfo job, long endTso)
             throws AnalysisException {
+        // Compare only the two frozen maps here. The live intent and every current
+        // partition are still checked together under the source lock below.
+        if (job != null && !versions.equals(job.getPartitionVersions())) {
+            throw new AnalysisException("Missing or stale changelog disable preparation for table " + tableId);
+        }
         if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
             throw new AnalysisException("Cannot verify final changelog retention for table " + tableId);
         }
@@ -571,7 +576,6 @@ public final class ChangelogDisableCheck {
                 || job.getState() != ChangelogSwitchInfo.State.PREPARING || job.getPlacement() != null
                 || job.getDbId() != dbId || job.getTableId() != tableId || job.getJobId() <= periodId
                 || job.getTargetPeriodId() != 0 || !job.matchesSource(periodId, schemaVersion, config)
-                || !versions.equals(job.getPartitionVersions())
                 || job.expiredAt(TSOTimestamp.extractPhysicalTime(endTso))
                 || table.isTemporary() || table.isLegacyChangelog() || table.getIndexNameById(companionId) == null) {
             throw new AnalysisException("Missing or stale changelog disable preparation for table " + tableId);

@@ -1029,6 +1029,44 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void frozenDisableVersionsDoNotHoldTheSourceLock() throws Exception {
+        var job = installDisable();
+        var reads = new AtomicInteger();
+        Map<Long, Long> versions = new java.util.HashMap<>(job.getPartitionVersions()) {
+            @Override
+            public Long get(Object key) {
+                if (reads.incrementAndGet() == 1) {
+                    boolean acquired = CompletableFuture.supplyAsync(() -> {
+                        if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+                            return false;
+                        }
+                        table.writeUnlock();
+                        return true;
+                    }).orTimeout(5, TimeUnit.SECONDS).join();
+                    Assertions.assertTrue(acquired, "disable version comparison blocked a writer");
+                }
+                return super.get(key);
+            }
+        };
+        Deencapsulation.setField(job, "partitionVersions", versions);
+        Mockito.when(clock.getTSO()).thenReturn(NOW, NOW, NOW + 1, NOW + 2, NOW + 3, NOW + 4);
+        try (MockedStatic<ChangelogDisableCheck> proof = Mockito.mockStatic(
+                ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS)) {
+            proof.when(() -> ChangelogDisableCheck.externalConsumers(env, db, table))
+                    .thenReturn(ExternalConsumers.DETACHED);
+            var preflight = check();
+            Assertions.assertNotNull(preflight.recheckForCommit(env, db, table, job));
+            Assertions.assertTrue(reads.get() >= versions.size());
+            versions.put(4L, 999L);
+            var stale = Assertions.assertThrows(AnalysisException.class,
+                    () -> preflight.recheckForCommit(env, db, table, job));
+            Assertions.assertTrue(stale.getMessage().contains("stale changelog disable"), stale.getMessage());
+        }
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+    }
+
+    @Test
     void finalRetentionSweepYieldsWithoutRetiringAnything() throws Exception {
         checkRetentionContention(4, false);
     }
