@@ -261,10 +261,17 @@ public class EditLog {
     // switch to a synchronous write when the asynchronous journal is unavailable.
     public EditLogItem tryChangelogActivation(ChangelogPreparation.PreparedActivation prepared)
             throws AnalysisException, IOException {
-        if (!Config.enable_batch_editlog || getNumEditStreams() == 0 || !flushThread.isAlive() || isWriteFailed()) {
+        Object session = changelogSession;
+        if (!canOrderChangelog(session) || getNumEditStreams() == 0) {
             return null;
         }
-        return prepared.tryJournalHandoff(this, logEditQueue);
+        return prepared.tryJournalHandoff(this, logEditQueue, () -> canOrderChangelog(session));
+    }
+
+    // No synchronized stream lookup while validating a slot under the table and registry locks.
+    private boolean canOrderChangelog(Object session) {
+        return session != null && session == changelogSession && Config.enable_batch_editlog
+                && flushThread.isAlive() && !isWriteFailed();
     }
 
     public static boolean isWriteFailed() {
@@ -283,6 +290,9 @@ public class EditLog {
 
     private final BlockingQueue<EditLogItem> logEditQueue = new LinkedBlockingQueue<>();
     private final Thread flushThread;
+    // The same EditLog and queue can survive a close/open cycle. A provisional
+    // activation belongs only to the session in which it reserved its position.
+    private volatile Object changelogSession;
 
     private EditLogOutputStream editStream = null;
 
@@ -1742,11 +1752,14 @@ public class EditLog {
      * Shutdown the file store.
      */
     public synchronized void close() throws IOException {
+        changelogSession = null;
         journal.close();
     }
 
     public void open() {
+        changelogSession = null;
         journal.open();
+        changelogSession = new Object();
     }
 
     /**

@@ -500,6 +500,21 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void flusherStopsDuringRegistryValidationWithoutInstallingTheMapping() throws Exception {
+        handoff("journalRegistryDead");
+    }
+
+    @Test
+    void journalClosesDuringRegistryValidationWithoutInstallingTheMapping() throws Exception {
+        handoff("journalRegistryClosed");
+    }
+
+    @Test
+    void reopenedJournalNeedsFreshEvidenceBeforeTheFirstMappedCommit() throws Exception {
+        handoff("journalScheduleReopen");
+    }
+
+    @Test
     void liveQueueStillChecksAllBackendCapabilities() throws Exception {
         handoff("journalMissing");
     }
@@ -567,7 +582,11 @@ class ChangelogConcurrentCommitTest {
             Deencapsulation.setField(journal, "logEditQueue", queue);
             Deencapsulation.setField(journal, "flushThread",
                     "journalDead".equals(mode) ? new Thread() : Thread.currentThread());
-            Mockito.when(journal.getNumEditStreams()).thenReturn(1);
+            Deencapsulation.setField(journal, "journal", Mockito.mock(org.apache.doris.journal.Journal.class));
+            Mockito.doCallRealMethod().when(journal).getNumEditStreams();
+            Mockito.doCallRealMethod().when(journal).open();
+            Mockito.doCallRealMethod().when(journal).close();
+            journal.open();
             Mockito.doCallRealMethod().when(journal).tryChangelogActivation(Mockito.any());
             Mockito.when(leader.getEditLog()).thenReturn(journal);
             var fe = Mockito.mock(org.apache.doris.system.Frontend.class);
@@ -615,10 +634,19 @@ class ChangelogConcurrentCommitTest {
                     return null;
                 }
                 Assertions.assertEquals(1, queue.size());
+                boolean reopened = "journalScheduleReopen".equals(mode);
+                if (reopened) {
+                    // Closing and reopening the same object cannot revive its provisional entry.
+                    ChangelogActivationDecisionTest.drain(queue, null);
+                    calls.set(0);
+                    recovery.schedule(leader, Runnable::run, sender);
+                    Assertions.assertEquals(count, calls.get(), "missing fresh catch-up receipts");
+                    Assertions.assertEquals(1, queue.size());
+                }
                 EditLog.EditLogItem entry = queue.peek();
                 // The decision has been installed, but the flusher still owns its confirmation.
                 recovery.schedule(leader, Runnable::run, sender);
-                Mockito.verify(journal).tryChangelogActivation(Mockito.any());
+                Mockito.verify(journal, Mockito.times(reopened ? 2 : 1)).tryChangelogActivation(Mockito.any());
                 Assertions.assertSame(entry, queue.peek());
                 Assertions.assertEquals(1, queue.size());
                 Assertions.assertEquals(expected, calls.get());
@@ -1192,7 +1220,10 @@ class ChangelogConcurrentCommitTest {
                 Mockito.when(leader.getEpoch()).thenAnswer(call ->
                         examined.get() == 0 ? pass.cut.epoch : pass.cut.epoch + 1);
             }
-            if ("queued".equals(mode) || drainRegistry || changeEpoch || pause) {
+            boolean stopFlusher = "journalRegistryDead".equals(mode);
+            boolean closeJournal = "journalRegistryClosed".equals(mode);
+            boolean reopen = "journalScheduleReopen".equals(mode);
+            if ("queued".equals(mode) || drainRegistry || changeEpoch || pause || stopFlusher || closeJournal || reopen) {
                 Map<Long, TabletMeta> metas = Deencapsulation.getField(registry, "tabletMetaMap");
                 for (var part : table.getPartitions()) {
                     for (var tablet : part.getBaseIndex().getTablets()) {
@@ -1202,6 +1233,13 @@ class ChangelogConcurrentCommitTest {
                                 // Arrive after the last placement check, during the first registry lookup.
                                 if (pause) {
                                     Config.forbid_running_alter_job = true;
+                                } else if (stopFlusher) {
+                                    Deencapsulation.setField(leader.getEditLog(), "flushThread", new Thread());
+                                } else if (closeJournal || reopen) {
+                                    leader.getEditLog().close();
+                                    if (reopen) {
+                                        leader.getEditLog().open();
+                                    }
                                 } else if (!changeEpoch) {
                                     interruptScan.run();
                                 }
@@ -1223,7 +1261,7 @@ class ChangelogConcurrentCommitTest {
                     indexLock.unlockRead(stamp);
                 }
             }
-            if (changeEpoch || pause) {
+            if (changeEpoch || pause || stopFlusher || closeJournal) {
                 Assertions.assertTrue(examined.get() > 0, "did not reach registry validation");
                 Assertions.assertNull(accepted, "stale authority installed the mapping");
             }
@@ -1260,7 +1298,7 @@ class ChangelogConcurrentCommitTest {
             boolean successful = snapshot != null || mode.startsWith("journalPublished") || "delayed".equals(mode)
                     || "confirmed".equals(mode) || "removed".equals(mode) || "replayCommitted".equals(mode)
                     || "journalReady".equals(mode) || "journalSchedule".equals(mode)
-                    || "journalScheduleAbort".equals(mode);
+                    || "journalScheduleAbort".equals(mode) || reopen;
             Assertions.assertEquals("lastWriter".equals(mode), admitted.get() > 0);
             if (!successful) {
                 Assertions.assertNull(accepted);

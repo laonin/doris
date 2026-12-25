@@ -1431,24 +1431,22 @@ public final class ChangelogPreparation {
             return order(queue, null, null);
         }
 
-        public EditLog.EditLogItem tryJournalHandoff(EditLog journal, BlockingQueue<EditLog.EditLogItem> queue)
-                throws AnalysisException, IOException {
-            return journal != null && liveJournal(journal) ? tryHandoff(queue, journal) : null;
-        }
-
-        private boolean liveJournal(EditLog journal) {
+        public EditLog.EditLogItem tryJournalHandoff(EditLog journal, BlockingQueue<EditLog.EditLogItem> queue,
+                BooleanSupplier sameSession) throws AnalysisException, IOException {
             Env env = pass.proof.env;
-            return env == Env.getCurrentEnv() && journal == env.getEditLog() && Config.enable_batch_editlog
-                    && !Config.forbid_running_alter_job && Config.enable_feature_changelog;
+            BooleanSupplier live = () -> journal != null && env == Env.getCurrentEnv() && journal == env.getEditLog()
+                    && !Config.forbid_running_alter_job && Config.enable_feature_changelog
+                    && sameSession.getAsBoolean();
+            return live.getAsBoolean() ? tryHandoff(queue, live) : null;
         }
 
         // Registry validation runs after the earlier leadership check. Keep this last
         // check local: no placement scans, journal I/O or waiting behind a writer.
-        private boolean canAccept(EditLog journal) {
+        private boolean canAccept(BooleanSupplier live) {
             Env env = pass.proof.env;
             return env.isReady() && env.isMaster() && env.getEpoch() == pass.cut.epoch
                     && !pass.job.expiredAt(System.currentTimeMillis())
-                    && (journal == null || (liveJournal(journal) && !EditLog.isWriteFailed()));
+                    && (live == null || live.getAsBoolean());
         }
 
         // Detached queue used to rehearse installation without a live journal.
@@ -1456,7 +1454,7 @@ public final class ChangelogPreparation {
             return tryHandoff(queue, null);
         }
 
-        private EditLog.EditLogItem tryHandoff(BlockingQueue<EditLog.EditLogItem> queue, EditLog journal)
+        private EditLog.EditLogItem tryHandoff(BlockingQueue<EditLog.EditLogItem> queue, BooleanSupplier live)
                 throws AnalysisException, IOException {
             var table = pass.proof.table;
             if (taken.get() || table.isWriteLockHeldByCurrentThread() || !pass.matchesObservation()) {
@@ -1465,11 +1463,11 @@ public final class ChangelogPreparation {
             var staged = pass.proof.staged;
             var indexes = staged.buildCompanions(table, pass.job, pass.activation);
             var draft = table.prepareChangelogDraft(pass.activation, staged, indexes);
-            return draft == null ? null : order(queue, draft, journal);
+            return draft == null ? null : order(queue, draft, live);
         }
 
         private EditLog.EditLogItem order(BlockingQueue<EditLog.EditLogItem> queue,
-                OlapTable.ActivationDraft draft, EditLog journal) throws AnalysisException {
+                OlapTable.ActivationDraft draft, BooleanSupplier live) throws AnalysisException {
             OlapTable table = pass.proof.table;
             if (table.isWriteLockHeldByCurrentThread() || !taken.compareAndSet(false, true)) {
                 return null;
@@ -1483,9 +1481,9 @@ public final class ChangelogPreparation {
                 // Building a large draft may outlive the admission heartbeats. Re-read
                 // local membership outside the table lock, including nodes without a
                 // replica in this job. The flusher can discard the slot at any time.
-                if (journal != null) {
+                if (live != null) {
                     ChangelogAlterPlan.checkCluster();
-                    if (!liveJournal(journal)) {
+                    if (!live.getAsBoolean()) {
                         return null;
                     }
                 }
@@ -1499,7 +1497,7 @@ public final class ChangelogPreparation {
                     return draft == null ? slot.accept()
                             : draft.tryInstall(pass.proof.env.getTabletInvertedIndex(),
                                     new ChangelogStagedSchema.WriteOrder(pass.activation, pass.proof.check, slot,
-                                            () -> canAccept(journal)));
+                                            () -> canAccept(live)));
                 } finally {
                     table.writeUnlock();
                 }
