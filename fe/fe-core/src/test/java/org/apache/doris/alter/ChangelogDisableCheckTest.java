@@ -41,10 +41,14 @@ import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.TableStreamBaseTableInfo;
 import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.io.Text;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.journal.Journal;
 import org.apache.doris.journal.JournalBatch;
 import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.mtmv.BaseTableInfo;
@@ -92,7 +96,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -622,6 +628,85 @@ class ChangelogDisableCheckTest {
         Assertions.assertTrue(failure.getMessage().contains("external changelog consumers"), failure.getMessage());
         Assertions.assertSame(job, table.getChangelogSwitchIntent());
         Assertions.assertTrue(table.hasChangelog());
+    }
+
+    // Run the public submission methods against a private queue. Do not start
+    // an EditLog flusher or let a blocking submission wait for a real journal.
+    private EditLog isolatedLog(BlockingQueue<EditLog.EditLogItem> queue) {
+        EditLog log = Mockito.mock(EditLog.class, Mockito.CALLS_REAL_METHODS);
+        Deencapsulation.setField(log, "logEditQueue", queue);
+        Deencapsulation.setField(log, "journal", Mockito.mock(Journal.class));
+        return log;
+    }
+
+    @Test
+    void genericSubmitCannotLeaveDisableQueuedAcrossReaderActivity() throws Exception {
+        var decision = simulatedClose();
+        var queue = new LinkedBlockingQueue<EditLog.EditLogItem>();
+        EditLog log = isolatedLog(queue);
+        Assertions.assertThrows(DdlException.class, () -> log.prepareChangelogSwitchIntent(decision));
+        long version = QeProcessorImpl.getChangelogReaderVersion(table.getId());
+        boolean rejected = false;
+        try {
+            log.submitEdit(OperationType.OP_CHANGELOG_SWITCH_INTENT, decision);
+        } catch (IllegalArgumentException expected) {
+            rejected = true;
+        }
+        // A completed reader can disappear before the flusher polls the queue.
+        finishReader(new TUniqueId(7301L, 1L), reader(table.getId()));
+        Assertions.assertNotEquals(version, QeProcessorImpl.getChangelogReaderVersion(table.getId()));
+        Assertions.assertEquals(0, queue.size(), "unchecked disable still queued after reader completed");
+        Assertions.assertTrue(rejected, "generic submission must explicitly reject the decision");
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+        Assertions.assertNull(table.getRetiredChangelogPeriod(0));
+    }
+
+    @Test
+    void blockingQueueCannotSubmitDisableAfterNewDependency() throws Exception {
+        Database other = new Database(8, "consumers");
+        Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(db, other));
+        var decision = simulatedClose();
+        Assertions.assertTrue(other.registerTable(sourceStream()));
+        AnalysisException active = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(active.getMessage().contains("consumers.late"), active.getMessage());
+        var queue = Mockito.spy(new LinkedBlockingQueue<EditLog.EditLogItem>());
+        Mockito.doThrow(new AssertionError("unchecked disable reached queue.put"))
+                .when(queue).put(Mockito.any());
+        EditLog log = isolatedLog(queue);
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> log.logEditWithQueue(OperationType.OP_CHANGELOG_SWITCH_INTENT, decision));
+        Mockito.verify(queue, Mockito.never()).put(Mockito.any());
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void genericSubmissionCannotReencodeDisableAfterGroupDispatch() throws Exception {
+        var decision = simulatedClose();
+        var queue = new LinkedBlockingQueue<EditLog.EditLogItem>();
+        EditLog log = isolatedLog(queue);
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(transactions);
+            try (ChangelogWritePlan.GroupDispatch dispatch = new ChangelogWritePlan.GroupDispatch(1)) {
+                // The same journal bytes can also be supplied as a Writable method reference.
+                Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> log.submitEdit(OperationType.OP_CHANGELOG_SWITCH_INTENT, decision::write));
+            }
+        }
+        Assertions.assertTrue(queue.isEmpty());
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void genericQueueStillAcceptsUnrelatedEdits() throws Exception {
+        var queue = new LinkedBlockingQueue<EditLog.EditLogItem>();
+        EditLog log = isolatedLog(queue);
+        var item = log.submitEdit(OperationType.OP_SAVE_NEXTID, new Text("73"));
+        if (Config.enable_batch_editlog) {
+            Assertions.assertSame(item, queue.poll());
+        } else {
+            Assertions.assertTrue(queue.isEmpty());
+        }
     }
 
     @Test

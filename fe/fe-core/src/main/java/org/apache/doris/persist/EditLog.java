@@ -1753,11 +1753,21 @@ public class EditLog {
         txId += entries.size();
     }
 
+    // A serialized disable decision carries no live reader, transaction or dependency
+    // checks. Reserve this opcode for the dedicated intent path, which rejects DISABLED.
+    // Checking the Java type alone would also admit a Writable that delegates to write().
+    private static void rejectGenericChangelogIntent(short op) {
+        if (op == OperationType.OP_CHANGELOG_SWITCH_INTENT) {
+            throw new IllegalArgumentException("Changelog switch intents require dedicated journal submission");
+        }
+    }
+
     /**
      * Asynchronously log an edit by putting it into a blocking queue and waiting for completion.
      * This method blocks until the log is written and returns the logId.
      */
     public long logEditWithQueue(short op, Writable writable) {
+        rejectGenericChangelogIntent(op);
         EditLogItem req = new EditLogItem(op, serializeEdit(op, writable));
         if (LOG.isDebugEnabled()) {
             LOG.debug("logEditWithQueue: op = {}, uid = {}", op, req.uid);
@@ -1802,6 +1812,7 @@ public class EditLog {
      * @return an {@link EditLogItem} handle to await completion
      */
     public EditLogItem submitEdit(short op, Writable writable) {
+        rejectGenericChangelogIntent(op);
         if (this.getNumEditStreams() == 0) {
             LOG.error("Fatal Error : no editLog stream", new Exception());
             throw new Error("Fatal Error : no editLog stream");
