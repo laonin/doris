@@ -4344,6 +4344,8 @@ public class InternalCatalog implements CatalogIf<Database> {
             BaseTableStream newStream;
             List<Long> basePartitionIds;
             int baseSchemaVersion;
+            boolean local = !Config.isCloudMode();
+            long basePeriodId;
             TableIf baseTable = baseCatalog.getDbOrDdlException(createStreamInfo.getBaseTableName().getDb())
                     .getTableOrDdlException(createStreamInfo.getBaseTableName().getTbl());
             // Build the Stream from a stable base-table snapshot. Cloud Offset capture and
@@ -4372,23 +4374,45 @@ public class InternalCatalog implements CatalogIf<Database> {
                 OlapTable olapBaseTable = (OlapTable) baseTable;
                 basePartitionIds = olapBaseTable.getPartitionIds();
                 baseSchemaVersion = olapBaseTable.getBaseSchemaVersion();
+                basePeriodId = local ? olapBaseTable.getChangelogPeriodId() : 0;
             } finally {
                 baseTable.readUnlock();
             }
 
             beforeCreateTableStream(db, newStream, baseTable, basePartitionIds);
 
-            // Publish the Stream in MS only after confirming that the snapshot captured above is
-            // still valid. New partitions are allowed and use the lazy UNKNOWN Offset semantics.
-            baseTable.readLock();
-            try {
-                validateTableStreamBaseSnapshot(newStream, baseTable, basePartitionIds, baseSchemaVersion);
-                afterCreateTableStream(db, newStream, baseTable);
-            } finally {
-                baseTable.readUnlock();
+            // Local registration can wait for another database after capturing the offsets.
+            // Make that database busy to dependency scans before validating the source again.
+            // Cloud must still commit its external metadata outside the database lock.
+            if (local) {
+                db.writeLockOrDdlException();
             }
-            if (!db.createTableWithLock(newStream, false, createStreamInfo.isIfNotExists()).first) {
-                throw new DdlException("Failed to create stream[" + streamName + "].");
+            try {
+                if (!local) {
+                    baseTable.readLock();
+                } else if (!baseTable.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                    throw new DdlException("Base table is busy, retry creating Table Stream");
+                }
+                try {
+                    if (local && ((OlapTable) baseTable).getChangelogPeriodId() != basePeriodId) {
+                        throw new DdlException("Changelog period changed while creating Table Stream");
+                    }
+                    validateTableStreamBaseSnapshot(newStream, baseTable, basePartitionIds, baseSchemaVersion);
+                    afterCreateTableStream(db, newStream, baseTable);
+                } finally {
+                    // Never hold the source lock across the CREATE journal wait.
+                    baseTable.readUnlock();
+                }
+                boolean ifNotExists = createStreamInfo.isIfNotExists();
+                boolean created = local ? db.createTableWithoutLock(newStream, false, ifNotExists).first
+                        : db.createTableWithLock(newStream, false, ifNotExists).first;
+                if (!created) {
+                    throw new DdlException("Failed to create stream[" + streamName + "].");
+                }
+            } finally {
+                if (local) {
+                    db.writeUnlock();
+                }
             }
             LOG.info("successfully create stream[{}]", streamName);
         }

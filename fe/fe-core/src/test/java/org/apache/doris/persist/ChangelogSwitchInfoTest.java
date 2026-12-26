@@ -35,12 +35,18 @@ import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.catalog.stream.TableStreamManager;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.plans.commands.CreateStreamCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateStreamInfo;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.thrift.TAutoIncrementRangeRequest;
@@ -65,8 +71,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.lang.reflect.Field;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -312,6 +320,94 @@ class ChangelogSwitchInfoTest {
         off.setConfigVersion(8);
         return new ChangelogSwitchInfo(1, 2, jobId, active.getChangelogPeriodId(), 7,
                 Map.of(4L, 2L, 5L, 1L), active.getChangelogConfig(), off);
+    }
+
+    @Test
+    void streamCannotRegisterAfterCloseWhileWaitingForConsumerDatabase() throws Exception {
+        createStreamAcrossDatabaseLock(41, true);
+    }
+
+    @Test
+    void streamCannotRegisterAfterCloseWithPeriodZero() throws Exception {
+        createStreamAcrossDatabaseLock(0, true);
+    }
+
+    @Test
+    void streamRegistersOnUnchangedBaseWithoutHoldingSourceAcrossJournal() throws Exception {
+        createStreamAcrossDatabaseLock(41, false);
+    }
+
+    private void createStreamAcrossDatabaseLock(long period, boolean close) throws Exception {
+        long start = period == 0 ? 0 : START;
+        OlapTable active = recording(table, period, start, 16);
+        active.setQualifiedDbName("source");
+        Database consumers = Mockito.spy(new Database(9, "consumers"));
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(db).when(catalog).getDbNullable("source");
+        Mockito.doReturn(db).when(catalog).getDbNullable(1L);
+        Mockito.doReturn(consumers).when(catalog).getDbNullable("consumers");
+        Mockito.when(db.getCatalog()).thenReturn(catalog);
+        Mockito.when(db.getId()).thenReturn(1L);
+        Mockito.when(db.getFullName()).thenReturn("source");
+        Mockito.when(db.getTableOrDdlException("t")).thenReturn(active);
+        Mockito.when(db.getTable(2L)).thenReturn(Optional.of(active));
+        CatalogMgr catalogs = Mockito.mock(CatalogMgr.class);
+        Mockito.doReturn(catalog).when(catalogs).getCatalog(InternalCatalog.INTERNAL_CATALOG_ID);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogs);
+        Mockito.when(env.getNextId()).thenReturn(80L);
+        Mockito.when(env.getEditLog()).thenReturn(log);
+        TableStreamManager streams = Mockito.mock(TableStreamManager.class);
+        Mockito.when(env.getTableStreamManager()).thenReturn(streams);
+
+        if (close) {
+            ChangelogSwitchInfo job = stopping(active, 50);
+            JournalEntity decision = roundTrip(job.disabled(new ChangelogSwitchInfo.ClosedPeriod(
+                    start, END, 3, 16, active.getNextVersion(), Map.of(4L, LAST))));
+            // Finish replay after the initial snapshot, before the destination lock is granted.
+            Mockito.doAnswer(call -> {
+                // A regression that waits for the database under the source lock must fail, not hang.
+                Assertions.assertTrue(active.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                active.writeUnlock();
+                env.replayChangelogSwitchIntent(job);
+                env.replayChangelogSwitchIntent((ChangelogSwitchInfo) decision.getData());
+                Assertions.assertFalse(active.hasChangelog());
+                return call.callRealMethod();
+            }).when(consumers).writeLockOrDdlException();
+        } else {
+            Mockito.doAnswer(call -> {
+                Assertions.assertTrue(consumers.isWriteLockHeldByCurrentThread());
+                Assertions.assertTrue(active.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                active.writeUnlock();
+                return null;
+            }).when(log).logCreateTable(Mockito.any());
+        }
+        CreateStreamCommand command = new CreateStreamCommand(new CreateStreamInfo(false, false,
+                new TableNameInfo(null, "consumers", "changes"), new TableNameInfo(null, "source", "t"),
+                new HashMap<>(), ""));
+        boolean enabled = Config.enable_table_stream;
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            Config.enable_table_stream = true;
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            current.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            if (close) {
+                DdlException failure = Assertions.assertThrows(DdlException.class,
+                        () -> catalog.createTableStream(command));
+                Assertions.assertTrue(failure.getMessage().contains(period == 0
+                        ? "need to enable changelog" : "Changelog period changed"), failure.getMessage());
+                Assertions.assertNotNull(active.getRetiredChangelogPeriod(period));
+                Assertions.assertNull(consumers.getTableNullable(80L));
+                Mockito.verifyNoInteractions(streams, log);
+            } else {
+                catalog.createTableStream(command);
+                Assertions.assertNotNull(consumers.getTableNullable(80L));
+                Mockito.verify(streams).addTableStream(Mockito.any());
+                Mockito.verify(log).logCreateTable(Mockito.any());
+            }
+            Assertions.assertFalse(consumers.isWriteLocked());
+        } finally {
+            Config.enable_table_stream = enabled;
+        }
     }
 
     @Test
