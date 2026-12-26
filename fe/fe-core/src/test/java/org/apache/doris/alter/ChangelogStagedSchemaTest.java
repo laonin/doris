@@ -55,11 +55,13 @@ import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.BackendHbResponse;
 import org.apache.doris.system.Frontend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.BackendService;
+import org.apache.doris.thrift.TAutoIncrementRangeRequest;
 import org.apache.doris.thrift.TChangelogDeriveRequest;
 import org.apache.doris.thrift.TChangelogDeriveResult;
 import org.apache.doris.thrift.TChangelogInspectRequest;
@@ -1324,6 +1326,99 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(3, journal.size());
         Assertions.assertEquals(41L, journal.get(2).getFrozenCut().getCommitted().get(4L));
         Assertions.assertFalse(table.hasChangelog());
+    }
+
+    private TAutoIncrementRangeRequest stagedLsnRequest(long jobId) {
+        return new TAutoIncrementRangeRequest().setDbId(1L).setTableId(2L).setStagedChangelogJobId(jobId)
+                .setColumnId(Column.CHANGELOG_LSN_AUTO_INC_ID).setLength(3L);
+    }
+
+    @Test
+    void stagedLsnPrefetchUsesOnlyTheDurablePlanDuringCutAwait() throws Exception {
+        OlapTable table = existingTable();
+        Env env = leader(table);
+        var api = new FrontendServiceImpl(null);
+        // journalLeader appends from EditLogItem.await(), after unlock and before confirmation.
+        List<ChangelogSwitchInfo> journal = new ArrayList<>() {
+            @Override
+            public boolean add(ChangelogSwitchInfo entry) {
+                Assertions.assertTrue(table.hasPendingChangelogIntent());
+                Assertions.assertNull(table.getChangelogSwitchIntent());
+                var request = stagedLsnRequest(entry.getJobId());
+                var reply = api.getAutoIncrementRange(request);
+                if (entry.hasValidFrozenCut()) {
+                    Assertions.assertEquals(TStatusCode.OK, reply.getStatus().getStatusCode());
+                    Assertions.assertEquals(entry.getJobId(), reply.getStagedChangelogJobId());
+                    Assertions.assertEquals(1L, reply.getStart());
+                    Assertions.assertEquals(3L, reply.getLength());
+                    // A replayed copy of the durable PREPARED record has the same ID but a different identity.
+                    Assertions.assertNull(Assertions.assertDoesNotThrow(() ->
+                            table.reserveStagedChangelogLsns(env, get(1), 1)));
+                    var wrong = api.getAutoIncrementRange(stagedLsnRequest(entry.getJobId() + 1));
+                    Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, wrong.getStatus().getStatusCode());
+                    Assertions.assertFalse(wrong.isSetStart());
+                    Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, api.getAutoIncrementRange(
+                            request.deepCopy().setLowerBound(1L)).getStatus().getStatusCode());
+                    Assertions.assertFalse(table.hasChangelog());
+                } else {
+                    // Initial preparation, PREPARED awaiting durability, and cancellation.
+                    Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, reply.getStatus().getStatusCode());
+                    Assertions.assertFalse(reply.isSetStart());
+                }
+                return super.add(entry);
+            }
+        };
+        journalLeader(table, journal, () -> { }, env);
+        Mockito.when(env.getEditLog()).thenCallRealMethod();
+        try (var current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            var ready = startCleanupJob(env, table).prepared();
+            env.recordChangelogSwitchIntent(ready);
+            var frozen = ready.withFrozenCut(500, ready.getPartitionVersions());
+            Assertions.assertTrue(env.recordChangelogCut(frozen, env.getGlobalTransactionMgr()
+                    .inspectChangelogCommits(ready)));
+            Assertions.assertNull(table.reserveStagedChangelogLsns(env, ready, 1));
+            var request = stagedLsnRequest(ready.getJobId());
+            Assertions.assertEquals(4L, api.getAutoIncrementRange(request).getStart());
+            env.recordChangelogSwitchIntent(frozen.cancelled());
+            Assertions.assertEquals(4, journal.size());
+            Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, api.getAutoIncrementRange(request)
+                    .getStatus().getStatusCode());
+        }
+    }
+
+    @Test
+    void stagedLsnPrefetchRejectsLostAuthorityAndActivation() throws Exception {
+        QuietPass quiet = new QuietPass();
+        var pass = quiet.observe();
+        var env = quiet.env;
+        var log = Mockito.mock(EditLog.class);
+        Mockito.when(env.getEditLog()).thenReturn(log);
+        var epoch = new AtomicLong(7);
+        Mockito.when(env.getEpoch()).thenAnswer(call -> epoch.get());
+        Mockito.doAnswer(call -> {
+            epoch.incrementAndGet();
+            return null;
+        }).when(log).logUpdateAutoIncrementId(Mockito.any());
+        var request = stagedLsnRequest(pass.job.getJobId());
+        var api = new FrontendServiceImpl(null);
+        try (var current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.isMaster()).thenReturn(false, true);
+            Assertions.assertEquals(TStatusCode.NOT_MASTER, api.getAutoIncrementRange(request)
+                    .getStatus().getStatusCode());
+            Mockito.when(env.isReady()).thenReturn(false, true);
+            Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, api.getAutoIncrementRange(request)
+                    .getStatus().getStatusCode());
+            // The first allocation changes the epoch while logging. Its range must be discarded.
+            var stale = api.getAutoIncrementRange(request);
+            Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, stale.getStatus().getStatusCode());
+            Assertions.assertFalse(stale.isSetStart());
+            Assertions.assertEquals(4L, api.getAutoIncrementRange(request).getStart());
+            Assertions.assertTrue(replayActivation(quiet.table, pass.activation));
+            Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, api.getAutoIncrementRange(request)
+                    .getStatus().getStatusCode());
+        }
     }
 
     @Test

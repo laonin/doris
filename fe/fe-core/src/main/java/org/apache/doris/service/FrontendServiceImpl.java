@@ -4062,7 +4062,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             long length = request.getLength();
             Pair<Long, Long> range;
             if (request.isSetStagedChangelogJobId()) {
-                ChangelogSwitchInfo job = olapTable.getChangelogSwitchIntent();
+                ChangelogSwitchInfo job = olapTable.captureStagedLsnIntent();
                 if (job == null || job.getJobId() != request.getStagedChangelogJobId()
                         || job.getDbId() != request.getDbId() || job.getTableId() != request.getTableId()
                         || columnId != Column.CHANGELOG_LSN_AUTO_INC_ID || !request.isSetColumnId()

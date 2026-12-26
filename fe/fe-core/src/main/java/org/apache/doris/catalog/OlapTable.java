@@ -4382,6 +4382,24 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         generator.applyChange(columnId, batchEndId);
     }
 
+    // Only a cut reservation keeps the previous durable writer plan available for LSN prefetch.
+    private ChangelogSwitchInfo stagedLsnIntentLocked() {
+        ChangelogSwitchInfo job = hasPendingChangelogIntent()
+                ? getChangelogWriteIntentDuringFreeze() : getChangelogSwitchIntent();
+        return job != null && job.getState() == ChangelogSwitchInfo.State.PREPARED ? job : null;
+    }
+
+    public ChangelogSwitchInfo captureStagedLsnIntent() {
+        if (!tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            return null;
+        }
+        try {
+            return stagedLsnIntentLocked();
+        } finally {
+            readUnlock();
+        }
+    }
+
     private AutoIncrementGenerator currentLsnSource(Env env, ChangelogSwitchInfo job) {
         Database db = env.getInternalCatalog().getDbNullable(job.getDbId());
         if (db == null || db.isDropped() || db.getTableNullable(job.getTableId()) != this) {
@@ -4391,7 +4409,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             return null;
         }
         try {
-            if (job != getChangelogSwitchIntent() || job.getState() != ChangelogSwitchInfo.State.PREPARED
+            if (job != stagedLsnIntentLocked()
                     || job.getPlacement() == null || job.getPlacement().getMapping() == null
                     || job.getPlacement().getSourceIndexId() != getBaseIndexId() || hasChangelog()
                     || !job.matchesSource(changelogPeriodId, getBaseSchemaVersion(), getChangelogConfig())) {
