@@ -2089,6 +2089,54 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void twoPhasePublicationWaitsForBothFinalVersions() throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            replayPreparation(env, db, table);
+            long id = beginStream(global, db, table, "publish_2pc");
+            registerBase(global, db, table, id);
+            Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
+            Partition second = table.getPartition(SECOND_PARTITION);
+            long a = first.getCommittedVersion();
+            long b = second.getCommittedVersion();
+            long be = CatalogTestUtil.testBackendId1;
+            global.preCommitTransaction2PC(db, List.of(table), id, List.of(
+                    new TabletCommitInfo(CatalogTestUtil.testTabletId2, be),
+                    new TabletCommitInfo(SECOND_TABLET, be)), 1000, null);
+            var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
+            var observed = new AtomicLong(-1);
+            Mockito.when(clock.tryAllocateStagedCommitTso(env)).thenAnswer(invocation -> {
+                // The PRECOMMITTED stream is already in the running index. Sample the same list
+                // as the publisher while final commit has not yet assigned its partition versions.
+                observed.set(java.util.concurrent.CompletableFuture.supplyAsync(() ->
+                        global.getReadyToPublishTransactions().stream()
+                                .filter(txn -> txn.getTransactionId() == id).count()).get(5, TimeUnit.SECONDS));
+                return 501L;
+            });
+            var oldClock = env.getTSOService();
+            Deencapsulation.setField(env, "tsoService", clock);
+            try {
+                global.commitTransaction2PC(db, List.of(table), id, 1000);
+            } finally {
+                Deencapsulation.setField(env, "tsoService", oldClock);
+            }
+            var ready = global.getReadyToPublishTransactions().stream()
+                    .filter(txn -> txn.getTransactionId() == id).collect(java.util.stream.Collectors.toList());
+            Assertions.assertEquals(1, ready.size());
+            var info = ready.get(0).getTableCommitInfo(table.getId());
+            Assertions.assertEquals(a + 1, info.getPartitionCommitInfo(first.getId()).getVersion());
+            Assertions.assertEquals(b + 1, info.getPartitionCommitInfo(second.getId()).getVersion());
+            Assertions.assertEquals(0, observed.get(), "publisher observed a partially assigned 2PC transaction");
+        }
+    }
+
+    @Test
     void twoPhaseCutRequiresReportsFromEveryWrittenPartition() throws Exception {
         checkPrecommitCoverage(false);
         checkPrecommitCoverage(true);

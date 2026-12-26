@@ -1961,8 +1961,6 @@ public class DatabaseTransactionMgr {
         transactionState.setCommitTime(System.currentTimeMillis());
         transactionState.setCommitTSO(commitTSO);
 
-        transactionState.setTransactionStatus(TransactionStatus.COMMITTED);
-
         long stagedTime = 0;
         Iterator<TableCommitInfo> tableCommitInfoIterator
                 = transactionState.getIdToTableCommitInfos().values().iterator();
@@ -2006,6 +2004,9 @@ public class DatabaseTransactionMgr {
                 }
             }
         }
+        // The publish daemon reads the volatile status without taking this transaction's monitor.
+        // Do not expose the precommit placeholders while assigning the final versions and timestamps.
+        transactionState.setTransactionStatus(TransactionStatus.COMMITTED);
         // Update in-memory state only; caller handles edit log persistence
         unprotectUpdateInMemoryState(transactionState, false);
     }
