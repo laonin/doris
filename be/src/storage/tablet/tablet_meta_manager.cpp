@@ -142,8 +142,8 @@ Status TabletMetaManager::recover_preparations(DataDir* dir) {
                 valid = bytes.size() <= std::numeric_limits<int>::max() &&
                         record.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())) &&
                         changelog_pair::valid_preparation(record) &&
-                        preparation_key(record.prepared().base_tablet_id(), record.base_uid()) == key &&
-                        static_cast<uint64_t>(record.prepared().path_hash()) == dir->path_hash();
+                        key == preparation_key(record.prepared().base_tablet_id(),
+                                               record.base_uid());
                 return valid;
             }));
     if (!valid) {
@@ -165,6 +165,19 @@ Status TabletMetaManager::recover_preparations(DataDir* dir) {
         // Never resurrect a retired tablet, or claim another incarnation.
         if (owner.tablet_state() == PB_SHUTDOWN ||
             !(TabletUid(owner.tablet_uid()) == record.base_uid())) {
+            continue;
+        }
+        // A renamed data directory changes the path hash before the next checkpoint.
+        // Validate the original owner, but leave both keys untouched until the path
+        // returns. Live operations still require the actual path in read_preparation().
+        const auto original_path = static_cast<uint64_t>(record.prepared().path_hash());
+        if (original_path != dir->path_hash()) {
+            if (changelog_pair::resolve_preparation(record, owner, original_path) ==
+                changelog_pair::PreparationState::CONFLICT) {
+                return Status::Aborted("Conflicting changelog preparation owner");
+            }
+            LOG(WARNING) << "Deferring changelog preparation for tablet " << id
+                         << " on path hash " << dir->path_hash() << ", expected " << original_path;
             continue;
         }
         RETURN_IF_ERROR(apply_preparation(record, &owner, dir->path_hash()));

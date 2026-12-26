@@ -3035,9 +3035,28 @@ TEST_F(ChangelogPairManagerTest, MovedPreparedDiskRejectsGenericDropUntilOrigina
     ASSERT_TRUE(mgr->switch_changelog_pair(job.other).ok());
     ASSERT_NE(nullptr, mgr->get_tablet(104));
     const auto uid = mgr->get_tablet(104)->tablet_uid();
+    const auto base_uid = job.second.uid.to_proto();
+    const auto key = fmt::format("changelog_prepare_v1_103_{}_{}", base_uid.hi(), base_uid.lo());
+    constexpr auto cf = ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX;
+    std::string receipt;
+    ASSERT_TRUE(second_dir->get_meta()->get(cf, key, &receipt).ok());
     ASSERT_TRUE(relocate_second_dir("second", "moved").ok());
     ASSERT_NE(job.other.path_hash, static_cast<int64_t>(second_dir->path_hash()));
     ASSERT_NE(nullptr, mgr->get_tablet(104));
+    ASSERT_NE(nullptr, mgr->get_tablet(103));
+    EXPECT_EQ(job.second.uid, mgr->get_tablet(103)->tablet_uid());
+    EXPECT_FALSE(mgr->get_tablet(103)->tablet_meta()->changelog_pair());
+    std::string bytes;
+    ASSERT_TRUE(second_dir->get_meta()->get(cf, key, &bytes).ok());
+    EXPECT_EQ(receipt, bytes);
+    std::optional<ChangelogPreparationPB> pending;
+    auto read = TabletMetaManager::read_preparation(second_dir.get(), 103, base_uid, &pending);
+    EXPECT_FALSE(read.ok());
+    EXPECT_FALSE(pending);
+    auto relabelled = job.other;
+    relabelled.__set_path_hash(static_cast<int64_t>(second_dir->path_hash()));
+    EXPECT_FALSE(mgr->switch_changelog_pair(relabelled).ok());
+    EXPECT_FALSE(cancel(relabelled).ok());
     ASSERT_FALSE(cancel(job.other).ok());
     EXPECT_FALSE(mgr->drop_tablet(104, 204, false).ok());
     EXPECT_FALSE(mgr->drop_tablet(104, 0, true).ok());
@@ -3045,6 +3064,13 @@ TEST_F(ChangelogPairManagerTest, MovedPreparedDiskRejectsGenericDropUntilOrigina
     EXPECT_EQ(uid, mgr->get_tablet(104)->tablet_uid());
     ASSERT_TRUE(cancel(op).ok());
     ASSERT_TRUE(relocate_second_dir("moved", "second").ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(103));
+    const auto& restored = mgr->get_tablet(103)->tablet_meta()->changelog_pair();
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(ChangelogPairPB::PREPARED, restored->phase());
+    EXPECT_EQ(job.other.path_hash, restored->path_hash());
+    EXPECT_EQ(job.other.job_id, restored->job_id());
+    EXPECT_TRUE(second_dir->get_meta()->get(cf, key, &bytes).is<ErrorCode::META_KEY_NOT_FOUND>());
     ASSERT_NE(nullptr, mgr->get_tablet(104));
     EXPECT_EQ(uid, mgr->get_tablet(104)->tablet_uid());
     ASSERT_TRUE(cancel(job.other).ok());
@@ -3053,6 +3079,63 @@ TEST_F(ChangelogPairManagerTest, MovedPreparedDiskRejectsGenericDropUntilOrigina
     ASSERT_NE(nullptr, mgr->get_tablet(103));
     ASSERT_NO_FATAL_FAILURE(check_base_identity(mgr->get_tablet(103), job.other, job.second));
     EXPECT_EQ(nullptr, mgr->get_tablet(104));
+}
+
+TEST_F(ChangelogPairManagerTest, MovedDiskKeepsUncheckpointedCancellationUntilOriginalPathReturns) {
+    ASSERT_TRUE(open_second_dir().ok());
+    TChangelogPairRequest request;
+    ASSERT_TRUE(create_base(second_dir.get(), 457, 103, 203, 9, &request).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(request).ok());
+    ASSERT_TRUE(cancel(request).ok());
+    ASSERT_TRUE(relocate_second_dir("second", "moved").ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(103));
+    EXPECT_FALSE(mgr->get_tablet(103)->tablet_meta()->changelog_pair());
+    EXPECT_FALSE(cancel(request).ok());
+    // A new destination must not bypass the outstanding cancellation on this base.
+    auto next = request;
+    next.__set_job_id(request.job_id + 1);
+    next.__set_period_id(request.period_id + 1);
+    next.__set_path_hash(static_cast<int64_t>(second_dir->path_hash()));
+    next.companion.__set_tablet_id(105);
+    next.companion.__set_replica_id(205);
+    EXPECT_FALSE(mgr->switch_changelog_pair(next).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(105));
+    ASSERT_TRUE(relocate_second_dir("moved", "second").ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(103));
+    const auto& pair = mgr->get_tablet(103)->tablet_meta()->changelog_pair();
+    ASSERT_TRUE(pair);
+    check_cancelled_identity(request, *pair);
+    EXPECT_FALSE(mgr->switch_changelog_pair(request).ok());
+    EXPECT_TRUE(cancel(request).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, MovedDiskStillRejectsCorruptOrConflictingPreparation) {
+    ASSERT_TRUE(open_second_dir().ok());
+    TChangelogPairRequest request;
+    ASSERT_TRUE(create_base(second_dir.get(), 457, 103, 203, 9, &request).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(request).ok());
+    const auto uid = mgr->get_tablet(103)->tablet_uid().to_proto();
+    const auto key = fmt::format("changelog_prepare_v1_103_{}_{}", uid.hi(), uid.lo());
+    constexpr auto cf = ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX;
+    std::string receipt;
+    ASSERT_TRUE(second_dir->get_meta()->get(cf, key, &receipt).ok());
+    ChangelogPreparationPB wrong;
+    ASSERT_TRUE(wrong.ParseFromString(receipt));
+    wrong.mutable_prepared()->set_base_replica_id(999);
+    ASSERT_TRUE(second_dir->get_meta()->put(cf, key, wrong.SerializeAsString(), true).ok());
+    auto status = relocate_second_dir("second", "moved");
+    ASSERT_TRUE(status.is<ErrorCode::ABORTED>()) << status;
+    EXPECT_NE(std::string::npos,
+              status.to_string().find("Conflicting changelog preparation owner"));
+
+    // A truncated protobuf on the same moved disk must still stop cold load.
+    ASSERT_TRUE(second_dir->get_meta()->put(cf, key, std::string(1, '\x80'), true).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(open_second_dir("moved").ok());
+    status = second_dir->load();
+    ASSERT_TRUE(status.is<ErrorCode::ABORTED>()) << status;
+    EXPECT_NE(std::string::npos,
+              status.to_string().find("Malformed changelog preparation receipt"));
 }
 
 TEST_F(ChangelogPairManagerTest, CancelPartialPrepareAfterOriginalPathReturns) {
