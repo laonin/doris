@@ -1209,6 +1209,14 @@ Status TabletManager::_resume_preparation(Tablet* base, const ChangelogPreparati
         if (!pending) {
             return Status::OK();
         }
+        // Cold load has already applied the full chain. With both transition
+        // registrations held, only the final live installation can be pending.
+        // Discard the verified prefix before acquiring any tablet lock.
+        if (int count = pending->pending_size(); count > 0) {
+            *pending->mutable_previous() = pending->pending(count - 1);
+            pending->clear_pending();
+            pending->set_verified_move(false);
+        }
         synced = &*pending;
     }
     // Never wait for a checkpoint or publish. Only the switch has to retry.
@@ -1319,10 +1327,12 @@ static Status record_changelog_decision(const TChangelogPairRequest& op,
             }
         }
     }
-    if (decision == Decision::PREPARE) {
+    if (decision == Decision::PREPARE || decision == Decision::CANCEL) {
         // Retry after a failed child Put reuses the original durable intent.
+        // An early cancellation must also fence a subsequent late PREPARE.
         const auto& previous = meta->changelog_pair();
-        if (!previous || previous->phase() != ChangelogPairPB::PREPARED) {
+        if (decision == Decision::CANCEL || !previous ||
+            previous->phase() != ChangelogPairPB::PREPARED) {
             auto& record = prepare->emplace();
             *record.mutable_base_uid() = base->tablet_uid().to_proto();
             record.set_table_id(base->table_id());
@@ -2016,6 +2026,9 @@ Status TabletManager::_apply_changelog_publish(const TChangelogPairRequest& op,
         (req.__isset.storage_medium && req.storage_medium != base->data_dir()->storage_medium())) {
         return Status::Aborted("Missing or relocated changelog activation pair");
     }
+    // A lost CANCEL reply can leave PREPARED in memory after the durable
+    // cancellation. Resolve it before certifying a publication.
+    RETURN_IF_ERROR(_resume_preparation(base.get()));
     // Exclude relocation, not writer registrations. Transition guards serialize
     // competing switches and cleanup, including the final receipt write.
     std::shared_lock base_pin(base->get_migration_lock(), std::try_to_lock);
@@ -2565,7 +2578,11 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
         // Only shared map pins and transition registrations remain. An ordinary
         // checkpoint during the Put cannot be overwritten by a stale snapshot.
         RETURN_IF_ERROR(TabletMetaManager::save_preparation(dir, *receipt));
-        TEST_SYNC_POINT_RETURN_WITH_VALUE("TabletManager::prepare:after_intent", Status::OK());
+        if (cancel) {
+            TEST_SYNC_POINT_RETURN_WITH_VALUE("TabletManager::cancel:after_intent", Status::OK());
+        } else {
+            TEST_SYNC_POINT_RETURN_WITH_VALUE("TabletManager::prepare:after_intent", Status::OK());
+        }
         RETURN_IF_ERROR(_resume_preparation(base.get(), &*receipt));
     }
     if (cancel && companion) {

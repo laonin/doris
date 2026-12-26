@@ -52,8 +52,8 @@ struct WriteOptions;
 namespace doris {
 using namespace ErrorCode;
 
-// The per-incarnation key contains no mutable versions. A later PREPARE may
-// replace it only after the matching cancellation was synced in the owner.
+// Keep the not-yet-checkpointed decisions together under one incarnation
+// key. No live tablet lock or mutable version snapshot crosses the Put.
 static constexpr std::string_view PREPARATION_PREFIX = "changelog_prepare_v1_";
 
 static std::string preparation_key(int64_t tablet, const PUniqueId& uid) {
@@ -76,15 +76,15 @@ Status TabletMetaManager::save_preparation(DataDir* dir, const ChangelogPreparat
     if (!owner.ParseFromString(bytes) || owner.tablet_state() != PB_RUNNING) {
         return Status::Aborted("Missing live header for changelog preparation");
     }
-    RETURN_IF_ERROR(overlay_preparation(dir, &owner));
-    using State = changelog_pair::PreparationState;
-    auto state = changelog_pair::resolve_preparation(record, owner, dir->path_hash());
-    if (state != State::INSTALL && state != State::PRESENT) {
+    std::optional<ChangelogPreparationPB> prior;
+    RETURN_IF_ERROR(read_preparation(dir, id, record.base_uid(), &prior));
+    auto receipt = changelog_pair::extend_preparation(record, owner, dir->path_hash(), prior);
+    if (!receipt) {
         return Status::Aborted("Changelog preparation does not own the durable header");
     }
     auto key = preparation_key(record.prepared().base_tablet_id(), record.base_uid());
     return dir->get_meta()->put(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, key,
-                                record.SerializeAsString(), true);
+                                receipt->SerializeAsString(), true);
 }
 
 Status TabletMetaManager::read_preparation(DataDir* dir, int64_t tablet, const PUniqueId& uid,

@@ -811,6 +811,70 @@ protected:
         EXPECT_TRUE(cancel(op).ok());
     }
 
+    void check_owner_sync(bool cancelling, bool prepared) {
+        op.companion.__set_tablet_id(105); // Same map shard as the base.
+        if (cancelling && prepared) {
+            ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+        }
+        auto writer = op;
+        History history;
+        history.keys = {51, 52, 53};
+        auto* sync = SyncPoint::get_instance();
+        const bool enabled = sync->get_enable();
+        Defer restore([&] {
+            if (!enabled) {
+                sync->disable_processing();
+            }
+        });
+        std::promise<void> saving;
+        std::promise<void> written;
+        int puts = 0;
+        SyncPoint::CallbackGuard guard;
+        sync->set_call_back(
+                "OlapMeta::put:before_sync_header",
+                [&](auto&&) {
+                    if (++puts == 1) {
+                        saving.set_value();
+                        EXPECT_EQ(std::future_status::ready,
+                                  written.get_future().wait_for(std::chrono::seconds(15)));
+                    }
+                },
+                &guard);
+        sync->enable_processing();
+        auto result = std::async(std::launch::async, [&] {
+            return cancelling ? cancel(op) : mgr->switch_changelog_pair(op);
+        });
+        ASSERT_EQ(std::future_status::ready, saving.get_future().wait_for(std::chrono::seconds(5)));
+        auto status = write_history(writer, &history);
+        written.set_value();
+        ASSERT_TRUE(status.ok());
+        ASSERT_TRUE(result.get().ok());
+        EXPECT_EQ(cancelling && !prepared ? 1 : 2, puts);
+        sync->clear_call_back("OlapMeta::put:before_sync_header");
+        for (int i = 0; i < 2; ++i) {
+            ASSERT_TRUE(open_store().ok());
+            ASSERT_TRUE(dir->load().ok());
+            auto base = mgr->get_tablet(101);
+            ASSERT_NE(nullptr, base);
+            ASSERT_TRUE(base->tablet_meta()->changelog_pair());
+            EXPECT_EQ(5, base->tablet_meta()->changelog_pair()->start_version());
+            ASSERT_NO_FATAL_FAILURE(check_base_identity(base, writer, history));
+            ASSERT_NO_FATAL_FAILURE(check_history(base, Version(6, 6), history));
+            if (cancelling) {
+                check_cancelled_identity(op, *base->tablet_meta()->changelog_pair());
+                EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+                EXPECT_EQ(nullptr, mgr->get_tablet(105));
+                EXPECT_TRUE(cancel(op).ok());
+            } else {
+                EXPECT_TRUE(mgr->switch_changelog_pair(op).ok());
+                ASSERT_NE(nullptr, mgr->get_tablet(105));
+            }
+        }
+        if (!cancelling) {
+            ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(6)).ok());
+        }
+    }
+
     Status save_intent(const ChangelogPairPB& intent) {
         auto base = mgr->get_tablet(101);
         std::lock_guard lock(base->get_header_lock());
@@ -4026,10 +4090,21 @@ TEST_F(ChangelogPairManagerTest, PrepareIntentRequiresMatchingDurableOwner) {
 }
 
 TEST_F(ChangelogPairManagerTest, PrepareIntentSyncAllowsCheckpointAndColdReplay) {
-    op.companion.__set_tablet_id(105); // Same map shard as the base.
-    auto writer = op;
-    History history;
-    history.keys = {51, 52, 53};
+    check_owner_sync(false, false);
+}
+
+TEST_F(ChangelogPairManagerTest, CancelIntentSyncAllowsCheckpointAndColdReplay) {
+    check_owner_sync(true, true);
+}
+
+TEST_F(ChangelogPairManagerTest, EarlyCancelIntentSyncAllowsCheckpointAndColdReplay) {
+    check_owner_sync(true, false);
+}
+
+TEST_F(ChangelogPairManagerTest, LostCancellationFencesPublishBeforeCompanionDrop) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    const auto original = mgr->get_tablet(102);
+    ASSERT_NE(nullptr, original);
     auto* sync = SyncPoint::get_instance();
     const bool enabled = sync->get_enable();
     Defer restore([&] {
@@ -4037,42 +4112,45 @@ TEST_F(ChangelogPairManagerTest, PrepareIntentSyncAllowsCheckpointAndColdReplay)
             sync->disable_processing();
         }
     });
-    std::promise<void> saving;
-    std::promise<void> written;
-    int puts = 0;
     SyncPoint::CallbackGuard guard;
     sync->set_call_back(
-            "OlapMeta::put:before_sync_header",
-            [&](auto&&) {
-                if (++puts == 1) {
-                    saving.set_value();
-                    EXPECT_EQ(std::future_status::ready,
-                              written.get_future().wait_for(std::chrono::seconds(15)));
-                }
+            "TabletManager::cancel:after_intent",
+            [&](auto&& args) {
+                *try_any_cast_ret<Status>(args) = {Status::IOError("lost cancel install"), true};
             },
             &guard);
     sync->enable_processing();
-    auto prepare = std::async(std::launch::async, [&] { return mgr->switch_changelog_pair(op); });
-    ASSERT_EQ(std::future_status::ready, saving.get_future().wait_for(std::chrono::seconds(5)));
-    auto status = write_history(writer, &history);
-    written.set_value();
-    ASSERT_TRUE(status.ok());
-    ASSERT_TRUE(prepare.get().ok());
-    EXPECT_EQ(2, puts);
-    sync->clear_call_back("OlapMeta::put:before_sync_header");
+    ASSERT_TRUE(cancel(op).is<ErrorCode::IO_ERROR>());
+    sync->clear_call_back("TabletManager::cancel:after_intent");
+    ASSERT_EQ(ChangelogPairPB::PREPARED, mgr->get_tablet(101)->tablet_meta()->changelog_pair()->phase());
+    auto publish = op;
+    publish.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(mgr->switch_changelog_pair(publish).ok());
+    EXPECT_EQ(original, mgr->get_tablet(102));
+    ASSERT_TRUE(cancel(op).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+    EXPECT_EQ(0, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+}
+
+TEST_F(ChangelogPairManagerTest, ConsecutiveCancellationsKeepOnlyTheLastFenceAfterReopen) {
+    auto next = next_job();
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(next).ok());
+    ASSERT_TRUE(cancel(next).ok());
     for (int i = 0; i < 2; ++i) {
         ASSERT_TRUE(open_store().ok());
         ASSERT_TRUE(dir->load().ok());
-        auto base = mgr->get_tablet(101);
-        ASSERT_NE(nullptr, base);
-        ASSERT_TRUE(base->tablet_meta()->changelog_pair());
-        EXPECT_EQ(5, base->tablet_meta()->changelog_pair()->start_version());
-        ASSERT_NO_FATAL_FAILURE(check_base_identity(base, writer, history));
-        ASSERT_NO_FATAL_FAILURE(check_history(base, Version(6, 6), history));
-        EXPECT_TRUE(mgr->switch_changelog_pair(op).ok());
-        ASSERT_NE(nullptr, mgr->get_tablet(105));
+        auto owner = mgr->get_tablet(101);
+        ASSERT_NE(nullptr, owner);
+        ASSERT_TRUE(owner->tablet_meta()->changelog_pair());
+        check_cancelled_identity(next, *owner->tablet_meta()->changelog_pair());
+        EXPECT_FALSE(cancel(op).ok());
+        EXPECT_FALSE(mgr->switch_changelog_pair(next).ok());
+        EXPECT_TRUE(cancel(next).ok());
+        EXPECT_EQ(nullptr, mgr->get_tablet(102));
+        EXPECT_EQ(nullptr, mgr->get_tablet(103));
     }
-    ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(6)).ok());
 }
 
 TEST_F(ChangelogPairManagerTest, LostIntentInstallKeepsOriginalOwnerAndBlocksLegacyCreate) {
