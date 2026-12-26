@@ -1140,6 +1140,49 @@ static Status verify_live_event_owner(Tablet* base, Tablet* companion, const Tab
     return Status::OK();
 }
 
+// Check ranges instead of enumerating missing versions. A single out-of-order
+// rowset at version N must not allocate N entries or hide a gap before N.
+static bool covers_changelog_prefix(Versions& versions, int64_t target) {
+    std::sort(versions.begin(), versions.end(),
+              [](const Version& a, const Version& b) { return a.first < b.first; });
+    int64_t end = -1;
+    for (const auto& version : versions) {
+        if (end >= target || version.first != end + 1 || version.second < version.first) {
+            return false;
+        }
+        end = version.second;
+    }
+    return end >= target;
+}
+
+// Caller holds the tablet header. Check only the requested prefix: newer base
+// writes need not wait for PREPARE. The clone helper materializes one entry per
+// missing version under this lock and treats non-visible metadata as coverage.
+static bool has_visible_changelog_prefix(Tablet* tablet, int64_t target) {
+    const auto& metadata = tablet->tablet_meta()->all_rs_metas();
+    const auto& live = tablet->rowset_map();
+    Versions versions;
+    versions.reserve(live.size());
+    for (const auto& [version, rows] : live) {
+        if (version.first > target) {
+            continue;
+        }
+        auto it = metadata.find(version);
+        if (!rows || rows->rowset_meta_state() != VISIBLE || rows->version() != version ||
+            it == metadata.end() || !it->second || it->second->rowset_state() != VISIBLE ||
+            it->second->version() != version || it->second->rowset_id() != rows->rowset_id()) {
+            return false;
+        }
+        versions.push_back(version);
+    }
+    // Exclude a different prefix represented only in the header, including an
+    // overlapping range. A missing or uncommitted later version is immaterial.
+    const auto count = std::count_if(metadata.begin(), metadata.end(), [target](const auto& entry) {
+        return entry.first.first <= target;
+    });
+    return versions.size() == static_cast<size_t>(count) && covers_changelog_prefix(versions, target);
+}
+
 static Status record_changelog_decision(const TChangelogPairRequest& op,
                                         const ChangelogPairPB& identity, Tablet* base,
                                         Tablet* companion, bool pending_companion_write,
@@ -1190,7 +1233,7 @@ static Status record_changelog_decision(const TChangelogPairRequest& op,
         // may lag the base, but the first PUBLISH must have caught up.
         const auto end = base->max_version_unlocked();
         const auto required = decision == Decision::PUBLISH ? end : req.version;
-        if (end < req.version || !base->get_missed_versions_unlocked(required).empty()) {
+        if (end < req.version || !has_visible_changelog_prefix(base, required)) {
             return Status::Aborted("Base replica has not reached a continuous version");
         }
         // An older BE might already have acknowledged an empty range. Do not
@@ -1206,7 +1249,7 @@ static Status record_changelog_decision(const TChangelogPairRequest& op,
         if (companion) {
             const auto staged_end = companion->max_version_unlocked();
             if (staged_end < required || staged_end > end ||
-                !companion->get_missed_versions_unlocked(required).empty()) {
+                !has_visible_changelog_prefix(companion, required)) {
                 return Status::Aborted("Inconsistent changelog companion versions");
             }
         }
@@ -1215,21 +1258,6 @@ static Status record_changelog_decision(const TChangelogPairRequest& op,
         RETURN_IF_ERROR(meta->save_changelog_pair(dir, identity));
     }
     return Status::OK();
-}
-
-// Check ranges instead of enumerating missing versions. A single out-of-order
-// rowset at version N must not allocate N entries or hide a gap before N.
-static bool covers_changelog_prefix(Versions& versions, int64_t target) {
-    std::sort(versions.begin(), versions.end(),
-              [](const Version& a, const Version& b) { return a.first < b.first; });
-    int64_t end = -1;
-    for (const auto& version : versions) {
-        if (end >= target || version.first != end + 1 || version.second < version.first) {
-            return false;
-        }
-        end = version.second;
-    }
-    return end >= target;
 }
 
 static Status check_changelog_source(const TChangelogPairRequest& op,

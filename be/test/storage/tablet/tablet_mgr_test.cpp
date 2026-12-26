@@ -2911,6 +2911,29 @@ TEST_F(ChangelogPairManagerTest, CancelPartialPrepareAfterOriginalPathReturns) {
     ASSERT_NO_FATAL_FAILURE(check_cleanup_after_restart(job));
 }
 
+TEST_F(ChangelogPairManagerTest, PrepareNeedsVisibleStartButDoesNotWaitForLaterWrites) {
+    auto base = mgr->get_tablet(101);
+    auto set_state = [&](RowsetStatePB state) {
+        std::unique_lock lock(base->get_header_lock());
+        auto row = base->get_rowset_by_version({0, 5});
+        ASSERT_TRUE(row);
+        row->rowset_meta()->set_rowset_state(state);
+    };
+    ASSERT_NO_FATAL_FAILURE(set_state(COMMITTED));
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_FALSE(base->tablet_meta()->changelog_pair());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+    ASSERT_NO_FATAL_FAILURE(set_state(VISIBLE));
+    // A later write may exist before earlier versions reach this replica.
+    ASSERT_TRUE(advance(101, 8, COMMITTED).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_EQ(Version(0, 5), mgr->get_tablet(102)->max_version());
+    op.__set_action(Action::PUBLISH);
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_EQ(0, base->tablet_meta()->changelog_tablet_id());
+}
+
 TEST_F(ChangelogPairManagerTest, RequireContinuousStartVersion) {
     ASSERT_TRUE(advance(101, 7).ok());
     op.companion.__set_version(7);
