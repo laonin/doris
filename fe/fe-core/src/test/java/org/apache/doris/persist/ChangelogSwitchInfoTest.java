@@ -37,6 +37,7 @@ import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -68,6 +69,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 class ChangelogSwitchInfoTest {
@@ -310,6 +312,69 @@ class ChangelogSwitchInfoTest {
         off.setConfigVersion(8);
         return new ChangelogSwitchInfo(1, 2, jobId, active.getChangelogPeriodId(), 7,
                 Map.of(4L, 2L, 5L, 1L), active.getChangelogConfig(), off);
+    }
+
+    @Test
+    void disablePreparationMustFollowTheRecordingPeriodBeforeEnqueue() throws Exception {
+        OlapTable active = recording(table, 60, START, 16);
+        var queue = new LinkedBlockingQueue<EditLog.EditLogItem>();
+        // Exercise the real submission without a flusher or a journal wait.
+        Deencapsulation.setField(log, "logEditQueue", queue);
+        Deencapsulation.setField(log, "flushThread", Thread.currentThread());
+        Deencapsulation.setField(log, "changelogSession", new Object());
+        Mockito.when(log.getNumEditStreams()).thenReturn(1);
+        Mockito.doCallRealMethod().when(log).prepareChangelogSwitchIntent(Mockito.any());
+
+        for (long id : List.of(59L, 60L)) {
+            ChangelogSwitchInfo stale = stopping(active, id);
+            Assertions.assertThrows(DdlException.class, () -> log.prepareChangelogSwitchIntent(stale).enqueue());
+            Assertions.assertTrue(stale.cancelled().follows(stale));
+        }
+        Assertions.assertTrue(queue.isEmpty());
+        EditLog.EditLogItem item = log.prepareChangelogSwitchIntent(stopping(active, 61)).enqueue();
+        Assertions.assertSame(item, queue.remove());
+        Assertions.assertTrue(queue.isEmpty());
+    }
+
+    @Test
+    void reopenedPeriodRejectsStaleDisableAtReservationAndReplay() throws Exception {
+        OlapTable active = recording(table, 41, START, 16);
+        ChangelogSwitchInfo first = stopping(active, 50);
+        EditLog.loadJournal(env, 1L, roundTrip(first));
+        EditLog.loadJournal(env, 2L, roundTrip(first.disabled(new ChangelogSwitchInfo.ClosedPeriod(
+                START, END, 3, 16, active.getNextVersion(), Map.of(4L, LAST)))));
+        OlapTable reopened = recording(active, 60, END + 1, 61);
+        long epoch = reopened.getChangelogPlanEpoch();
+        // Even a submission already prepared outside the table lock must fail reservation.
+        EditLog.ChangelogSubmission submission = Mockito.mock(EditLog.ChangelogSubmission.class);
+        EditLog.EditLogItem item = Mockito.mock(EditLog.EditLogItem.class);
+        Mockito.when(submission.enqueue()).thenReturn(item);
+        Mockito.when(log.prepareChangelogSwitchIntent(Mockito.any())).thenReturn(submission);
+        long logId = 3;
+        for (long id : List.of(59L, 60L)) {
+            ChangelogSwitchInfo stale = stopping(reopened, id);
+            Assertions.assertThrows(DdlException.class, () -> env.recordChangelogSwitchIntent(stale));
+            EditLog.loadJournal(env, logId++, roundTrip(stale));
+            Assertions.assertFalse(reopened.hasPendingChangelogIntent());
+            Assertions.assertNull(reopened.getChangelogSwitchIntent());
+            Assertions.assertEquals(epoch, reopened.getChangelogPlanEpoch());
+        }
+        Mockito.verifyNoInteractions(submission);
+        Assertions.assertEquals(60, reopened.getChangelogPeriodId());
+        Assertions.assertEquals(61, reopened.getChangelogIndexMeta().getIndexId());
+        Assertions.assertEquals(50, reopened.getRetiredChangelogPeriod(41).getJobId());
+
+        ChangelogSwitchInfo next = stopping(reopened, 70);
+        env.recordChangelogSwitchIntent(next);
+        Mockito.verify(submission).enqueue();
+        Mockito.verify(item).await();
+        Assertions.assertSame(next, reopened.getChangelogSwitchIntent());
+        EditLog.loadJournal(env, logId++, roundTrip(next));
+        Assertions.assertSame(next, reopened.getChangelogSwitchIntent());
+        EditLog.loadJournal(env, logId, roundTrip(next.disabled(new ChangelogSwitchInfo.ClosedPeriod(
+                END + 1, END + 2, 3, 61, reopened.getNextVersion(), Map.of()))));
+        Assertions.assertFalse(reopened.hasChangelog());
+        Assertions.assertEquals(70, reopened.getRetiredChangelogPeriod(60).getJobId());
     }
 
     @Test

@@ -2558,6 +2558,10 @@ public class EditLog {
         if (info.getState() == ChangelogSwitchInfo.State.DISABLED) {
             throw new DdlException("Cannot enqueue a disable decision as a preparation intent");
         }
+        if (info.hasStalePreparationId()) {
+            throw new DdlException("Changelog job " + info.getJobId()
+                    + " must follow source period " + info.getSourcePeriodId());
+        }
         Object session = changelogSession;
         if (!canOrderChangelog(session) || getNumEditStreams() == 0) {
             throw new DdlException("Online changelog preparation requires an asynchronous edit log");

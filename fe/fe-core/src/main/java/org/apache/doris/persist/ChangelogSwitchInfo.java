@@ -693,9 +693,16 @@ public final class ChangelogSwitchInfo implements Writable {
                 && partitionVersions.keySet().containsAll(closedPeriod.lastCommits.keySet());
     }
 
+    // Activation clears the last intent but its job ID remains the recording period.
+    // Fence new preparations only so an already persisted stale job can still be cancelled.
+    boolean hasStalePreparationId() {
+        return state == State.PREPARING && jobId <= sourcePeriodId;
+    }
+
     /** Idempotent replay must not replace a newer intent or revive a cancelled job. */
     public boolean follows(ChangelogSwitchInfo previous) {
-        if (jobId <= 0 || state == null || (state == State.DISABLED ? !validDisable() : closedPeriod != null)) {
+        if (jobId <= 0 || state == null || hasStalePreparationId()
+                || (state == State.DISABLED ? !validDisable() : closedPeriod != null)) {
             return false;
         }
         if ((awaitingCut && !isAwaitingCut()) || (frozenCut != null
