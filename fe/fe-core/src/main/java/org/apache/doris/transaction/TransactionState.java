@@ -329,6 +329,10 @@ public class TransactionState implements Writable, GsonPostProcessable {
     @SerializedName("writeSchemas")
     private volatile Map<Long, Map<Long, TxnWriteSchemaSnapshot>> writeSchemas = ImmutableMap.of();
 
+    // Only a staged two-phase transaction needs this view. Final commit can prune
+    // the mutable commit maps, so background inspection must never traverse them.
+    private transient volatile Map<Long, Set<Long>> precommitPartitions = Map.of();
+
     // Installed before the transaction enters its manager's running index. Reattached on replay.
     private transient volatile ChangelogWritePlan.Activity changelogActivity;
 
@@ -537,6 +541,23 @@ public class TransactionState implements Writable, GsonPostProcessable {
         }
     }
 
+    // Called before indexing a PRECOMMITTED record, including replay. Keep the
+    // original report subset for diagnostics even when a partition is missing.
+    void capturePrecommitPartitions() {
+        if (!mayHaveStagedSource() || idToTableCommitInfos == null) {
+            return;
+        }
+        Map<Long, Set<Long>> partitions = new HashMap<>();
+        writeSchemas.get(transactionId).forEach((tableId, snapshot) -> {
+            TableCommitInfo info = idToTableCommitInfos.get(tableId);
+            if (snapshot.hasStagedReports() && info != null && info.getTableId() == tableId
+                    && info.getIdToPartitionCommitInfo() != null) {
+                partitions.put(tableId, Set.copyOf(info.getIdToPartitionCommitInfo().keySet()));
+            }
+        });
+        precommitPartitions = Map.copyOf(partitions);
+    }
+
     // Only used to choose the provisional cut. A committed transaction already
     // must be covered by the subsequent table-locked prefix sample. An open sink needs an attachment,
     // not just an observation of the job. It must still prove the events later.
@@ -546,9 +567,15 @@ public class TransactionState implements Writable, GsonPostProcessable {
             return true;
         }
         if (state == TransactionStatus.PRECOMMITTED) {
-            // The sink already finished sending. Attachment alone cannot establish
-            // that any staged replica reported success for this two-phase write.
-            return getChangelogProbe(job) != null;
+            // After the sink has finished, no later report can fill a missing partition.
+            Set<Long> expected = precommitPartitions.get(job.getTableId());
+            ChangelogWritePlan.Probe probe = getChangelogProbe(job);
+            if (expected == null || probe == null) {
+                return false;
+            }
+            Set<Long> reported = Sets.newHashSet();
+            probe.getTargets().values().forEach(pair -> reported.add(pair.getPartitionId()));
+            return reported.equals(expected);
         }
         if (state != TransactionStatus.PREPARE || subTxnIds != null || sourceType == null
                 || dbId != job.getDbId()) {
@@ -905,6 +932,9 @@ public class TransactionState implements Writable, GsonPostProcessable {
         // status changed
         this.preStatus = this.transactionStatus;
         this.transactionStatus = transactionStatus;
+        if (preStatus == TransactionStatus.PRECOMMITTED && transactionStatus != TransactionStatus.PRECOMMITTED) {
+            precommitPartitions = Map.of();
+        }
 
         // after status changed
         if (transactionStatus == TransactionStatus.VISIBLE) {

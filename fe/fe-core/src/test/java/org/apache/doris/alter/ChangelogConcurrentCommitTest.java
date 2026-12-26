@@ -1935,6 +1935,65 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void twoPhaseCutRequiresReportsFromEveryWrittenPartition() throws Exception {
+        checkPrecommitCoverage(false);
+        checkPrecommitCoverage(true);
+    }
+
+    private void checkPrecommitCoverage(boolean complete) throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            ChangelogSwitchInfo job = replayPreparation(env, db, table);
+            long id = beginStream(global, db, table, "partition_coverage");
+            registerBase(global, db, table, id);
+            Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
+            Partition second = table.getPartition(SECOND_PARTITION);
+            long a = first.getCommittedVersion();
+            long b = second.getCommittedVersion();
+            long be = CatalogTestUtil.testBackendId1;
+            Replica replica = second.getBaseIndex().getTablet(SECOND_TABLET).getReplicaByBackendId(be);
+            // A moved replica still commits its base rows, but cannot report for the pinned pair.
+            if (!complete) {
+                replica.setPathHash(103);
+            }
+            global.preCommitTransaction2PC(db, List.of(table), id, List.of(
+                    new TabletCommitInfo(CatalogTestUtil.testTabletId2, be),
+                    new TabletCommitInfo(SECOND_TABLET, be)), 1000, null);
+            replica.setPathHash(102);
+            String precommit = GsonUtils.GSON.toJson(log.getTransaction(id));
+            var check = global.inspectChangelogCommits(job);
+            Assertions.assertTrue(check.isPrecommitted(id));
+            Assertions.assertEquals(complete ? 2 : 1, check.getProbes().get(id).getTargets().size());
+            Assertions.assertFalse(check.stillClearFor(job));
+            Assertions.assertEquals(complete, check.canFreeze(job, global), "all written partitions must report");
+            global.commitTransaction2PC(db, List.of(table), id, 1000);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, log.getTransaction(id).getTransactionStatus());
+            Assertions.assertEquals(a + 1, first.getCommittedVersion());
+            Assertions.assertEquals(b + 1, second.getCommittedVersion());
+            Assertions.assertFalse(check.canFreeze(job, global));
+            Assertions.assertTrue(global.inspectChangelogCommits(job).canFreeze(job, global));
+
+            Env successor = CatalogTestUtil.createTestCatalog();
+            Database target = successor.getInternalCatalog().getDbOrMetaException(db.getId());
+            OlapTable restored = (OlapTable) target.getTableOrMetaException(table.getId());
+            setupTable(target, restored);
+            ChangelogSwitchInfo recovered = replayPreparation(successor, target, restored);
+            GlobalTransactionMgr manager = (GlobalTransactionMgr) successor.getGlobalTransactionMgr();
+            manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(precommit, TransactionState.class));
+            var replay = manager.inspectChangelogCommits(recovered);
+            Assertions.assertTrue(replay.isPrecommitted(id));
+            Assertions.assertEquals(complete, replay.canFreeze(recovered, manager));
+            Assertions.assertFalse(replay.stillClearFor(recovered));
+        }
+    }
+
+    @Test
     void originalSinkFinishesOnBothPartitionsBeforeFirstCutClockRead() throws Exception {
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {

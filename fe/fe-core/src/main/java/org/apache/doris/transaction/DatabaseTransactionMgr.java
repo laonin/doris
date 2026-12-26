@@ -2037,6 +2037,9 @@ public class DatabaseTransactionMgr {
         // Replay can replace an older entry for another table and always stays global.
         if (!transactionState.getTransactionStatus().isFinalStatus()) {
             transactionState.trackChangelogActivity(changelogActivity);
+            if (transactionState.getTransactionStatus() == TransactionStatus.PRECOMMITTED) {
+                transactionState.capturePrecommitPartitions();
+            }
         }
         long activityTable = isReplay ? 0 : transactionState.fixedChangelogTarget();
         changelogActivity.enter(activityTable);
