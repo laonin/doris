@@ -49,6 +49,10 @@ public:
         if (job > _job) {
             _job = job;
             _next = _end = 0;
+            // A range still in flight belongs to the superseded preparation. Let
+            // the new sink prefetch on open, before its first batch. Keep _ticket
+            // monotonic so a late completion cannot consume the new request.
+            _pending = {};
         }
         const auto needed = static_cast<int64_t>(count);
         if (needed > 0 && _end - _next >= needed) {

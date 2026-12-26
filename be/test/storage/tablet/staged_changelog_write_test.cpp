@@ -543,11 +543,12 @@ TEST_F(StagedWriteSourceTest, StaleOrIncompleteStagingReplyCannotAllocate) {
     StagedChangelogLsns pool;
     std::vector<int64_t> ids;
     auto old = pool.take(14, 2, 8, &ids);
-    EXPECT_EQ(0, pool.take(15, 2, 8, &ids).ticket);
-    pool.finish(old, 14, 100, 8);
     auto current = pool.take(15, 2, 8, &ids);
     ASSERT_TRUE(ids.empty());
     ASSERT_GT(current.ticket, old.ticket);
+    pool.finish(old, 14, 100, 8);
+    EXPECT_EQ(0, pool.take(15, 2, 8, &ids).ticket);
+    ASSERT_TRUE(ids.empty());
     pool.finish(current, 14, 100, 8);
     auto again = pool.take(15, 2, 8, &ids);
     ASSERT_TRUE(ids.empty());
@@ -562,6 +563,34 @@ TEST_F(StagedWriteSourceTest, StaleOrIncompleteStagingReplyCannotAllocate) {
     ASSERT_TRUE(ids.empty());
     pool.take(15, 2, 8, &ids);
     EXPECT_EQ((std::vector<int64_t> {120, 121}), ids);
+}
+
+TEST_F(StagedWriteSourceTest, NewSinkPrefetchSurvivesBothOrdersOfLateCompletion) {
+    for (bool old_first : {true, false}) {
+        StagedChangelogLsns pool;
+        std::vector<int64_t> ids;
+        auto stale = pool.take(11, 0, 8, &ids);
+        ASSERT_GT(stale.ticket, 0);
+        auto fresh = pool.take(12, 0, 8, &ids);
+        ASSERT_GT(fresh.ticket, stale.ticket);
+        ASSERT_TRUE(ids.empty());
+        ASSERT_EQ(0, pool.take(12, 0, 8, &ids).ticket);
+        if (old_first) {
+            pool.finish(stale, 11, 10, 8);
+        }
+        pool.finish(fresh, 12, 30, 8);
+        if (!old_first) {
+            pool.finish(stale, 11, 10, 8);
+        }
+        ASSERT_EQ(0, pool.take(11, 2, 8, &ids).ticket);
+        ASSERT_TRUE(ids.empty());
+        ASSERT_EQ(0, pool.take(12, 2, 8, &ids).ticket);
+        EXPECT_EQ((std::vector<int64_t> {30, 31}), ids);
+        pool.finish(stale, 11, 10, 8);
+        pool.finish(fresh, 12, 30, 8);
+        pool.take(12, 2, 8, &ids);
+        EXPECT_EQ((std::vector<int64_t> {32, 33}), ids);
+    }
 }
 
 TEST_F(StagedWriteSourceTest, ConcurrentSendersUseDisjointStagingRanges) {
