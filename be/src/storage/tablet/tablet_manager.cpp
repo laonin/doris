@@ -3227,8 +3227,7 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
                     (retired && base->tablet_state() != TabletState::TABLET_SHUTDOWN)) {
                     return Status::Aborted("Unverified changelog owner");
                 }
-                // A published companion retains its PREPARED tag. Preserve normal DROP
-                // for the matching published link, or a proven retired staged owner.
+                // A published companion retains its PREPARED tag. Check the base link.
                 const auto& meta = base->tablet_meta();
                 const bool published = meta->changelog_pair()->phase() == ChangelogPairPB::PUBLISHED &&
                                        meta->changelog_tablet_id() == tablet_id;
@@ -3245,6 +3244,12 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
                     !(to_drop_tablet->tablet_uid() == disk.tablet_uid()) ||
                     disk.tablet_state() != PB_RUNNING) {
                     return Status::Aborted("Changelog cleanup owner changed");
+                }
+                // Even an empty activation owns its companion until the base retires.
+                // owner_disk includes a synced receipt before it is folded into the header.
+                if (published && !retired && (meta->changelog_pair()->has_activation() ||
+                                              owner_disk.changelog_pair().has_activation())) {
+                    return Status::Aborted("Changelog companion still owned by live base activation");
                 }
                 // Both report DROP and explicit partition DROP must verify the
                 // original private history before detaching the map entry.

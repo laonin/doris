@@ -923,6 +923,8 @@ protected:
         return next;
     }
 
+    void prepare_mapped_pair(TChangelogWriteColumnMappings& mapping);
+
     void check_published_source(bool history, bool incomplete = false, bool overlap = false,
                                 bool derive = false, bool install = false, bool leave_private = false,
                                 TChangelogDeriveResult* lost = nullptr,
@@ -1039,6 +1041,11 @@ protected:
                                                            &lost));
         }
         ASSERT_TRUE(lost.__isset.observed);
+        make_activation(record, lost.observed.source.observed.plan.mapping, {5, 6, 500});
+    }
+
+    void make_activation(Activation* record, const TChangelogWriteColumnMappings& mapping,
+                         Activation::Range range) {
         auto& d = *record;
         d.version = 2;
         d.db_id = 7;
@@ -1048,15 +1055,14 @@ protected:
         d.start_tso = 500;
         d.base_index_id = 81;
         d.companion_index_id = 82;
-        ASSERT_TRUE(changelog::mapping_from_thrift(lost.observed.source.observed.plan.mapping,
-                                                    &d.mapping).ok());
-        d.partitions[456] = {5, 6, 500};
+        ASSERT_TRUE(changelog::mapping_from_thrift(mapping, &d.mapping).ok());
+        d.partitions[456] = range;
         auto& placement = d.base_replicas[201];
         placement.prepared = *mgr->get_tablet(101)->tablet_meta()->changelog_pair();
         placement.partition_id = 456;
         placement.backend_id = 91;
         placement.base_schema_hash = 3333;
-        placement.continuous_through = 6;
+        placement.continuous_through = range.committed;
     }
 
     void sweep_after_replacement_publish(bool reload) {
@@ -1821,6 +1827,54 @@ TEST_F(ChangelogPairManagerTest, SweepCancelledChildAfterReplacementActivationRe
     sweep_after_replacement_publish(true);
 }
 
+TEST_F(ChangelogPairManagerTest, GenericDropProtectsEmptyActivationAcrossRestart) {
+    TChangelogWriteColumnMappings mapping;
+    ASSERT_NO_FATAL_FAILURE(prepare_mapped_pair(mapping));
+    Activation d;
+    ASSERT_NO_FATAL_FAILURE(make_activation(&d, mapping, {5, 5, std::nullopt}));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    auto request = op;
+    request.__set_action(Action::PUBLISH);
+    auto lookup = [&](auto, auto) { return std::make_shared<const Activation>(d); };
+    ASSERT_TRUE(mgr->switch_changelog_pair(request, lookup).ok());
+    const auto uid = mgr->get_tablet(102)->tablet_uid();
+
+    for (bool reload : {false, true}) {
+        SCOPED_TRACE(reload);
+        if (reload) {
+            ASSERT_TRUE(open_store().ok());
+            ASSERT_TRUE(dir->load().ok());
+        }
+        auto disk = std::make_shared<TabletMeta>();
+        ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 101, 3333, disk).ok());
+        ASSERT_TRUE(disk->changelog_pair());
+        ASSERT_EQ(reload, disk->changelog_pair()->has_activation());
+        auto child = mgr->get_tablet(102);
+        ASSERT_TRUE(child);
+        ASSERT_EQ(uid, child->tablet_uid());
+        ASSERT_EQ(0, child->num_rows());
+        for (bool drop_partition : {true, false}) {
+            auto status = mgr->drop_tablet(102, drop_partition ? 202 : 0, drop_partition);
+            ASSERT_TRUE(status.is<ErrorCode::ABORTED>()) << status;
+            EXPECT_NE(std::string::npos, status.to_string().find("live base activation")) << status;
+            EXPECT_EQ(child, mgr->get_tablet(102));
+            EXPECT_EQ(TabletState::TABLET_RUNNING, child->tablet_state());
+        }
+        ASSERT_TRUE(mgr->get_tablet(101));
+        EXPECT_EQ(102, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+        ASSERT_TRUE(mgr->switch_changelog_pair(request, lookup).ok());
+    }
+
+    ASSERT_TRUE(mgr->drop_tablet(101, 201, true).ok());
+    ASSERT_TRUE(mgr->drop_tablet(102, 202, false).ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102, true));
+    EXPECT_EQ(nullptr, mgr->get_tablet(101, true));
+}
+
 TEST_F(ChangelogPairManagerTest, ColdLoadFoldsReceiptWithoutRevertingNewerHeader) {
     Activation d;
     ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
@@ -2429,6 +2483,31 @@ TEST_F(ChangelogPairManagerTest, CompactedOrphanRequiresUnambiguousPrivateReceip
     EXPECT_EQ(nullptr, mgr->get_tablet(101, true));
 }
 
+void ChangelogPairManagerTest::prepare_mapped_pair(TChangelogWriteColumnMappings& mapping) {
+    op.__set_period_id(op.job_id);
+    auto columns = op.companion.tablet_schema.columns;
+    for (const auto& name : {CHANGELOG_TSO_COL, CHANGELOG_LSN_COL, CHANGELOG_OP_COL}) {
+        TColumn column;
+        column.__set_column_name(name);
+        column.column_type.type = TPrimitiveType::BIGINT;
+        column.__set_is_key(false);
+        column.__set_is_allow_null(name == CHANGELOG_TSO_COL);
+        column.__set_aggregation_type(TAggregationType::NONE);
+        columns.push_back(column);
+    }
+    op.companion.tablet_schema.__set_columns(columns);
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto base = mgr->get_tablet(101);
+    auto staged = mgr->get_tablet(102);
+    ASSERT_NE(nullptr, base);
+    ASSERT_NE(nullptr, staged);
+    TChangelogWriteColumnMapping column;
+    column.__set_source_column_unique_id(base->tablet_schema()->column(0).unique_id());
+    column.__set_current_column_unique_id(staged->tablet_schema()->column(0).unique_id());
+    mapping.__set_entries({column});
+    mapping.__set_need_historical_value(false);
+}
+
 void ChangelogPairManagerTest::check_published_source(bool history, bool incomplete, bool overlap,
                                                       bool derive, bool install, bool leave_private,
                                                       TChangelogDeriveResult* lost,
@@ -2462,29 +2541,10 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         return result;
     };
 
-    op.__set_period_id(op.job_id);
-    auto columns = op.companion.tablet_schema.columns;
-    for (const auto& name : {CHANGELOG_TSO_COL, CHANGELOG_LSN_COL, CHANGELOG_OP_COL}) {
-        TColumn column;
-        column.__set_column_name(name);
-        column.column_type.type = TPrimitiveType::BIGINT;
-        column.__set_is_key(false);
-        column.__set_is_allow_null(name == CHANGELOG_TSO_COL);
-        column.__set_aggregation_type(TAggregationType::NONE);
-        columns.push_back(column);
-    }
-    op.companion.tablet_schema.__set_columns(columns);
-    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    TChangelogWriteColumnMappings mapping;
+    ASSERT_NO_FATAL_FAILURE(prepare_mapped_pair(mapping));
     auto base = mgr->get_tablet(101);
     auto staged = mgr->get_tablet(102);
-    ASSERT_NE(nullptr, base);
-    ASSERT_NE(nullptr, staged);
-    TChangelogWriteColumnMapping column;
-    column.__set_source_column_unique_id(base->tablet_schema()->column(0).unique_id());
-    column.__set_current_column_unique_id(staged->tablet_schema()->column(0).unique_id());
-    TChangelogWriteColumnMappings mapping;
-    mapping.__set_entries({column});
-    mapping.__set_need_historical_value(false);
     TStagedChangelogWrite plan;
     plan.__set_db_id(7);
     plan.__set_table_id(123);
