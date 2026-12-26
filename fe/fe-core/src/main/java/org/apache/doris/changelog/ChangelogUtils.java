@@ -77,6 +77,11 @@ public class ChangelogUtils {
                     + " after a new recording starts: period_id=" + table.getChangelogPeriodId()
                     + ", period_start_tso=" + table.getChangelogPeriodStartTso());
         }
+        if (table.conflictsWithChangelogActivation()) {
+            throw new AnalysisException("Stale changelog scan. Recording period conflicts with installed activation."
+                    + " Re-snapshot the table before resuming: period_id=" + table.getChangelogPeriodId()
+                    + ", period_start_tso=" + table.getChangelogPeriodStartTso());
+        }
         validatePeriodBounds(null, null, table.getChangelogPeriodId(), table.getChangelogPeriodStartTso());
     }
 

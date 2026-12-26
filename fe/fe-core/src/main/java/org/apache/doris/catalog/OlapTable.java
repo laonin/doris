@@ -636,6 +636,14 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 || changelogPeriodStartTso <= last.getClosedPeriod().getEndTso();
     }
 
+    // Under the table lock. Old images may lack the decision, but when present it
+    // fixes both the period and its first logical tick independently of the archive.
+    public boolean conflictsWithChangelogActivation() {
+        ActivationDecision installed = installedChangelogActivation;
+        return installed != null && (installed.getPeriodId() != changelogPeriodId
+                || installed.getStartTso() != changelogPeriodStartTso);
+    }
+
     // Under the table lock. A generation increase alone can be a retry or a shorter TTL.
     // A longer TTL than the one installed for this period proves at least one extension.
     public boolean changelogRetentionExceedsActivation() {

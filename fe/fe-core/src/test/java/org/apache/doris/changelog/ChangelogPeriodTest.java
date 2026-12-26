@@ -929,6 +929,41 @@ class ChangelogPeriodTest {
     }
 
     @Test
+    void restoredStartCannotMoveOneTickBeforeActivation() throws Exception {
+        OlapTable table = closed();
+        reopen(table);
+        var image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        var cursor = Map.of("incrementType", "DETAIL", "periodId", "103", "startTso", Long.toString(GAP));
+        OlapTable intact = GsonUtils.GSON.fromJson(image.deepCopy(), OlapTable.class);
+        rejected(intact, cursor, FOLLOWING, "outside the current recording period");
+        Assertions.assertEquals(Pair.of(REOPEN, REOPEN + 1), scan(intact, exact(103, REOPEN, REOPEN + 1), FOLLOWING));
+
+        // The old period ends at GAP - 1. The archive alone cannot exclude GAP.
+        image.addProperty("changelogPeriodStartTso", GAP);
+        OlapTable restored = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        Assertions.assertFalse(restored.conflictsWithRetiredChangelog());
+        rejected(restored, cursor, FOLLOWING, "conflicts with installed activation");
+        rejected(restored, exact(103, GAP, REOPEN), FOLLOWING, "conflicts with installed activation");
+    }
+
+    @Test
+    void restoredPeriodCannotReuseOldCheckpointIdWithoutArchive() throws Exception {
+        OlapTable table = closed();
+        reopen(table);
+        var image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        Assertions.assertNotNull(image.remove("retiredChangelogs"));
+        var old = Map.of("incrementType", "DETAIL", "periodId", "101", "startTso", Long.toString(TAIL_REQUEST));
+        OlapTable intact = GsonUtils.GSON.fromJson(image.deepCopy(), OlapTable.class);
+        rejected(intact, old, TAIL_REQUEST, "period mismatch");
+        Assertions.assertEquals(Pair.of(REOPEN, FOLLOWING), scan(intact, exact(103, REOPEN, FOLLOWING), FOLLOWING));
+
+        // The saved TSO is in range. Only the installed decision still identifies period 103.
+        image.addProperty("changelogPeriodId", 101L);
+        OlapTable restored = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        rejected(restored, old, TAIL_REQUEST, "conflicts with installed activation");
+    }
+
+    @Test
     void restoredCheckpointAfterReopen() throws Exception {
         OlapTable table = closed();
         rejected(table, exact(101, REQUEST, FOLLOWING), FOLLOWING, "requires changelog enabled");
