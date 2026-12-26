@@ -29,6 +29,7 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVRelation;
+import org.apache.doris.mtmv.ivm.IvmInfo;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -39,6 +40,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 class ChangelogDependenciesTest {
     private final Database source = new Database(10, "source");
@@ -214,6 +216,33 @@ class ChangelogDependenciesTest {
         // Avoid registering a refresh job with the global MTMV service in this catalog-only test.
         consumers.getIdToTableRef().put(mv.getId(), mv);
         return mv;
+    }
+
+    @Test
+    void replayEnablingIvmBeforeFirstSequenceSampleCannotHideDependency() throws Exception {
+        MTMV mv = addView();
+        BaseTableInfo target = new BaseTableInfo(base(10, 11, "orders"));
+        mv.setRelation(new MTMVRelation(Set.of(target), null, null, null, null));
+        check();
+
+        IvmInfo enabled = new IvmInfo();
+        enabled.setEnableIvm(true);
+        AtomicBoolean scanned = new AtomicBoolean();
+        // Pause replay after the sequence increment but before it publishes the new mode.
+        // The scanner sees the same sequence throughout and must reject the busy MV.
+        try (var ignored = Mockito.mockStatic(Database.class, call -> {
+            Object result = call.callRealMethod();
+            if ("changingConsumer".equals(call.getMethod().getName())) {
+                Assertions.assertFalse(mv.isIvm());
+                CompletableFuture.runAsync(() -> assertBlocked("busy IVM relation")).get(5, TimeUnit.SECONDS);
+                scanned.set(true);
+            }
+            return result;
+        })) {
+            mv.alterIvmInfo(enabled);
+        }
+        Assertions.assertTrue(scanned.get());
+        assertBlocked("depends on this table");
     }
 
     @Test

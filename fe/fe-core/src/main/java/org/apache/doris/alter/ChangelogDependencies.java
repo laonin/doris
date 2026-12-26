@@ -125,8 +125,12 @@ final class ChangelogDependencies {
                 }
                 if (table instanceof OlapTableStream) {
                     checkStream(dbId, tableId, db, (OlapTableStream) table);
-                } else if (table instanceof MTMV && ((MTMV) table).isIvm()) {
-                    checkIvm(dbId, tableId, db, (MTMV) table, databasesByName);
+                } else if (table instanceof MTMV mv) {
+                    // Replay can advance the consumer sequence before publishing IVM mode.
+                    // Only a stable non-IVM observation (-1) lets us skip the relation.
+                    if (mv.getChangelogRelationVersion() >= 0) {
+                        checkIvm(dbId, tableId, db, mv, databasesByName);
+                    }
                 }
             }
             // Sample after reading the map: a DROP can remove a Stream during enumeration.
