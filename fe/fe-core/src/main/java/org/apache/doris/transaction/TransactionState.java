@@ -333,6 +333,10 @@ public class TransactionState implements Writable, GsonPostProcessable {
     // the mutable commit maps, so background inspection must never traverse them.
     private transient volatile Map<Long, Set<Long>> precommitPartitions = Map.of();
 
+    // A PREPARE stream may still add tables. After 2PC precommit, final commit can
+    // only prune the recorded destinations. Rebuild this hint on replay.
+    private transient volatile long sealedStreamTableId;
+
     // Installed before the transaction enters its manager's running index. Reattached on replay.
     private transient volatile ChangelogWritePlan.Activity changelogActivity;
 
@@ -393,6 +397,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
         }
         activity.enter(target);
         try {
+            sealedStreamTableId = 0;
             update.run();
         } finally {
             activity.leave(target);
@@ -544,6 +549,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
     // Called before indexing a PRECOMMITTED record, including replay. Keep the
     // original report subset for diagnostics even when a partition is missing.
     void capturePrecommitPartitions() {
+        sealedStreamTableId = sealedStreamTable();
         if (!mayHaveStagedSource() || idToTableCommitInfos == null) {
             return;
         }
@@ -556,6 +562,27 @@ public class TransactionState implements Writable, GsonPostProcessable {
             }
         });
         precommitPartitions = Map.copyOf(partitions);
+    }
+
+    // Called under the writer monitor or while reconstructing the running index.
+    // Never inspect a mutable commit map from the activation worker. Require one
+    // root sink, one declared destination and one matching nonempty commit entry.
+    private long sealedStreamTable() {
+        if (transactionStatus != TransactionStatus.PRECOMMITTED || sourceType != LoadJobSourceType.BACKEND_STREAMING
+                || !mayHaveStagedSource() || subTxnIdToTableCommitInfo == null || !subTxnIdToTableCommitInfo.isEmpty()
+                || idToTableCommitInfos == null || idToTableCommitInfos.size() != 1
+                || tableIdList == null || tableIdList.size() != 1) {
+            return 0;
+        }
+        var root = writeSchemas.get(transactionId);
+        if (root.size() != 1) {
+            return 0;
+        }
+        long id = root.values().iterator().next().getTableId();
+        TableCommitInfo info = idToTableCommitInfos.get(id);
+        return id > 0 && root.containsKey(id) && tableIdList.contains(id)
+                && info != null && info.getTableId() == id && info.getIdToPartitionCommitInfo() != null
+                && !info.getIdToPartitionCommitInfo().isEmpty() ? id : 0;
     }
 
     // Only used to choose the provisional cut. A committed transaction already
@@ -685,6 +712,11 @@ public class TransactionState implements Writable, GsonPostProcessable {
             }
         }
         if (!found) {
+            long sealed = sealedStreamTableId;
+            if (status == TransactionStatus.PRECOMMITTED && sealed > 0 && sealed != job.getTableId()
+                    && subTxnIds == null) {
+                return Status.UNRELATED;
+            }
             // TransactionEntry appends tables and multi-table Stream Load replaces the list
             // at commit. Never traverse the mutable list to exclude these transactions.
             if (status != TransactionStatus.COMMITTED && (sourceType == LoadJobSourceType.INSERT_STREAMING
@@ -934,6 +966,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
         this.transactionStatus = transactionStatus;
         if (preStatus == TransactionStatus.PRECOMMITTED && transactionStatus != TransactionStatus.PRECOMMITTED) {
             precommitPartitions = Map.of();
+            sealedStreamTableId = 0;
         }
 
         // after status changed
@@ -1077,7 +1110,11 @@ public class TransactionState implements Writable, GsonPostProcessable {
     }
 
     public void putIdToTableCommitInfo(long tableId, TableCommitInfo tableCommitInfo) {
-        idToTableCommitInfos.put(tableId, tableCommitInfo);
+        if (sealedStreamTableId != 0) {
+            changeTrackedWrite(() -> idToTableCommitInfos.put(tableId, tableCommitInfo));
+        } else {
+            idToTableCommitInfos.put(tableId, tableCommitInfo);
+        }
     }
 
     public TableCommitInfo getTableCommitInfo(long tableId) {

@@ -1935,6 +1935,57 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void unrelatedTwoPhaseStreamStopsDeferringCutOnlyAfterItsDestinationIsSealed() throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            OlapTable other = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId1);
+            setupTable(db, table);
+            var job = replayPreparation(env, db, table);
+            long id = beginStream(global, db, other, "sealed_other");
+            global.registerWriteSchema(db.getId(), id, TxnWriteSchemaSnapshot.capture(other, false));
+            var joining = global.inspectChangelogCommits(job);
+            Assertions.assertEquals(ChangelogWritePlan.Status.MAY_JOIN, joining.getPendingWrites().get(id));
+            Assertions.assertFalse(joining.canFreeze(job, global));
+            var partition = other.getPartition(CatalogTestUtil.testPartitionId1);
+            long previous = partition.getCommittedVersion();
+            var reports = List.of(new TabletCommitInfo(CatalogTestUtil.testTabletId1, CatalogTestUtil.testBackendId1),
+                    new TabletCommitInfo(CatalogTestUtil.testTabletId1, CatalogTestUtil.testBackendId2),
+                    new TabletCommitInfo(CatalogTestUtil.testTabletId1, CatalogTestUtil.testBackendId3));
+            global.preCommitTransaction2PC(db, List.of(other), id, reports, 1000, null);
+            String image = GsonUtils.GSON.toJson(log.getTransaction(id));
+            var sealed = global.inspectChangelogCommits(job);
+            Assertions.assertTrue(sealed.stillClearFor(job), "sealed stream only writes the other table");
+            Assertions.assertTrue(sealed.canFreeze(job, global));
+            Assertions.assertEquals(previous, partition.getCommittedVersion());
+            global.commitTransaction2PC(db, List.of(other), id, 1000);
+            Assertions.assertEquals(previous + 1, partition.getCommittedVersion());
+            Assertions.assertEquals(TransactionStatus.COMMITTED, log.getTransaction(id).getTransactionStatus());
+            Assertions.assertFalse(sealed.stillClearFor(job));
+
+            Env successor = CatalogTestUtil.createTestCatalog();
+            Database target = successor.getInternalCatalog().getDbOrMetaException(db.getId());
+            OlapTable restored = (OlapTable) target.getTableOrMetaException(table.getId());
+            setupTable(target, restored);
+            var recovered = replayPreparation(successor, target, restored);
+            GlobalTransactionMgr manager = (GlobalTransactionMgr) successor.getGlobalTransactionMgr();
+            TransactionState replay = GsonUtils.GSON.fromJson(image, TransactionState.class);
+            Assertions.assertEquals(ChangelogWritePlan.Status.MAY_JOIN, replay.getChangelogWriteStatus(recovered));
+            manager.replayUpsertTransactionState(replay);
+            var again = manager.inspectChangelogCommits(recovered);
+            Assertions.assertTrue(again.canFreeze(recovered, manager));
+            Assertions.assertTrue(again.stillClearFor(recovered));
+            replay.setTableIdList(List.of(other.getId(), table.getId()));
+            Assertions.assertFalse(again.stillClearFor(recovered));
+            Assertions.assertFalse(manager.inspectChangelogCommits(recovered).canFreeze(recovered, manager));
+        }
+    }
+
+    @Test
     void twoPhaseCutRequiresReportsFromEveryWrittenPartition() throws Exception {
         checkPrecommitCoverage(false);
         checkPrecommitCoverage(true);
