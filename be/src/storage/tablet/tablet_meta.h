@@ -166,7 +166,12 @@ public:
 
     TabletTypePB tablet_type() const { return _tablet_type; }
     TabletUid tablet_uid() const;
-    void set_tablet_uid(TabletUid uid) { _tablet_uid = uid; }
+    void set_tablet_uid(TabletUid uid) {
+        if (_tablet_uid != uid) {
+            _changelog_migration.reset();
+        }
+        _tablet_uid = uid;
+    }
     int64_t table_id() const;
     int64_t index_id() const;
     int64_t partition_id() const;
@@ -440,6 +445,7 @@ private:
     TabletRolePB _tablet_role = TabletRolePB::TABLET_ROLE_DATA;
     int64_t _changelog_tablet_id = 0;
     std::optional<ChangelogPairPB> _changelog_pair;
+    std::shared_ptr<const ChangelogMigrationPB> _changelog_migration;
 
     // meta for compaction
     std::string _compaction_policy;

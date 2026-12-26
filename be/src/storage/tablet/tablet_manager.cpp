@@ -806,8 +806,8 @@ static void collect_cold_publications(DataDir* dir) {
 // A sweep may have detached both tablets in one batch. Look up only this
 // base's exact key prefix, rejecting ambiguous incarnations even on restart.
 // Caller holds the migration pin, no shard or header lock.
-static Status read_pair_owner(DataDir* dir, const ChangelogPairPB& pair, int64_t table_id,
-                              int64_t partition_id, TabletMetaPB* owner) {
+static Status read_physical_owner(DataDir* dir, const ChangelogPairPB& pair, int64_t table_id,
+                                  int64_t partition_id, TabletMetaPB* owner) {
     auto prefix = fmt::format("{}{}_", HEADER_PREFIX, pair.base_tablet_id());
     int count = 0;
     bool valid = false;
@@ -829,6 +829,12 @@ static Status read_pair_owner(DataDir* dir, const ChangelogPairPB& pair, int64_t
         (owner->tablet_state() != PB_SHUTDOWN && owner->tablet_state() != PB_RUNNING)) {
         return Status::Aborted("Missing or conflicting changelog cleanup owner");
     }
+    return Status::OK();
+}
+
+static Status read_pair_owner(DataDir* dir, const ChangelogPairPB& pair, int64_t table_id,
+                              int64_t partition_id, TabletMetaPB* owner) {
+    RETURN_IF_ERROR(read_physical_owner(dir, pair, table_id, partition_id, owner));
     RETURN_IF_ERROR(TabletMetaManager::overlay_preparation(dir, owner));
     if (!changelog_pair::valid(owner->changelog_pair())) {
         return Status::Aborted("Missing or conflicting changelog cleanup owner");
@@ -1231,7 +1237,10 @@ Status TabletManager::_resume_preparation(Tablet* base, const ChangelogPreparati
         if (int count = pending->pending_size(); count > 0) {
             *pending->mutable_previous() = pending->pending(count - 1);
             pending->clear_pending();
-            pending->set_verified_move(false);
+            pending->set_verified_move(pending->has_initial_migration() &&
+                                       pending->previous().path_hash() !=
+                                               pending->prepared().path_hash());
+            pending->clear_initial_migration();
         }
         synced = &*pending;
     }
@@ -1257,6 +1266,9 @@ Status TabletManager::_resume_preparation(Tablet* base, const ChangelogPreparati
     owner.set_tablet_role(TABLET_ROLE_DATA);
     owner.set_in_restore_mode(meta->in_restore_mode());
     owner.set_changelog_tablet_id(meta->changelog_tablet_id());
+    if (meta->_changelog_migration) {
+        *owner.mutable_changelog_migration() = *meta->_changelog_migration;
+    }
     if (meta->changelog_pair()) {
         *owner.mutable_changelog_pair() = *meta->changelog_pair();
     }
@@ -2287,11 +2299,86 @@ Status TabletManager::check_migration_rowsets(Tablet* tablet) {
     return check_changelog_replacement(tablet);
 }
 
+static Status check_moved_child_absent(Tablet* base, const ChangelogPairPB& identity) {
+    bool found = false;
+    RETURN_IF_ERROR(base->data_dir()->get_meta()->iterate(
+            ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX,
+            fmt::format("{}{}_", HEADER_PREFIX, identity.companion_tablet_id()),
+            [&](std::string_view, std::string_view) {
+                found = true;
+                return false;
+            }));
+    if (found || !base->is_used()) {
+        return Status::Aborted("Cannot prove migrated changelog companion was swept");
+    }
+    return Status::OK();
+}
+
+// Require a unique physical header on each disk before writing EITHER side.
+// Only a failed second Put can leave the live side already fenced.
+static Status check_unprepared_move(Tablet* base, const TChangelogPairRequest& op,
+                                    const ChangelogPairPB& fence, const ChangelogMigrationPB& move,
+                                    bool retired, TabletMetaPB* disk) {
+    const auto& req = op.companion;
+    auto* dir = base->data_dir();
+    const auto& uid = retired ? move.source_uid() : move.destination_uid();
+    const auto path = retired ? move.source_path() : move.destination_path();
+    if (!base->is_used() || dir->path_hash() != static_cast<size_t>(path) ||
+        !(base->tablet_uid() == uid) ||
+        (retired && req.__isset.storage_medium && req.storage_medium != dir->storage_medium())) {
+        return Status::Aborted("Unexpected pre-prepare migration endpoint");
+    }
+    RETURN_IF_ERROR(read_physical_owner(dir, fence, req.table_id, req.partition_id, disk));
+    if (!(base->tablet_uid() == disk->tablet_uid()) || !disk->has_tablet_role() ||
+        !disk->has_shard_id() || disk->shard_id() != base->tablet_meta()->shard_id() ||
+        disk->schema_hash() != req.base_schema_hash || disk->changelog_tablet_id() ||
+        disk->tablet_state() != (retired ? PB_SHUTDOWN : PB_RUNNING) ||
+        has_private_receipt(*disk)) {
+        return Status::Aborted("Changed pre-prepare migration header");
+    }
+    if (retired) {
+        std::optional<ChangelogPreparationPB> prior;
+        RETURN_IF_ERROR(TabletMetaManager::read_preparation(dir, base->tablet_id(), uid, &prior));
+        if (prior || disk->has_changelog_pair() || disk->has_changelog_migration()) {
+            return Status::Aborted("Original changelog owner already has a decision");
+        }
+    } else {
+        if (!disk->has_changelog_migration() ||
+            disk->changelog_migration().SerializeAsString() != move.SerializeAsString()) {
+            return Status::Aborted("Unverified local changelog migration");
+        }
+        RETURN_IF_ERROR(TabletMetaManager::overlay_preparation(dir, disk));
+    }
+    RETURN_IF_ERROR(check_pending_activation(dir, fence, uid));
+    RETURN_IF_ERROR(check_moved_child_absent(base, fence));
+    std::shared_lock header(base->get_header_lock(), std::try_to_lock);
+    if (!header) {
+        return Status::Aborted("Busy pre-prepare migration owner");
+    }
+    const auto& meta = base->tablet_meta();
+    const auto& tag = meta->changelog_pair();
+    if (!base->is_used() || meta->is_changelog_tablet() || meta->in_restore_mode() ||
+        meta->changelog_tablet_id() || base->replica_id() != op.base_replica_id ||
+        base->table_id() != req.table_id || base->partition_id() != req.partition_id ||
+        base->schema_hash() != req.base_schema_hash ||
+        base->tablet_state() != (retired ? TabletState::TABLET_SHUTDOWN
+                                         : TabletState::TABLET_RUNNING) ||
+        tag.has_value() != disk->has_changelog_pair() ||
+        (tag && (retired || !changelog_pair::same_preparation(*tag, fence) ||
+                 !changelog_pair::same_preparation(disk->changelog_pair(), fence))) ||
+        (retired ? base->max_version_unlocked() != move.version()
+                 : !has_visible_changelog_prefix(base, move.version()))) {
+        return Status::Aborted("Unverified pre-prepare migration owner");
+    }
+    return Status::OK();
+}
+
 // The transition registrations pin both tablet IDs. Neither a moved copy nor
 // the absence of its companion proves that the original CANCEL finished. Require
 // the same durable fence on both physical owners, with no live or retired child.
 static Status verify_moved_cancellation(Tablet* base, const TChangelogPairRequest& op,
-                                        const ChangelogPairPB& identity, bool retired) {
+                                        const ChangelogPairPB& identity, bool retired,
+                                        const ChangelogMigrationPB* move = nullptr) {
     const auto& req = op.companion;
     auto* dir = base->data_dir();
     if (!base->is_used() || !base->tablet_uid().initialized() ||
@@ -2326,20 +2413,13 @@ static Status verify_moved_cancellation(Tablet* base, const TChangelogPairReques
         !changelog_pair::matches(disk.changelog_pair(), identity)) {
         return Status::Aborted("Unverified durable changelog cancellation");
     }
+    if (move && (!disk.has_changelog_migration() ||
+                 disk.changelog_migration().SerializeAsString() != move->SerializeAsString())) {
+        return Status::Aborted("Moved cancellation lost its migration proof");
+    }
     RETURN_IF_ERROR(check_pending_activation(dir, identity, disk.tablet_uid()));
     // A second schema hash is also a conflict. Never delete or update either disk on replay.
-    bool found = false;
-    RETURN_IF_ERROR(dir->get_meta()->iterate(
-            ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX,
-            fmt::format("{}{}_", HEADER_PREFIX, identity.companion_tablet_id()),
-            [&](std::string_view, std::string_view) {
-                found = true;
-                return false;
-            }));
-    if (found || !base->is_used()) {
-        return Status::Aborted("Cannot prove migrated changelog companion was swept");
-    }
-    return Status::OK();
+    return check_moved_child_absent(base, identity);
 }
 
 static constexpr char kPairMapChange[] = "install or retire changelog pair";
@@ -2391,7 +2471,8 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
             unregister_transition_tablet(child, kPairMapChange);
         }
     });
-    auto verify_move = [&](Tablet* live, const ChangelogPairPB& fence) -> Status {
+    auto verify_move = [&](Tablet* live, const ChangelogPairPB& fence,
+                           bool original_cancel) -> Status {
         {
             // A sweep temporarily removes candidates from the list. Never infer uniqueness
             // from a partial batch, and release both locks before inspecting any header.
@@ -2424,8 +2505,86 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
         if (!retired || retired->tablet_uid() == live->tablet_uid()) {
             return Status::Aborted("Missing original changelog cancellation owner");
         }
-        RETURN_IF_ERROR(verify_moved_cancellation(retired.get(), op, fence, true));
-        RETURN_IF_ERROR(verify_moved_cancellation(live, op, fence, false));
+        const auto move = live->tablet_meta()->_changelog_migration;
+        std::shared_ptr<const ChangelogMigrationPB> origin_move;
+        bool untagged;
+        {
+            std::shared_lock header(retired->get_header_lock(), std::try_to_lock);
+            if (!header) {
+                return Status::Aborted("Busy original migration owner");
+            }
+            origin_move = retired->tablet_meta()->_changelog_migration;
+            untagged = !retired->tablet_meta()->changelog_pair();
+        }
+        if (origin_move && retired->tablet_uid() == origin_move->source_uid() &&
+            (!move || origin_move->SerializeAsString() != move->SerializeAsString())) {
+            return Status::Aborted("Replacement cannot inherit a moved cancellation");
+        }
+        if (move && move->source_path() == fence.path_hash()) {
+            if (!changelog_pair::moved_cancel(*move, fence, live->tablet_uid().to_proto()) ||
+                !(retired->tablet_uid() == move->source_uid()) ||
+                live->data_dir()->path_hash() != static_cast<size_t>(move->destination_path())) {
+                return Status::Aborted("Changelog migration identity changed");
+            }
+            if (untagged && original_cancel && !origin_move && earlier.empty()) {
+                TabletMetaPB origin;
+                TabletMetaPB destination;
+                RETURN_IF_ERROR(check_unprepared_move(retired.get(), op, fence, *move, true,
+                                                      &origin));
+                RETURN_IF_ERROR(check_unprepared_move(live, op, fence, *move, false, &destination));
+                // Fence the live replica first. A concurrent checkpoint cannot undo the
+                // UID-bound WAL, and neither a successor nor a retry can skip the old disk.
+                if (!destination.has_changelog_pair()) {
+                    ChangelogPreparationPB record;
+                    *record.mutable_base_uid() = move->destination_uid();
+                    record.set_table_id(req.table_id);
+                    record.set_partition_id(req.partition_id);
+                    record.set_base_schema_hash(req.base_schema_hash);
+                    *record.mutable_prepared() = fence;
+                    *record.mutable_initial_migration() = *move;
+                    RETURN_IF_ERROR(TabletMetaManager::save_preparation(live->data_dir(), record));
+                    RETURN_IF_ERROR(_resume_preparation(live, &record));
+                }
+                RETURN_IF_ERROR(verify_moved_cancellation(live, op, fence, false, move.get()));
+                // Only the retired tablet is locked over I/O. Preserve its exact raw
+                // shutdown header, including rowsets omitted by a cold load.
+                std::unique_lock header(retired->get_header_lock(), std::try_to_lock);
+                if (!header) {
+                    return Status::Aborted("Busy retired migration owner");
+                }
+                const auto& meta = retired->tablet_meta();
+                std::unique_lock metadata(meta->_meta_lock, std::try_to_lock);
+                if (!metadata || !retired->is_used() || meta->changelog_pair() ||
+                    meta->tablet_state() != TabletState::TABLET_SHUTDOWN ||
+                    !(meta->tablet_uid() == move->source_uid())) {
+                    return Status::Aborted("Retired migration owner changed");
+                }
+                // Re-read under the retired metadata lock: never write back the
+                // preflight snapshot over an intervening checkpoint or replacement.
+                TabletMetaPB latest;
+                RETURN_IF_ERROR(read_physical_owner(retired->data_dir(), fence, req.table_id,
+                                                    req.partition_id, &latest));
+                if (latest.SerializeAsString() != origin.SerializeAsString()) {
+                    return Status::Aborted("Original changelog header changed during cancellation");
+                }
+                RETURN_IF_ERROR(check_moved_child_absent(retired.get(), fence));
+                *latest.mutable_changelog_pair() = fence;
+                *latest.mutable_changelog_migration() = *move;
+                std::string bytes;
+                if (!latest.SerializeToString(&bytes)) {
+                    return Status::InternalError("Cannot encode original cancellation");
+                }
+                auto key = fmt::format("{}{}_{}", HEADER_PREFIX, req.base_tablet_id,
+                                       req.base_schema_hash);
+                RETURN_IF_ERROR(retired->data_dir()->get_meta()->put(
+                        ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, key, bytes, true));
+                meta->_changelog_migration = move;
+                meta->set_changelog_pair(fence);
+            }
+        }
+        const auto* proof = move && move->source_path() == fence.path_hash() ? move.get() : nullptr;
+        RETURN_IF_ERROR(verify_moved_cancellation(retired.get(), op, fence, true, proof));
+        RETURN_IF_ERROR(verify_moved_cancellation(live, op, fence, false, proof));
         if (earlier.empty()) {
             return Status::OK();
         }
@@ -2530,7 +2689,7 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
                                                         "check migrated pair"));
             swept_origin = std::move(tag);
             migrated = current;
-            RETURN_IF_ERROR(verify_move(current.get(), *swept_origin));
+            RETURN_IF_ERROR(verify_move(current.get(), *swept_origin, false));
         }
     }
 
@@ -2568,7 +2727,7 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
         }
         if (op.action == TChangelogPairAction::CANCEL && !observed && !linked &&
             observed_base->data_dir()->path_hash() != static_cast<size_t>(op.path_hash)) {
-            return verify_move(observed_base.get(), identity);
+            return verify_move(observed_base.get(), identity, true);
         }
         if (observed && !linked) {
             {
@@ -3793,7 +3952,7 @@ Status TabletManager::load_tablet_from_meta(DataDir* data_dir, TTabletId tablet_
 
 Status TabletManager::load_tablet_from_dir(DataDir* store, TTabletId tablet_id,
                                            SchemaHash schema_hash, const string& schema_hash_path,
-                                           bool force, bool restore) {
+                                           bool force, bool restore, Tablet* migration_source) {
     LOG(INFO) << "begin to load tablet from dir. "
               << " tablet_id=" << tablet_id << " schema_hash=" << schema_hash
               << " path = " << schema_hash_path << " force = " << force << " restore = " << restore;
@@ -3884,6 +4043,32 @@ Status TabletManager::load_tablet_from_dir(DataDir* store, TTabletId tablet_id,
     // load dir is called by clone, restore, storage migration
     // should change tablet uid when tablet object changed
     tablet_meta->set_tablet_uid(std::move(tablet_uid));
+    // Only the local migration task can attest to the handoff. Clone, restore
+    // and loading a second header with the same IDs must never mint this proof.
+    tablet_meta->_changelog_migration.reset();
+    if (migration_source && !force && !restore && !tablet_meta->is_changelog_tablet() &&
+        !tablet_meta->changelog_pair() && tablet_meta->changelog_tablet_id() == 0) {
+        if (get_tablet(tablet_id).get() != migration_source) {
+            return Status::Aborted("Migration source changed before handoff");
+        }
+        std::shared_lock header(migration_source->get_header_lock());
+        const auto& from = migration_source->tablet_meta();
+        if (from->tablet_state() == TabletState::TABLET_RUNNING && !from->in_restore_mode() &&
+            !from->is_changelog_tablet() && !from->changelog_pair() &&
+            from->changelog_tablet_id() == 0 && from->replica_id() == tablet_meta->replica_id() &&
+            from->table_id() == tablet_meta->table_id() &&
+            from->partition_id() == tablet_meta->partition_id() &&
+            from->schema_hash() == tablet_meta->schema_hash() &&
+            from->max_version() == tablet_meta->max_version()) {
+            auto move = std::make_shared<ChangelogMigrationPB>();
+            *move->mutable_source_uid() = from->tablet_uid().to_proto();
+            *move->mutable_destination_uid() = tablet_meta->tablet_uid().to_proto();
+            move->set_source_path(migration_source->data_dir()->path_hash());
+            move->set_destination_path(store->path_hash());
+            move->set_version(from->max_version().second);
+            tablet_meta->_changelog_migration = std::move(move);
+        }
+    }
     std::string meta_binary;
     tablet_meta->serialize(&meta_binary);
     RETURN_NOT_OK_STATUS_WITH_WARN(
@@ -4177,6 +4362,22 @@ bool TabletManager::_move_tablet_to_trash(const TabletSharedPtr& tablet) {
     }
     TabletSharedPtr tablet_in_not_shutdown = tagged ? nullptr : get_tablet(tablet->tablet_id());
     if (tablet_in_not_shutdown) {
+        // A crash or failed second Put may leave only the live cancellation.
+        // Do not sweep the exact retired source before the retry can finish.
+        const auto& move = tablet_in_not_shutdown->tablet_meta()->_changelog_migration;
+        if (move && tablet->tablet_uid() == move->source_uid()) {
+            if (!_resume_preparation(tablet_in_not_shutdown.get()).ok()) {
+                return false;
+            }
+            std::shared_lock lock(tablet_in_not_shutdown->get_header_lock(), std::try_to_lock);
+            if (!lock) {
+                return false;
+            }
+            const auto& pair = tablet_in_not_shutdown->tablet_meta()->changelog_pair();
+            if (pair && pair->path_hash() == move->source_path()) {
+                return false;
+            }
+        }
         TSchemaHash schema_hash_not_shutdown = tablet_in_not_shutdown->schema_hash();
         size_t path_hash_not_shutdown = tablet_in_not_shutdown->data_dir()->path_hash();
         if (tablet->schema_hash() == schema_hash_not_shutdown &&

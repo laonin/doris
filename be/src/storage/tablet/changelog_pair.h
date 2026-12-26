@@ -105,6 +105,31 @@ inline Decision decide(const std::optional<ChangelogPairPB>& previous, int64_t a
     return request.phase() == Pair::CANCELLED ? Decision::CANCEL : Decision::REJECT;
 }
 
+// A cancellation still names the FE's original path. Only an explicit
+// migration receipt can place its initial WAL entry on the destination.
+inline uint64_t preparation_path(const ChangelogPreparationPB& record) {
+    return static_cast<uint64_t>(record.has_initial_migration()
+                                         ? record.initial_migration().destination_path()
+                                         : record.prepared().path_hash());
+}
+
+inline bool moved_cancel(const ChangelogMigrationPB& move, const ChangelogPairPB& cancel,
+                         const PUniqueId& uid) {
+    const auto& src = move.source_uid();
+    const auto& dst = move.destination_uid();
+    return valid(cancel) && cancel.phase() == ChangelogPairPB::CANCELLED &&
+           !cancel.has_activation() && move.has_version() &&
+           move.version() >= cancel.start_version() && move.has_source_path() &&
+           move.source_path() == cancel.path_hash() && move.source_path() != 0 &&
+           move.has_destination_path() &&
+           move.destination_path() != 0 && move.destination_path() != -1 &&
+           move.destination_path() != move.source_path() &&
+           move.has_source_uid() && src.IsInitialized() && (src.hi() || src.lo()) &&
+           move.has_destination_uid() && dst.IsInitialized() && (dst.hi() || dst.lo()) &&
+           (src.hi() != dst.hi() || src.lo() != dst.lo()) &&
+           uid.hi() == dst.hi() && uid.lo() == dst.lo();
+}
+
 // The predecessor of a cancellation may be a matching PREPARE, a
 // completed earlier job, or no job at all (CANCEL arrived first).
 inline bool valid_preparation(const ChangelogPreparationPB& record) {
@@ -116,6 +141,14 @@ inline bool valid_preparation(const ChangelogPreparationPB& record) {
     }
     const Pair* previous = record.has_previous() ? &record.previous() : nullptr;
     bool moved = record.verified_move();
+    if (record.has_initial_migration()) {
+        const auto& first = record.pending_size() ? record.pending(0) : record.prepared();
+        if (previous || moved || !moved_cancel(record.initial_migration(), first, uid) ||
+            (record.pending_size() && record.prepared().path_hash() !=
+                                              record.initial_migration().destination_path())) {
+            return false;
+        }
+    }
     auto step = [&](const Pair& next) {
         if (next.has_activation() ||
             (next.phase() != Pair::PREPARED && next.phase() != Pair::CANCELLED) ||
@@ -129,8 +162,10 @@ inline bool valid_preparation(const ChangelogPreparationPB& record) {
         auto expected = next.phase() == Pair::PREPARED ? Decision::PREPARE : Decision::CANCEL;
         auto result = decide(previous ? std::optional<Pair>(*previous) : std::nullopt, 0, next,
                              false, moved ? previous : nullptr);
+        // A successor on the live disk must still pass decide() against the
+        // exact cancelled predecessor and have strictly increasing IDs.
+        moved = !previous && record.has_initial_migration();
         previous = &next;
-        moved = false;
         return result == expected;
     };
     for (const auto& pending : record.pending()) {
@@ -155,7 +190,11 @@ inline PreparationState resolve_preparation(const ChangelogPreparationPB& record
     using State = PreparationState;
     using Pair = ChangelogPairPB;
     const auto& p = record.prepared();
-    if (!valid_preparation(record) || static_cast<uint64_t>(p.path_hash()) != path ||
+    if (!valid_preparation(record) || preparation_path(record) != path ||
+        (record.has_initial_migration() &&
+         (!owner.has_changelog_migration() ||
+          owner.changelog_migration().SerializeAsString() !=
+                  record.initial_migration().SerializeAsString())) ||
         !owner.has_tablet_uid() || !owner.tablet_uid().IsInitialized() ||
         owner.tablet_uid().hi() != record.base_uid().hi() ||
         owner.tablet_uid().lo() != record.base_uid().lo() || !owner.has_schema_hash() ||
@@ -212,7 +251,7 @@ inline std::optional<ChangelogPreparationPB> extend_preparation(
         const std::optional<ChangelogPreparationPB>& prior) {
     using State = PreparationState;
     if (next.pending_size() != 0 || disk.tablet_state() != PB_RUNNING ||
-        !valid_preparation(next) || static_cast<uint64_t>(next.prepared().path_hash()) != path) {
+        !valid_preparation(next) || preparation_path(next) != path) {
         return std::nullopt;
     }
     if (prior) {
@@ -247,6 +286,14 @@ inline std::optional<ChangelogPreparationPB> extend_preparation(
                         (prior->has_previous() &&
                          same_preparation(disk.changelog_pair(), prior->previous()));
             merged.set_verified_move(copy && prior->verified_move());
+            if (prior->has_initial_migration()) {
+                if (!disk.has_changelog_pair()) {
+                    *merged.mutable_initial_migration() = prior->initial_migration();
+                } else if (disk.changelog_pair().path_hash() != next.prepared().path_hash()) {
+                    // The first cancellation was checkpointed during the Put.
+                    merged.set_verified_move(true);
+                }
+            }
             for (const auto& pending : prior->pending()) {
                 if (copy) {
                     *merged.add_pending() = pending;

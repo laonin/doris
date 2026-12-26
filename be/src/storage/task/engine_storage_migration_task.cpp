@@ -176,7 +176,8 @@ Status EngineStorageMigrationTask::_reload_tablet(const std::string& full_path) 
     int64_t tablet_id = _tablet->tablet_id();
     int32_t schema_hash = _tablet->schema_hash();
     RETURN_IF_ERROR(_engine.tablet_manager()->load_tablet_from_dir(_dest_store, tablet_id,
-                                                                   schema_hash, full_path, false));
+                                                                   schema_hash, full_path, false,
+                                                                   false, _tablet.get()));
 
     // if old tablet finished schema change, then the schema change status of the new tablet is DONE
     // else the schema change status of the new tablet is FAILED

@@ -863,6 +863,16 @@ message ChangelogPairPB {
     optional Activation activation = 11;
 }
 
+// Local storage migration of an unpaired data replica. Neither a clone nor
+// a matching tablet ID proves continuity across the two physical UIDs.
+message ChangelogMigrationPB {
+    optional PUniqueId source_uid = 1;
+    optional PUniqueId destination_uid = 2;
+    optional int64 source_path = 3;
+    optional int64 destination_path = 4;
+    optional int64 version = 5;
+}
+
 // Local PREPARE / CANCEL receipt. No mutable tablet or rowset snapshot.
 // The optional previous pair is the checkpoint from which replay starts.
 // Only the first transition may cross a verified directory move.
@@ -877,6 +887,8 @@ message ChangelogPreparationPB {
     // In order, before the final decision in prepared. A checkpoint can
     // contain any of these pairs if it raced the last synchronous write.
     repeated ChangelogPairPB pending = 8;
+    // Only the first, pre-PREPARE cancellation can name the original path.
+    optional ChangelogMigrationPB initial_migration = 9;
 }
 
 message TabletMetaPB {
@@ -928,6 +940,7 @@ message TabletMetaPB {
     // ATTN(changelog-rename): formerly "binlog_tablet_id"
     optional int64 changelog_tablet_id = 37;
     optional ChangelogPairPB changelog_pair = 39;
+    optional ChangelogMigrationPB changelog_migration = 40;
     optional RowTtlConfigPB row_ttl_config = 38;
 
     // For cloud

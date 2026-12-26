@@ -62,7 +62,7 @@ static std::string preparation_key(int64_t tablet, const PUniqueId& uid) {
 
 Status TabletMetaManager::save_preparation(DataDir* dir, const ChangelogPreparationPB& record) {
     if (!changelog_pair::valid_preparation(record) ||
-        static_cast<uint64_t>(record.prepared().path_hash()) != dir->path_hash()) {
+        changelog_pair::preparation_path(record) != dir->path_hash()) {
         return Status::Aborted("Invalid changelog preparation");
     }
     // Check the physical owner before issuing the first synchronous Put.
@@ -100,7 +100,7 @@ Status TabletMetaManager::read_preparation(DataDir* dir, int64_t tablet, const P
     ChangelogPreparationPB record;
     if (!record.ParseFromString(bytes) || !changelog_pair::valid_preparation(record) ||
         preparation_key(record.prepared().base_tablet_id(), record.base_uid()) != key ||
-        static_cast<uint64_t>(record.prepared().path_hash()) != dir->path_hash()) {
+        changelog_pair::preparation_path(record) != dir->path_hash()) {
         return Status::Aborted("Unverified changelog preparation");
     }
     result->emplace(std::move(record));
@@ -170,7 +170,7 @@ Status TabletMetaManager::recover_preparations(DataDir* dir) {
         // A renamed data directory changes the path hash before the next checkpoint.
         // Validate the original owner, but leave both keys untouched until the path
         // returns. Live operations still require the actual path in read_preparation().
-        const auto original_path = static_cast<uint64_t>(record.prepared().path_hash());
+        const auto original_path = changelog_pair::preparation_path(record);
         if (original_path != dir->path_hash()) {
             if (changelog_pair::resolve_preparation(record, owner, original_path) ==
                 changelog_pair::PreparationState::CONFLICT) {

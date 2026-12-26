@@ -299,6 +299,7 @@ TabletMeta::TabletMeta(const TabletMeta& b)
           _tablet_role(b._tablet_role),
           _changelog_tablet_id(b._changelog_tablet_id),
           _changelog_pair(b._changelog_pair),
+          _changelog_migration(b._changelog_migration),
           _compaction_policy(b._compaction_policy),
           _time_series_compaction_goal_size_mbytes(b._time_series_compaction_goal_size_mbytes),
           _time_series_compaction_file_count_threshold(
@@ -1034,6 +1035,10 @@ void TabletMeta::init_from_pb(const TabletMetaPB& tablet_meta_pb) {
     }
     _tablet_role = tablet_meta_pb.tablet_role();
     _changelog_tablet_id = tablet_meta_pb.changelog_tablet_id();
+    _changelog_migration = tablet_meta_pb.has_changelog_migration()
+                                   ? std::make_shared<ChangelogMigrationPB>(
+                                             tablet_meta_pb.changelog_migration())
+                                   : nullptr;
     _changelog_pair.reset();
     if (tablet_meta_pb.has_changelog_pair()) {
         _changelog_pair = tablet_meta_pb.changelog_pair();
@@ -1153,6 +1158,11 @@ void TabletMeta::to_meta_pb(TabletMetaPB* tablet_meta_pb, bool cloud_get_rowset_
         *tablet_meta_pb->mutable_row_ttl_config() = _row_ttl_config;
     }
     tablet_meta_pb->set_tablet_role(_tablet_role);
+    if (_changelog_migration) {
+        *tablet_meta_pb->mutable_changelog_migration() = *_changelog_migration;
+    } else {
+        tablet_meta_pb->clear_changelog_migration();
+    }
     if (_changelog_pair) {
         *tablet_meta_pb->mutable_changelog_pair() = *_changelog_pair;
     } else {
@@ -1412,6 +1422,11 @@ bool operator==(const TabletMeta& a, const TabletMeta& b) {
     if (a._changelog_pair.has_value() != b._changelog_pair.has_value()) return false;
     if (a._changelog_pair &&
         a._changelog_pair->SerializeAsString() != b._changelog_pair->SerializeAsString()) {
+        return false;
+    }
+    if (bool(a._changelog_migration) != bool(b._changelog_migration) ||
+        (a._changelog_migration && a._changelog_migration->SerializeAsString() !=
+                                           b._changelog_migration->SerializeAsString())) {
         return false;
     }
     if (a._compaction_policy != b._compaction_policy) return false;

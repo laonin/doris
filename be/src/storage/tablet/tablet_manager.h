@@ -205,7 +205,7 @@ public:
 
     Status load_tablet_from_dir(DataDir* data_dir, TTabletId tablet_id, SchemaHash schema_hash,
                                 const std::string& schema_hash_path, bool force = false,
-                                bool restore = false);
+                                bool restore = false, Tablet* migration_source = nullptr);
 
     // 获取所有tables的名字
     //

@@ -939,6 +939,17 @@ protected:
         }
     }
 
+    void migrate_before_prepare() {
+        op.__set_period_id(op.job_id);
+        ASSERT_TRUE(open_second_dir().ok());
+        {
+            auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+            EngineStorageMigrationTask task(engine, mgr->get_tablet(101), second_dir.get());
+            ASSERT_TRUE(task.execute().ok());
+        }
+        ASSERT_NE(nullptr, mgr->get_tablet(101));
+    }
+
     TChangelogPairRequest next_job() const {
         auto next = op;
         next.__set_job_id(12);
@@ -4792,6 +4803,194 @@ TEST_F(ChangelogPairManagerTest, PreparePutFailureLeavesOnlyDurableBaseIntent) {
     EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
     ASSERT_TRUE(cancel(op).ok());
     EXPECT_EQ(uid, mgr->get_tablet(101)->tablet_uid());
+}
+
+TEST_F(ChangelogPairManagerTest, CancelAfterMigrationBeforeFirstPrepare) {
+    // FE journaled A, but the local migration finished before A received PREPARE.
+    const auto original = mgr->get_tablet(101)->tablet_uid();
+    ASSERT_NO_FATAL_FAILURE(migrate_before_prepare());
+    ASSERT_NE(nullptr, mgr->get_tablet(101));
+    const auto migrated = mgr->get_tablet(101)->tablet_uid();
+    ASSERT_NE(original, migrated);
+    ASSERT_EQ(second_dir.get(), mgr->get_tablet(101)->data_dir());
+    ASSERT_FALSE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102, true));
+
+    auto status = cancel(op);
+    ASSERT_TRUE(status.ok()) << status;
+    auto retry = op;
+    retry.__set_action(Action::CANCEL);
+    ASSERT_TRUE(fail_pair_put(retry, 0).ok());
+    for (auto* store : {dir.get(), second_dir.get()}) {
+        auto owner = std::make_shared<TabletMeta>();
+        ASSERT_TRUE(TabletMetaManager::get_meta(store, 101, 3333, owner).ok());
+        EXPECT_EQ(store == dir.get() ? original : migrated, owner->tablet_uid());
+        EXPECT_EQ(store == dir.get() ? TabletState::TABLET_SHUTDOWN : TabletState::TABLET_RUNNING,
+                  owner->tablet_state());
+        ASSERT_TRUE(owner->changelog_pair());
+        check_cancelled_identity(op, *owner->changelog_pair());
+        EXPECT_EQ(0, owner->changelog_tablet_id());
+    }
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    auto relabelled = op;
+    relabelled.__set_path_hash(second_dir->path_hash());
+    EXPECT_FALSE(mgr->switch_changelog_pair(relabelled).ok());
+    EXPECT_FALSE(cancel(relabelled).ok());
+    auto wrong = op;
+    wrong.companion.__set_version(4);
+    EXPECT_FALSE(cancel(wrong).ok());
+    wrong = op;
+    wrong.companion.__set_replica_id(999);
+    EXPECT_FALSE(cancel(wrong).ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102, true));
+
+    // Extend the live WAL before checkpoint. Cold load must preserve the successor.
+    auto next = next_job();
+    next.__set_period_id(next.job_id);
+    next.__set_path_hash(second_dir->path_hash());
+    ASSERT_TRUE(mgr->switch_changelog_pair(next).ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(103));
+    const auto child = mgr->get_tablet(103)->tablet_uid();
+    EXPECT_FALSE(cancel(op).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(open_second_dir().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(second_dir->load().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(101));
+    ASSERT_NE(nullptr, mgr->get_tablet(103));
+    EXPECT_FALSE(cancel(op).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_EQ(migrated, mgr->get_tablet(101)->tablet_uid());
+    EXPECT_EQ(child, mgr->get_tablet(103)->tablet_uid());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102, true));
+    ASSERT_TRUE(cancel(next).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, RetryEarlyMovedCancelAfterEitherPutFails) {
+    ASSERT_NO_FATAL_FAILURE(migrate_before_prepare());
+    const auto moved = mgr->get_tablet(101)->tablet_uid();
+    auto request = op;
+    request.__set_action(Action::CANCEL);
+    EXPECT_TRUE(fail_pair_put(request, 1).is<ErrorCode::IO_ERROR>());
+    EXPECT_FALSE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    ASSERT_TRUE(fail_pair_put(request, 2).is<ErrorCode::IO_ERROR>());
+    ASSERT_TRUE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    check_cancelled_identity(op, *mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    auto old = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 101, 3333, old).ok());
+    EXPECT_FALSE(old->changelog_pair());
+    auto next = next_job();
+    next.__set_period_id(next.job_id);
+    next.__set_path_hash(second_dir->path_hash());
+    EXPECT_FALSE(mgr->switch_changelog_pair(next).ok());
+    EXPECT_FALSE(cancel(next).ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    History concurrent;
+    concurrent.keys = {30, 31};
+    auto write = op;
+    ASSERT_TRUE(write_history(write, &concurrent).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(open_second_dir().ok());
+    ASSERT_TRUE(second_dir->load().ok());
+    EXPECT_FALSE(cancel(op).ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(open_second_dir().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(second_dir->load().ok());
+    ASSERT_TRUE(fail_pair_put(request, 0).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102, true));
+    EXPECT_EQ(moved, mgr->get_tablet(101)->tablet_uid());
+    EXPECT_EQ(Version(6, 6), mgr->get_tablet(101)->max_version());
+    ASSERT_NO_FATAL_FAILURE(check_history(mgr->get_tablet(101), Version(6, 6), concurrent));
+}
+
+TEST_F(ChangelogPairManagerTest, EarlyMovedCancelRequiresBothOwnersAndNoChild) {
+    ASSERT_NO_FATAL_FAILURE(migrate_before_prepare());
+    auto invalid = op;
+    invalid.__set_base_replica_id(999);
+    EXPECT_FALSE(cancel(invalid).ok());
+    invalid = op;
+    invalid.companion.__set_version(6);
+    EXPECT_FALSE(cancel(invalid).ok());
+    invalid = op;
+    invalid.companion.__set_base_schema_hash(3334);
+    EXPECT_FALSE(cancel(invalid).ok());
+    for (auto* store : {dir.get(), second_dir.get()}) {
+        // Never interpret missing in-memory maps as proof of absence on either disk.
+        auto other = op.companion;
+        other.tablet_schema.__set_schema_hash(5555);
+        auto orphan = TabletMeta::create(other, TabletUid::gen_uid(), 0, 1, {{0, 0}});
+        ASSERT_TRUE(orphan);
+        ASSERT_TRUE(TabletMetaManager::save(store, 102, 5555, orphan).ok());
+        EXPECT_FALSE(cancel(op).ok());
+        auto retained = std::make_shared<TabletMeta>();
+        ASSERT_TRUE(TabletMetaManager::get_meta(store, 102, 5555, retained).ok());
+        EXPECT_EQ(orphan->tablet_uid(), retained->tablet_uid());
+        ASSERT_TRUE(TabletMetaManager::remove(store, 102, 5555).ok());
+        auto owner = std::make_shared<TabletMeta>();
+        ASSERT_TRUE(TabletMetaManager::get_meta(store, 101, 3333, owner).ok());
+        ASSERT_FALSE(owner->changelog_pair());
+        const auto uid = owner->tablet_uid();
+        auto replacement = std::make_shared<TabletMeta>(*owner);
+        replacement->set_tablet_uid(TabletUid::gen_uid());
+        ASSERT_TRUE(TabletMetaManager::save(store, 101, 3333, replacement).ok());
+        EXPECT_FALSE(cancel(op).ok());
+        ASSERT_TRUE(TabletMetaManager::save(store, 101, 3333, owner).ok());
+        EXPECT_EQ(uid, owner->tablet_uid());
+    }
+    EXPECT_FALSE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    ASSERT_TRUE(cancel(op).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, EarlyMovedCancelRejectsUnrelatedReplacement) {
+    // Identical logical IDs, paths and versions, but no migration linked these UIDs.
+    op.__set_period_id(op.job_id);
+    const auto original = mgr->get_tablet(101)->tablet_uid();
+    ASSERT_TRUE(mgr->drop_tablet(101, 201, true).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(open_second_dir().ok());
+    TChangelogPairRequest unrelated;
+    ASSERT_TRUE(create_base(second_dir.get(), 456, 101, 201, 5, &unrelated).ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(101));
+    ASSERT_NE(original, mgr->get_tablet(101)->tablet_uid());
+    op.__set_action(Action::CANCEL);
+    EXPECT_FALSE(fail_pair_put(op, 0).ok());
+    for (auto* store : {dir.get(), second_dir.get()}) {
+        auto owner = std::make_shared<TabletMeta>();
+        ASSERT_TRUE(TabletMetaManager::get_meta(store, 101, 3333, owner).ok());
+        EXPECT_FALSE(owner->changelog_pair());
+    }
+    EXPECT_EQ(nullptr, mgr->get_tablet(102, true));
+}
+
+TEST_F(ChangelogPairManagerTest, EarlyMovedCancelNeedsRetiredHeaderAfterColdLoad) {
+    ASSERT_NO_FATAL_FAILURE(migrate_before_prepare());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(open_second_dir().ok());
+    ASSERT_TRUE(second_dir->load().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(101));
+    EXPECT_FALSE(cancel(op).ok());
+    EXPECT_FALSE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(open_second_dir().ok());
+    ASSERT_TRUE(second_dir->load().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(cancel(op).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+    auto next = next_job();
+    next.__set_period_id(next.job_id);
+    next.__set_path_hash(second_dir->path_hash());
+    ASSERT_TRUE(mgr->switch_changelog_pair(next).ok());
+    EXPECT_FALSE(cancel(op).ok());
+    EXPECT_NE(nullptr, mgr->get_tablet(103));
+    ASSERT_TRUE(cancel(next).ok());
 }
 
 TEST_F(ChangelogPairManagerTest, LostCancelReplyAfterMigrationNeedsBothDurableOwners) {
