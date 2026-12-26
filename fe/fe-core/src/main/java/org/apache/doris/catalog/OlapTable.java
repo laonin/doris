@@ -636,6 +636,24 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 || changelogPeriodStartTso <= last.getClosedPeriod().getEndTso();
     }
 
+    // Under the table lock. A generation increase alone can be a retry or a shorter TTL.
+    // A longer TTL than the one installed for this period proves at least one extension.
+    public boolean changelogRetentionExceedsActivation() {
+        ActivationDecision activation = installedChangelogActivation;
+        if (activation == null || activation.getPeriodId() != changelogPeriodId
+                || activation.getStartTso() != changelogPeriodStartTso) {
+            return false;
+        }
+        ChangelogSwitchInfo prepared = activation.getPrepared();
+        if (prepared == null || prepared.getTableId() != getId() || prepared.getJobId() != changelogPeriodId) {
+            return false;
+        }
+        ChangelogConfig initial = prepared.getTarget();
+        ChangelogConfig current = getChangelogConfig();
+        return initial.isTtlEnabled() && current.getConfigVersion() > initial.getConfigVersion()
+                && current.getTtlSeconds() > initial.getTtlSeconds();
+    }
+
     // Both journal records are immutable. Compare partitions, cuts and replica maps before
     // reserving the write lock. Only these exact records may reuse the result after a flush.
     static final class ChangelogTransition {

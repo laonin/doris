@@ -57,6 +57,10 @@ public class ChangelogUtils {
         }
         String stored = property.getProperties().get(TableProperty.CHANGELOG_EXPIRED_THROUGH);
         if (stored == null) {
+            if (table.changelogRetentionExceedsActivation()) {
+                throw new AnalysisException("Cannot verify changelog retention after extension: missing expiration"
+                        + " boundary for period_id=" + table.getChangelogPeriodId());
+            }
             return cutoff;
         }
         long expired = Long.parseLong(stored);

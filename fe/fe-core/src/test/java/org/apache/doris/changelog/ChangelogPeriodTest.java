@@ -36,6 +36,7 @@ import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.RecyclePartitionParam;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.PropertyAnalyzer;
@@ -759,6 +760,68 @@ class ChangelogPeriodTest {
                     () -> Assertions.assertThrows(AnalysisException.class,
                             () -> new OlapChangelogTableWrapper(restored)));
         }
+    }
+
+    @Test
+    void missingExpirationAfterProvenExtensionCannotReviveCheckpoint() throws Exception {
+        OlapTable table = closed();
+        reopen(table);
+        long now = TSOTimestamp.composePhysicalTimestamp(TSOTimestamp.extractPhysicalTime(FOLLOWING) + 10_000);
+        long end = TSOTimestamp.nextTso(FOLLOWING);
+        var range = exact(103, FOLLOWING, end);
+        var cursor = Map.of("incrementType", "DETAIL", "periodId", "103", "startTso", Long.toString(FOLLOWING));
+        String key = TableProperty.CHANGELOG_EXPIRED_THROUGH;
+        Assertions.assertFalse(table.getTableProperty().getProperties().containsKey(key));
+        Assertions.assertEquals(Pair.of(FOLLOWING, end), scan(table, range, now - 1));
+
+        Env env = Mockito.mock(Env.class);
+        Database db = Mockito.mock(Database.class);
+        TSOService clock = Mockito.mock(TSOService.class);
+        Mockito.when(env.getTSOService()).thenReturn(clock);
+        Mockito.when(clock.getTSO()).thenReturn(now);
+        EditLog log = Mockito.mock(EditLog.class);
+        Mockito.doCallRealMethod().when(env).setEditLog(log);
+        env.setEditLog(log);
+        Mockito.doCallRealMethod().when(env).updateChangelogConfig(
+                Mockito.same(db), Mockito.same(table), Mockito.any(ChangelogConfig.class));
+
+        // The staging record advances the generation without lengthening retention.
+        ChangelogConfig staged = new ChangelogConfig(table.getChangelogConfig());
+        staged.setConfigVersion(staged.getConfigVersion() + 1);
+        table.writeLock();
+        try {
+            env.updateChangelogConfig(db, table, staged);
+        } finally {
+            table.writeUnlock();
+        }
+        OlapTable pending = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+        Assertions.assertFalse(pending.getTableProperty().getProperties().containsKey(key));
+        Assertions.assertEquals(Pair.of(FOLLOWING, end), scan(pending, range, now - 1));
+        rejected(pending, cursor, now, ChangelogUtils.CHANGELOG_OFFSET_EXPIRED);
+
+        ChangelogConfig extended = new ChangelogConfig(staged);
+        extended.setTtlSeconds(ChangelogConfig.TTL_SECONDS);
+        table.writeLock();
+        try {
+            env.updateChangelogConfig(db, table, extended);
+        } finally {
+            table.writeUnlock();
+        }
+        var image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        OlapTable intact = GsonUtils.GSON.fromJson(image.deepCopy(), OlapTable.class);
+        rejected(intact, cursor, now, ChangelogUtils.CHANGELOG_OFFSET_EXPIRED);
+        long cutoff = TSOTimestamp.calculateCutoff(now, 10);
+        long first = TSOTimestamp.nextTso(cutoff);
+        Assertions.assertEquals(Pair.of(first, first + 1), scan(intact, exact(103, first, first + 1), now));
+
+        // Remove only the cutoff. The immutable activation and current generation survive reload.
+        var properties = image.getAsJsonObject("tp").getAsJsonObject("properties");
+        Assertions.assertEquals(Long.toString(cutoff), properties.remove(key).getAsString());
+        OlapTable damaged = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        Assertions.assertEquals(extended, damaged.getChangelogConfig());
+        rejected(damaged, cursor, now, "missing expiration boundary");
+        rejected(damaged, range, now, "missing expiration boundary");
+        rejected(damaged, exact(101, FOLLOWING, end), now, "period mismatch");
     }
 
     @Test
