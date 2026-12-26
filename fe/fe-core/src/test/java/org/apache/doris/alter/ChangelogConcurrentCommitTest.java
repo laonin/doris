@@ -1935,6 +1935,54 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void originalSinkFinishesOnBothPartitionsBeforeFirstCutClockRead() throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
+            Partition second = table.getPartition(SECOND_PARTITION);
+            long a = first.getCommittedVersion();
+            long b = second.getCommittedVersion();
+            TransactionState.TxnCoordinator coordinator = new TransactionState.TxnCoordinator(
+                    TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+            long old = global.beginTransaction(db.getId(), List.of(table.getId()), "old_sink", coordinator,
+                    LoadJobSourceType.BACKEND_STREAMING, 600);
+            TxnWriteSchemaSnapshot original = plan(db, table, old);
+            var job = replayPreparation(env, db, table);
+            Env leader = Mockito.mock(Env.class);
+            Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
+            Mockito.when(leader.isReady()).thenReturn(true);
+            Mockito.when(leader.isMaster()).thenReturn(true);
+            Mockito.when(leader.getInternalCatalog()).thenReturn(env.getInternalCatalog());
+            var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
+            Mockito.when(leader.getTSOService()).thenReturn(clock);
+            // Stop this test at the clock. No replica call or durable cut is needed.
+            Mockito.when(clock.tryChangelogLowerBound(leader)).thenReturn(-1L);
+            ChangelogStagedSchema.PairSender forbidden = (be, op) -> Assertions.fail("unexpected catch-up");
+            Assertions.assertNull(ChangelogPreparation.resume(leader, table, forbidden));
+            Mockito.verify(clock, Mockito.never()).tryChangelogLowerBound(leader);
+            global.registerWriteSchema(db.getId(), old, original);
+            Assertions.assertNull(ChangelogPreparation.resume(leader, table, forbidden));
+            Mockito.verify(clock, Mockito.never()).tryChangelogLowerBound(leader);
+
+            commit(global, db, table, old);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, log.getTransaction(old).getTransactionStatus());
+            Assertions.assertEquals(a + 1, first.getCommittedVersion());
+            Assertions.assertEquals(b + 1, second.getCommittedVersion());
+            Assertions.assertNull(ChangelogPreparation.resume(leader, table, forbidden));
+            Mockito.verify(clock).tryChangelogLowerBound(leader);
+            Assertions.assertSame(job, table.getChangelogSwitchIntent());
+            Assertions.assertTrue(job.isAwaitingCut());
+            Assertions.assertFalse(table.hasChangelog());
+        }
+    }
+
+    @Test
     void bothPartitionsAcceptActualCommitsWhileReplicaResponseIsDelayed() throws Exception {
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
