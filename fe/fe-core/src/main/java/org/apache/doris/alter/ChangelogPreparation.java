@@ -446,7 +446,10 @@ public final class ChangelogPreparation {
                 // then changes without advancing a version. Observe the table once
                 // more with a fresh transaction check and fresh replica receipts.
                 // Never wait for a writer or loop if the second sample also changes.
+                // The extra prefix check and admission retry share one visit budget.
+                // An expired visit leaves the next sample to the ordinary scheduler.
                 boolean refreshed = pass != null && pass.activation == null
+                        && System.nanoTime() - start < pageBudgetNanos
                         && (pass.prefixAdvanced || pass.commitStatus == CommitStatus.CHANGED)
                         && pass.requested == pass.acknowledged
                         && pass.derivedTransactions == 0 && pass.cursor.isComplete()

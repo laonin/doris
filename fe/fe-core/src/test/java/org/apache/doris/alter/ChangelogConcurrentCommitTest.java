@@ -504,6 +504,11 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void exhaustedPrefixVisitYieldsAndRechecksAllReceiptsNextTime() throws Exception {
+        handoff("journalSchedulePrefixBudget");
+    }
+
+    @Test
     void recurringRollbacksDoNotSpinOrActivateOnStaleEvidence() throws Exception {
         handoff("journalScheduleChurn");
     }
@@ -704,7 +709,8 @@ class ChangelogConcurrentCommitTest {
                 boolean repeat = "journalScheduleLateChurn".equals(mode);
                 boolean lost = "journalScheduleLateLost".equals(mode);
                 boolean both = "journalScheduleLateAfterPrefix".equals(mode);
-                boolean rollback = churn || "journalScheduleAbort".equals(mode) || both;
+                boolean prefixBudget = "journalSchedulePrefixBudget".equals(mode);
+                boolean rollback = churn || "journalScheduleAbort".equals(mode) || both || prefixBudget;
                 int expected = rollback || (late && !exhausted) ? 2 * count : count;
                 AtomicLong admissions = new AtomicLong();
                 if (late) {
@@ -732,7 +738,15 @@ class ChangelogConcurrentCommitTest {
                     }
                     return new TStatus(TStatusCode.OK);
                 };
-                if (late) {
+                if (prefixBudget) {
+                    // Allow the first pass even with zero time left for extra work. A
+                    // change during CATCH_UP must not monopolize other tables' visits.
+                    recovery.schedule(leader, Runnable::run, sender, 0L);
+                    Assertions.assertEquals(count, calls.get(), "out-of-budget prefix replay");
+                    Assertions.assertTrue(queue.isEmpty());
+                    Mockito.verify(journal, Mockito.never()).tryChangelogActivation(Mockito.any());
+                    recovery.schedule(leader, Runnable::run, sender, 0L);
+                } else if (late) {
                     recovery.schedule(leader, Runnable::run, sender, exhausted ? 0 : TimeUnit.MINUTES.toNanos(1));
                     if (repeat || both || exhausted || lost) {
                         Assertions.assertEquals(repeat ? 2L : 1L, admissions.get());
@@ -1640,7 +1654,8 @@ class ChangelogConcurrentCommitTest {
                     || mode.startsWith("journalCrash") || "delayed".equals(mode)
                     || "confirmed".equals(mode) || "removed".equals(mode) || "replayCommitted".equals(mode)
                     || "journalReady".equals(mode) || "journalSchedule".equals(mode)
-                    || "journalScheduleAbort".equals(mode) || "journalScheduleLateAbort".equals(mode) || reopen;
+                    || "journalScheduleAbort".equals(mode) || "journalScheduleLateAbort".equals(mode)
+                    || "journalSchedulePrefixBudget".equals(mode) || reopen;
             Assertions.assertEquals("lastWriter".equals(mode), admitted.get() > 0);
             if (!successful) {
                 Assertions.assertNull(accepted);
