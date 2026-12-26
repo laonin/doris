@@ -533,6 +533,43 @@ class ChangelogTabletRegistryTest {
     }
 
     @Test
+    void closingAndReopeningRetainsTheActualOriginalPairOwners() throws Exception {
+        reopenOriginalBuckets();
+        var image = GsonUtils.GSON.toJsonTree(restored).getAsJsonObject();
+        var retired = image.getAsJsonObject("retiredChangelogs").getAsJsonObject("101");
+        Assertions.assertTrue(retired.has("originalPreparation"), "original replica ownership was lost");
+        ChangelogSwitchInfo original = GsonUtils.GSON.fromJson(
+                retired.get("originalPreparation"), ChangelogSwitchInfo.class);
+        Assertions.assertTrue(activation.confirms(original));
+        Assertions.assertTrue(activation.confirms(restored.getRetiredChangelogPreparation(101)));
+        Assertions.assertNull(restored.getRetiredChangelogPreparation(103));
+        Assertions.assertNull(restored.getRetiredChangelogPreparation(0));
+        Assertions.assertEquals(Map.of(4L, 40L), original.getPartitionVersions());
+        Assertions.assertEquals(309L, original.getPlacement().getPairs().get(204L).getPathHash());
+        Assertions.assertEquals(104L, original.getPlacement().getPairs().get(204L).getBaseTabletId());
+        Assertions.assertNull(restored.captureChangelogActivation(101));
+        Assertions.assertNotNull(restored.captureChangelogActivation(103));
+    }
+
+    @Test
+    void oldImageOrWrongPeriodCannotSupplyARepurposedOwner() throws Exception {
+        reopenOriginalBuckets();
+        var image = GsonUtils.GSON.toJsonTree(restored).getAsJsonObject();
+        var retired = image.getAsJsonObject("retiredChangelogs").getAsJsonObject("101");
+        retired.remove("originalPreparation");
+        var legacy = GsonUtils.GSON.fromJson(image.deepCopy(), OlapTable.class);
+        Assertions.assertNotNull(legacy.getRetiredChangelogPeriod(101));
+        Assertions.assertNull(legacy.getRetiredChangelogPreparation(101));
+        Assertions.assertNotNull(legacy.captureChangelogActivation(103));
+        retired.add("originalPreparation",
+                GsonUtils.GSON.toJsonTree(legacy.captureChangelogActivation(103).getPrepared()));
+        var mixed = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        Assertions.assertNull(mixed.getRetiredChangelogPreparation(101));
+        Assertions.assertNull(mixed.captureChangelogActivation(101));
+        Assertions.assertNotNull(mixed.captureChangelogActivation(103));
+    }
+
+    @Test
     void coldReplayRejectsRetiredReplicaInSecondNewBucket() throws Exception {
         long oldTablet = companion(1).getId();
         Replica old = companion(1).getReplicaByBackendId(9);

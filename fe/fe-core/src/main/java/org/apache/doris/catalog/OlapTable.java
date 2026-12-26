@@ -284,8 +284,14 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         @SerializedName("replicas")
         private final Map<Long, Map<Long, Long>> replicas = new HashMap<>();
 
-        private RetiredChangelog(ChangelogSwitchInfo decision) {
+        // Retain the immutable replica identities, paths, start versions and create
+        // templates for retirement. Do not retain a publishable activation or live indexes.
+        @SerializedName("originalPreparation")
+        private final ChangelogSwitchInfo originalPreparation;
+
+        private RetiredChangelog(ChangelogSwitchInfo decision, ActivationDecision installed) {
             this.decision = decision;
+            this.originalPreparation = installed == null ? null : installed.getPrepared();
         }
 
         private boolean capture(long partitionId, MaterializedIndex index) {
@@ -546,6 +552,30 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     public ChangelogSwitchInfo getRetiredChangelogPeriod(long periodId) {
         RetiredChangelog retired = retiredChangelogs == null ? null : retiredChangelogs.get(periodId);
         return retired == null ? null : retired.decision;
+    }
+
+    // Under the table lock. Historical routing data only, never permission to drop
+    // or cancel a pair. An old image without the original placement stays unknown.
+    public ChangelogSwitchInfo getRetiredChangelogPreparation(long periodId) {
+        RetiredChangelog retired = retiredChangelogs == null ? null : retiredChangelogs.get(periodId);
+        if (periodId <= 0 || retired == null || retired.originalPreparation == null || retired.decision == null) {
+            return null;
+        }
+        ChangelogSwitchInfo original = retired.originalPreparation;
+        ChangelogSwitchInfo closed = retired.decision;
+        var bounds = closed.getClosedPeriod();
+        var placement = original.getPlacement();
+        if (closed.getState() != ChangelogSwitchInfo.State.DISABLED || bounds == null
+                || closed.getSourcePeriodId() != periodId || closed.getJobId() <= periodId
+                || closed.getTableId() != getId() || original.getTableId() != getId()
+                || original.getDbId() != closed.getDbId() || original.getJobId() != periodId
+                || !original.hasValidFrozenCut() || original.getFrozenCut().getLowerBound() != bounds.getStartTso()
+                || placement == null || !placement.matchesReplicaCount()
+                || placement.getSourceIndexId() != bounds.getBaseIndexId()
+                || placement.getIndexId() != bounds.getIndexId()) {
+            return null;
+        }
+        return original;
     }
 
     public List<Long> getRetiredChangelogTabletIds(long periodId, long partitionId) {
@@ -971,7 +1001,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                         || stagedChangelogLsns != null))) {
             return false;
         }
-        RetiredChangelog retired = new RetiredChangelog(info);
+        RetiredChangelog retired = new RetiredChangelog(info, installedChangelogActivation);
         // Images predating paired activation can have an index without any tablet
         // links. Replay their durable close as before. A single link anywhere requires
         // complete ownership checks for the whole table.
