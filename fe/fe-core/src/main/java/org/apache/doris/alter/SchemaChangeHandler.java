@@ -4486,9 +4486,11 @@ public class SchemaChangeHandler extends AlterHandler {
         }
 
         ChangelogConfig oldChangelogConfig;
+        long sourcePeriodId;
         ChangelogAlterPlan plan = null;
         olapTable.readLock();
         try {
+            sourcePeriodId = olapTable.getChangelogPeriodId();
             oldChangelogConfig = new ChangelogConfig(olapTable.getChangelogConfig());
             plan = ChangelogAlterPlan.analyze(olapTable.getName(), oldChangelogConfig, properties);
             ChangelogSwitchInfo active = olapTable.getChangelogSwitchIntent();
@@ -4526,17 +4528,17 @@ public class SchemaChangeHandler extends AlterHandler {
         ChangelogConfig newChangelogConfig = plan.getTarget();
         LOG.info("begin to update table's changelog config. table: {}, old changelog: {}, new changelog: {}",
                 olapTable.getName(), oldChangelogConfig, newChangelogConfig);
-        updateChangelogConfig(db, olapTable, oldChangelogConfig, newChangelogConfig);
+        updateChangelogConfig(db, olapTable, sourcePeriodId, oldChangelogConfig, newChangelogConfig);
         return false;
     }
 
-    private void updateChangelogConfig(Database db, OlapTable table, ChangelogConfig oldConfig,
-            ChangelogConfig newConfig) throws UserException {
+    private void updateChangelogConfig(Database db, OlapTable table, long sourcePeriodId,
+            ChangelogConfig oldConfig, ChangelogConfig newConfig) throws UserException {
         List<Partition> partitions;
         BinlogConfig binlogConfig;
         table.writeLockOrDdlException();
         try {
-            if (!table.getChangelogConfig().equals(oldConfig)) {
+            if (table.getChangelogPeriodId() != sourcePeriodId || !table.getChangelogConfig().equals(oldConfig)) {
                 throw new DdlException("Changelog configuration changed concurrently; retry ALTER TABLE");
             }
             // Journal a new generation even for an identical retry. Earlier timed-out tasks
@@ -4571,7 +4573,10 @@ public class SchemaChangeHandler extends AlterHandler {
 
         table.writeLockOrDdlException();
         try {
-            if (table.getChangelogConfig().getConfigVersion() != newConfig.getConfigVersion()) {
+            // Disable keeps the retention generation, and reopening can reuse every partition.
+            // A legacy recording and its disabled state both have period zero.
+            if (!table.hasChangelog() || table.getChangelogPeriodId() != sourcePeriodId
+                    || table.getChangelogConfig().getConfigVersion() != newConfig.getConfigVersion()) {
                 throw new DdlException("Changelog configuration changed concurrently; retry ALTER TABLE");
             }
             Set<Long> updatedIds = partitions.stream().map(Partition::getId).collect(Collectors.toSet());

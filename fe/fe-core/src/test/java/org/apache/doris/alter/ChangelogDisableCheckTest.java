@@ -36,6 +36,7 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.TabletBinlogConfig;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.TableStreamBaseTableInfo;
@@ -55,6 +56,7 @@ import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVCacheManager;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.ivm.IvmInfo;
+import org.apache.doris.nereids.trees.plans.commands.info.ModifyTablePropertiesOp;
 import org.apache.doris.persist.ChangelogDisableDecision;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
@@ -1913,12 +1915,77 @@ class ChangelogDisableCheckTest {
         }
     }
 
-    private ChangelogConfig stageRetentionExtension(EditLog log) {
+    private void useRetentionJournal(EditLog log, OlapTable source) {
         Mockito.doCallRealMethod().when(env).setEditLog(log);
         env.setEditLog(log);
         Mockito.doCallRealMethod().when(env).updateChangelogConfig(
-                Mockito.same(db), Mockito.same(table), Mockito.any(ChangelogConfig.class));
+                Mockito.same(db), Mockito.same(source), Mockito.any(ChangelogConfig.class));
+    }
 
+    @Test
+    void lastTtlReplyCannotReenableAReplayedClose() throws Exception {
+        commit(4, 2, EXPIRED);
+        rejectLateExtension(table, () -> {
+            ChangelogSwitchInfo closed = simulatedClose();
+            env.replayChangelogSwitchIntent(closed);
+            Assertions.assertFalse(table.hasChangelog());
+            Assertions.assertEquals(0, table.getChangelogPeriodId());
+        });
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+        Assertions.assertNotNull(table.getRetiredChangelogPeriod(0));
+        Assertions.assertNull(table.getPartition(4).getIndex(16));
+        Assertions.assertNull(table.getPartition(5).getIndex(16));
+    }
+
+    @Test
+    void lastTtlReplyCannotChangeAReopenedPeriodWithTheSamePartitions() throws Exception {
+        ChangelogTabletRegistryTest fixture = new ChangelogTabletRegistryTest();
+        fixture.restorePreparedImage();
+        OlapTable source = Deencapsulation.getField(fixture, "restored");
+        Assertions.assertEquals(101, source.getChangelogPeriodId());
+        rejectLateExtension(source, () -> Deencapsulation.invoke(fixture, "reopenOriginalBuckets", false));
+        Assertions.assertTrue(source.hasChangelog());
+        Assertions.assertEquals(103, source.getChangelogPeriodId());
+        Assertions.assertEquals(10, source.getChangelogConfig().getTtlSeconds());
+        Assertions.assertNotNull(source.getPartition(4).getIndex(21));
+    }
+
+    private void rejectLateExtension(OlapTable source, Executable replay) throws Exception {
+        EditLog log = Mockito.mock(EditLog.class);
+        useRetentionJournal(log, source);
+        long ttl = source.getChangelogConfig().getTtlSeconds();
+        long generation = source.getChangelogConfig().getConfigVersion() + 1;
+        int count = source.getAllPartitions().size();
+        AtomicInteger replies = new AtomicInteger();
+        SchemaChangeHandler handler = new SchemaChangeHandler() {
+            @Override
+            protected void updatePartitionProperties(Database database, OlapTable target, Partition partition,
+                    long storagePolicyId, int inMemory, TabletBinlogConfig config, String policy,
+                    Map<String, Long> timeSeries, int skipIndex, int disableCompaction, int verticalColumns) {
+                Assertions.assertFalse(target.isWriteLockHeldByCurrentThread());
+                if (replies.incrementAndGet() == count) {
+                    // All tablet updates have been sent. The journal still carries the shorter TTL.
+                    Assertions.assertEquals(ttl, target.getChangelogConfig().getTtlSeconds());
+                    Assertions.assertEquals(generation, target.getChangelogConfig().getConfigVersion());
+                    Assertions.assertDoesNotThrow(replay);
+                    Assertions.assertEquals(generation, target.getChangelogConfig().getConfigVersion());
+                }
+            }
+        };
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            var op = new ModifyTablePropertiesOp(Map.of("changelog.ttl_seconds", Long.toString(ttl + 1)));
+            DdlException failure = Assertions.assertThrows(DdlException.class,
+                    () -> handler.updateChangelogConfig(db, source, List.of(op)));
+            Assertions.assertTrue(failure.getMessage().contains("changed concurrently"), failure.getMessage());
+        }
+        Assertions.assertEquals(count, replies.get());
+        Mockito.verify(log, Mockito.times(1)).logUpdateBinlogConfig(Mockito.any());
+    }
+
+    private ChangelogConfig stageRetentionExtension(EditLog log) {
+        useRetentionJournal(log, table);
         // SchemaChangeHandler first journals the next generation with the old TTL.
         ChangelogConfig staged = new ChangelogConfig(table.getChangelogConfig());
         staged.setConfigVersion(staged.getConfigVersion() + 1);
