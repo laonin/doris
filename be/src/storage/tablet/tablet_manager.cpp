@@ -1142,7 +1142,8 @@ static Status verify_live_event_owner(Tablet* base, Tablet* companion, const Tab
 
 static Status record_changelog_decision(const TChangelogPairRequest& op,
                                         const ChangelogPairPB& identity, Tablet* base,
-                                        Tablet* companion, bool pending_companion_write) {
+                                        Tablet* companion, bool pending_companion_write,
+                                        const ChangelogPairPB* swept_origin) {
     using changelog_pair::Decision;
     const auto& req = op.companion;
     auto* dir = base->data_dir();
@@ -1166,7 +1167,7 @@ static Status record_changelog_decision(const TChangelogPairRequest& op,
     RETURN_IF_ERROR(check_changelog_base(op, base));
     const auto& meta = base->tablet_meta();
     auto decision = changelog_pair::decide(meta->changelog_pair(), meta->changelog_tablet_id(),
-                                           identity, companion != nullptr);
+                                           identity, companion != nullptr, swept_origin);
     if (decision == Decision::REJECT ||
         (meta->changelog_pair() && meta->changelog_pair()->has_activation())) {
         return Status::Aborted("Stale or conflicting changelog pair");
@@ -2155,7 +2156,8 @@ static Status verify_moved_cancellation(Tablet* base, const TChangelogPairReques
     const auto& req = op.companion;
     auto* dir = base->data_dir();
     if (!base->is_used() || !base->tablet_uid().initialized() ||
-        (retired && req.__isset.storage_medium && req.storage_medium != dir->storage_medium())) {
+        (req.__isset.storage_medium && static_cast<size_t>(op.path_hash) == dir->path_hash() &&
+         req.storage_medium != dir->storage_medium())) {
         return Status::Aborted("Unverified changelog cancellation disk");
     }
     {
@@ -2224,6 +2226,42 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
     Defer release_companion(
             [&] { unregister_transition_tablet(req.tablet_id, "switch changelog pair"); });
 
+    // Keep the retired owner pinned against trash sweep until the decision is saved.
+    // Both the old CANCEL retry and its successor must prove the original sweep.
+    TabletSharedPtr retired;
+    auto verify_move = [&](Tablet* live, const ChangelogPairPB& fence) -> Status {
+        {
+            std::shared_lock lock(_shutdown_tablets_lock, std::try_to_lock);
+            if (!lock) {
+                return Status::Aborted("Changelog shutdown list busy");
+            }
+            for (const auto& old : _shutdown_tablets) {
+                if (old->tablet_id() == fence.companion_tablet_id()) {
+                    return Status::Aborted("Changelog companion sweep pending");
+                }
+                if (old->tablet_id() == fence.base_tablet_id()) {
+                    if (retired || old->data_dir()->path_hash() !=
+                                           static_cast<size_t>(fence.path_hash())) {
+                        return Status::Aborted("Ambiguous migrated changelog owner");
+                    }
+                    retired = old;
+                }
+            }
+        }
+        if (!retired || retired->tablet_uid() == live->tablet_uid()) {
+            return Status::Aborted("Missing original changelog cancellation owner");
+        }
+        RETURN_IF_ERROR(verify_moved_cancellation(retired.get(), op, fence, true));
+        return verify_moved_cancellation(live, op, fence, false);
+    };
+    TabletSharedPtr migrated;
+    std::optional<ChangelogPairPB> swept_origin;
+    Defer release_previous([&] {
+        if (swept_origin) {
+            unregister_transition_tablet(swept_origin->companion_tablet_id(), "check migrated pair");
+        }
+    });
+
     // A synced decision must also fence a late CANCEL while the publisher
     // waits for its next installation opportunity. No tablet lock across I/O.
     if (auto current = get_tablet(req.base_tablet_id)) {
@@ -2238,6 +2276,22 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
         if (tag && tag->phase() == ChangelogPairPB::PREPARED) {
             RETURN_IF_ERROR(check_pending_activation(current->data_dir(), *tag,
                                                       current->tablet_uid().to_proto()));
+        } else if (tag && tag->phase() == ChangelogPairPB::CANCELLED &&
+                   tag->path_hash() != op.path_hash &&
+                   current->data_dir()->path_hash() == static_cast<size_t>(op.path_hash)) {
+            // Neither an empty destination disk nor the copied tag proves cleanup.
+            // Take the old child registration before any owner I/O or map locks.
+            if (!changelog_pair::valid(*tag) || tag->base_tablet_id() != req.base_tablet_id ||
+                tag->companion_tablet_id() == req.tablet_id ||
+                (op.action != TChangelogPairAction::PREPARE &&
+                 op.action != TChangelogPairAction::CANCEL)) {
+                return Status::Aborted("Invalid successor for migrated changelog owner");
+            }
+            RETURN_IF_ERROR(register_transition_tablet(tag->companion_tablet_id(),
+                                                        "check migrated pair"));
+            swept_origin = std::move(tag);
+            migrated = current;
+            RETURN_IF_ERROR(verify_move(current.get(), *swept_origin));
         }
     }
 
@@ -2275,29 +2329,7 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
         }
         if (op.action == TChangelogPairAction::CANCEL && !observed && !linked &&
             observed_base->data_dir()->path_hash() != static_cast<size_t>(op.path_hash)) {
-            TabletSharedPtr retired;
-            {
-                std::shared_lock lock(_shutdown_tablets_lock, std::try_to_lock);
-                if (!lock) {
-                    return Status::Aborted("Changelog shutdown list busy");
-                }
-                for (const auto& old : _shutdown_tablets) {
-                    if (old->tablet_id() == req.tablet_id) {
-                        return Status::Aborted("Changelog companion sweep pending");
-                    }
-                    if (old->tablet_id() == req.base_tablet_id) {
-                        if (retired || old->data_dir()->path_hash() != static_cast<size_t>(op.path_hash)) {
-                            return Status::Aborted("Ambiguous migrated changelog owner");
-                        }
-                        retired = old;
-                    }
-                }
-            }
-            if (!retired || retired->tablet_uid() == observed_base->tablet_uid()) {
-                return Status::Aborted("Missing original changelog cancellation owner");
-            }
-            RETURN_IF_ERROR(verify_moved_cancellation(retired.get(), op, identity, true));
-            return verify_moved_cancellation(observed_base.get(), op, identity, false);
+            return verify_move(observed_base.get(), identity);
         }
         if (observed && !linked) {
             {
@@ -2386,7 +2418,15 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
         if (_get_tablet_unlocked(old_id)) {
             return Status::Aborted("Previous changelog cancellation still pending");
         }
-        RETURN_IF_ERROR(check_changelog_companion_absent(base.get(), *previous, true));
+        if (swept_origin) {
+            if (base != migrated || !changelog_pair::matches(*previous, *swept_origin)) {
+                return Status::Aborted("Migrated changelog owner changed");
+            }
+        } else {
+            RETURN_IF_ERROR(check_changelog_companion_absent(base.get(), *previous, true));
+        }
+    } else if (swept_origin) {
+        return Status::Aborted("Migrated changelog cancellation changed");
     }
 
     if (inspect_writes && (observed != companion || observed_base != base)) {
@@ -2395,7 +2435,8 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
     // A skipped registration check can authorize only a durable publish replay.
     const bool unverified = inspect_writes && companion && !registration.owns_lock();
     RETURN_IF_ERROR(record_changelog_decision(op, identity, base.get(), companion.get(),
-                                             pending_companion_write || unverified));
+                                             pending_companion_write || unverified,
+                                             swept_origin ? &*swept_origin : nullptr));
     if (cancel && companion) {
         TEST_SYNC_POINT_RETURN_WITH_VALUE("TabletManager::cancel:before_drop", Status::OK());
         // A previous holder of the companion pointer may have installed a rowset

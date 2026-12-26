@@ -81,6 +81,41 @@ TEST(ChangelogPairTest, FenceReplicaReuseAndStalePeriods) {
     EXPECT_EQ(Decision::REJECT, decide(cancel, 0, prepare, false));
 }
 
+TEST(ChangelogPairTest, NewJobOnMigratedReplicaRequiresTheVerifiedCancellation) {
+    auto previous = request(Pair::CANCELLED);
+    auto next = request(Pair::PREPARED);
+    next.set_job_id(20);
+    next.set_period_id(22);
+    next.set_companion_tablet_id(50);
+    next.set_companion_replica_id(51);
+    next.set_path_hash(82);
+    for (auto phase : {Pair::PREPARED, Pair::CANCELLED}) {
+        next.set_phase(phase);
+        const auto expected = phase == Pair::PREPARED ? Decision::PREPARE : Decision::CANCEL;
+        EXPECT_EQ(Decision::REJECT, decide(previous, 0, next, false));
+        EXPECT_EQ(expected, decide(previous, 0, next, false, &previous));
+        EXPECT_EQ(Decision::REJECT, decide(previous, 30, next, false, &previous));
+        EXPECT_EQ(Decision::REJECT, decide(previous, 0, next, true, &previous));
+        EXPECT_EQ(Decision::REJECT, decide({}, 0, next, false, &previous));
+        auto invalid = previous;
+        invalid.set_phase(Pair::PREPARED);
+        EXPECT_EQ(Decision::REJECT, decide(previous, 0, next, false, &invalid));
+        invalid = previous;
+        invalid.set_path_hash(82);
+        EXPECT_EQ(Decision::REJECT, decide(previous, 0, next, false, &invalid));
+        invalid = previous;
+        invalid.mutable_activation();
+        EXPECT_EQ(Decision::REJECT, decide(previous, 0, next, false, &invalid));
+        EXPECT_EQ(Decision::REJECT, decide(invalid, 0, next, false, &previous));
+        auto reuse = next;
+        reuse.set_period_id(previous.period_id());
+        EXPECT_EQ(Decision::REJECT, decide(previous, 0, reuse, false, &previous));
+        reuse = next;
+        reuse.set_companion_tablet_id(previous.companion_tablet_id());
+        EXPECT_EQ(Decision::REJECT, decide(previous, 0, reuse, false, &previous));
+    }
+}
+
 TEST(ChangelogPairTest, RetryAcrossMetaReload) {
     auto prepare = request(Pair::PREPARED);
     auto publish = request(Pair::PUBLISHED);

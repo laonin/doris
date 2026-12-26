@@ -3841,6 +3841,10 @@ TEST_F(ChangelogPairManagerTest, LostCancelReplyAfterMigrationNeedsBothDurableOw
     ASSERT_NE(nullptr, mgr->get_tablet(101));
     ASSERT_EQ(migrated, mgr->get_tablet(101)->tablet_uid());
     EXPECT_FALSE(cancel(op).ok()); // The original SHUTDOWN owner has not loaded yet.
+    auto next = next_job();
+    next.__set_path_hash(second_dir->path_hash());
+    EXPECT_FALSE(mgr->switch_changelog_pair(next).ok());
+    EXPECT_FALSE(cancel(next).ok());
     ASSERT_TRUE(dir->load().ok());
     ASSERT_TRUE(cancel(op).ok());
     EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
@@ -3862,12 +3866,16 @@ TEST_F(ChangelogPairManagerTest, LostCancelReplyAfterMigrationNeedsBothDurableOw
         owner->set_changelog_pair(altered);
         ASSERT_TRUE(TabletMetaManager::save(store, 101, 3333, owner).ok());
         EXPECT_FALSE(cancel(op).ok());
+        EXPECT_FALSE(mgr->switch_changelog_pair(next).ok());
+        EXPECT_FALSE(cancel(next).ok());
         owner->set_changelog_pair(saved);
         ASSERT_TRUE(TabletMetaManager::save(store, 101, 3333, owner).ok());
         ASSERT_TRUE(cancel(op).ok());
         // A conflicting schema hash is not proof of an absent companion.
         ASSERT_TRUE(TabletMetaManager::save(store, 102, 5555, std::string("conflict")).ok());
         EXPECT_FALSE(cancel(op).ok());
+        EXPECT_FALSE(mgr->switch_changelog_pair(next).ok());
+        EXPECT_FALSE(cancel(next).ok());
         ASSERT_TRUE(TabletMetaManager::remove(store, 102, 5555).ok());
     }
     ASSERT_TRUE(advance(101, 6).ok());
@@ -3875,6 +3883,26 @@ TEST_F(ChangelogPairManagerTest, LostCancelReplyAfterMigrationNeedsBothDurableOw
     EXPECT_EQ(migrated, mgr->get_tablet(101)->tablet_uid());
     EXPECT_EQ(Version(6, 6), mgr->get_tablet(101)->max_version());
     EXPECT_EQ(nullptr, mgr->get_tablet(102, true));
+
+    // The new job uses the live disk, never a relabelled original CANCEL.
+    next.companion.__set_version(6);
+    auto stale = next;
+    stale.__set_period_id(op.period_id);
+    EXPECT_FALSE(mgr->switch_changelog_pair(stale).ok());
+    EXPECT_FALSE(cancel(stale).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(next).ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(103));
+    EXPECT_EQ(second_dir.get(), mgr->get_tablet(103)->data_dir());
+    EXPECT_FALSE(cancel(op).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(open_second_dir().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(second_dir->load().ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(next).ok());
+    EXPECT_FALSE(cancel(op).ok());
+    ASSERT_TRUE(cancel(next).ok());
+    EXPECT_EQ(migrated, mgr->get_tablet(101)->tablet_uid());
+    EXPECT_EQ(Version(6, 6), mgr->get_tablet(101)->max_version());
 }
 
 TEST_F(ChangelogPairManagerTest, MigrationWaitsForInterruptedCancellationAndCompanionSweep) {

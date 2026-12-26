@@ -51,9 +51,18 @@ inline bool matches(const ChangelogPairPB& a, const ChangelogPairPB& b) {
 // Called with the base header locked. Never infer ownership from a tablet id alone.
 // A cancellation may arrive before PREPARE. Persist that decision too.
 inline Decision decide(const std::optional<ChangelogPairPB>& previous, int64_t active_id,
-                       const ChangelogPairPB& request, bool companion_present) {
+                       const ChangelogPairPB& request, bool companion_present,
+                       const ChangelogPairPB* swept_origin = nullptr) {
     using Pair = ChangelogPairPB;
     if (!valid(request) || (previous && !valid(*previous))) {
+        return Decision::REJECT;
+    }
+    // Only the manager can supply this witness, after checking both physical
+    // owners and the absence of the old companion. Reject a superseded fence.
+    if (swept_origin &&
+        (!previous || previous->phase() != Pair::CANCELLED || previous->has_activation() ||
+         swept_origin->phase() != Pair::CANCELLED || swept_origin->has_activation() ||
+         !matches(*previous, *swept_origin) || previous->path_hash() == request.path_hash())) {
         return Decision::REJECT;
     }
     if (active_id != 0) {
@@ -84,7 +93,7 @@ inline Decision decide(const std::optional<ChangelogPairPB>& previous, int64_t a
               request.period_id() <= previous->period_id() ||
               request.base_tablet_id() != previous->base_tablet_id() ||
               request.base_replica_id() != previous->base_replica_id() ||
-              request.path_hash() != previous->path_hash() ||
+              (request.path_hash() != previous->path_hash() && !swept_origin) ||
               request.companion_tablet_id() == previous->companion_tablet_id() ||
               request.companion_replica_id() == previous->companion_replica_id()))) {
             return Decision::REJECT;
