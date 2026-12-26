@@ -2021,6 +2021,74 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void quorumOnOnePartitionCommitsBaseButCannotFreezeAnIncompleteReplicaSet() throws Exception {
+        checkReplicaCoverage(false);
+        checkReplicaCoverage(true);
+    }
+
+    private void addSecondPartitionReplicas(OlapTable table) {
+        var partition = table.getPartition(SECOND_PARTITION);
+        var tablet = partition.getBaseIndex().getTablet(SECOND_TABLET);
+        table.getPartitionInfo().setReplicaAllocation(SECOND_PARTITION, new ReplicaAllocation((short) 3));
+        long id = 342;
+        for (long be : List.of(CatalogTestUtil.testBackendId2, CatalogTestUtil.testBackendId3)) {
+            LocalReplica replica = new LocalReplica(++id, be, Replica.ReplicaState.NORMAL, 30,
+                    table.getBaseIndexMeta().getSchemaHash());
+            replica.setPathHash(id + 100);
+            tablet.addReplica(replica);
+        }
+    }
+
+    private void checkReplicaCoverage(boolean complete) throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            addSecondPartitionReplicas(table);
+            var job = replayPreparation(env, db, table);
+            long id = beginStream(global, db, table, "replica_coverage");
+            registerBase(global, db, table, id);
+            Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
+            Partition second = table.getPartition(SECOND_PARTITION);
+            long a = first.getCommittedVersion();
+            long b = second.getCommittedVersion();
+            List<TabletCommitInfo> reports = new ArrayList<>();
+            reports.add(new TabletCommitInfo(SECOND_TABLET, CatalogTestUtil.testBackendId1));
+            reports.add(new TabletCommitInfo(SECOND_TABLET, CatalogTestUtil.testBackendId2));
+            if (complete) {
+                reports.add(new TabletCommitInfo(SECOND_TABLET, CatalogTestUtil.testBackendId3));
+            }
+            global.preCommitTransaction2PC(db, List.of(table), id, reports, 1000, null);
+            String image = GsonUtils.GSON.toJson(log.getTransaction(id));
+            var check = global.inspectChangelogCommits(job);
+            Assertions.assertTrue(check.isPrecommitted(id));
+            Assertions.assertEquals(reports.size(), check.getProbes().get(id).getTargets().size());
+            boolean eligible = check.canFreeze(job, global);
+            global.commitTransaction2PC(db, List.of(table), id, 1000);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, log.getTransaction(id).getTransactionStatus());
+            Assertions.assertEquals(a, first.getCommittedVersion());
+            Assertions.assertEquals(b + 1, second.getCommittedVersion());
+
+            Env successor = CatalogTestUtil.createTestCatalog();
+            Database target = successor.getInternalCatalog().getDbOrMetaException(db.getId());
+            OlapTable restored = (OlapTable) target.getTableOrMetaException(table.getId());
+            setupTable(target, restored);
+            addSecondPartitionReplicas(restored);
+            var recovered = replayPreparation(successor, target, restored);
+            GlobalTransactionMgr manager = (GlobalTransactionMgr) successor.getGlobalTransactionMgr();
+            manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(image, TransactionState.class));
+            var replay = manager.inspectChangelogCommits(recovered);
+            Assertions.assertTrue(replay.isPrecommitted(id));
+            Assertions.assertEquals(complete, eligible, "a base quorum is insufficient to freeze this cut");
+            Assertions.assertEquals(complete, replay.canFreeze(recovered, manager));
+        }
+    }
+
+    @Test
     void twoPhaseCutRequiresReportsFromEveryWrittenPartition() throws Exception {
         checkPrecommitCoverage(false);
         checkPrecommitCoverage(true);

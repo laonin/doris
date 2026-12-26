@@ -2976,12 +2976,36 @@ public class DatabaseTransactionMgr {
         });
         // Registration, commit and removal all participate in the activity check.
         // Losing a transaction during this scan defers just the cut, never a write.
-        boolean cutCompatible = job.isAwaitingCut() && pending.keySet().stream().allMatch(id -> {
-            TransactionState txn = idToRunningTransactionState.get(id);
-            return txn != null && txn.canCrossChangelogCut(job);
-        });
+        boolean cutCompatible = job.isAwaitingCut()
+                && coversPrecommittedReplicas(job, precommitted, probes)
+                && pending.keySet().stream().allMatch(id -> {
+                    TransactionState txn = idToRunningTransactionState.get(id);
+                    return txn != null && txn.canCrossChangelogCut(job);
+                });
         return new CommitCheck(job, changelogActivity, before, pending, probes, precommitted,
                 publishedSources(job), cutCompatible);
+    }
+
+    // A base quorum can finish 2PC even when a replica never reported. Do not
+    // freeze the cut on that partial set. Build counts once per background scan,
+    // never during a writer's commit. Each probe is already an exact subset of
+    // the frozen placement. canCrossChangelogCut also checks missing partitions.
+    private static boolean coversPrecommittedReplicas(ChangelogSwitchInfo job, Set<Long> precommitted,
+            Map<Long, ChangelogWritePlan.Probe> probes) {
+        if (precommitted.isEmpty()) {
+            return true;
+        }
+        Map<Long, Integer> counts = new HashMap<>();
+        job.getPlacement().getPairs().values().forEach(pair -> counts.merge(pair.getPartitionId(), 1, Integer::sum));
+        for (long id : precommitted) {
+            var reported = probes.get(id).getTargets();
+            long required = reported.values().stream().mapToLong(pair -> pair.getPartitionId()).distinct()
+                    .map(partition -> counts.getOrDefault(partition, 0)).sum();
+            if (reported.size() != required) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public CommitStatus recheckChangelogCommits(OlapTable table, CommitCheck check) {
