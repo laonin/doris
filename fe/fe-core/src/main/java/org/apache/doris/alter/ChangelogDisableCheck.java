@@ -513,6 +513,11 @@ public final class ChangelogDisableCheck {
             // A staged TTL extension can finish during the registration walk without
             // advancing the config generation, plan epoch or transaction activity.
             verifyRetention(sourceTable);
+            // The full snapshot was unlocked for comparison. A table version advance
+            // in that interval invalidates the encoded cut even with unchanged TTL.
+            if (sourceTable.getNextVersion() != nextTableVersion) {
+                throw new AnalysisException("Changelog table version changed during disable for table " + tableId);
+            }
             if (job != null && sourceTable.getChangelogPlanEpoch() != intentEpoch) {
                 throw new AnalysisException("Changelog preparation changed during disable");
             }

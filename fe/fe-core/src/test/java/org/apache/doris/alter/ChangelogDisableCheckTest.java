@@ -1039,6 +1039,32 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void businessVersionAdvanceAfterFinalSourceScanInvalidatesEncodedDecision() throws Exception {
+        table = Mockito.spy(table);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table);
+        Mockito.when(db.getTables()).thenReturn(List.of(table));
+        long next = table.getNextVersion();
+        rejectDuringEncoding(() -> {
+            // Arm the writer on the last registration pass after encoding. Let the
+            // final source scan read the old version and release its lock first.
+            Mockito.when(db.getConsumerRegistrationVersion()).thenReturn(0L, 0L).thenAnswer(call -> {
+                Mockito.doAnswer(unlock -> {
+                    unlock.callRealMethod();
+                    Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                    try {
+                        table.updateVisibleVersionAndTime(next, 123457);
+                    } finally {
+                        table.writeUnlock();
+                    }
+                    return null;
+                }).doCallRealMethod().when(table).readUnlock();
+                return 0L;
+            }).thenReturn(0L);
+        }, ExternalConsumers.DETACHED, "table version changed during disable");
+        Assertions.assertTrue(table.getNextVersion() > next);
+    }
+
+    @Test
     void businessVersionOrExpiredWriteDuringLastRegistrationReadInvalidatesCheck() throws Exception {
         ChangelogDisableCheck before = check();
         Mockito.when(db.getConsumerRegistrationVersion()).thenReturn(0L, 0L).thenAnswer(call -> {
