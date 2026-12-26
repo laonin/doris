@@ -65,6 +65,23 @@ Status TabletMetaManager::save_preparation(DataDir* dir, const ChangelogPreparat
         static_cast<uint64_t>(record.prepared().path_hash()) != dir->path_hash()) {
         return Status::Aborted("Invalid changelog preparation");
     }
+    // Check the physical owner before issuing the first synchronous Put.
+    // Live state alone cannot authorize a receipt for a different incarnation.
+    const auto id = record.prepared().base_tablet_id();
+    auto header = fmt::format("{}{}_{}", HEADER_PREFIX, id, record.base_schema_hash());
+    std::string bytes;
+    RETURN_IF_ERROR(dir->get_meta()->get(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, header,
+                                         &bytes));
+    TabletMetaPB owner;
+    if (!owner.ParseFromString(bytes) || owner.tablet_state() != PB_RUNNING) {
+        return Status::Aborted("Missing live header for changelog preparation");
+    }
+    RETURN_IF_ERROR(overlay_preparation(dir, &owner));
+    using State = changelog_pair::PreparationState;
+    auto state = changelog_pair::resolve_preparation(record, owner, dir->path_hash());
+    if (state != State::INSTALL && state != State::PRESENT) {
+        return Status::Aborted("Changelog preparation does not own the durable header");
+    }
     auto key = preparation_key(record.prepared().base_tablet_id(), record.base_uid());
     return dir->get_meta()->put(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, key,
                                 record.SerializeAsString(), true);

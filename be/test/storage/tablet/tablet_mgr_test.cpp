@@ -3911,6 +3911,27 @@ TEST_F(ChangelogPairManagerTest, PrepareReservesChildThroughMapHandoff) {
     EXPECT_TRUE(mgr->switch_changelog_pair(catch_up(6)).ok());
 }
 
+TEST_F(ChangelogPairManagerTest, PrepareIntentRequiresMatchingDurableOwner) {
+    auto owner = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 101, 3333, owner).ok());
+    const auto original = owner->tablet_uid();
+    owner->set_tablet_uid(TabletUid::gen_uid());
+    ASSERT_TRUE(TabletMetaManager::save(dir.get(), 101, 3333, owner).ok());
+    ASSERT_FALSE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102));
+    ASSERT_FALSE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    for (const auto& uid : {original, owner->tablet_uid()}) {
+        std::optional<ChangelogPreparationPB> pending;
+        ASSERT_TRUE(TabletMetaManager::read_preparation(dir.get(), 101, uid.to_proto(), &pending)
+                            .ok());
+        EXPECT_FALSE(pending);
+    }
+    owner->set_tablet_uid(original);
+    ASSERT_TRUE(TabletMetaManager::save(dir.get(), 101, 3333, owner).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_NE(nullptr, mgr->get_tablet(102));
+}
+
 TEST_F(ChangelogPairManagerTest, PrepareIntentSyncAllowsCheckpointAndColdReplay) {
     op.companion.__set_tablet_id(105); // Same map shard as the base.
     auto writer = op;
