@@ -291,5 +291,139 @@ TEST(ChangelogPairTest, PreparationRequiresExactSweptPredecessor) {
     EXPECT_FALSE(valid_preparation(record));
 }
 
+TEST(ChangelogPairTest, CancelRequiresTheExactPreparedOwnerOrAnEarlyFence) {
+    auto record = preparation();
+    auto owner = base_owner(record);
+    auto path = static_cast<uint64_t>(record.prepared().path_hash());
+    auto cancel = record;
+    cancel.mutable_prepared()->set_phase(Pair::CANCELLED);
+    auto early = extend_preparation(cancel, owner, path, std::nullopt);
+    ASSERT_TRUE(early);
+    EXPECT_FALSE(extend_preparation(record, owner, path, early));
+    EXPECT_FALSE(extend_preparation(cancel, owner, path, record));
+    *cancel.mutable_previous() = record.prepared();
+    EXPECT_FALSE(extend_preparation(cancel, owner, path, std::nullopt));
+    auto synced = extend_preparation(cancel, owner, path, record);
+    ASSERT_TRUE(synced);
+    ASSERT_EQ(1, synced->pending_size());
+    EXPECT_EQ(PreparationState::INSTALL, resolve_preparation(*synced, owner, path));
+    *owner.mutable_changelog_pair() = record.prepared();
+    EXPECT_EQ(PreparationState::CONFLICT, resolve_preparation(*early, owner, path));
+    EXPECT_EQ(PreparationState::INSTALL, resolve_preparation(*synced, owner, path));
+    *owner.mutable_changelog_pair() = cancel.prepared();
+    EXPECT_EQ(PreparationState::PRESENT, resolve_preparation(*synced, owner, path));
+    *owner.mutable_changelog_pair() = request(Pair::PUBLISHED);
+    owner.set_changelog_tablet_id(30);
+    EXPECT_EQ(PreparationState::CONFLICT, resolve_preparation(*synced, owner, path));
+    EXPECT_FALSE(extend_preparation(cancel, owner, path, record));
+}
+
+TEST(ChangelogPairTest, ReplayMultipleCancellationsFromEveryCheckpoint) {
+    auto record = preparation();
+    auto owner = base_owner(record);
+    const auto path = static_cast<uint64_t>(record.prepared().path_hash());
+    std::optional<ChangelogPreparationPB> stored;
+    for (int i = 0; i < 4; ++i) {
+        if (stored) {
+            *record.mutable_previous() = stored->prepared();
+        }
+        auto* pair = record.mutable_prepared();
+        pair->set_phase(i % 2 ? Pair::CANCELLED : Pair::PREPARED);
+        pair->set_job_id(10 + i / 2);
+        pair->set_period_id(12 + i / 2);
+        pair->set_companion_tablet_id(30 + 2 * (i / 2));
+        pair->set_companion_replica_id(31 + 2 * (i / 2));
+        auto saved = extend_preparation(record, owner, path, stored);
+        ASSERT_TRUE(saved);
+        ASSERT_EQ(i, saved->pending_size());
+        stored = saved;
+        auto repeated = extend_preparation(record, owner, path, stored);
+        ASSERT_TRUE(repeated);
+        EXPECT_EQ(stored->SerializeAsString(), repeated->SerializeAsString());
+    }
+    ChangelogPreparationPB restored;
+    ASSERT_TRUE(restored.ParseFromString(stored->SerializeAsString()));
+    EXPECT_EQ(PreparationState::INSTALL, resolve_preparation(restored, owner, path));
+    for (const auto& checkpoint : restored.pending()) {
+        *owner.mutable_changelog_pair() = checkpoint;
+        EXPECT_EQ(PreparationState::INSTALL, resolve_preparation(restored, owner, path));
+        owner.mutable_changelog_pair()->set_schema_hash(1);
+        EXPECT_EQ(PreparationState::CONFLICT, resolve_preparation(restored, owner, path));
+    }
+    auto next = preparation();
+    *next.mutable_previous() = restored.prepared();
+    next.mutable_prepared()->set_job_id(16);
+    next.mutable_prepared()->set_period_id(18);
+    next.mutable_prepared()->set_companion_tablet_id(34);
+    next.mutable_prepared()->set_companion_replica_id(35);
+    for (int i = 0; i <= 3; ++i) {
+        *owner.mutable_changelog_pair() = i == 3 ? restored.prepared() : restored.pending(i);
+        auto trimmed = extend_preparation(next, owner, path, restored);
+        ASSERT_TRUE(trimmed);
+        EXPECT_EQ(3 - i, trimmed->pending_size());
+        EXPECT_TRUE(same_preparation(trimmed->previous(), owner.changelog_pair()));
+        EXPECT_EQ(PreparationState::INSTALL, resolve_preparation(*trimmed, owner, path));
+    }
+}
+
+TEST(ChangelogPairTest, CancelRejectsBrokenChainAndForeignOwner) {
+    auto record = preparation();
+    auto owner = base_owner(record);
+    const auto path = static_cast<uint64_t>(record.prepared().path_hash());
+    auto cancel = record;
+    *cancel.mutable_previous() = record.prepared();
+    cancel.mutable_prepared()->set_phase(Pair::CANCELLED);
+    auto saved = extend_preparation(cancel, owner, path, record);
+    ASSERT_TRUE(saved);
+    for (auto change : {&Pair::set_base_replica_id, &Pair::set_job_id, &Pair::set_start_version,
+                        &Pair::set_companion_replica_id, &Pair::set_path_hash}) {
+        auto bad = *saved;
+        (bad.mutable_pending(0)->*change)(999);
+        EXPECT_FALSE(valid_preparation(bad));
+    }
+    auto foreign = cancel;
+    foreign.mutable_base_uid()->set_lo(1);
+    EXPECT_FALSE(extend_preparation(foreign, owner, path, saved));
+    EXPECT_FALSE(extend_preparation(foreign, owner, path, record));
+    auto bad = *saved;
+    bad.mutable_pending(0)->mutable_activation();
+    EXPECT_FALSE(valid_preparation(bad));
+    bad = *saved;
+    bad.mutable_pending(0)->set_phase(Pair::CANCELLED);
+    EXPECT_FALSE(valid_preparation(bad));
+    bad = *saved;
+    bad.mutable_prepared()->set_phase(Pair::PUBLISHED);
+    EXPECT_FALSE(valid_preparation(bad));
+}
+
+TEST(ChangelogPairTest, CancelPreservesVerifiedMoveUntilCheckpoint) {
+    auto next = preparation();
+    auto owner = base_owner(next);
+    auto path = static_cast<uint64_t>(next.prepared().path_hash());
+    auto* origin = next.mutable_previous();
+    *origin = request(Pair::CANCELLED);
+    origin->set_job_id(8);
+    origin->set_period_id(9);
+    origin->set_companion_tablet_id(50);
+    origin->set_companion_replica_id(51);
+    origin->set_path_hash(711);
+    *owner.mutable_changelog_pair() = *origin;
+    next.set_verified_move(true);
+    auto cancel = preparation();
+    *cancel.mutable_previous() = next.prepared();
+    cancel.mutable_prepared()->set_phase(Pair::CANCELLED);
+    auto saved = extend_preparation(cancel, owner, path, next);
+    ASSERT_TRUE(saved);
+    EXPECT_TRUE(saved->verified_move());
+    EXPECT_EQ(PreparationState::INSTALL, resolve_preparation(*saved, owner, path));
+    saved->set_verified_move(false);
+    EXPECT_FALSE(valid_preparation(*saved));
+    *owner.mutable_changelog_pair() = next.prepared();
+    auto trimmed = extend_preparation(cancel, owner, path, next);
+    ASSERT_TRUE(trimmed);
+    EXPECT_FALSE(trimmed->verified_move());
+    EXPECT_EQ(0, trimmed->pending_size());
+}
+
 } // namespace
 } // namespace doris::changelog_pair

@@ -105,23 +105,44 @@ inline Decision decide(const std::optional<ChangelogPairPB>& previous, int64_t a
     return request.phase() == Pair::CANCELLED ? Decision::CANCEL : Decision::REJECT;
 }
 
-// A cancelled job can be followed only by the checked successor. Do not
-// infer a completed migration merely from the new directory being empty.
+// The predecessor of a cancellation may be a matching PREPARE, a
+// completed earlier job, or no job at all (CANCEL arrived first).
 inline bool valid_preparation(const ChangelogPreparationPB& record) {
-    const auto& p = record.prepared();
+    using Pair = ChangelogPairPB;
     const auto& uid = record.base_uid();
     if (!record.has_base_uid() || !uid.IsInitialized() || (uid.hi() == 0 && uid.lo() == 0) ||
-        record.table_id() <= 0 || record.partition_id() <= 0 || !record.has_base_schema_hash() ||
-        !valid(p) || p.phase() != ChangelogPairPB::PREPARED || p.has_activation()) {
+        record.table_id() <= 0 || record.partition_id() <= 0 || !record.has_base_schema_hash()) {
         return false;
     }
-    if (!record.has_previous()) {
-        return !record.verified_move();
+    const Pair* previous = record.has_previous() ? &record.previous() : nullptr;
+    bool moved = record.verified_move();
+    auto step = [&](const Pair& next) {
+        if (next.has_activation() ||
+            (next.phase() != Pair::PREPARED && next.phase() != Pair::CANCELLED) ||
+            moved != (previous && previous->path_hash() != next.path_hash())) {
+            return false;
+        }
+        if (previous && (previous->has_activation() ||
+                         (previous->phase() == Pair::PREPARED && next.phase() != Pair::CANCELLED))) {
+            return false;
+        }
+        auto expected = next.phase() == Pair::PREPARED ? Decision::PREPARE : Decision::CANCEL;
+        auto result = decide(previous ? std::optional<Pair>(*previous) : std::nullopt, 0, next,
+                             false, moved ? previous : nullptr);
+        previous = &next;
+        moved = false;
+        return result == expected;
+    };
+    for (const auto& pending : record.pending()) {
+        if (!step(pending)) {
+            return false;
+        }
     }
-    const auto& old = record.previous();
-    return old.phase() == ChangelogPairPB::CANCELLED && !old.has_activation() &&
-           record.verified_move() == (old.path_hash() != p.path_hash()) &&
-           decide(old, 0, p, false, record.verified_move() ? &old : nullptr) == Decision::PREPARE;
+    return step(record.prepared());
+}
+
+inline bool same_preparation(const ChangelogPairPB& a, const ChangelogPairPB& b) {
+    return !a.has_activation() && !b.has_activation() && a.phase() == b.phase() && matches(a, b);
 }
 
 enum class PreparationState { INSTALL, PRESENT, SUPERSEDED, CONFLICT };
@@ -154,24 +175,97 @@ inline PreparationState resolve_preparation(const ChangelogPreparationPB& record
         at.base_replica_id() != p.base_replica_id()) {
         return State::CONFLICT;
     }
-    if (matches(at, p)) {
-        if (at.phase() == Pair::PUBLISHED) {
-            return owner.changelog_tablet_id() == p.companion_tablet_id() ? State::SUPERSEDED
-                                                                          : State::CONFLICT;
-        }
-        if (owner.changelog_tablet_id() != 0 || at.has_activation()) {
-            return State::CONFLICT;
-        }
-        return at.phase() == Pair::CANCELLED ? State::SUPERSEDED : State::PRESENT;
+    if (at.phase() == Pair::PUBLISHED) {
+        return p.phase() == Pair::PREPARED && matches(at, p) &&
+                               owner.changelog_tablet_id() == p.companion_tablet_id()
+                       ? State::SUPERSEDED
+                       : State::CONFLICT;
     }
-    if (owner.changelog_tablet_id() != 0 || at.phase() != Pair::CANCELLED || at.has_activation()) {
+    if (owner.changelog_tablet_id() != 0 || at.has_activation()) {
         return State::CONFLICT;
     }
-    if (at.job_id() > p.job_id() && at.period_id() > p.period_id()) {
+    if (same_preparation(at, p)) {
+        return State::PRESENT;
+    }
+    if (at.phase() == Pair::CANCELLED &&
+        (matches(at, p) || (at.job_id() > p.job_id() && at.period_id() > p.period_id()))) {
         return State::SUPERSEDED;
     }
-    return live && record.has_previous() && matches(at, record.previous()) ? State::INSTALL
-                                                                          : State::CONFLICT;
+    if (live) {
+        if (record.has_previous() && same_preparation(at, record.previous())) {
+            return State::INSTALL;
+        }
+        for (const auto& pending : record.pending()) {
+            if (same_preparation(at, pending)) {
+                return State::INSTALL;
+            }
+        }
+    }
+    return State::CONFLICT;
+}
+
+// Only the transition owner may extend a receipt. A delayed checkpoint can
+// publish the previous live pair during the Put. Retain each still possible
+// predecessor, starting at the actual physical header, never a rowset copy.
+inline std::optional<ChangelogPreparationPB> extend_preparation(
+        const ChangelogPreparationPB& next, const TabletMetaPB& disk, uint64_t path,
+        const std::optional<ChangelogPreparationPB>& prior) {
+    using State = PreparationState;
+    if (next.pending_size() != 0 || disk.tablet_state() != PB_RUNNING ||
+        !valid_preparation(next) || static_cast<uint64_t>(next.prepared().path_hash()) != path) {
+        return std::nullopt;
+    }
+    if (prior) {
+        auto state = resolve_preparation(*prior, disk, path);
+        if (state == State::CONFLICT) {
+            return std::nullopt;
+        }
+        if (state == State::INSTALL) {
+            if (same_preparation(prior->prepared(), next.prepared())) {
+                const auto n = prior->pending_size();
+                const auto& before = n ? prior->pending(n - 1) : prior->previous();
+                if (next.has_previous() != (n > 0 || prior->has_previous()) ||
+                    (next.has_previous() && !same_preparation(before, next.previous())) ||
+                    next.table_id() != prior->table_id() ||
+                    next.partition_id() != prior->partition_id() ||
+                    next.base_schema_hash() != prior->base_schema_hash() ||
+                    next.base_uid().hi() != prior->base_uid().hi() ||
+                    next.base_uid().lo() != prior->base_uid().lo()) {
+                    return std::nullopt;
+                }
+                return prior;
+            }
+            if (!next.has_previous() || !same_preparation(next.previous(), prior->prepared())) {
+                return std::nullopt;
+            }
+            auto merged = next;
+            merged.clear_previous();
+            if (disk.has_changelog_pair()) {
+                *merged.mutable_previous() = disk.changelog_pair();
+            }
+            bool copy = !disk.has_changelog_pair() ||
+                        (prior->has_previous() &&
+                         same_preparation(disk.changelog_pair(), prior->previous()));
+            merged.set_verified_move(copy && prior->verified_move());
+            for (const auto& pending : prior->pending()) {
+                if (copy) {
+                    *merged.add_pending() = pending;
+                } else if (same_preparation(disk.changelog_pair(), pending)) {
+                    copy = true;
+                }
+            }
+            *merged.add_pending() = prior->prepared();
+            if (!copy || resolve_preparation(merged, disk, path) != State::INSTALL) {
+                return std::nullopt;
+            }
+            return merged;
+        }
+    }
+    auto state = resolve_preparation(next, disk, path);
+    if (state != State::INSTALL && state != State::PRESENT) {
+        return std::nullopt;
+    }
+    return next;
 }
 
 } // namespace doris::changelog_pair

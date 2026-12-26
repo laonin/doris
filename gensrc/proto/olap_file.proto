@@ -863,9 +863,9 @@ message ChangelogPairPB {
     optional Activation activation = 11;
 }
 
-// Local metadata only. A PREPARE receipt never contains a rowset snapshot.
-// The prior cancellation, if any, is the exact predecessor checked before
-// syncing the new job, including a verified move to another data directory.
+// Local PREPARE / CANCEL receipt. No mutable tablet or rowset snapshot.
+// The optional previous pair is the checkpoint from which replay starts.
+// Only the first transition may cross a verified directory move.
 message ChangelogPreparationPB {
     optional PUniqueId base_uid = 1;
     optional int64 table_id = 2;
@@ -874,6 +874,9 @@ message ChangelogPreparationPB {
     optional ChangelogPairPB prepared = 5;
     optional ChangelogPairPB previous = 6;
     optional bool verified_move = 7;
+    // In order, before the final decision in prepared. A checkpoint can
+    // contain any of these pairs if it raced the last synchronous write.
+    repeated ChangelogPairPB pending = 8;
 }
 
 message TabletMetaPB {
