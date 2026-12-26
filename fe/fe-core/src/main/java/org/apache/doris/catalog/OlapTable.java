@@ -294,6 +294,43 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             this.originalPreparation = installed == null ? null : installed.getPrepared();
         }
 
+        // The preparation is an independent record of the original owners. A close
+        // image can describe a different placement after repair or migration. Do not
+        // route retirement using either one alone, or silently ignore extra owners.
+        private boolean matchesOriginalOwners() {
+            if (companions == null || replicas == null || !originalPreparation.hasCompleteCleanupPlacement()
+                    || !companions.keySet().equals(originalPreparation.getPartitionVersions().keySet())) {
+                return false;
+            }
+            Map<Long, Long> partitions = new HashMap<>();
+            long ownerCount = 0;
+            for (var entry : companions.entrySet()) {
+                if (entry.getValue() == null) {
+                    return false;
+                }
+                for (Long tabletId : entry.getValue()) {
+                    Map<Long, Long> owners = replicas.get(tabletId);
+                    if (owners == null || owners.isEmpty() || partitions.put(tabletId, entry.getKey()) != null) {
+                        return false;
+                    }
+                    ownerCount += owners.size();
+                }
+            }
+            var pairs = originalPreparation.getPlacement().getPairs();
+            if (partitions.size() != replicas.size() || ownerCount != pairs.size()) {
+                return false;
+            }
+            // hasCompleteCleanupPlacement also proves that the replica IDs are distinct.
+            for (var pair : pairs.values()) {
+                long id = pair.getCompanionId();
+                if (!Objects.equals(partitions.get(id), pair.getPartitionId())
+                        || !Objects.equals(replicas.get(id).get(pair.getReplicaId()), pair.getBackendId())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         private boolean capture(long partitionId, MaterializedIndex index) {
             List<Long> ids = new ArrayList<>();
             companions.put(partitionId, ids);
@@ -572,7 +609,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 || !original.hasValidFrozenCut() || original.getFrozenCut().getLowerBound() != bounds.getStartTso()
                 || placement == null || !placement.matchesReplicaCount()
                 || placement.getSourceIndexId() != bounds.getBaseIndexId()
-                || placement.getIndexId() != bounds.getIndexId()) {
+                || placement.getIndexId() != bounds.getIndexId() || !retired.matchesOriginalOwners()) {
             return null;
         }
         return original;

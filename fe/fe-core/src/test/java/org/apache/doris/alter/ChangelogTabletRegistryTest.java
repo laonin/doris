@@ -569,6 +569,32 @@ class ChangelogTabletRegistryTest {
         Assertions.assertNotNull(mixed.captureChangelogActivation(103));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"owner", "extra", "missing", "partition", "duplicate", "path"})
+    void retirementRequiresAgreementBetweenPlacementAndCloseImage(String drift) throws Exception {
+        reopenOriginalBuckets();
+        var image = GsonUtils.GSON.toJsonTree(restored).getAsJsonObject();
+        var retired = image.getAsJsonObject("retiredChangelogs").getAsJsonObject("101");
+        var original = retired.getAsJsonObject("originalPreparation").getAsJsonObject("placement");
+        var pair = original.getAsJsonObject("pairs").getAsJsonObject("205");
+        var owners = retired.getAsJsonObject("replicas").getAsJsonObject(pair.get("tablet").getAsString());
+        var buckets = retired.getAsJsonObject("companions");
+        switch (drift) {
+            case "owner" -> pair.addProperty("be", 77L);
+            case "extra" -> owners.addProperty("99999", 7L);
+            case "missing" -> owners.remove(pair.get("replica").getAsString());
+            case "partition" -> buckets.add("77", buckets.remove("4"));
+            case "duplicate" -> buckets.getAsJsonArray("4").add(pair.get("tablet").getAsLong());
+            case "path" -> pair.addProperty("path", -1L);
+            default -> Assertions.fail(drift);
+        }
+        OlapTable mixed = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        Assertions.assertNull(mixed.getRetiredChangelogPreparation(101), "ambiguous owner: " + drift);
+        Assertions.assertNotNull(mixed.getRetiredChangelogPeriod(101));
+        Assertions.assertNull(mixed.captureChangelogActivation(101));
+        Assertions.assertNotNull(mixed.captureChangelogActivation(103));
+    }
+
     @Test
     void coldReplayRejectsRetiredReplicaInSecondNewBucket() throws Exception {
         long oldTablet = companion(1).getId();
