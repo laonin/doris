@@ -795,6 +795,11 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void streamCanPublishAcrossBothPartitionsDuringTheLastEndpointCheck() throws Exception {
+        handoff("journalPublishedFinalPin");
+    }
+
+    @Test
     void successiveDelayedPublicationsCatchUpWithoutResubmittingAnyStream() throws Exception {
         handoff("journalPublishedDelayedPipeline");
     }
@@ -1003,6 +1008,22 @@ class ChangelogConcurrentCommitTest {
         List<Long> derived = new ArrayList<>();
         List<TChangelogDeriveRequest> attempts = new ArrayList<>();
         boolean burst = "journalPublishedBurst".equals(mode);
+        boolean finalPin = "journalPublishedFinalPin".equals(mode);
+        AtomicLong afterReread = new AtomicLong(-1);
+        if (finalPin) {
+            // Keep real transaction registration, publication and source reads. Arm the
+            // pause only after the reverse read covering the first two replica replies.
+            var observed = Mockito.mock(GlobalTransactionMgr.class,
+                    org.mockito.AdditionalAnswers.delegatesTo(global));
+            Mockito.doAnswer(call -> {
+                var page = global.readChangelogWindow(call.getArgument(0), call.getArgument(1));
+                if (derived.size() == 2) {
+                    afterReread.compareAndSet(-1, 0);
+                }
+                return page;
+            }).when(observed).readChangelogWindow(Mockito.any(), Mockito.any());
+            Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(observed);
+        }
         int arrivals = burst ? 5 : (pipeline ? 3 : 1);
         var entered = new java.util.concurrent.Semaphore(0);
         var release = new java.util.concurrent.Semaphore(0);
@@ -1014,6 +1035,20 @@ class ChangelogConcurrentCommitTest {
         var worker = Executors.newSingleThreadExecutor();
         try {
             var sender = new ChangelogStagedSchema.PairSender() {
+                @Override
+                public java.util.function.BooleanSupplier pin(long backend, long path) {
+                    return () -> {
+                        // Two replicas, one endpoint pass on either side of the final read lock.
+                        if (finalPin && afterReread.get() >= 0 && afterReread.incrementAndGet() == 4) {
+                            Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                            entered.release();
+                            Assertions.assertTrue(Assertions.assertDoesNotThrow(() -> release.tryAcquire(15,
+                                    TimeUnit.SECONDS)));
+                        }
+                        return true;
+                    };
+                }
+
                 @Override
                 public TStatus send(long be, TChangelogPairRequest request) {
                     Assertions.assertEquals(TChangelogPairAction.CATCH_UP, request.getAction());
@@ -1036,7 +1071,7 @@ class ChangelogConcurrentCommitTest {
                     derived.add(txn);
                     attempts.add(request.deepCopy());
                     // Hold one replica response per transaction while the next stream publishes.
-                    if ((derived.size() <= 2 * arrivals && derived.size() % 2 == 1)
+                    if ((!finalPin && derived.size() <= 2 * arrivals && derived.size() % 2 == 1)
                             || (lateFinish && derived.size() == 2 * arrivals + 1)) {
                         entered.release();
                         Assertions.assertTrue(Assertions.assertDoesNotThrow(() -> release.tryAcquire(15,
@@ -1094,6 +1129,14 @@ class ChangelogConcurrentCommitTest {
                 release.release();
             }
             var pass = attempt.get(10, TimeUnit.SECONDS);
+            if (finalPin) {
+                Assertions.assertTrue(afterReread.get() >= 4);
+                Assertions.assertEquals(2, writers.stream().distinct().count());
+                for (long id : writers) {
+                    Assertions.assertEquals(TransactionStatus.VISIBLE,
+                            global.getTransactionState(db.getId(), id).getTransactionStatus());
+                }
+            }
             long second = writers.get(1);
             Assertions.assertNotEquals(first, second);
             if (pipeline) {
