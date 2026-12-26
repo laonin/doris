@@ -284,10 +284,27 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         @SerializedName("replicas")
         private final Map<Long, Map<Long, Long>> replicas = new HashMap<>();
 
+        // Companion tablet -> base at close. A repair can replace just the base replica
+        // on the same backend. Never reconstruct these identities from a reopened table.
+        @SerializedName("baseOwners")
+        private final Map<Long, BaseOwner> baseOwners = new HashMap<>();
+
         // Retain the immutable replica identities, paths, start versions and create
         // templates for retirement. Do not retain a publishable activation or live indexes.
         @SerializedName("originalPreparation")
         private final ChangelogSwitchInfo originalPreparation;
+
+        private static final class BaseOwner {
+            @SerializedName("tablet")
+            private final long tabletId;
+            @SerializedName("replicas")
+            private final Map<Long, Long> replicas;
+
+            private BaseOwner(Tablet base) {
+                tabletId = base.getId();
+                replicas = captureReplicas(base);
+            }
+        }
 
         private RetiredChangelog(ChangelogSwitchInfo decision, ActivationDecision installed) {
             this.decision = decision;
@@ -298,7 +315,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         // image can describe a different placement after repair or migration. Do not
         // route retirement using either one alone, or silently ignore extra owners.
         private boolean matchesOriginalOwners() {
-            if (companions == null || replicas == null || !originalPreparation.hasCompleteCleanupPlacement()
+            if (companions == null || replicas == null || baseOwners == null || baseOwners.size() != replicas.size()
+                    || !originalPreparation.hasCompleteCleanupPlacement()
                     || !companions.keySet().equals(originalPreparation.getPartitionVersions().keySet())) {
                 return false;
             }
@@ -310,7 +328,10 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 }
                 for (Long tabletId : entry.getValue()) {
                     Map<Long, Long> owners = replicas.get(tabletId);
-                    if (owners == null || owners.isEmpty() || partitions.put(tabletId, entry.getKey()) != null) {
+                    BaseOwner base = baseOwners.get(tabletId);
+                    if (owners == null || owners.isEmpty() || base == null || base.replicas == null
+                            || base.replicas.size() != owners.size()
+                            || partitions.put(tabletId, entry.getKey()) != null) {
                         return false;
                     }
                     ownerCount += owners.size();
@@ -321,9 +342,13 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 return false;
             }
             // hasCompleteCleanupPlacement also proves that the replica IDs are distinct.
-            for (var pair : pairs.values()) {
+            for (var entry : pairs.entrySet()) {
+                var pair = entry.getValue();
                 long id = pair.getCompanionId();
+                BaseOwner base = baseOwners.get(id);
                 if (!Objects.equals(partitions.get(id), pair.getPartitionId())
+                        || base == null || base.tabletId != pair.getBaseTabletId()
+                        || !Objects.equals(base.replicas.get(entry.getKey()), pair.getBackendId())
                         || !Objects.equals(replicas.get(id).get(pair.getReplicaId()), pair.getBackendId())) {
                     return false;
                 }
@@ -336,18 +361,30 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             companions.put(partitionId, ids);
             for (Tablet tablet : index.getTablets()) {
                 ids.add(tablet.getId());
-                Map<Long, Long> backends = new HashMap<>();
-                if (tablet.getId() <= 0 || replicas.put(tablet.getId(), backends) != null) {
+                Map<Long, Long> backends = captureReplicas(tablet);
+                if (tablet.getId() <= 0 || backends == null || replicas.put(tablet.getId(), backends) != null) {
                     return false;
-                }
-                for (Replica replica : tablet.getReplicas()) {
-                    if (!(replica instanceof LocalReplica local) || local.getId() <= 0 || local.getBackendId() <= 0
-                            || backends.put(local.getId(), local.getBackendId()) != null) {
-                        return false;
-                    }
                 }
             }
             return true;
+        }
+
+        private static Map<Long, Long> captureReplicas(Tablet tablet) {
+            Map<Long, Long> backends = new HashMap<>();
+            for (Replica replica : tablet.getReplicas()) {
+                if (!(replica instanceof LocalReplica local) || local.getId() <= 0 || local.getBackendId() <= 0
+                        || backends.put(local.getId(), local.getBackendId()) != null) {
+                    return null;
+                }
+            }
+            return backends;
+        }
+
+        private void captureBase(Tablet base) {
+            // Missing base evidence prevents routing. It cannot undo a durable close.
+            if (originalPreparation != null) {
+                baseOwners.put(base.getChangelogTabletId(), new BaseOwner(base));
+            }
         }
     }
 
@@ -1099,6 +1136,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                         || companion.getChangelogBaseTabletId() != base.getId()) {
                     return false;
                 }
+                retired.captureBase(base);
                 pairedBases.add(base);
             }
         }

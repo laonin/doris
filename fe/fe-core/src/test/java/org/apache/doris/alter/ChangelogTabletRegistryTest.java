@@ -552,6 +552,49 @@ class ChangelogTabletRegistryTest {
     }
 
     @Test
+    void laterBaseRepairCannotRedirectAClosedPeriod() throws Exception {
+        reopenOriginalBuckets();
+        Tablet base = restored.getPartition(4).getBaseIndex().getTablet(105);
+        base.addReplica(new LocalReplica(1205, 9, Replica.ReplicaState.NORMAL, 40, 42), true);
+        Assertions.assertEquals(1205, base.getReplicaByBackendId(9).getId());
+        OlapTable reloaded = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(restored), OlapTable.class);
+        Assertions.assertTrue(activation.confirms(reloaded.getRetiredChangelogPreparation(101)));
+        Assertions.assertNull(reloaded.captureChangelogActivation(101));
+        Assertions.assertEquals(103, reloaded.getChangelogPeriodId());
+    }
+
+    @Test
+    void baseReplicaReplacedBeforeCloseCannotRouteTheOriginalPairAfterReload() throws Exception {
+        Tablet base = restored.getPartition(4).getBaseIndex().getTablet(105);
+        long child = companion(1).getId();
+        long childReplica = companion(1).getReplicaByBackendId(9).getId();
+        Assertions.assertEquals(205, base.getReplicaByBackendId(9).getId());
+        base.addReplica(new LocalReplica(1205, 9, Replica.ReplicaState.NORMAL, 40, 42), true);
+        Assertions.assertEquals(1205, base.getReplicaByBackendId(9).getId());
+        Assertions.assertEquals(child, base.getChangelogTabletId());
+
+        Class<?> periods = Class.forName("org.apache.doris.changelog.ChangelogPeriodTest");
+        Assertions.assertTrue((boolean) Deencapsulation.invoke(periods, "disable", restored));
+        Assertions.assertFalse(restored.hasChangelog());
+        Assertions.assertFalse(base.hasChangelogTabletId());
+        Assertions.assertNull(restored.getRetiredChangelogPreparation(101));
+
+        // Restoring the old ID later cannot change the owners observed at close.
+        base.addReplica(new LocalReplica(205, 9, Replica.ReplicaState.NORMAL, 40, 42), true);
+        var image = GsonUtils.GSON.toJsonTree(restored).getAsJsonObject();
+        var archived = image.getAsJsonObject("retiredChangelogs").getAsJsonObject("101");
+        var owner = archived.getAsJsonObject("baseOwners").getAsJsonObject(Long.toString(child));
+        Assertions.assertEquals(105, owner.get("tablet").getAsLong());
+        Assertions.assertEquals(9, owner.getAsJsonObject("replicas").get("1205").getAsLong());
+        OlapTable reloaded = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        Assertions.assertEquals(205, reloaded.getPartition(4).getBaseIndex().getTablet(105)
+                .getReplicaByBackendId(9).getId());
+        Assertions.assertNull(reloaded.getRetiredChangelogPreparation(101));
+        Assertions.assertEquals(102, reloaded.getRetiredChangelogPeriod(101).getJobId());
+        Assertions.assertEquals(Map.of(childReplica, 9L), reloaded.getRetiredChangelogReplicas(101, child));
+    }
+
+    @Test
     void oldImageOrWrongPeriodCannotSupplyARepurposedOwner() throws Exception {
         reopenOriginalBuckets();
         var image = GsonUtils.GSON.toJsonTree(restored).getAsJsonObject();
@@ -570,16 +613,24 @@ class ChangelogTabletRegistryTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"owner", "extra", "missing", "partition", "duplicate", "path"})
+    @ValueSource(strings = {"owner", "extra", "missing", "partition", "duplicate", "path",
+            "legacyBase", "baseTablet", "baseReplica", "baseBackend", "extraBase"})
     void retirementRequiresAgreementBetweenPlacementAndCloseImage(String drift) throws Exception {
         reopenOriginalBuckets();
         var image = GsonUtils.GSON.toJsonTree(restored).getAsJsonObject();
         var retired = image.getAsJsonObject("retiredChangelogs").getAsJsonObject("101");
         var original = retired.getAsJsonObject("originalPreparation").getAsJsonObject("placement");
-        var pair = original.getAsJsonObject("pairs").getAsJsonObject("205");
+        var pairs = original.getAsJsonObject("pairs");
+        var pair = pairs.getAsJsonObject("205");
         var owners = retired.getAsJsonObject("replicas").getAsJsonObject(pair.get("tablet").getAsString());
         var buckets = retired.getAsJsonObject("companions");
+        var base = retired.getAsJsonObject("baseOwners").getAsJsonObject(pair.get("tablet").getAsString());
         switch (drift) {
+            case "legacyBase" -> retired.remove("baseOwners");
+            case "baseTablet" -> pair.addProperty("base", 99999L);
+            case "baseReplica" -> pairs.add("1205", pairs.remove("205"));
+            case "baseBackend" -> base.getAsJsonObject("replicas").addProperty("205", 77L);
+            case "extraBase" -> base.getAsJsonObject("replicas").addProperty("1205", 99L);
             case "owner" -> pair.addProperty("be", 77L);
             case "extra" -> owners.addProperty("99999", 7L);
             case "missing" -> owners.remove(pair.get("replica").getAsString());
