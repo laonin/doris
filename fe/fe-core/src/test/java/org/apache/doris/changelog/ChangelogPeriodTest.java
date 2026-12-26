@@ -37,10 +37,12 @@ import org.apache.doris.catalog.RecyclePartitionParam;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.TableProperty;
+import org.apache.doris.catalog.View;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.nereids.CTEContext;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
@@ -316,6 +318,49 @@ class ChangelogPeriodTest {
             plan = plan.child(0);
         }
         return (UnboundRelation) plan;
+    }
+
+    @Test
+    void viewCannotDropCheckpointOrSnapshotAtReopen() throws Exception {
+        OlapTable table = closed();
+        reopen(table);
+        Assertions.assertEquals(TSOTimestamp.extractPhysicalTime(GAP), TSOTimestamp.extractPhysicalTime(REOPEN));
+        String current = "@incr('incrementType'='DETAIL', 'periodId'='103', 'startTso'='" + REOPEN + "')";
+        var direct = bindScan(table, parseRelation("SELECT k FROM t" + current), FOLLOWING);
+        Assertions.assertEquals(Pair.of(REOPEN, null),
+                ((OlapChangelogTableWrapper) direct.getTable()).getPartitionOffset(5));
+
+        var view = new View(6L, "v", table.getBaseSchema());
+        view.setInlineViewDefWithSessionVariables("SELECT * FROM db.t", Map.of());
+        var context = Mockito.mock(CascadesContext.class);
+        var statement = Mockito.mock(StatementContext.class);
+        Mockito.when(context.getStatementContext()).thenReturn(statement);
+        var name = List.of("internal", "db", "v");
+        Mockito.when(statement.getAndCacheViewInfo(name, view))
+                .thenThrow(new AssertionError("view expansion lost its read position"));
+        for (String suffix : List.of("@incr('periodId'='101', 'startTso'='" + REOPEN + "')",
+                "@incr('periodId'='103', 'startTso'='" + GAP + "')", current, " FOR VERSION AS OF " + GAP)) {
+            var relation = parseRelation("SELECT k FROM v" + suffix);
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> Deencapsulation.invoke(new BindRelation(), "getLogicalPlan", view, relation, name, context));
+            Assertions.assertTrue(error.getMessage().contains("view references"), error.getMessage());
+        }
+        Mockito.verify(statement, Mockito.never()).getAndCacheViewInfo(name, view);
+    }
+
+    @Test
+    void cteCannotDiscardSnapshotImmediatelyBeforeReopen() {
+        var relation = parseRelation("SELECT k FROM c FOR VERSION AS OF " + GAP);
+        var context = Mockito.mock(CascadesContext.class);
+        var cte = Mockito.mock(CTEContext.class);
+        Mockito.when(context.getCteContext()).thenReturn(cte);
+        Mockito.when(cte.findCTEContext("c")).thenReturn(Optional.of(cte));
+        Mockito.when(cte.getAnalyzedCTEPlan("c"))
+                .thenThrow(new AssertionError("CTE lookup lost its snapshot"));
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> Deencapsulation.invoke(new BindRelation(), "bindWithCurrentDb", context, relation));
+        Assertions.assertTrue(error.getMessage().contains("CTE references"), error.getMessage());
+        Mockito.verify(cte, Mockito.never()).getAnalyzedCTEPlan("c");
     }
 
     @Test

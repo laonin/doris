@@ -264,6 +264,18 @@ public class BindRelation extends OneAnalysisRuleFactory {
             // A CTE reference has no physical table handle on which scan parameters can be applied.
             throw new AnalysisException("Table scan parameters are not supported on CTE references.");
         }
+        if (unboundRelation.getTableSnapshot().isPresent()) {
+            throw new AnalysisException("FOR VERSION/TIME AS OF is not supported on CTE references.");
+        }
+    }
+
+    // Expanding a view binds its definition, not the outer cursor. There may be several base tables.
+    private static void rejectViewReadPosition(UnboundRelation relation) {
+        TableScanParams params = relation.getScanParams();
+        if ((params != null && params.incrementalRead()) || relation.getTableSnapshot().isPresent()) {
+            throw new AnalysisException("INCR and FOR VERSION/TIME AS OF are not supported on view references."
+                    + " Specify the read position on the base table.");
+        }
     }
 
     private LogicalPlan bind(CascadesContext cascadesContext, UnboundRelation unboundRelation) {
@@ -998,6 +1010,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 case VIEW:
                     View view = (View) table;
                     isView = true;
+                    rejectViewReadPosition(unboundRelation);
                     Plan viewBody = parseAndAnalyzeDorisView(view, qualifiedTableName, cascadesContext);
                     LogicalView<Plan> logicalView = new LogicalView<>(view, viewBody);
                     return new LogicalSubQueryAlias<>(qualifiedTableName, logicalView);
@@ -1022,6 +1035,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
                                 "view not supported with snapshot time/version travel");
                         }
                         isView = true;
+                        rejectViewReadPosition(unboundRelation);
                         Plan pluginViewPlan;
                         if (pluginViewTable.usesViewMetadata()) {
                             pluginViewPlan = analyzeConnectorView(pluginViewTable, cascadesContext);
