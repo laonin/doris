@@ -1559,7 +1559,7 @@ Status BaseTablet::commit_phase_update_delete_bitmap(
         const BaseTabletSPtr& tablet, const RowsetSharedPtr& rowset,
         RowsetIdUnorderedSet& pre_rowset_ids, DeleteBitmapPtr delete_bitmap,
         const std::vector<segment_v2::SegmentSharedPtr>& segments, int64_t txn_id,
-        CalcDeleteBitmapToken* token, RowsetWriter* rowset_writer) {
+        CalcDeleteBitmapToken* token, RowsetWriter* rowset_writer, bool defer_added_rowsets) {
     DBUG_EXECUTE_IF("BaseTablet::commit_phase_update_delete_bitmap.enable_spin_wait", {
         auto tok = dp->param<std::string>("token", "invalid_token");
         while (DebugPoints::instance()->is_enable(
@@ -1601,10 +1601,23 @@ Status BaseTablet::commit_phase_update_delete_bitmap(
         RETURN_IF_ERROR(tablet->get_all_rs_id_unlocked(cur_version, &cur_rowset_ids));
         _rowset_ids_difference(cur_rowset_ids, pre_rowset_ids, &rowset_ids_to_add,
                                &rowset_ids_to_del);
-        specified_rowsets = tablet->get_rowset_by_ids(&rowset_ids_to_add);
+        // Historical upserts need publish to see every addition, including compaction
+        // outputs, so it can rewrite the before image together with the data.
+        if (!defer_added_rowsets) {
+            specified_rowsets = tablet->get_rowset_by_ids(&rowset_ids_to_add);
+        }
     }
     for (const auto& to_del : rowset_ids_to_del) {
         delete_bitmap->remove({to_del, 0, 0}, {to_del, UINT32_MAX, INT64_MAX});
+    }
+
+    // If compaction replaced A and B with C before flush, neither A nor B could
+    // receive a bitmap sentinel. Validate the surviving inputs and leave C for publish.
+    if (defer_added_rowsets) {
+        for (const auto& to_del : rowset_ids_to_del) {
+            pre_rowset_ids.erase(to_del);
+        }
+        return Status::OK();
     }
 
     RETURN_IF_ERROR(calc_delete_bitmap(tablet, rowset, segments, specified_rowsets, delete_bitmap,

@@ -237,7 +237,8 @@ public:
             const BaseTabletSPtr& tablet, const RowsetSharedPtr& rowset,
             RowsetIdUnorderedSet& pre_rowset_ids, DeleteBitmapPtr delete_bitmap,
             const std::vector<segment_v2::SegmentSharedPtr>& segments, int64_t txn_id,
-            CalcDeleteBitmapToken* token, RowsetWriter* rowset_writer = nullptr);
+            CalcDeleteBitmapToken* token, RowsetWriter* rowset_writer = nullptr,
+            bool defer_added_rowsets = false);
 
     static void add_sentinel_mark_to_delete_bitmap(DeleteBitmap* delete_bitmap,
                                                    const RowsetIdUnorderedSet& rowsetids);

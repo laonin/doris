@@ -359,18 +359,16 @@ Status BaseRowsetBuilder::submit_calc_delete_bitmap_task() {
 
     // If another upsert publishes 1 after we flushed 2 against 0, the before image
     // must change from 0 to 1. The commit pass updates only the bitmap and would
-    // consume that new rowset. Keep the flush snapshot so publish can rewrite both
-    // the data and the changelog. Same-load segment conflicts were handled above.
-    if (!_attach_rowset_ids.empty() && _changelog_column_mappings != nullptr &&
-        _changelog_column_mappings->need_historical_value()) {
-        return Status::OK();
-    }
-
+    // consume that new rowset. Defer additions to publish but still retire inputs
+    // that compaction removed before flush.
+    const bool defer_added_rowsets = !_attach_rowset_ids.empty() &&
+                                     _changelog_column_mappings != nullptr &&
+                                     _changelog_column_mappings->need_historical_value();
     LOG(INFO) << "submit calc delete bitmap task to executor, tablet_id: " << tablet()->tablet_id()
               << ", txn_id: " << _req.txn_id;
-    return BaseTablet::commit_phase_update_delete_bitmap(_tablet, _rowset, *_rowset_ids,
-                                                         _delete_bitmap, segments, _req.txn_id,
-                                                         _calc_delete_bitmap_token.get(), nullptr);
+    return BaseTablet::commit_phase_update_delete_bitmap(
+            _tablet, _rowset, *_rowset_ids, _delete_bitmap, segments, _req.txn_id,
+            _calc_delete_bitmap_token.get(), nullptr, defer_added_rowsets);
 }
 
 Status BaseRowsetBuilder::wait_calc_delete_bitmap() {
