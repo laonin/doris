@@ -1171,6 +1171,13 @@ public final class ChangelogPreparation {
     // nonblocking. Copying the journal record and waiting for it must not hold the table.
     private static ChangelogSwitchInfo freezeCut(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch)
             throws UserException {
+        // Classify in-flight sinks before taking a table lock. Old and late-bound
+        // plans finish normally. Only the activation worker retries the sample.
+        var manager = env.getGlobalTransactionMgr();
+        CommitCheck writers = manager.inspectChangelogCommits(job);
+        if (!writers.canFreeze(job, manager)) {
+            return null;
+        }
         Map<Long, CatchUpTarget> targets;
         long lowerBound;
         if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
@@ -1198,7 +1205,9 @@ public final class ChangelogPreparation {
         if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
             return null;
         }
-        env.recordChangelogSwitchIntent(frozen);
+        if (!env.recordChangelogCut(frozen, writers)) {
+            return null;
+        }
         return env.getEpoch() == epoch && ChangelogStagedSchema.isCurrent(env, table, frozen) ? frozen : null;
     }
 

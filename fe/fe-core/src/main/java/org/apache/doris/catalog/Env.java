@@ -313,6 +313,7 @@ import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageMedium;
+import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
 import org.apache.doris.transaction.DbUsedDataQuotaInfoCollector;
 import org.apache.doris.transaction.GlobalExternalTransactionInfoMgr;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
@@ -2866,15 +2867,25 @@ public class Env {
         if (info.getState() == ChangelogSwitchInfo.State.CLEANED) {
             throw new DdlException("Changelog cleanup requires the original cancellation receipts");
         }
-        recordChangelogSwitchIntent(info, null);
+        if (info.getState() == ChangelogSwitchInfo.State.PREPARED && info.getFrozenCut() != null) {
+            throw new DdlException("Changelog cut requires an in-flight write inspection");
+        }
+        recordChangelogSwitchIntent(info, null, null);
+    }
+
+    public boolean recordChangelogCut(ChangelogSwitchInfo info, CommitCheck writers) throws UserException {
+        if (writers == null || !info.hasValidFrozenCut()) {
+            throw new DdlException("Invalid changelog cut or missing write inspection");
+        }
+        return recordChangelogSwitchIntent(info, null, writers);
     }
 
     public boolean recordChangelogCleanup(CleanupReceipts cleanup) throws UserException {
-        return recordChangelogSwitchIntent(cleanup.cleaned(), cleanup);
+        return recordChangelogSwitchIntent(cleanup.cleaned(), cleanup, null);
     }
 
-    private boolean recordChangelogSwitchIntent(ChangelogSwitchInfo info, CleanupReceipts cleanup)
-            throws UserException {
+    private boolean recordChangelogSwitchIntent(ChangelogSwitchInfo info, CleanupReceipts cleanup,
+            CommitCheck writers) throws UserException {
         if (info.getState() == ChangelogSwitchInfo.State.DISABLED) {
             throw new DdlException("Preparation cannot publish a changelog disable decision");
         }
@@ -2892,7 +2903,7 @@ public class Env {
         // An already committed entry must be installed, but before enqueue a busy
         // writer can simply win. Retry cleanup with new receipts on the next pass.
         if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
-            if (cleanup != null) {
+            if (cleanup != null || writers != null) {
                 return false;
             }
             throw new DdlException("Changelog preparation deferred while the table is busy");
@@ -2910,6 +2921,7 @@ public class Env {
             if (cleanup != null && !cleanup.matches(table)) {
                 return false;
             }
+            ChangelogSwitchInfo previous = table.getChangelogSwitchIntent();
             table.reserveChangelogIntent(checked);
             try {
                 // Serialization and lock acquisition may have outlived the original receipts.
@@ -2919,6 +2931,12 @@ public class Env {
                 }
                 if (!isMaster() || !isReady() || getEpoch() != term || editLog != journal) {
                     throw new DdlException("Changelog leadership or journal changed before submission");
+                }
+                // Check only the exact intent, manager and local activity counters
+                // here. No transaction scan or journal wait under the table lock.
+                if (writers != null && !writers.canFreeze(previous, getGlobalTransactionMgr())) {
+                    table.releaseChangelogIntent(info);
+                    return false;
                 }
                 item = submission.enqueue();
             } catch (DdlException | RuntimeException e) {

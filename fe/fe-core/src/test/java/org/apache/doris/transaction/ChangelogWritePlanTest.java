@@ -993,7 +993,7 @@ class ChangelogWritePlanTest {
             log.open();
             Mockito.doCallRealMethod().when(log).prepareChangelogSwitchIntent(frozen);
             FutureTask<Void> record = new FutureTask<>(() -> {
-                env.recordChangelogSwitchIntent(frozen);
+                Assertions.assertTrue(env.recordChangelogCut(frozen, global.inspectChangelogCommits(prepared)));
                 return null;
             });
             Thread owner = new Thread(record, "freeze-journal-waiter");

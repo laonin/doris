@@ -477,6 +477,7 @@ class ChangelogStagedSchemaTest {
         ChangelogWritePlan.CommitCheck check = Mockito.mock(ChangelogWritePlan.CommitCheck.class, settings);
         Mockito.when(env.getGlobalTransactionMgr()).thenReturn(txns);
         Mockito.when(txns.inspectChangelogCommits(Mockito.any())).thenReturn(check);
+        Mockito.when(check.canFreeze(Mockito.any(), Mockito.same(txns))).thenReturn(true);
         Mockito.when(txns.recheckChangelogCommits(table, check))
                 .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
         Mockito.when(catalog.getDbNullable(1L)).thenReturn(db);
@@ -518,6 +519,7 @@ class ChangelogStagedSchemaTest {
         field.set(env, log);
         Mockito.doCallRealMethod().when(env).recordChangelogSwitchIntent(Mockito.any());
         Mockito.doCallRealMethod().when(env).recordChangelogCleanup(Mockito.any());
+        Mockito.doCallRealMethod().when(env).recordChangelogCut(Mockito.any(), Mockito.any());
         Mockito.when(log.prepareChangelogSwitchIntent(Mockito.any())).thenAnswer(call -> {
             Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
             ChangelogSwitchInfo intent = call.getArgument(0);
@@ -801,7 +803,8 @@ class ChangelogStagedSchemaTest {
         var job = startCleanupJob(env, table);
         env.recordChangelogSwitchIntent(job.prepared());
         var prepared = table.getChangelogSwitchIntent();
-        env.recordChangelogSwitchIntent(prepared.withFrozenCut(500L, job.getPartitionVersions()));
+        Assertions.assertTrue(env.recordChangelogCut(prepared.withFrozenCut(500L, job.getPartitionVersions()),
+                env.getGlobalTransactionMgr().inspectChangelogCommits(prepared)));
         var frozen = table.getChangelogSwitchIntent();
         Backend node = cleanupBackend(9, 11);
         var cluster = Mockito.mock(SystemInfoService.class);
@@ -1289,6 +1292,41 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void onlyCutDefersForPendingOrNewlyArrivedLegacyWriters() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        var ready = startCleanupJob(env, table).prepared();
+        env.recordChangelogSwitchIntent(ready);
+        var manager = env.getGlobalTransactionMgr();
+        var inspection = manager.inspectChangelogCommits(ready);
+        Mockito.when(inspection.canFreeze(ready, manager)).thenReturn(false, true, false, true);
+        var candidate = ready.withFrozenCut(500L, ready.getPartitionVersions());
+        Assertions.assertThrows(DdlException.class, () -> env.recordChangelogSwitchIntent(candidate));
+        ChangelogStagedSchema.PairSender forbidden = (be, op) -> Assertions.fail("premature replica dispatch");
+
+        Assertions.assertNull(ChangelogPreparation.resume(env, table, forbidden));
+        Mockito.verify(env.getTSOService(), Mockito.never()).tryChangelogLowerBound(env);
+        Assertions.assertSame(ready, table.getChangelogSwitchIntent());
+        Assertions.assertEquals(2, journal.size());
+        // A second inspection succeeds, but the generation changes before enqueue.
+        Assertions.assertNull(ChangelogPreparation.resume(env, table, forbidden));
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+        Assertions.assertSame(ready, table.getChangelogSwitchIntent());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+        try {
+            commitBase(table, 4, 41);
+        } finally {
+            table.writeUnlock();
+        }
+        ChangelogPreparation.resume(env, table, forbidden);
+        Assertions.assertEquals(3, journal.size());
+        Assertions.assertEquals(41L, journal.get(2).getFrozenCut().getCommitted().get(4L));
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
     void frozenCutValidationDoesNotHoldTheWriterLockOrRepeatAfterFlush() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
@@ -1313,7 +1351,8 @@ class ChangelogStagedSchemaTest {
             Assertions.assertTrue(acquired, "partition comparison excluded concurrent commits");
             return call.callRealMethod();
         }).when(frozen).follows(ready);
-        env.recordChangelogSwitchIntent(frozen);
+        Assertions.assertTrue(env.recordChangelogCut(frozen, env.getGlobalTransactionMgr()
+                .inspectChangelogCommits(ready)));
         Assertions.assertEquals(1, comparisons.get());
         Assertions.assertSame(frozen, table.getChangelogSwitchIntent());
         Assertions.assertEquals(41, table.getPartition(4).getCommittedVersion());
@@ -2158,10 +2197,10 @@ class ChangelogStagedSchemaTest {
         Assertions.assertNull(ChangelogPreparation.resume(env, table, forbidden));
         Assertions.assertEquals(2, journal.size());
         Mockito.doAnswer(call -> {
-            call.callRealMethod();
+            Object recorded = call.callRealMethod();
             Mockito.when(env.getEpoch()).thenReturn(4L);
-            return null;
-        }).when(env).recordChangelogSwitchIntent(Mockito.any());
+            return recorded;
+        }).when(env).recordChangelogCut(Mockito.any(), Mockito.any());
         Assertions.assertNull(ChangelogPreparation.resume(env, table, forbidden));
         Assertions.assertEquals(3, journal.size());
         commitBase(table, 4, 42);
@@ -6587,8 +6626,9 @@ class ChangelogStagedSchemaTest {
         var prepare = sender.bind(table, job);
         var request = ChangelogStagedSchema.requestFor(job, 409L);
         env.recordChangelogSwitchIntent(job.prepared());
-        env.recordChangelogSwitchIntent(table.getChangelogSwitchIntent().withFrozenCut(500L,
-                job.getPartitionVersions()));
+        var beforeCut = table.getChangelogSwitchIntent();
+        Assertions.assertTrue(env.recordChangelogCut(beforeCut.withFrozenCut(500L, job.getPartitionVersions()),
+                env.getGlobalTransactionMgr().inspectChangelogCommits(beforeCut)));
         var frozen = table.getChangelogSwitchIntent();
         var catchUp = sender.bind(table, frozen);
         var prefix = request.deepCopy().setAction(TChangelogPairAction.CATCH_UP)
