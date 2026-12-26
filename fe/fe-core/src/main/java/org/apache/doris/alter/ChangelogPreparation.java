@@ -1206,7 +1206,10 @@ public final class ChangelogPreparation {
             }
             var plan = probe.toThrift();
             for (var target : probe.getTargets().entrySet()) {
-                if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+                // A writer can invalidate this sample while a replica is reading segments.
+                // Stop the worker's remaining RPCs, without delaying the original writer.
+                if (env.getEpoch() != epoch || !writers.canFreeze(job, env.getGlobalTransactionMgr())
+                        || !ChangelogStagedSchema.isCurrent(env, table, job)) {
                     return false;
                 }
                 try {

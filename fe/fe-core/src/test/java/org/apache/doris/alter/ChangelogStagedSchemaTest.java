@@ -1343,9 +1343,11 @@ class ChangelogStagedSchemaTest {
         var client = Mockito.mock(BackendService.Client.class);
         Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
         var sender = ChangelogPreparation.client(env, pool);
-        for (String mode : List.of("legacy", "changed", "incomplete", "lost", "writer", "ok")) {
+        for (String mode : List.of("legacy", "changed", "incomplete", "lost", "writer", "early", "ok")) {
             Set<Long> seen = new HashSet<>();
-            Mockito.when(check.canFreeze(job, manager)).thenAnswer(call -> !mode.equals("writer") || seen.size() < 4);
+            var invalidated = new CompletableFuture<Void>();
+            Mockito.when(check.canFreeze(job, manager)).thenAnswer(call ->
+                    !invalidated.isDone() && (!mode.equals("writer") || seen.size() < 4));
             Mockito.doAnswer(call -> {
                 TChangelogInspectRequest wire = call.getArgument(0);
                 Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
@@ -1355,6 +1357,16 @@ class ChangelogStagedSchemaTest {
                 Assertions.assertFalse(wire.isSetVisibleVersion() || wire.isSetCommitTso() || wire.isSetBaseOnly());
                 Assertions.assertEquals(wire.getPartitionId() == 4 ? 73L : 74L, wire.getPlan().getWriteTxnId());
                 Assertions.assertTrue(seen.add(wire.getBaseReplicaId()));
+                if (mode.equals("early") && seen.size() == 1) {
+                    CompletableFuture.runAsync(() -> {
+                        Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                        try {
+                            invalidated.complete(null);
+                        } finally {
+                            table.writeUnlock();
+                        }
+                    }).get(5, TimeUnit.SECONDS);
+                }
                 var node = cluster.getBackend(wire.getBackendId());
                 var peer = new TNetworkAddress(node.getHost(), 50233);
                 var grant = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
@@ -1376,7 +1388,12 @@ class ChangelogStagedSchemaTest {
                 return result;
             }).when(client).inspectChangelogWrite(Mockito.any());
             ChangelogPreparation.resume(env, table, sender);
-            Assertions.assertEquals(job.getPlacement().getPairs().keySet(), seen, mode);
+            if (mode.equals("early")) {
+                Assertions.assertTrue(invalidated.isDone());
+                Assertions.assertEquals(1, seen.size(), "discard the stale sample after the first response");
+            } else {
+                Assertions.assertEquals(job.getPlacement().getPairs().keySet(), seen, mode);
+            }
             if (!mode.equals("ok")) {
                 Mockito.verify(env.getTSOService(), Mockito.never()).tryChangelogLowerBound(env);
                 Assertions.assertSame(job, table.getChangelogSwitchIntent());
