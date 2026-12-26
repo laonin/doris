@@ -1059,6 +1059,89 @@ protected:
         placement.continuous_through = 6;
     }
 
+    void sweep_after_replacement_publish(bool reload) {
+        // Leave the cancelled child on the shutdown list through the next publication.
+        auto first = op;
+        first.__set_job_id(10);
+        first.__set_period_id(10);
+        first.companion.__set_tablet_id(103);
+        first.companion.__set_replica_id(203);
+        ASSERT_TRUE(mgr->switch_changelog_pair(first).ok());
+        ASSERT_TRUE(cancel(first).ok());
+        ASSERT_NE(nullptr, mgr->get_tablet(103, true));
+        const auto path = mgr->get_tablet(103, true)->tablet_path();
+
+        Activation d;
+        ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
+        const auto old = BackendOptions::get_backend_id();
+        Defer restore([&] { BackendOptions::set_backend_id(old); });
+        BackendOptions::set_backend_id(91);
+        auto request = op;
+        request.__set_action(Action::PUBLISH);
+        auto lookup = [&](auto, auto) { return std::make_shared<const Activation>(d); };
+        ASSERT_TRUE(mgr->switch_changelog_pair(request, lookup).ok());
+        const auto uid = mgr->get_tablet(102)->tablet_uid();
+        if (reload) {
+            ASSERT_TRUE(open_store().ok());
+            ASSERT_TRUE(dir->load().ok());
+        }
+        auto owner = std::make_shared<TabletMeta>();
+        ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 101, 3333, owner).ok());
+        ASSERT_TRUE(owner->changelog_pair());
+        ASSERT_EQ(reload, owner->changelog_pair()->has_activation());
+        ASSERT_NE(nullptr, mgr->get_tablet(103, true));
+
+        // The replacement needs both the exact preparation and its physical UID.
+        constexpr auto cf = ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX;
+        std::string bytes;
+        const auto key = fmt::format("{}102_4444", HEADER_PREFIX);
+        ASSERT_TRUE(dir->get_meta()->get(cf, key, &bytes).ok());
+        for (bool change_uid : {false, true}) {
+            TabletMetaPB foreign;
+            ASSERT_TRUE(foreign.ParseFromString(bytes));
+            if (change_uid) {
+                foreign.mutable_tablet_uid()->set_lo(foreign.tablet_uid().lo() ^ 1);
+            } else {
+                foreign.mutable_changelog_pair()->set_start_version(4);
+            }
+            ASSERT_TRUE(store_companion(foreign).ok());
+            ASSERT_TRUE(mgr->start_trash_sweep().ok());
+            ASSERT_NE(nullptr, mgr->get_tablet(103, true));
+        }
+        ASSERT_TRUE(TabletMetaManager::save(dir.get(), 102, 4444, bytes).ok());
+
+        // The new activation cannot authorize a standalone rowset on the old child.
+        const auto retired = mgr->get_tablet(103, true)->tablet_uid();
+        RowsetMeta row;
+        row.set_tablet_id(103);
+        row.set_tablet_uid(retired);
+        row.set_partition_id(456);
+        row.set_version(Version(6, 6));
+        row.set_rowset_state(VISIBLE);
+        row.set_num_rows(1);
+        row.set_rowset_id(ExecEnv::GetInstance()->storage_engine().to_local().next_rowset_id());
+        ASSERT_TRUE(RowsetMetaManager::save(dir->get_meta(), retired, row.rowset_id(),
+                                            row.get_rowset_pb()).ok());
+        ASSERT_TRUE(mgr->start_trash_sweep().ok());
+        ASSERT_NE(nullptr, mgr->get_tablet(103, true));
+        ASSERT_TRUE(RowsetMetaManager::remove(dir->get_meta(), retired, row.rowset_id()).ok());
+
+        ASSERT_TRUE(mgr->start_trash_sweep().ok());
+        EXPECT_EQ(nullptr, mgr->get_tablet(103, true));
+        const auto retired_key = fmt::format("{}103_4444", HEADER_PREFIX);
+        auto status = dir->get_meta()->get(cf, retired_key, &bytes);
+        EXPECT_TRUE(status.is<ErrorCode::META_KEY_NOT_FOUND>());
+        bool exists = true;
+        ASSERT_TRUE(io::global_local_filesystem()->exists(path, &exists).ok());
+        EXPECT_FALSE(exists);
+        ASSERT_TRUE(fail_pair_put(request, 0, lookup).ok());
+        ASSERT_NE(nullptr, mgr->get_tablet(101));
+        ASSERT_NE(nullptr, mgr->get_tablet(102));
+        EXPECT_EQ(102, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
+        EXPECT_EQ(uid, mgr->get_tablet(102)->tablet_uid());
+        EXPECT_EQ(2, mgr->get_tablet(102)->num_rows());
+    }
+
     static TChangelogReplicaActivation activation_reply(const Activation& d) {
         const auto& entry = d.mapping.entries(0);
         TChangelogWriteColumnMapping column;
@@ -1728,6 +1811,14 @@ TEST_F(ChangelogPairManagerTest, ResumeSyncedDecisionWhenLiveHeaderBusy) {
     ++d.start_tso;
     ASSERT_TRUE(fail_pair_put(request, 0, lookup).ok());
     EXPECT_EQ(102, base->tablet_meta()->changelog_tablet_id());
+}
+
+TEST_F(ChangelogPairManagerTest, SweepCancelledChildWithReplacementActivationReceipt) {
+    sweep_after_replacement_publish(false);
+}
+
+TEST_F(ChangelogPairManagerTest, SweepCancelledChildAfterReplacementActivationReload) {
+    sweep_after_replacement_publish(true);
 }
 
 TEST_F(ChangelogPairManagerTest, ColdLoadFoldsReceiptWithoutRevertingNewerHeader) {

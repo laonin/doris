@@ -378,14 +378,30 @@ static Status overlay_activation(const ChangelogPairPB& p, const TabletMetaPB& c
     return Status::OK();
 }
 
-static Status read_activation(DataDir* dir, const TabletMetaPB& child, TabletMetaPB* owner) {
+static Status read_activation(DataDir* dir, const TabletMetaPB& child, TabletMetaPB* owner,
+                              bool superseded = false) {
+    auto apply = [&](const ChangelogPairPB& published) -> Status {
+        if (!superseded) {
+            return overlay_activation(published, child, owner);
+        }
+        // Only a shutdown sweep can observe an older child here. Validate the
+        // publication against its own physical companion, never the trash candidate.
+        TabletMetaPB current;
+        RETURN_IF_ERROR(read_cleanup_header(dir, owner->changelog_pair(), &current));
+        if (child.tablet_state() != PB_SHUTDOWN || child.changelog_pair().has_activation() ||
+            current.tablet_state() != owner->tablet_state() ||
+            TabletUid(current.tablet_uid()) == child.tablet_uid()) {
+            return Status::Aborted("Conflicting companion during changelog sweep");
+        }
+        return overlay_activation(published, current, owner);
+    };
     // A normal subsequent checkpoint includes the receipt in the header.
     const auto& tag = owner->changelog_pair();
     if (tag.has_activation()) {
         if (tag.phase() != ChangelogPairPB::PUBLISHED) {
             return Status::Aborted("Unexpected activation on unpublished owner");
         }
-        return overlay_activation(tag, child, owner);
+        return apply(tag);
     }
     if (owner->changelog_pair().phase() != ChangelogPairPB::PREPARED) {
         return Status::OK();
@@ -401,7 +417,7 @@ static Status read_activation(DataDir* dir, const TabletMetaPB& child, TabletMet
     if (!p.ParseFromString(bytes) || key != activation_key(p, p.activation().base_uid())) {
         return Status::Aborted("Invalid changelog activation key");
     }
-    return overlay_activation(p, child, owner);
+    return apply(p);
 }
 
 // Caller pins the base transition. A synced activation may not yet be visible
@@ -4019,7 +4035,24 @@ static bool can_sweep_changelog_header(TabletManager& manager, Tablet* tablet,
             stored.schema_hash() != tag->schema_hash() ||
             !read_cleanup_header(tablet->data_dir(), *tag, &header).ok() ||
             header.tablet_state() != PB_SHUTDOWN || !(tablet->tablet_uid() == header.tablet_uid()) ||
-            !read_cleanup_owner(tablet, header, &owner).ok()) {
+            !read_pair_owner(tablet->data_dir(), *tag, header.table_id(), header.partition_id(),
+                             &owner).ok()) {
+            return false;
+        }
+        const auto& prior = owner.changelog_pair();
+        // A newer job may already have replaced the cancellation fence.
+        // It cannot authorize any of its own rows in this retired tablet.
+        const bool superseded = prior.job_id() > tag->job_id() &&
+                                prior.period_id() > tag->period_id() &&
+                                prior.base_tablet_id() == tag->base_tablet_id() &&
+                                prior.base_replica_id() == tag->base_replica_id() &&
+                                prior.path_hash() == tag->path_hash() &&
+                                prior.companion_tablet_id() != tag->companion_tablet_id() &&
+                                prior.companion_replica_id() != tag->companion_replica_id();
+        if (superseded && (tag->has_activation() || disk->has_activation())) {
+            return false;
+        }
+        if (!read_activation(tablet->data_dir(), header, &owner, superseded).ok()) {
             return false;
         }
         if (published_cleanup_owner(owner, *tag)) {
@@ -4027,15 +4060,6 @@ static bool can_sweep_changelog_header(TabletManager& manager, Tablet* tablet,
                    check_companion_rowsets(tablet, true).ok();
         }
         const auto& decision = owner.changelog_pair();
-        // A newer job may already have replaced the cancellation fence.
-        // It cannot authorize any of its own rows in this retired tablet.
-        const bool superseded = decision.job_id() > tag->job_id() &&
-                                decision.period_id() > tag->period_id() &&
-                                decision.base_tablet_id() == tag->base_tablet_id() &&
-                                decision.base_replica_id() == tag->base_replica_id() &&
-                                decision.path_hash() == tag->path_hash() &&
-                                decision.companion_tablet_id() != tag->companion_tablet_id() &&
-                                decision.companion_replica_id() != tag->companion_replica_id();
         const bool retired = changelog_pair::matches(decision, *tag) &&
                              owner.changelog_tablet_id() == 0 &&
                              (decision.phase() == ChangelogPairPB::CANCELLED ||
