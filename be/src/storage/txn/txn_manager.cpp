@@ -355,6 +355,41 @@ struct changelog_pair::PendingGroup {
     mutable std::atomic<bool> publishing {false};
 };
 
+// A direct writer closed without a flush explicitly records an empty bucket.
+// Missing protobuf counters and leftover segment metadata cannot prove emptiness.
+static bool empty_staged_manifest(const RowsetMetaPB& rows) {
+    return rows.has_empty() && rows.empty() && rows.has_num_rows() && rows.num_rows() == 0 &&
+           rows.has_num_segments() && rows.num_segments() == 0 &&
+           rows.has_total_disk_size() && rows.total_disk_size() == 0 &&
+           rows.has_data_disk_size() && rows.data_disk_size() == 0 &&
+           rows.has_index_disk_size() && rows.index_disk_size() == 0 &&
+           rows.segment_ids_size() == 0 && rows.num_segment_rows_size() == 0 &&
+           rows.segments_file_size_size() == 0 && rows.segments_key_bounds_size() == 0 &&
+           rows.segment_group_sizes_size() == 0 && rows.inverted_index_file_info_size() == 0 &&
+           rows.zone_maps_size() == 0 && rows.packed_slice_locations_size() == 0 &&
+           rows.has_rowset_type() && rows.rowset_type() == BETA_ROWSET && !rows.has_resource_id() &&
+           !rows.has_delete_predicate() && !rows.delete_flag() && !rows.is_recycled() &&
+           !rows.has_changelog_group() && !rows.has_source_tablet_id() && !rows.has_source_rowset_id();
+}
+
+static bool empty_staged_bucket(const RowsetMetaPB& rows) {
+    return empty_staged_manifest(rows) && rows.has_staged_changelog() && !rows.is_changelog() &&
+           !rows.has_staged_event();
+}
+
+// A zero-row event still occupies a version. Never substitute an unreceipted
+// prefix rowset or accept protobuf defaults for a stored event.
+static bool empty_staged_event(const RowsetMetaPB& rows) {
+    if (!empty_staged_manifest(rows) || !rows.is_changelog() || rows.has_staged_changelog()) {
+        return false;
+    }
+    if (rows.rowset_state() == COMMITTED) {
+        return !rows.has_staged_event();
+    }
+    return rows.rowset_state() == VISIBLE && rows.has_staged_event() &&
+           rows.staged_event().has_event_rows() && rows.staged_event().event_rows() == 0;
+}
+
 // Keep only the committed manifest dimensions and identity. Reading the live
 // rowset protobuf, even under the txn map lock, can race with make_visible().
 struct changelog_pair::PendingStagedWrite {
@@ -464,7 +499,8 @@ Status TxnManager::commit_txn(OlapMeta* meta, TPartitionId partition_id,
         auto rs_pb = rowset_ptr->rowset_meta()->get_rowset_pb();
         if (rs_pb.has_staged_changelog() && rs_pb.rowset_state() == COMMITTED &&
             !rs_pb.has_resource_id() && rs_pb.rowset_type() == BETA_ROWSET &&
-            rs_pb.segment_ids_size() == 0) {
+            rs_pb.segment_ids_size() == 0 &&
+            (rs_pb.num_segments() > 0 ? !rs_pb.empty() : empty_staged_bucket(rs_pb))) {
             staged = std::make_shared<changelog_pair::PendingStagedWrite>();
             staged->rowset = rowset_ptr;
             staged->job_id = rs_pb.staged_changelog().plan().job_id();
@@ -672,7 +708,7 @@ Status TxnManager::inspect_base_only_write(
 static Status verify_staged_segments(const RowsetSharedPtr& visible, const RowsetMetaPB& rows,
                                      int64_t job) {
     if (!visible->rowset_meta()->is_local() || rows.rowset_type() != BETA_ROWSET ||
-        rows.segment_ids_size() != 0 || !rows.has_num_segments() || rows.num_segments() <= 0 ||
+        rows.segment_ids_size() != 0 || !rows.has_num_segments() || rows.num_segments() < 0 ||
         !rows.has_num_rows() || rows.num_rows() < rows.num_segments() ||
         rows.num_rows() > segment_v2::StagedSegmentLsns::MAX_ROWS ||
         visible->num_segments() != rows.num_segments() || visible->num_rows() != static_cast<size_t>(rows.num_rows())) {
@@ -681,6 +717,15 @@ static Status verify_staged_segments(const RowsetSharedPtr& visible, const Rowse
     auto beta = std::dynamic_pointer_cast<BetaRowset>(visible);
     if (!beta) {
         return Status::Aborted("Unsupported staged rowset");
+    }
+    if (rows.num_segments() == 0 || rows.empty() || visible->empty()) {
+        // Pending uses a detached snapshot plus the registration checked at commit.
+        // For a published bucket the pinned rowset must independently agree.
+        if (!empty_staged_bucket(rows) ||
+            !empty_staged_bucket(visible->rowset_meta()->get_rowset_pb(true))) {
+            return Status::Aborted("Unverified empty staged bucket");
+        }
+        return Status::OK();
     }
     std::vector<int64_t> seen;
     for (int64_t i = 0; i < rows.num_segments(); ++i) {
@@ -776,6 +821,9 @@ static Status build_private_events(const PStagedChangelogWrite& plan,
                                    const std::shared_ptr<const changelog::ResolvedChangelogLayout>& layout,
                                    TxnManager::PendingChangelogEvents* draft) {
     const auto& schema = layout->source_schema;
+    // The caller verified the disk manifest and the pinned source. There
+    // are no keys to look up at V-1 for an explicitly empty source.
+    const bool empty = visible->num_segments() == 0;
     // A before-image probe must use version V-1. Do not let the normal direct
     // writer probe a newer tablet snapshot. Sequence suppression needs its own
     // publication bitmap as well.
@@ -783,7 +831,7 @@ static Status build_private_events(const PStagedChangelogWrite& plan,
         schema->sequence_col_idx() >= 0 ||
         (schema->keys_type() != DUP_KEYS &&
          (schema->keys_type() != UNIQUE_KEYS || !base->enable_unique_key_merge_on_write() ||
-          visible->num_segments() != 1))) {
+          (!empty && visible->num_segments() != 1)))) {
         return Status::Aborted("Staged replay needs historical or sequence resolution");
     }
 
@@ -809,7 +857,7 @@ static Status build_private_events(const PStagedChangelogWrite& plan,
     cfg.source.tablet_schema = schema;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.base_tablet = base;
-    if (cfg.write_before) {
+    if (cfg.write_before && !empty) {
         RETURN_IF_ERROR(changelog::pin_staged_before_image(context, visible));
     }
     auto writer = DORIS_TRY(companion->create_rowset_writer(context, false));
@@ -832,7 +880,8 @@ static Status build_private_events(const PStagedChangelogWrite& plan,
     if (!events || !events->rowset_meta()->is_changelog() ||
         events->rowset_meta_state() != COMMITTED || events->num_rows() != visible->num_rows() ||
         events->txn_id() != plan.write_txn_id() || events->rowset_id() != context.rowset_id ||
-        events->rowset_meta()->tablet_id() != companion->tablet_id()) {
+        events->rowset_meta()->tablet_id() != companion->tablet_id() ||
+        (empty && !empty_staged_event(events->rowset_meta()->get_rowset_pb(true)))) {
         return Status::Aborted("Staged derived rowset is inconsistent");
     }
     return Status::OK();
@@ -869,7 +918,10 @@ Status TxnManager::build_staged_changelog_events(
         std::shared_ptr<const changelog_pair::StagedWriteSource> current;
         RETURN_IF_ERROR(_inspect_staged_write(plan, pair, partition_id, version, commit_tso,
                                               &current, &source, nullptr, order));
-        if (source != saved.source || !current || *current != *saved.identity ||
+        if (!source || source != saved.source || !current || *current != *saved.identity ||
+            saved.events->num_rows() != source->num_rows() ||
+            (source->num_segments() == 0 &&
+             !empty_staged_event(saved.events->rowset_meta()->get_rowset_pb(true))) ||
             !saved.events->check_rowset_segment()) {
             return Status::Aborted("Staged event retry lost its original source or files");
         }
@@ -927,6 +979,9 @@ static Status verify_event_prefix(Tablet* tablet, const TabletMetaPB& disk,
     for (const auto& row : disk.rs_metas()) {
         auto active = tablet->get_rowset_by_version({row.start_version(), row.end_version()});
         if (!active || active->rowset_id().to_string() != row.rowset_id_v2() ||
+            (row.has_staged_event() && row.staged_event().event_rows() == 0 &&
+             (!empty_staged_event(row) ||
+              !empty_staged_event(active->rowset_meta()->get_rowset_pb(true)))) ||
             !row.has_start_version() || !row.has_end_version() || row.end_version() < row.start_version() ||
             row.end_version() == std::numeric_limits<int64_t>::max() ||
             !by_version.emplace(row.start_version(), &row).second) {
@@ -1046,6 +1101,7 @@ Status TxnManager::install_staged_changelog_events(
                 rows->rowset_meta()->to_rowset_pb(stored);
                 if (!changelog_pair::owns_private_event(*stored, pair, disk.tablet_uid(),
                                                         disk.table_id(), disk.partition_id()) ||
+                    (wanted.event_rows() == 0 && !empty_staged_event(*stored)) ||
                     !rows->check_rowset_segment()) {
                     return Status::Aborted("Derived event lost binding or files");
                 }
@@ -1250,7 +1306,11 @@ Status TxnManager::_inspect_staged_write(
         }
         RETURN_IF_ERROR(check_pending());
     }
-    if (pinned && commit_tso > 0) {
+    // Pre-cut base-only history need not carry LSNs. A claimed empty bucket
+    // must still agree with the pinned source, including after checkpoint.
+    if (pinned && (commit_tso > 0 || rows.empty() || visible->empty() ||
+                   rows.num_segments() <= 0 || visible->num_segments() == 0 ||
+                   rows.num_rows() <= 0 || visible->num_rows() == 0)) {
         RETURN_IF_ERROR(verify_staged_segments(visible, rows, plan.job_id()));
         if (draft) {
             // Fence only the unpublished destination while building its files.

@@ -336,14 +336,16 @@ class ChangelogPairManagerTest : public testing::Test {
 protected:
     using Action = TChangelogPairAction;
 
-    void SetUp() override {
+    void SetUp() override { set_up_pair(false); }
+
+    void set_up_pair(bool mow) {
         previous = std::move(ExecEnv::GetInstance()->_storage_engine);
         ASSERT_TRUE(open_store().ok());
-        ASSERT_TRUE(create_base(dir.get(), 456, 101, 201, 5, &op).ok());
+        ASSERT_TRUE(create_base(dir.get(), 456, 101, 201, 5, &op, mow).ok());
     }
 
     Status create_base(DataDir* store, int64_t partition, int64_t id, int64_t replica,
-                       int64_t version, TChangelogPairRequest* request) {
+                       int64_t version, TChangelogPairRequest* request, bool mow = false) {
         TColumn key;
         key.column_type.type = TPrimitiveType::INT;
         key.__set_column_name("k");
@@ -362,7 +364,24 @@ protected:
         req.__set_tablet_schema(schema);
         req.__set_version(version);
         RuntimeProfile profile("CreateBase");
-        RETURN_IF_ERROR(mgr->create_tablet(req, {store}, &profile));
+        if (mow) {
+            // Only the base is UNIQUE_KEYS. Its hidden delete sign has no event mapping.
+            auto source = req;
+            TColumn sign;
+            sign.__set_column_name("__DORIS_DELETE_SIGN__");
+            sign.column_type.type = TPrimitiveType::TINYINT;
+            sign.__set_is_key(false);
+            sign.__set_is_allow_null(false);
+            sign.__set_visible(false);
+            sign.__set_aggregation_type(TAggregationType::NONE);
+            source.tablet_schema.__set_columns({key, sign});
+            source.tablet_schema.__set_delete_sign_idx(1);
+            source.tablet_schema.__set_keys_type(TKeysType::UNIQUE_KEYS);
+            source.__set_enable_unique_key_merge_on_write(true);
+            RETURN_IF_ERROR(mgr->create_tablet(source, {store}, &profile));
+        } else {
+            RETURN_IF_ERROR(mgr->create_tablet(req, {store}, &profile));
+        }
         req.__set_base_tablet_id(id);
         req.__set_base_schema_hash(3333);
         req.__set_tablet_id(id + 1);
@@ -930,11 +949,13 @@ protected:
     }
 
     void prepare_mapped_pair(TChangelogWriteColumnMappings& mapping);
+    void check_reopened_private_event(bool empty_bucket);
 
     void check_published_source(bool history, bool incomplete = false, bool overlap = false,
                                 bool derive = false, bool install = false, bool leave_private = false,
                                 TChangelogDeriveResult* lost = nullptr,
-                                TChangelogInspectResult* ready = nullptr);
+                                TChangelogInspectResult* ready = nullptr,
+                                bool empty_bucket = false);
 
     // Install through the normal derive path, lose the reply, then compact
     // the real two-segment source into [0,6]. Reopen without a stale index so
@@ -996,8 +1017,75 @@ protected:
         return TabletMetaManager::save(dir.get(), 102, 4444, disk.SerializeAsString());
     }
 
+    static void check_empty_manifest(const RowsetMetaPB& row) {
+        EXPECT_TRUE(row.has_empty() && row.empty());
+        EXPECT_TRUE(row.has_num_rows() && row.num_rows() == 0);
+        EXPECT_TRUE(row.has_num_segments() && row.num_segments() == 0);
+        EXPECT_TRUE(row.has_total_disk_size() && row.total_disk_size() == 0);
+        EXPECT_TRUE(row.has_data_disk_size() && row.data_disk_size() == 0);
+        EXPECT_TRUE(row.has_index_disk_size() && row.index_disk_size() == 0);
+        EXPECT_EQ(0, row.segment_ids_size());
+        EXPECT_EQ(0, row.num_segment_rows_size());
+        EXPECT_EQ(0, row.segments_file_size_size());
+    }
+
+    template <typename Reject>
+    static void reject_missing_empty_fields(Reject reject) {
+        reject("clear_empty", [](auto& pb) { pb.clear_empty(); });
+        reject("clear_num_rows", [](auto& pb) { pb.clear_num_rows(); });
+        reject("clear_num_segments", [](auto& pb) { pb.clear_num_segments(); });
+        reject("clear_total_disk_size", [](auto& pb) { pb.clear_total_disk_size(); });
+        reject("clear_data_disk_size", [](auto& pb) { pb.clear_data_disk_size(); });
+        reject("clear_index_disk_size", [](auto& pb) { pb.clear_index_disk_size(); });
+    }
+
+    // After checkpoint the headers are authoritative. Neither the live rowset nor a
+    // previously accepted receipt may supply a missing zero on disk.
+    template <typename Retry>
+    void check_empty_retry(const TabletSharedPtr& tablet, const std::string& rowset_id,
+                           bool event, Retry retry) {
+        const auto id = tablet->tablet_id();
+        const auto hash = tablet->schema_hash();
+        SCOPED_TRACE(id);
+        const auto key = fmt::format("{}{}_{}", HEADER_PREFIX, id, hash);
+        std::string bytes;
+        constexpr auto cf = ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX;
+        ASSERT_TRUE(dir->get_meta()->get(cf, key, &bytes).ok());
+        TabletMetaPB disk;
+        ASSERT_TRUE(disk.ParseFromString(bytes));
+        auto* metas = disk.mutable_rs_metas();
+        auto it = std::find_if(metas->begin(), metas->end(), [&](const auto& row) {
+            return row.rowset_id_v2() == rowset_id;
+        });
+        ASSERT_TRUE(it != metas->end());
+        const auto original = *it;
+        check_empty_manifest(original);
+        ASSERT_EQ(event, original.has_staged_event());
+        auto reject = [&](const char* field, auto clear) {
+            SCOPED_TRACE(field);
+            *it = original;
+            clear(*it);
+            auto saved = TabletMetaManager::save(dir.get(), id, hash, disk.SerializeAsString());
+            ASSERT_TRUE(saved.ok()) << saved;
+            auto denied = retry();
+            ASSERT_TRUE(TabletMetaManager::save(dir.get(), id, hash, bytes).ok());
+            EXPECT_NE(TStatusCode::OK, denied.status.status_code);
+            EXPECT_FALSE(denied.__isset.observed);
+            EXPECT_FALSE(denied.__isset.event_rowset_id);
+            EXPECT_FALSE(denied.__isset.event_rows);
+        };
+        reject_missing_empty_fields(reject);
+        reject("clear_start_tso", [](auto& pb) { pb.mutable_commit_tso()->clear_start_tso(); });
+        reject("clear_end_tso", [](auto& pb) { pb.mutable_commit_tso()->clear_end_tso(); });
+        if (event) {
+            reject("clear_event_rows", [](auto& pb) {
+                pb.mutable_staged_event()->clear_event_rows();
+            });
+        }
+    }
+
     static void verify_private_events(const TxnManager::PendingChangelogEvents& pending,
-                                      const TabletSharedPtr& staged) {
+                                      const TabletSharedPtr& staged, bool empty_bucket) {
         ASSERT_EQ(6, pending.version);
         ASSERT_EQ(500, pending.commit_tso);
         ASSERT_TRUE(pending.identity);
@@ -1006,13 +1094,19 @@ protected:
         EXPECT_EQ(73, pending.events->txn_id());
         EXPECT_EQ(COMMITTED, pending.events->rowset_meta_state());
         EXPECT_TRUE(pending.events->rowset_meta()->is_changelog());
-        EXPECT_EQ(2, pending.events->num_rows());
-        EXPECT_EQ(2, pending.events->num_segments());
+        const int count = empty_bucket ? 0 : 2;
+        EXPECT_EQ(count, pending.events->num_rows());
+        EXPECT_EQ(count, pending.events->num_segments());
+        if (empty_bucket) {
+            check_empty_manifest(pending.source->rowset_meta()->get_rowset_pb(true));
+            check_empty_manifest(pending.events->rowset_meta()->get_rowset_pb(true));
+            EXPECT_NE(pending.source->rowset_id(), pending.events->rowset_id());
+        }
         auto beta = std::dynamic_pointer_cast<BetaRowset>(pending.events);
         ASSERT_TRUE(beta);
         auto schema = pending.events->tablet_schema();
         auto read_schema = std::make_shared<ReadSchema>(schema->columns());
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < count; ++i) {
             segment_v2::SegmentSharedPtr segment;
             ASSERT_TRUE(beta->load_segment(i, nullptr, &segment).ok());
             OlapReaderStatistics stats;
@@ -2254,6 +2348,16 @@ TEST_F(ChangelogPairManagerTest, InspectPublishedBaseOnlyThroughService) {
     check_published_source(true);
 }
 
+TEST_F(ChangelogPairManagerTest, InspectEmptyBucketBeforeAndAfterPublish) {
+    check_published_source(false, false, false, true, false, false, nullptr, nullptr,
+                           /*empty_bucket=*/true);
+}
+
+TEST_F(ChangelogPairManagerTest, EmptyBaseOnlyBucketRequiresOrderedEvents) {
+    check_published_source(true, false, false, true, true, false, nullptr, nullptr,
+                           /*empty_bucket=*/true);
+}
+
 TEST_F(ChangelogPairManagerTest, NoActivationProofForVisibleRowsWithoutOrder) {
     check_published_source(false, true);
 }
@@ -2275,8 +2379,27 @@ TEST_F(ChangelogPairManagerTest, PrivateEventSaveAndLostReplyReplayThroughServic
 }
 
 TEST_F(ChangelogPairManagerTest, RecoverPrivateEventAfterReopeningStoreWithLostReply) {
+    check_reopened_private_event(false);
+}
+
+class ChangelogEmptyMowTest : public ChangelogPairManagerTest {
+protected:
+    void SetUp() override { set_up_pair(true); }
+};
+
+TEST_F(ChangelogEmptyMowTest, RecoverOrderedEmptyEventAfterLostReply) {
+    auto base = mgr->get_tablet(101);
+    ASSERT_TRUE(base);
+    ASSERT_EQ(UNIQUE_KEYS, base->keys_type());
+    ASSERT_TRUE(base->enable_unique_key_merge_on_write());
+    base.reset();
+    check_reopened_private_event(true);
+}
+
+void ChangelogPairManagerTest::check_reopened_private_event(bool empty_bucket) {
     TChangelogDeriveResult lost;
-    ASSERT_NO_FATAL_FAILURE(check_published_source(true, false, false, true, true, false, &lost));
+    ASSERT_NO_FATAL_FAILURE(check_published_source(true, false, false, true, true, false, &lost,
+                                                  nullptr, empty_bucket));
     ASSERT_TRUE(lost.__isset.observed);
     ASSERT_FALSE(lost.event_rowset_id.empty());
     ASSERT_TRUE(open_store().ok());
@@ -2304,6 +2427,18 @@ TEST_F(ChangelogPairManagerTest, RecoverPrivateEventAfterReopeningStoreWithLostR
     EXPECT_EQ(lost.observed, reply.observed);
     EXPECT_EQ(lost.event_rowset_id, reply.event_rowset_id);
     EXPECT_EQ(lost.event_rows, reply.event_rows);
+    if (empty_bucket) {
+        ASSERT_TRUE(reply.__isset.observed);
+        ASSERT_TRUE(reply.__isset.event_rowset_id);
+        ASSERT_TRUE(reply.__isset.event_rows);
+        EXPECT_EQ(0, reply.event_rows);
+        History empty;
+        empty.rowset_id.init(lost.event_rowset_id);
+        ASSERT_NO_FATAL_FAILURE(check_history(companion, Version(6, 6), empty));
+        TChangelogDeriveResult retry;
+        service.derive_changelog_events(retry, lost.observed);
+        EXPECT_EQ(reply, retry);
+    }
     {
         std::shared_lock lock(companion->get_header_lock());
         EXPECT_EQ(2, companion->rowset_map().size());
@@ -2311,6 +2446,13 @@ TEST_F(ChangelogPairManagerTest, RecoverPrivateEventAfterReopeningStoreWithLostR
         ASSERT_TRUE(rows);
         EXPECT_EQ(lost.event_rowset_id, rows->rowset_id().to_string());
         ASSERT_TRUE(rows->check_rowset_segment());
+        if (empty_bucket) {
+            const auto stored = rows->rowset_meta()->get_rowset_pb(true);
+            check_empty_manifest(stored);
+            ASSERT_TRUE(stored.has_staged_event() && stored.staged_event().has_event_rows());
+            EXPECT_EQ(0, stored.staged_event().event_rows());
+            EXPECT_EQ(lost.event_rowset_id, stored.staged_event().event_rowset_id());
+        }
     }
     {
         std::shared_lock lock(base->get_header_lock());
@@ -2518,7 +2660,8 @@ void ChangelogPairManagerTest::prepare_mapped_pair(TChangelogWriteColumnMappings
 void ChangelogPairManagerTest::check_published_source(bool history, bool incomplete, bool overlap,
                                                       bool derive, bool install, bool leave_private,
                                                       TChangelogDeriveResult* lost,
-                                                      TChangelogInspectResult* ready) {
+                                                      TChangelogInspectResult* ready,
+                                                      bool empty_bucket) {
     auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
     auto service = std::make_shared<BackendService>(engine);
     BackendServiceProcessor processor(service);
@@ -2601,12 +2744,15 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         context.tablet_schema = base->tablet_schema();
         auto writer = DORIS_TRY(base->create_rowset_writer(context, false));
         auto block = context.tablet_schema->create_storage_block();
-        {
+        if (!empty_bucket) {
             auto cols = block.mutate_columns_scoped();
             int32_t key = 10;
             cols.mutable_columns()[0]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
         }
-        if ((history && !derive) || incomplete) {
+        if (empty_bucket) {
+            // DeltaWriter closes an untouched bucket without flushing a segment.
+            EXPECT_EQ(0, writer->num_rows());
+        } else if ((history && !derive) || incomplete) {
             RETURN_IF_ERROR(writer->add_block(&block));
             RETURN_IF_ERROR(writer->flush());
         } else {
@@ -2645,6 +2791,43 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
                                                  std::move(guard), false);
     };
     ASSERT_TRUE(write().ok());
+    if (empty_bucket && base->enable_unique_key_merge_on_write()) {
+        engine.txn_manager()->set_txn_related_delete_bitmap(
+                456, 73, 101, base->tablet_uid(), true, std::make_shared<DeleteBitmap>(101), {},
+                nullptr);
+    }
+    auto check_manifest = [&](const TChangelogInspectRequest& read) {
+        const auto original = rows->rowset_meta()->get_rowset_pb();
+        auto save = [&](const RowsetMetaPB& pb) {
+            return RowsetMetaManager::save(dir->get_meta(), base->tablet_uid(),
+                                           rows->rowset_id(), pb);
+        };
+        auto reject = [&](const char* change, auto corrupt) {
+            SCOPED_TRACE(change);
+            auto bad = original;
+            corrupt(bad);
+            ASSERT_TRUE(save(bad).ok());
+            auto reply = round_trip(read);
+            EXPECT_NE(TStatusCode::OK, reply.status.status_code);
+            EXPECT_FALSE(reply.__isset.observed);
+        };
+        if (empty_bucket) {
+            check_empty_manifest(original);
+            reject_missing_empty_fields(reject);
+            reject("set_empty", [](auto& pb) { pb.set_empty(false); });
+            reject("set_num_rows", [](auto& pb) { pb.set_num_rows(1); });
+            reject("set_num_segments", [](auto& pb) { pb.set_num_segments(1); });
+            reject("set_data_disk_size", [](auto& pb) { pb.set_data_disk_size(1); });
+            reject("add_segment_ids", [](auto& pb) { pb.add_segment_ids(0); });
+            reject("add_num_segment_rows", [](auto& pb) { pb.add_num_segment_rows(1); });
+            reject("add_segments_file_size", [](auto& pb) { pb.add_segments_file_size(1); });
+        } else {
+            // A real nonempty rowset cannot acquire an empty proof by flipping one flag.
+            reject("set_empty", [](auto& pb) { pb.set_empty(true); });
+        }
+        ASSERT_TRUE(save(original).ok());
+        EXPECT_EQ(TStatusCode::OK, round_trip(read).status.status_code);
+    };
     auto result = round_trip(request);
     ASSERT_TRUE(result.__isset.status);
     ASSERT_EQ(TStatusCode::OK, result.status.status_code) << result.status;
@@ -2653,7 +2836,7 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     EXPECT_EQ(13, result.load_id.hi);
     EXPECT_EQ(14, result.load_id.lo);
     EXPECT_EQ(result, round_trip(request));
-    if (!derive) {
+    if (!derive || empty_bucket) {
         auto disabled = request;
         disabled.__set_verify_pending_lsns(false);
         auto rejected = round_trip(disabled);
@@ -2661,15 +2844,16 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         EXPECT_FALSE(rejected.__isset.observed);
 
         auto checked = round_trip(strict);
-        if (history || incomplete || overlap) {
+        if ((history && !empty_bucket) || incomplete || overlap) {
             // Ordinary flush has no LSNs. The overlap case repeats 57 in segment 1.
             EXPECT_NE(TStatusCode::OK, checked.status.status_code);
             EXPECT_FALSE(checked.__isset.observed);
         } else {
-            // Two real staged segments, one row each (57, 56), bound to this job.
+            // Either two real segments (57, 56) or an explicitly empty bucket.
             auto expected = result;
             expected.__set_observed(strict);
             ASSERT_EQ(expected, checked);
+            ASSERT_NO_FATAL_FAILURE(check_manifest(strict));
             TChangelogDeriveRequest invalid;
             invalid.__set_source(checked);
             invalid.__set_prefix_version(5);
@@ -2712,7 +2896,7 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         return txns->publish_txn(dir->get_meta(), 456, 73, 101, base->tablet_uid(),
                                  Version(6, 6), &stats, lifetime, history ? -1 : 500);
     };
-    if (!history && !incomplete && !overlap && !derive) {
+    if (!history && !incomplete && !overlap && (!derive || empty_bucket)) {
         // Publish after segment I/O, then fail before saving. The transaction and
         // COMMITTED disk record survive, but the live rowset is already VISIBLE.
         auto* sync = SyncPoint::get_instance();
@@ -2777,6 +2961,11 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
                                                              &order).ok());
         }
         EXPECT_FALSE(draft);
+    } else if (empty_bucket) {
+        // A stamped source cannot be reinterpreted as base-only history.
+        EXPECT_FALSE(txns->build_staged_changelog_events(received, pair, 456, 6, 500, &draft,
+                                                         &order).ok());
+        EXPECT_FALSE(draft);
     }
     if (incomplete || overlap) {
         EXPECT_FALSE(round_trip(visible).__isset.observed);
@@ -2791,7 +2980,10 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     auto published_reply = round_trip(visible);
     ASSERT_TRUE(published_reply.__isset.observed);
     EXPECT_EQ(visible, published_reply.observed);
-    if (!derive) {
+    if (empty_bucket) {
+        ASSERT_NO_FATAL_FAILURE(check_manifest(visible));
+    }
+    if (!derive || empty_bucket) {
         auto invalid = visible;
         invalid.__set_verify_pending_lsns(true);
         auto rejected = round_trip(invalid);
@@ -2836,7 +3028,7 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         auto st = build_events(500);
         ASSERT_TRUE(st.ok()) << st;
         ASSERT_TRUE(draft);
-        ASSERT_NO_FATAL_FAILURE(verify_private_events(*draft, staged));
+        ASSERT_NO_FATAL_FAILURE(verify_private_events(*draft, staged, empty_bucket));
         if (history) {
             EXPECT_EQ(-1, rows->rowset_meta()->commit_tso().start_tso());
             EXPECT_EQ(500, draft->lower_bound);
@@ -2879,6 +3071,20 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         command.__set_lower_bound(500);
         command.__set_event_tso(500);
         auto stale = command;
+        if (empty_bucket) {
+            auto reject_order = [&](auto omit) {
+                auto missing_order = command;
+                omit(missing_order.__isset);
+                auto denied = install_rpc(missing_order);
+                EXPECT_NE(TStatusCode::OK, denied.status.status_code);
+                EXPECT_FALSE(denied.__isset.observed);
+                EXPECT_FALSE(denied.__isset.event_rowset_id);
+                EXPECT_FALSE(denied.__isset.event_rows);
+            };
+            reject_order([](auto& fields) { fields.prefix_version = false; });
+            reject_order([](auto& fields) { fields.lower_bound = false; });
+            reject_order([](auto& fields) { fields.event_tso = false; });
+        }
         stale.source.observed.__set_verify_pending_lsns(true);
         EXPECT_FALSE(install_rpc(stale).__isset.observed);
         stale = command;
@@ -2921,6 +3127,16 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
                     EXPECT_TRUE(changelog_pair::owns_private_event(stored, pair, disk.tablet_uid(),
                                                                   disk.table_id(), disk.partition_id()));
                     *receipt = stored.staged_event();
+                    if (empty_bucket) {
+                        check_empty_manifest(stored);
+                        ASSERT_TRUE(receipt->has_event_rows());
+                        EXPECT_EQ(0, receipt->event_rows());
+                        EXPECT_EQ(6, receipt->version());
+                        EXPECT_EQ(5, receipt->prefix_version());
+                        EXPECT_EQ(500, receipt->lower_bound());
+                        EXPECT_EQ(stored.rowset_id_v2(), receipt->event_rowset_id());
+                        EXPECT_NE(published_reply.rowset_id, receipt->event_rowset_id());
+                    }
                 }
             }
             ASSERT_EQ(count, found);
@@ -2932,11 +3148,21 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         ASSERT_NO_FATAL_FAILURE(fail("OlapMeta::put:before_sync_header"));
         ASSERT_NO_FATAL_FAILURE(disk_receipt(&receipt, 0));
         EXPECT_EQ(Version(0, 5), staged->max_version());
-        ASSERT_NO_FATAL_FAILURE(fail("TxnManager::derive:after_save"));
+        TChangelogDeriveResult first;
+        if (empty_bucket && !lost) {
+            // Exercise the first install's readback as well as the receipt retry.
+            first = install_rpc(command);
+            ASSERT_EQ(TStatusCode::OK, first.status.status_code);
+            ASSERT_TRUE(first.__isset.observed);
+            ASSERT_TRUE(first.__isset.event_rows);
+            EXPECT_EQ(0, first.event_rows);
+        } else {
+            ASSERT_NO_FATAL_FAILURE(fail("TxnManager::derive:after_save"));
+        }
         ASSERT_NO_FATAL_FAILURE(disk_receipt(&receipt, 1));
         EXPECT_EQ(Version(6, 6), staged->max_version());
         EXPECT_EQ(500, receipt.event_tso());
-        EXPECT_EQ(2, receipt.event_rows());
+        EXPECT_EQ(empty_bucket ? 0 : 2, receipt.event_rows());
         EXPECT_EQ(published_reply.rowset_id, receipt.source().rowset_id());
         if (lost) {
             // Return only wire values. Release all references to the old engine
@@ -2950,7 +3176,22 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         ASSERT_EQ(TStatusCode::OK, replay.status.status_code);
         EXPECT_EQ(command, replay.observed);
         EXPECT_EQ(receipt.event_rowset_id(), replay.event_rowset_id);
-        EXPECT_EQ(2, replay.event_rows);
+        EXPECT_EQ(empty_bucket ? 0 : 2, replay.event_rows);
+        if (empty_bucket) {
+            ASSERT_TRUE(replay.__isset.event_rows);
+            ASSERT_TRUE(replay.__isset.event_rowset_id);
+            ASSERT_FALSE(replay.event_rowset_id.empty());
+            EXPECT_EQ(first, replay);
+            History empty;
+            empty.rowset_id.init(replay.event_rowset_id);
+            ASSERT_NO_FATAL_FAILURE(check_history(staged, Version(6, 6), empty));
+            auto retry = [&] { return install_rpc(command); };
+            ASSERT_NO_FATAL_FAILURE(check_empty_retry(base, published_reply.rowset_id, false,
+                                                      retry));
+            ASSERT_NO_FATAL_FAILURE(check_empty_retry(staged, replay.event_rowset_id, true,
+                                                      retry));
+            EXPECT_EQ(replay, retry());
+        }
         stale = command;
         stale.__set_event_tso(501);
         EXPECT_FALSE(install_rpc(stale).__isset.observed);
