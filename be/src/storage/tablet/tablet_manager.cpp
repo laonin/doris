@@ -2384,8 +2384,21 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
     // Keep the retired owner pinned against trash sweep until the decision is saved.
     // Both the old CANCEL retry and its successor must prove the original sweep.
     TabletSharedPtr retired;
+    std::vector<TabletSharedPtr> earlier;
+    std::vector<TTabletId> earlier_children;
+    Defer release_earlier([&] {
+        for (const auto child : earlier_children) {
+            unregister_transition_tablet(child, kPairMapChange);
+        }
+    });
     auto verify_move = [&](Tablet* live, const ChangelogPairPB& fence) -> Status {
         {
+            // A sweep temporarily removes candidates from the list. Never infer uniqueness
+            // from a partial batch, and release both locks before inspecting any header.
+            std::unique_lock sweep(_gc_tablets_lock, std::try_to_lock);
+            if (!sweep) {
+                return Status::Aborted("Changelog owner sweep in progress");
+            }
             std::shared_lock lock(_shutdown_tablets_lock, std::try_to_lock);
             if (!lock) {
                 return Status::Aborted("Changelog shutdown list busy");
@@ -2395,8 +2408,13 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
                     return Status::Aborted("Changelog companion sweep pending");
                 }
                 if (old->tablet_id() == fence.base_tablet_id()) {
-                    if (retired || old->data_dir()->path_hash() !=
-                                           static_cast<size_t>(fence.path_hash())) {
+                    // After A -> B -> C, only B can prove B's CANCEL. A may still
+                    // be on the shutdown list while C owns the same tablet ID.
+                    if (old->data_dir()->path_hash() != static_cast<size_t>(fence.path_hash())) {
+                        earlier.push_back(old);
+                        continue;
+                    }
+                    if (retired) {
                         return Status::Aborted("Ambiguous migrated changelog owner");
                     }
                     retired = old;
@@ -2407,7 +2425,72 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
             return Status::Aborted("Missing original changelog cancellation owner");
         }
         RETURN_IF_ERROR(verify_moved_cancellation(retired.get(), op, fence, true));
-        return verify_moved_cancellation(live, op, fence, false);
+        RETURN_IF_ERROR(verify_moved_cancellation(live, op, fence, false));
+        if (earlier.empty()) {
+            return Status::OK();
+        }
+
+        // A different path alone cannot prove an older cancellation. Check each
+        // physical owner and its swept child. Job order is independent of load order.
+        std::set<TabletUid> uids {live->tablet_uid(), retired->tablet_uid()};
+        std::set<size_t> paths {live->data_dir()->path_hash(), retired->data_dir()->path_hash()};
+        std::map<int64_t, ChangelogPairPB> history;
+        std::set<TTabletId> children {fence.companion_tablet_id(), identity.companion_tablet_id()};
+        std::set<int64_t> replicas {fence.companion_replica_id(), identity.companion_replica_id()};
+        earlier_children.reserve(earlier.size());
+        for (const auto& old : earlier) {
+            std::shared_lock lock(old->get_header_lock(), std::try_to_lock);
+            if (!lock) {
+                return Status::Aborted("Busy earlier changelog owner");
+            }
+            const auto& tag = old->tablet_meta()->changelog_pair();
+            const auto path = old->data_dir()->path_hash();
+            if (!tag || !changelog_pair::valid(*tag) ||
+                tag->base_tablet_id() != fence.base_tablet_id() ||
+                static_cast<size_t>(tag->path_hash()) != path || !paths.insert(path).second ||
+                !uids.insert(old->tablet_uid()).second || history.contains(tag->job_id()) ||
+                !children.insert(tag->companion_tablet_id()).second ||
+                !replicas.insert(tag->companion_replica_id()).second) {
+                return Status::Aborted("Ambiguous earlier changelog owner");
+            }
+            auto& prior = history.emplace(tag->job_id(), *tag).first->second;
+            lock.unlock();
+            const auto child = prior.companion_tablet_id();
+            RETURN_IF_ERROR(register_transition_tablet(child, kPairMapChange));
+            earlier_children.push_back(child);
+            {
+                std::shared_lock shard(_get_tablets_shard_lock(child), std::try_to_lock);
+                if (!shard || _get_tablet_unlocked(child)) {
+                    return Status::Aborted("Earlier changelog companion not retired");
+                }
+            }
+            RETURN_IF_ERROR(verify_moved_cancellation(old.get(), op, prior, true));
+        }
+        const auto* newer = &fence;
+        for (auto it = history.rbegin(); it != history.rend(); ++it) {
+            const auto& prior = it->second;
+            if (changelog_pair::decide(prior, 0, *newer, false, &prior) !=
+                changelog_pair::Decision::CANCEL) {
+                return Status::Aborted("Conflicting migrated changelog cancellations");
+            }
+            newer = &prior;
+        }
+        // Header absence alone is insufficient. The shutdown queue can still
+        // contain an older child. All child transitions are now registered.
+        std::unique_lock sweep(_gc_tablets_lock, std::try_to_lock);
+        if (!sweep) {
+            return Status::Aborted("Changelog owner sweep in progress");
+        }
+        std::shared_lock shutdown(_shutdown_tablets_lock, std::try_to_lock);
+        if (!shutdown) {
+            return Status::Aborted("Changelog shutdown list busy");
+        }
+        for (const auto& old : _shutdown_tablets) {
+            if (children.contains(old->tablet_id())) {
+                return Status::Aborted("Migrated changelog companion sweep pending");
+            }
+        }
+        return Status::OK();
     };
     TabletSharedPtr migrated;
     std::optional<ChangelogPairPB> swept_origin;

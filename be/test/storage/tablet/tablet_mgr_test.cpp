@@ -382,6 +382,7 @@ protected:
         ExecEnv::GetInstance()->set_storage_engine(std::move(previous));
         dir.reset();
         second_dir.reset();
+        third_dir.reset();
     }
 
     Status open_store() {
@@ -389,6 +390,7 @@ protected:
         env->set_storage_engine(nullptr);
         dir.reset();
         second_dir.reset();
+        third_dir.reset();
         EngineOptions options;
         options.backend_uid = UniqueId::gen_uid();
         auto installed = std::make_unique<StorageEngine>(options);
@@ -400,11 +402,15 @@ protected:
     }
 
     Status open_second_dir(const std::string& name = "second") {
+        return open_extra_dir(name, second_dir);
+    }
+
+    Status open_extra_dir(const std::string& name, std::unique_ptr<DataDir>& target) {
         auto path = (root.path() / name).string();
         RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(path));
-        second_dir = std::make_unique<DataDir>(ExecEnv::GetInstance()->storage_engine().to_local(),
-                                               path);
-        return second_dir->init();
+        auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+        target = std::make_unique<DataDir>(engine, path);
+        return target->init();
     }
 
     struct History {
@@ -1334,6 +1340,7 @@ protected:
     std::unique_ptr<BaseStorageEngine> previous;
     std::unique_ptr<DataDir> dir;
     std::unique_ptr<DataDir> second_dir;
+    std::unique_ptr<DataDir> third_dir;
     TabletManager* mgr = nullptr;
     TChangelogPairRequest op;
 };
@@ -4633,6 +4640,126 @@ TEST_F(ChangelogPairManagerTest, LostCancelReplyAfterMigrationNeedsBothDurableOw
     ASSERT_TRUE(cancel(next).ok());
     EXPECT_EQ(migrated, mgr->get_tablet(101)->tablet_uid());
     EXPECT_EQ(Version(6, 6), mgr->get_tablet(101)->max_version());
+}
+
+TEST_F(ChangelogPairManagerTest, CancelReplayAndSuccessorAfterTwoMigrations) {
+    auto migrate = [&](DataDir* destination) {
+        auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+        EngineStorageMigrationTask task(engine, mgr->get_tablet(101), destination);
+        return task.execute();
+    };
+    ASSERT_TRUE(open_second_dir().ok());
+    ASSERT_TRUE(open_extra_dir("third", third_dir).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_TRUE(cancel(op).ok());
+    std::string first_child;
+    {
+        auto child = std::make_shared<TabletMeta>();
+        ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 102, 4444, child).ok());
+        ASSERT_EQ(TabletState::TABLET_SHUTDOWN, child->tablet_state());
+        child->serialize(&first_child);
+    }
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102, true));
+    ASSERT_TRUE(migrate(second_dir.get()).ok());
+
+    // B needs its own cancellation and sweep before it can move to C.
+    auto second = next_job();
+    second.__set_path_hash(second_dir->path_hash());
+    ASSERT_TRUE(mgr->switch_changelog_pair(second).ok());
+    ASSERT_TRUE(cancel(second).ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    ASSERT_EQ(nullptr, mgr->get_tablet(103, true));
+    ASSERT_TRUE(migrate(third_dir.get()).ok());
+    ASSERT_TRUE(mgr->start_trash_sweep().ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(101));
+    ASSERT_EQ(third_dir.get(), mgr->get_tablet(101)->data_dir());
+    const auto live_uid = mgr->get_tablet(101)->tablet_uid();
+    for (auto* store : {dir.get(), second_dir.get()}) {
+        auto old = std::make_shared<TabletMeta>();
+        ASSERT_TRUE(TabletMetaManager::get_meta(store, 101, 3333, old).ok());
+        ASSERT_EQ(TabletState::TABLET_SHUTDOWN, old->tablet_state());
+        ASSERT_TRUE(old->changelog_pair());
+        check_cancelled_identity(store == dir.get() ? op : second, *old->changelog_pair());
+    }
+    EXPECT_FALSE(cancel(op).ok());
+    EXPECT_TRUE(cancel(second).ok());
+
+    auto third = second;
+    third.__set_job_id(13);
+    third.__set_period_id(23);
+    third.__set_path_hash(third_dir->path_hash());
+    third.companion.__set_tablet_id(104);
+    third.companion.__set_replica_id(204);
+
+    // A cannot stand in for B, even though C carries B's cancellation.
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(open_second_dir().ok());
+    ASSERT_TRUE(open_extra_dir("third", third_dir).ok());
+    ASSERT_TRUE(third_dir->load().ok());
+    ASSERT_TRUE(dir->load().ok());
+    EXPECT_FALSE(cancel(second).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(third).ok());
+    ASSERT_TRUE(second_dir->load().ok());
+    ASSERT_TRUE(cancel(second).ok());
+
+    // A must still prove cleanup, including the absence of other child schema hashes.
+    ASSERT_TRUE(TabletMetaManager::save(dir.get(), 102, 5555, std::string("conflict")).ok());
+    EXPECT_FALSE(cancel(second).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(third).ok());
+    ASSERT_TRUE(TabletMetaManager::remove(dir.get(), 102, 5555).ok());
+    ASSERT_TRUE(cancel(second).ok());
+
+    // A shutdown child can still be queued even after the disk key has gone.
+    auto delayed = mgr->load_tablet_from_meta(dir.get(), 102, 4444, first_child, false, false,
+                                              false, false);
+    ASSERT_TRUE(delayed.is<ErrorCode::TABLE_ALREADY_DELETED_ERROR>()) << delayed;
+    EXPECT_FALSE(cancel(second).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(third).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(104));
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(open_second_dir().ok());
+    ASSERT_TRUE(open_extra_dir("third", third_dir).ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(second_dir->load().ok());
+    ASSERT_TRUE(third_dir->load().ok());
+    ASSERT_TRUE(cancel(second).ok());
+
+    // A duplicate B is ambiguous even with an identical durable cancellation.
+    auto copy = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(second_dir.get(), 101, 3333, copy).ok());
+    std::string bytes;
+    copy->serialize(&bytes);
+    auto duplicate = mgr->load_tablet_from_meta(second_dir.get(), 101, 3333, bytes, false, false,
+                                                false, false);
+    ASSERT_TRUE(duplicate.is<ErrorCode::TABLE_ALREADY_DELETED_ERROR>()) << duplicate;
+    EXPECT_FALSE(cancel(second).ok());
+    EXPECT_FALSE(mgr->switch_changelog_pair(third).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(104));
+
+    // Reload the real headers in reverse order to discard the injected duplicate.
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(open_second_dir().ok());
+    ASSERT_TRUE(open_extra_dir("third", third_dir).ok());
+    ASSERT_TRUE(second_dir->load().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(third_dir->load().ok());
+    ASSERT_TRUE(cancel(second).ok());
+    EXPECT_FALSE(cancel(op).ok());
+    // Reusing either A identifier must also fail in reverse load order.
+    auto reused = third;
+    reused.companion.__set_tablet_id(102);
+    EXPECT_FALSE(mgr->switch_changelog_pair(reused).ok());
+    reused = third;
+    reused.companion.__set_replica_id(202);
+    EXPECT_FALSE(mgr->switch_changelog_pair(reused).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(104));
+    ASSERT_TRUE(mgr->switch_changelog_pair(third).ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(104));
+    EXPECT_EQ(third_dir.get(), mgr->get_tablet(104)->data_dir());
+    EXPECT_FALSE(cancel(second).ok());
+    EXPECT_EQ(live_uid, mgr->get_tablet(101)->tablet_uid());
+    ASSERT_TRUE(cancel(third).ok());
 }
 
 TEST_F(ChangelogPairManagerTest, MigrationWaitsForInterruptedCancellationAndCompanionSweep) {
