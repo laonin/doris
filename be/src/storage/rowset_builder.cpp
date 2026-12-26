@@ -19,6 +19,7 @@
 
 #include <brpc/controller.h>
 #include <fmt/format.h>
+#include <gen_cpp/olap_file.pb.h>
 
 #include <chrono>
 #include <filesystem>
@@ -353,6 +354,15 @@ Status BaseRowsetBuilder::submit_calc_delete_bitmap_task() {
                 _delete_bitmap->get_delete_bitmap_count(), _delete_bitmap->cardinality(),
                 rowset_writer()->num_rows_updated(), rowset_writer()->num_rows_new_added(),
                 rowset_writer()->num_rows_deleted(), rowset_writer()->num_rows());
+        return Status::OK();
+    }
+
+    // If another upsert publishes 1 after we flushed 2 against 0, the before image
+    // must change from 0 to 1. The commit pass updates only the bitmap and would
+    // consume that new rowset. Keep the flush snapshot so publish can rewrite both
+    // the data and the changelog. Same-load segment conflicts were handled above.
+    if (!_attach_rowset_ids.empty() && _changelog_column_mappings != nullptr &&
+        _changelog_column_mappings->need_historical_value()) {
         return Status::OK();
     }
 
