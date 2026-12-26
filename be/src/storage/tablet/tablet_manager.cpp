@@ -2231,9 +2231,24 @@ static Status verify_moved_cancellation(Tablet* base, const TChangelogPairReques
     return Status::OK();
 }
 
+static constexpr char kPrepareChangelogPair[] = "prepare changelog pair";
+
+// The shard is exclusive here. During the shared-to-exclusive handoff, direct
+// CREATE and metadata reload must not claim either reserved ID. Drop, clone
+// and migration already acquire the transition registration themselves.
+Status TabletManager::_check_changelog_map_change(TTabletId id) {
+    auto& shard = _get_tablets_shard(id);
+    std::lock_guard lock(shard.lock_for_transition);
+    auto it = shard.tablets_under_transition.find(id);
+    if (it != shard.tablets_under_transition.end() &&
+        std::get<0>(it->second) == kPrepareChangelogPair) {
+        return Status::Aborted("Changelog preparation owns this tablet");
+    }
+    return Status::OK();
+}
+
 // Staged companions are never created through the legacy CREATE path: it binds
-// immediately. Hold the destination shard across lookup and creation/deletion,
-// and pin the base mapping while checking the replica and path.
+// immediately. Hold both transition registrations through map installation.
 Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
     ChangelogPairPB identity;
     RETURN_IF_ERROR(parse_changelog_pair(op, &identity));
@@ -2247,12 +2262,12 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
     const auto& req = op.companion;
     // Serialize jobs targeting different destinations on the same base and
     // refuse concurrent clone, migration or drop instead of waiting for them.
-    RETURN_IF_ERROR(register_transition_tablet(req.base_tablet_id, "switch changelog pair"));
-    Defer release_base(
-            [&] { unregister_transition_tablet(req.base_tablet_id, "switch changelog pair"); });
-    RETURN_IF_ERROR(register_transition_tablet(req.tablet_id, "switch changelog pair"));
-    Defer release_companion(
-            [&] { unregister_transition_tablet(req.tablet_id, "switch changelog pair"); });
+    const bool prepare = op.action == TChangelogPairAction::PREPARE;
+    const char* reason = prepare ? kPrepareChangelogPair : "switch changelog pair";
+    RETURN_IF_ERROR(register_transition_tablet(req.base_tablet_id, reason));
+    Defer release_base([&] { unregister_transition_tablet(req.base_tablet_id, reason); });
+    RETURN_IF_ERROR(register_transition_tablet(req.tablet_id, reason));
+    Defer release_companion([&] { unregister_transition_tablet(req.tablet_id, reason); });
 
     // Keep the retired owner pinned against trash sweep until the decision is saved.
     // Both the old CANCEL retry and its successor must prove the original sweep.
@@ -2392,14 +2407,13 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
             }
         }
     }
-    // Publication and catch-up never modify the tablet map. Keep lookups running even
-    // when both tablet ids fall on the same shard.
+    // PREPARE builds a private tablet. Only the final map insertion needs an
+    // exclusive shard, even when both IDs share the same shard.
     std::unique_lock destination(dest, std::defer_lock);
     std::shared_lock lookup(dest, std::defer_lock);
     std::shared_lock origin(source, std::defer_lock);
-    const bool read_only_map = op.action == TChangelogPairAction::PUBLISH ||
-                               op.action == TChangelogPairAction::CATCH_UP;
-    const bool pinned = read_only_map ? lookup.try_lock() : destination.try_lock();
+    const bool pinned = op.action == TChangelogPairAction::CANCEL ? destination.try_lock()
+                                                                 : lookup.try_lock();
     if (!pinned || (&source != &dest && !origin.try_lock())) {
         return Status::Aborted("Changelog pair shard busy");
     }
@@ -2484,7 +2498,7 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
         return _drop_tablet(req.tablet_id, req.replica_id, false, false, true,
                             /*shutdown_saved=*/true);
     }
-    if (op.action == TChangelogPairAction::PREPARE && !companion) {
+    if (prepare && !companion) {
         RuntimeProfile profile("PrepareChangelog");
         // A single empty rowset covers [0, start_version]. No schema conversion
         // or scan of the base rowsets is scheduled.
@@ -2492,6 +2506,42 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
                                                        &profile, &identity);
         if (!staged || staged->num_rows() != 0 || staged->max_version().second != req.version) {
             return Status::Aborted("Failed to initialize empty changelog companion");
+        }
+
+        // The child header is durable. Release every shared map lock before
+        // taking the exclusive one, including a previous cancellation shard.
+        // No try-lock failure may strand a durable child outside the map.
+        if (old_shard.owns_lock()) {
+            old_shard.unlock();
+        }
+        if (origin.owns_lock()) {
+            origin.unlock();
+        }
+        lookup.unlock();
+        TEST_SYNC_POINT("TabletManager::prepare:before_install");
+        if (&source == &dest) {
+            destination.lock();
+        } else {
+            std::lock(destination, origin);
+        }
+        if (_get_tablet_unlocked(req.base_tablet_id) != base || !base->is_used() ||
+            base->data_dir() != dir || _check_tablet_id_exist_unlocked(req.tablet_id)) {
+            return Status::Aborted("Changelog pair changed before installation");
+        }
+        RETURN_IF_ERROR(_add_tablet_unlocked(req.tablet_id, staged, /*update_meta=*/false,
+                                             /*force=*/false, &profile));
+        destination.unlock();
+        // A busy writer can defer acknowledgement, never installation. A retry
+        // will find the private child and verify both identities again.
+        std::shared_lock header(base->get_header_lock(), std::try_to_lock);
+        if (!header) {
+            return Status::Aborted("Changelog base busy after installation");
+        }
+        RETURN_IF_ERROR(check_changelog_base(op, base.get()));
+        const auto& owner = base->tablet_meta()->changelog_pair();
+        if (!owner || owner->phase() != ChangelogPairPB::PREPARED ||
+            !changelog_pair::matches(*owner, identity)) {
+            return Status::Aborted("Changelog owner changed after installation");
         }
     }
     return Status::OK();
@@ -2585,6 +2635,7 @@ Status TabletManager::create_tablet(const TCreateTabletReq& request, std::vector
         }
     }
 
+    RETURN_IF_ERROR(_check_changelog_map_change(tablet_id));
     TabletSharedPtr base_tablet = nullptr;
     // base_tablet_id is used by alter/restore and colocated changelog creation.
     if (has_base_tablet) {
@@ -2740,9 +2791,10 @@ TabletSharedPtr TabletManager::_internal_create_tablet_unlocked(
                 LOG(WARNING) << "failed to persist changelog companion " << new_tablet_id << ": " << res;
                 return nullptr;
             }
+            // Still private. PREPARE installs it under a short exclusive map lock.
+            return tablet;
         }
-        res = _add_tablet_unlocked(new_tablet_id, tablet, /*update_meta=*/pair == nullptr, false,
-                                    profile);
+        res = _add_tablet_unlocked(new_tablet_id, tablet, /*update_meta=*/true, false, profile);
         COUNTER_UPDATE(add_tablet_timer, static_cast<int64_t>(watch.reset()));
         if (!res.ok()) {
             LOG(WARNING) << "fail to add tablet to StorageEngine. res=" << res;
@@ -3492,6 +3544,7 @@ Status TabletManager::load_tablet_from_meta(DataDir* data_dir, TTabletId tablet_
 
     RuntimeProfile profile("CreateTablet");
     std::lock_guard<std::shared_mutex> wrlock(_get_tablets_shard_lock(tablet_id));
+    RETURN_IF_ERROR(_check_changelog_map_change(tablet_id));
     RETURN_NOT_OK_STATUS_WITH_WARN(
             _add_tablet_unlocked(tablet_id, tablet, update_meta, force, &profile),
             absl::Substitute("fail to add tablet. tablet=$0", tablet->tablet_id()));

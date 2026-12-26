@@ -290,6 +290,10 @@ private:
     TabletSharedPtr _get_tablet_unlocked(TTabletId tablet_id, bool include_deleted,
                                          std::string* err, bool* missing = nullptr);
 
+    Status _check_changelog_map_change(TTabletId id);
+
+    // With a pair, the caller holds shared map locks and receives a durable
+    // private tablet to insert. Ordinary CREATE holds the write lock throughout.
     TabletSharedPtr _internal_create_tablet_unlocked(const TCreateTabletReq& request,
                                                      const bool is_schema_change,
                                                      const bool is_colocated_changelog,
