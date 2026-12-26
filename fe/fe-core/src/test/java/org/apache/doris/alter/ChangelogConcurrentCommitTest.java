@@ -479,6 +479,31 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void rollbackDuringActivationAdmissionGetsFreshEvidenceInTheSameVisit() throws Exception {
+        handoff("journalScheduleLateAbort");
+    }
+
+    @Test
+    void secondRollbackAtAdmissionDefersWithoutSpinningOrOfferingStaleEvidence() throws Exception {
+        handoff("journalScheduleLateChurn");
+    }
+
+    @Test
+    void missingNewReceiptAfterLateRollbackCannotReuseTheOldProof() throws Exception {
+        handoff("journalScheduleLateLost");
+    }
+
+    @Test
+    void lateRollbackRespectsTheRecoveryVisitBudget() throws Exception {
+        handoff("journalScheduleLateBudget");
+    }
+
+    @Test
+    void prefixAndAdmissionRollbacksShareOneRefresh() throws Exception {
+        handoff("journalScheduleLateAfterPrefix");
+    }
+
+    @Test
     void recurringRollbacksDoNotSpinOrActivateOnStaleEvidence() throws Exception {
         handoff("journalScheduleChurn");
     }
@@ -674,8 +699,27 @@ class ChangelogConcurrentCommitTest {
                 var calls = new java.util.concurrent.atomic.AtomicInteger();
                 int count = pass.job.getPlacement().getPairs().size();
                 boolean churn = "journalScheduleChurn".equals(mode);
-                boolean rollback = churn || "journalScheduleAbort".equals(mode);
-                int expected = rollback ? 2 * count : count;
+                boolean late = mode.startsWith("journalScheduleLate");
+                boolean exhausted = "journalScheduleLateBudget".equals(mode);
+                boolean repeat = "journalScheduleLateChurn".equals(mode);
+                boolean lost = "journalScheduleLateLost".equals(mode);
+                boolean both = "journalScheduleLateAfterPrefix".equals(mode);
+                boolean rollback = churn || "journalScheduleAbort".equals(mode) || both;
+                int expected = rollback || (late && !exhausted) ? 2 * count : count;
+                AtomicLong admissions = new AtomicLong();
+                if (late) {
+                    // The previous sample already has all receipts. A writer starts and
+                    // rolls back while the FE checks membership, before any journal offer.
+                    Mockito.when(fe.supportsOnlineChangelog()).thenAnswer(call -> {
+                        long attempt = admissions.incrementAndGet();
+                        if (attempt == 1 || (repeat && attempt == 2)) {
+                            Assertions.assertTrue(queue.isEmpty());
+                            Assertions.assertEquals(both || attempt == 2 ? 2 * count : count, calls.get());
+                            abortDuringPrefix(old, leader, pass.job, Math.toIntExact(attempt));
+                        }
+                        return true;
+                    });
+                }
                 ChangelogStagedSchema.PairSender sender = (backend, request) -> {
                     Assertions.assertEquals(TChangelogPairAction.CATCH_UP, request.getAction());
                     Assertions.assertEquals(pass.job.getJobId(), request.getJobId());
@@ -683,11 +727,23 @@ class ChangelogConcurrentCommitTest {
                     if ((rollback && call == 0) || (churn && call == count)) {
                         abortDuringPrefix(old, leader, pass.job, call);
                     }
+                    if (lost && call == count) {
+                        throw new org.apache.thrift.TException("lost fresh prefix reply");
+                    }
                     return new TStatus(TStatusCode.OK);
                 };
-                recovery.schedule(leader, Runnable::run, sender);
+                if (late) {
+                    recovery.schedule(leader, Runnable::run, sender, exhausted ? 0 : TimeUnit.MINUTES.toNanos(1));
+                    if (repeat || both || exhausted || lost) {
+                        Assertions.assertEquals(repeat ? 2L : 1L, admissions.get());
+                    } else {
+                        Assertions.assertTrue(admissions.get() >= 1);
+                    }
+                } else {
+                    recovery.schedule(leader, Runnable::run, sender);
+                }
                 Assertions.assertEquals(expected, calls.get());
-                if (churn) {
+                if (churn || exhausted || repeat || both || lost) {
                     Assertions.assertTrue(queue.isEmpty());
                     Mockito.verify(journal, Mockito.never()).tryChangelogActivation(Mockito.any());
                     return null;
@@ -1584,7 +1640,7 @@ class ChangelogConcurrentCommitTest {
                     || mode.startsWith("journalCrash") || "delayed".equals(mode)
                     || "confirmed".equals(mode) || "removed".equals(mode) || "replayCommitted".equals(mode)
                     || "journalReady".equals(mode) || "journalSchedule".equals(mode)
-                    || "journalScheduleAbort".equals(mode) || reopen;
+                    || "journalScheduleAbort".equals(mode) || "journalScheduleLateAbort".equals(mode) || reopen;
             Assertions.assertEquals("lastWriter".equals(mode), admitted.get() > 0);
             if (!successful) {
                 Assertions.assertNull(accepted);

@@ -320,7 +320,20 @@ public final class ChangelogPreparation {
             }
         }
 
+        // Distinguish a discarded observation from a journal that declined an offer.
+        // Only the former can be refreshed within this visit.
+        private record Admission(EditLog journal, PreparedActivation prepared) {
+            EditLog.EditLogItem offer() throws AnalysisException, IOException {
+                return prepared == null ? null : journal.tryChangelogActivation(prepared);
+            }
+        }
+
         static EditLog.EditLogItem tryActivate(Env env, CatchUpPass pass) throws AnalysisException, IOException {
+            Admission admission = admit(env, pass);
+            return admission == null ? null : admission.offer();
+        }
+
+        private static Admission admit(Env env, CatchUpPass pass) throws AnalysisException, IOException {
             if (pass.proof == null || pass.proof.env != env || !Config.enable_feature_changelog
                     || Config.forbid_running_alter_job || env != Env.getCurrentEnv()
                     || !env.isReady() || !env.isMaster() || env.getEpoch() != pass.cut.epoch) {
@@ -331,8 +344,7 @@ public final class ChangelogPreparation {
             if (journal == null) {
                 return null;
             }
-            PreparedActivation prepared = pass.prepareActivation();
-            return prepared == null ? null : journal.tryChangelogActivation(prepared);
+            return new Admission(journal, pass.prepareActivation());
         }
 
         private static boolean hasPrivatePage(Env env, long epoch, ChangelogSwitchInfo hint, CatchUpPass pass) {
@@ -434,19 +446,39 @@ public final class ChangelogPreparation {
                 // then changes without advancing a version. Observe the table once
                 // more with a fresh transaction check and fresh replica receipts.
                 // Never wait for a writer or loop if the second sample also changes.
-                if (pass != null && pass.activation == null
+                boolean refreshed = pass != null && pass.activation == null
                         && (pass.prefixAdvanced || pass.commitStatus == CommitStatus.CHANGED)
                         && pass.requested == pass.acknowledged
                         && pass.derivedTransactions == 0 && pass.cursor.isComplete()
                         && pass.cursor.getAfter().equals(pass.cut.committed)
-                        && ChangelogStagedSchema.isCurrent(env, table, pass.job)) {
+                        && ChangelogStagedSchema.isCurrent(env, table, pass.job);
+                if (refreshed) {
                     pass = resumeAt(env, table, sender, System.currentTimeMillis(), pass, this);
                 }
                 if (pass != null && ChangelogStagedSchema.isCurrent(env, table, pass.job)) {
                     observations.put(hint.getTableId(), pass);
                     // The next visit discovers the installed decision only after the flusher's
                     // durable receipt. Keep tracking the hint even when the offer wins.
-                    if (tryActivate(env, pass) != null) {
+                    Admission admission = admit(env, pass);
+                    if (admission == null) {
+                        return;
+                    }
+                    if (admission.prepared() == null && !refreshed && System.nanoTime() - start < pageBudgetNanos
+                            && admission.journal() == env.getEditLog() && pass.writerChangedBeforeOffer()) {
+                        // The writer overtook admission or serialization. Share the prefix
+                        // refresh budget. Use only the cursor to schedule revalidation,
+                        // never the old evidence or the prior admission.
+                        ChangelogSwitchInfo expectedJob = pass.job;
+                        observations.remove(hint.getTableId());
+                        pass = resumeAt(env, table, sender, System.currentTimeMillis(), pass, this);
+                        if (pass == null || pass.job != expectedJob || pass.cut == null || pass.cut.epoch != epoch
+                                || !ChangelogStagedSchema.isCurrent(env, table, pass.job)) {
+                            return;
+                        }
+                        observations.put(hint.getTableId(), pass);
+                        admission = admit(env, pass);
+                    }
+                    if (admission != null && admission.offer() != null) {
                         observations.remove(hint.getTableId());
                     }
                 } else {
@@ -1351,6 +1383,23 @@ public final class ChangelogPreparation {
             }
             JournalBatch.Entity entity = activation.serializeForReplay();
             return matchesObservation() ? new PreparedActivation(this, entity) : null;
+        }
+
+        private boolean writerChangedBeforeOffer() throws AnalysisException {
+            OlapTable table = proof.table;
+            Env env = proof.env;
+            if (!env.isReady() || !env.isMaster() || env.getEpoch() != cut.epoch
+                    || job.expiredAt(System.currentTimeMillis()) || !table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                return false;
+            }
+            try {
+                return !table.hasChangelogLockWaiters() && table.getChangelogPlanEpoch() == proof.planEpoch
+                        && table.getChangelogSwitchIntent() == job
+                        && env.getGlobalTransactionMgr().recheckChangelogCommits(table, proof.check)
+                                == CommitStatus.CHANGED;
+            } finally {
+                table.readUnlock();
+            }
         }
 
         private boolean matchesObservation() throws AnalysisException {
