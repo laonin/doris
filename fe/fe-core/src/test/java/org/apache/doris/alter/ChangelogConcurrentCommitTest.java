@@ -469,6 +469,11 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void schedulerActivatesWhileAnotherTableHasASealedStream() throws Exception {
+        handoff("journalScheduleSealedOther");
+    }
+
+    @Test
     void schedulerRechecksTheFrozenCutBeforeTheNextTransaction() throws Exception {
         handoff("journalSchedule");
     }
@@ -1414,6 +1419,17 @@ class ChangelogConcurrentCommitTest {
             Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
             OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
             setupTable(db, table);
+            boolean sealedOther = "journalScheduleSealedOther".equals(mode);
+            OlapTable destination = null;
+            long stream = -1;
+            long before = -1;
+            if (sealedOther) {
+                destination = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId1);
+                before = destination.getPartition(CatalogTestUtil.testPartitionId1).getCommittedVersion();
+                stream = beginStream(global, db, destination, "pending_other_table");
+                global.registerWriteSchema(db.getId(), stream, TxnWriteSchemaSnapshot.capture(destination, false));
+                precommitOtherTable(global, db, destination, stream);
+            }
             OlapTable snapshot = null;
             if ("schemaSnapshot".equals(mode)) {
                 table.readLock();
@@ -1650,7 +1666,7 @@ class ChangelogConcurrentCommitTest {
                     table.writeUnlock();
                 }
             }
-            boolean successful = snapshot != null || mode.startsWith("journalPublished")
+            boolean successful = sealedOther || snapshot != null || mode.startsWith("journalPublished")
                     || mode.startsWith("journalCrash") || "delayed".equals(mode)
                     || "confirmed".equals(mode) || "removed".equals(mode) || "replayCommitted".equals(mode)
                     || "journalReady".equals(mode) || "journalSchedule".equals(mode)
@@ -1736,6 +1752,20 @@ class ChangelogConcurrentCommitTest {
                     Assertions.assertTrue(pass.activation.sameActivation(table.captureChangelogActivation(job.getJobId())));
                 } else {
                     Assertions.assertSame(pass.activation, table.captureChangelogActivation(job.getJobId()));
+                }
+                if (sealedOther) {
+                    // The target writer has already committed on the new mapping. Complete
+                    // the other table's original transaction without registering another sink.
+                    Assertions.assertEquals(TransactionStatus.PRECOMMITTED,
+                            log.getTransaction(stream).getTransactionStatus());
+                    global.commitTransaction2PC(db, List.of(destination), stream, 1000);
+                    Assertions.assertEquals(TransactionStatus.COMMITTED,
+                            log.getTransaction(stream).getTransactionStatus());
+                    Assertions.assertTrue(log.getTransaction(stream).getChangelogWriteMappings(stream).isEmpty());
+                    Assertions.assertEquals(before + 1,
+                            destination.getPartition(CatalogTestUtil.testPartitionId1).getCommittedVersion());
+                    Assertions.assertEquals(a + 1, first.getCommittedVersion());
+                    Assertions.assertEquals(b + 1, second.getCommittedVersion());
                 }
                 Assertions.assertArrayEquals(pass.activation.serializeForReplay().getBinaryData(), raw);
                 var input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(raw));
@@ -1934,6 +1964,14 @@ class ChangelogConcurrentCommitTest {
         }
     }
 
+    private static void precommitOtherTable(GlobalTransactionMgr global, Database db, OlapTable other, long id)
+            throws Exception {
+        var reports = List.of(new TabletCommitInfo(CatalogTestUtil.testTabletId1, CatalogTestUtil.testBackendId1),
+                new TabletCommitInfo(CatalogTestUtil.testTabletId1, CatalogTestUtil.testBackendId2),
+                new TabletCommitInfo(CatalogTestUtil.testTabletId1, CatalogTestUtil.testBackendId3));
+        global.preCommitTransaction2PC(db, List.of(other), id, reports, 1000, null);
+    }
+
     @Test
     void unrelatedTwoPhaseStreamStopsDeferringCutOnlyAfterItsDestinationIsSealed() throws Exception {
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
@@ -1953,10 +1991,7 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertFalse(joining.canFreeze(job, global));
             var partition = other.getPartition(CatalogTestUtil.testPartitionId1);
             long previous = partition.getCommittedVersion();
-            var reports = List.of(new TabletCommitInfo(CatalogTestUtil.testTabletId1, CatalogTestUtil.testBackendId1),
-                    new TabletCommitInfo(CatalogTestUtil.testTabletId1, CatalogTestUtil.testBackendId2),
-                    new TabletCommitInfo(CatalogTestUtil.testTabletId1, CatalogTestUtil.testBackendId3));
-            global.preCommitTransaction2PC(db, List.of(other), id, reports, 1000, null);
+            precommitOtherTable(global, db, other, id);
             String image = GsonUtils.GSON.toJson(log.getTransaction(id));
             var sealed = global.inspectChangelogCommits(job);
             Assertions.assertTrue(sealed.stillClearFor(job), "sealed stream only writes the other table");
