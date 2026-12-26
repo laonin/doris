@@ -41,6 +41,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.lock.MonitoredReentrantLock;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.journal.JournalEntity;
@@ -76,6 +77,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -322,22 +324,38 @@ class ChangelogSwitchInfoTest {
                 Map.of(4L, 2L, 5L, 1L), active.getChangelogConfig(), off);
     }
 
+    private enum StreamChange {
+        NONE, CLOSE, RENAME, REUSE_NAME
+    }
+
+    @Test
+    void streamCannotFollowRenamedConsumerDatabase() throws Exception {
+        createStreamAcrossDatabaseLock(41, StreamChange.RENAME);
+    }
+
+    @Test
+    void streamCannotSwitchToAnotherConsumerDatabaseWithTheOldName() throws Exception {
+        createStreamAcrossDatabaseLock(41, StreamChange.REUSE_NAME);
+    }
+
     @Test
     void streamCannotRegisterAfterCloseWhileWaitingForConsumerDatabase() throws Exception {
-        createStreamAcrossDatabaseLock(41, true);
+        createStreamAcrossDatabaseLock(41, StreamChange.CLOSE);
     }
 
     @Test
     void streamCannotRegisterAfterCloseWithPeriodZero() throws Exception {
-        createStreamAcrossDatabaseLock(0, true);
+        createStreamAcrossDatabaseLock(0, StreamChange.CLOSE);
     }
 
     @Test
     void streamRegistersOnUnchangedBaseWithoutHoldingSourceAcrossJournal() throws Exception {
-        createStreamAcrossDatabaseLock(41, false);
+        createStreamAcrossDatabaseLock(41, StreamChange.NONE);
     }
 
-    private void createStreamAcrossDatabaseLock(long period, boolean close) throws Exception {
+    private void createStreamAcrossDatabaseLock(long period, StreamChange change) throws Exception {
+        boolean close = change == StreamChange.CLOSE;
+        boolean rename = change == StreamChange.RENAME || change == StreamChange.REUSE_NAME;
         long start = period == 0 ? 0 : START;
         OlapTable active = recording(table, period, start, 16);
         active.setQualifiedDbName("source");
@@ -345,7 +363,9 @@ class ChangelogSwitchInfoTest {
         InternalCatalog catalog = Mockito.mock(InternalCatalog.class, Mockito.CALLS_REAL_METHODS);
         Mockito.doReturn(db).when(catalog).getDbNullable("source");
         Mockito.doReturn(db).when(catalog).getDbNullable(1L);
-        Mockito.doReturn(consumers).when(catalog).getDbNullable("consumers");
+        Database spare = new Database(10, "spare");
+        Deencapsulation.setField(catalog, "fullNameToDb",
+                new ConcurrentHashMap<>(Map.of("consumers", consumers, "spare", spare)));
         Mockito.when(db.getCatalog()).thenReturn(catalog);
         Mockito.when(db.getId()).thenReturn(1L);
         Mockito.when(db.getFullName()).thenReturn("source");
@@ -374,6 +394,16 @@ class ChangelogSwitchInfoTest {
                 Assertions.assertFalse(active.hasChangelog());
                 return call.callRealMethod();
             }).when(consumers).writeLockOrDdlException();
+        } else if (rename) {
+            Deencapsulation.setField(catalog, "lock", new MonitoredReentrantLock(true));
+            Mockito.doAnswer(call -> {
+                // The first lookup selected database 9. Finish RENAME before CREATE obtains its lock.
+                catalog.renameDatabase("consumers", "archive");
+                if (change == StreamChange.REUSE_NAME) {
+                    catalog.renameDatabase("spare", "consumers");
+                }
+                return call.callRealMethod();
+            }).when(consumers).writeLockOrDdlException();
         } else {
             Mockito.doAnswer(call -> {
                 Assertions.assertTrue(consumers.isWriteLockHeldByCurrentThread());
@@ -398,6 +428,20 @@ class ChangelogSwitchInfoTest {
                 Assertions.assertNotNull(active.getRetiredChangelogPeriod(period));
                 Assertions.assertNull(consumers.getTableNullable(80L));
                 Mockito.verifyNoInteractions(streams, log);
+            } else if (rename) {
+                DdlException failure = Assertions.assertThrows(DdlException.class,
+                        () -> catalog.createTableStream(command));
+                Assertions.assertTrue(failure.getMessage().contains("Destination database changed"),
+                        failure.getMessage());
+                Assertions.assertSame(consumers, catalog.getDbNullable("archive"));
+                Assertions.assertSame(change == StreamChange.REUSE_NAME ? spare : null,
+                        catalog.getDbNullable("consumers"));
+                Assertions.assertNull(consumers.getTableNullable(80L));
+                Assertions.assertNull(spare.getTableNullable(80L));
+                Mockito.verifyNoInteractions(streams);
+                Mockito.verify(log, Mockito.never()).logCreateTable(Mockito.any());
+                Mockito.verify(log, Mockito.times(change == StreamChange.REUSE_NAME ? 2 : 1))
+                        .logDatabaseRename(Mockito.any());
             } else {
                 catalog.createTableStream(command);
                 Assertions.assertNotNull(consumers.getTableNullable(80L));

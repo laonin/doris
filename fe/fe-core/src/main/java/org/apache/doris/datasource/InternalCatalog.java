@@ -4388,6 +4388,10 @@ public class InternalCatalog implements CatalogIf<Database> {
                 db.writeLockOrDdlException();
             }
             try {
+                // RENAME can leave the locked database alive and bind the requested name to another database.
+                if (local && getDbNullable(dbName) != db) {
+                    throw new DdlException("Destination database changed while creating Table Stream: " + dbName);
+                }
                 if (!local) {
                     baseTable.readLock();
                 } else if (!baseTable.tryReadLock(0, TimeUnit.MILLISECONDS)) {
