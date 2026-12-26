@@ -20,6 +20,7 @@
 #include <gen_cpp/Types_types.h>
 
 #include <functional>
+#include <optional>
 #include <string>
 
 #include "common/status.h"
@@ -42,6 +43,12 @@ class TabletMetaManager {
 public:
     static Status get_meta(DataDir* store, TTabletId tablet_id, TSchemaHash schema_hash,
                            TabletMetaSharedPtr tablet_meta);
+
+    static Status save_preparation(DataDir* dir, const ChangelogPreparationPB& record);
+    static Status read_preparation(DataDir* dir, int64_t tablet, const PUniqueId& uid,
+                                   std::optional<ChangelogPreparationPB>* result);
+    static Status overlay_preparation(DataDir* dir, TabletMetaPB* owner);
+    static Status recover_preparations(DataDir* dir);
 
     static Status get_json_meta(DataDir* store, TTabletId tablet_id, TSchemaHash schema_hash,
                                 std::string* json_meta);

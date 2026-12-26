@@ -24,6 +24,8 @@
 
 #include <boost/algorithm/string/trim.hpp>
 #include <fstream>
+#include <limits>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -35,6 +37,7 @@
 #include "storage/data_dir.h"
 #include "storage/olap_define.h"
 #include "storage/olap_meta.h"
+#include "storage/tablet/changelog_pair.h"
 #include "storage/utils.h"
 
 namespace rocksdb {
@@ -48,6 +51,115 @@ struct WriteOptions;
 } // namespace rocksdb
 namespace doris {
 using namespace ErrorCode;
+
+// The per-incarnation key contains no mutable versions. A later PREPARE may
+// replace it only after the matching cancellation was synced in the owner.
+static constexpr std::string_view PREPARATION_PREFIX = "changelog_prepare_v1_";
+
+static std::string preparation_key(int64_t tablet, const PUniqueId& uid) {
+    return fmt::format("{}{}_{}_{}", PREPARATION_PREFIX, tablet, uid.hi(), uid.lo());
+}
+
+Status TabletMetaManager::save_preparation(DataDir* dir, const ChangelogPreparationPB& record) {
+    if (!changelog_pair::valid_preparation(record) ||
+        static_cast<uint64_t>(record.prepared().path_hash()) != dir->path_hash()) {
+        return Status::Aborted("Invalid changelog preparation");
+    }
+    auto key = preparation_key(record.prepared().base_tablet_id(), record.base_uid());
+    return dir->get_meta()->put(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, key,
+                                record.SerializeAsString(), true);
+}
+
+Status TabletMetaManager::read_preparation(DataDir* dir, int64_t tablet, const PUniqueId& uid,
+                                            std::optional<ChangelogPreparationPB>* result) {
+    result->reset();
+    const auto key = preparation_key(tablet, uid);
+    std::string bytes;
+    auto status = dir->get_meta()->get(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, key, &bytes);
+    if (status.is<META_KEY_NOT_FOUND>()) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(status);
+    ChangelogPreparationPB record;
+    if (!record.ParseFromString(bytes) || !changelog_pair::valid_preparation(record) ||
+        preparation_key(record.prepared().base_tablet_id(), record.base_uid()) != key ||
+        static_cast<uint64_t>(record.prepared().path_hash()) != dir->path_hash()) {
+        return Status::Aborted("Unverified changelog preparation");
+    }
+    result->emplace(std::move(record));
+    return Status::OK();
+}
+
+static Status apply_preparation(const ChangelogPreparationPB& record, TabletMetaPB* owner,
+                                uint64_t path) {
+    using State = changelog_pair::PreparationState;
+    const auto state = changelog_pair::resolve_preparation(record, *owner, path);
+    if (state == State::CONFLICT) {
+        return Status::Aborted("Conflicting changelog preparation owner");
+    }
+    if (state == State::INSTALL) {
+        *owner->mutable_changelog_pair() = record.prepared();
+    }
+    return Status::OK();
+}
+
+Status TabletMetaManager::overlay_preparation(DataDir* dir, TabletMetaPB* owner) {
+    if (owner->tablet_role() != TABLET_ROLE_DATA || !owner->has_tablet_uid()) {
+        return Status::OK();
+    }
+    std::optional<ChangelogPreparationPB> record;
+    RETURN_IF_ERROR(read_preparation(dir, owner->tablet_id(), owner->tablet_uid(), &record));
+    return record ? apply_preparation(*record, owner, dir->path_hash()) : Status::OK();
+}
+
+// Cold load only, before replay of PUBLISHED receipts. RocksDB iterators
+// must not be used to rewrite unrelated (or stale) snapshots of the owner.
+Status TabletMetaManager::recover_preparations(DataDir* dir) {
+    constexpr auto cf = ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX;
+    auto* store = dir->get_meta();
+    std::vector<ChangelogPreparationPB> records;
+    bool valid = true;
+    RETURN_IF_ERROR(store->iterate(cf, std::string(PREPARATION_PREFIX),
+            [&](std::string_view key, std::string_view bytes) {
+                auto& record = records.emplace_back();
+                valid = bytes.size() <= std::numeric_limits<int>::max() &&
+                        record.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())) &&
+                        changelog_pair::valid_preparation(record) &&
+                        preparation_key(record.prepared().base_tablet_id(), record.base_uid()) == key &&
+                        static_cast<uint64_t>(record.prepared().path_hash()) == dir->path_hash();
+                return valid;
+            }));
+    if (!valid) {
+        return Status::Aborted("Malformed changelog preparation receipt");
+    }
+    for (const auto& record : records) {
+        const auto id = record.prepared().base_tablet_id();
+        auto key = fmt::format("{}{}_{}", HEADER_PREFIX, id, record.base_schema_hash());
+        std::string bytes;
+        auto st = store->get(cf, key, &bytes);
+        if (st.is<META_KEY_NOT_FOUND>()) {
+            continue;
+        }
+        RETURN_IF_ERROR(st);
+        TabletMetaPB owner;
+        if (!owner.ParseFromString(bytes) || !owner.has_tablet_uid()) {
+            return Status::Aborted("Invalid changelog preparation header");
+        }
+        // Never resurrect a retired tablet, or claim another incarnation.
+        if (owner.tablet_state() == PB_SHUTDOWN ||
+            !(TabletUid(owner.tablet_uid()) == record.base_uid())) {
+            continue;
+        }
+        RETURN_IF_ERROR(apply_preparation(record, &owner, dir->path_hash()));
+        if (!owner.SerializeToString(&bytes)) {
+            return Status::Aborted("Cannot encode recovered preparation");
+        }
+        // Also sync an already updated header before removing its backup.
+        RETURN_IF_ERROR(store->put(cf, key, bytes, true));
+        RETURN_IF_ERROR(store->remove(cf, preparation_key(id, record.base_uid())));
+    }
+    return Status::OK();
+}
 
 // should use tablet->generate_tablet_meta_copy() method to get a copy of current tablet meta
 // there are some rowset meta in local meta store and in in-memory tablet meta
@@ -68,7 +180,13 @@ Status TabletMetaManager::get_meta(DataDir* store, TTabletId tablet_id, TSchemaH
                      << " failed.";
         return s;
     }
-    return tablet_meta->deserialize(value);
+    TabletMetaPB pb;
+    if (!pb.ParseFromString(value)) {
+        return Status::Error<INIT_FAILED>("parse tablet meta failed");
+    }
+    RETURN_IF_ERROR(overlay_preparation(store, &pb));
+    tablet_meta->init_from_pb(pb);
+    return Status::OK();
 }
 
 Status TabletMetaManager::get_json_meta(DataDir* store, TTabletId tablet_id,

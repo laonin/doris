@@ -420,6 +420,8 @@ static Status check_pending_activation(DataDir* dir, const ChangelogPairPB& tag,
 static void collect_cold_publications(DataDir* dir);
 
 Status TabletManager::recover_changelog_activations(DataDir* dir) {
+    // Publication depends on PREPARED. Neither receipt owns base rowsets.
+    RETURN_IF_ERROR(TabletMetaManager::recover_preparations(dir));
     constexpr auto cf = ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX;
     auto* store = dir->get_meta();
     // Before loading any tablet. One pass over receipt keys only. Never wait for
@@ -808,8 +810,11 @@ static Status read_pair_owner(DataDir* dir, const ChangelogPairPB& pair, int64_t
         owner->tablet_role() != TABLET_ROLE_DATA || owner->tablet_id() != pair.base_tablet_id() ||
         owner->replica_id() != pair.base_replica_id() || owner->table_id() != table_id ||
         owner->partition_id() != partition_id || !owner->has_tablet_state() ||
-        (owner->tablet_state() != PB_SHUTDOWN && owner->tablet_state() != PB_RUNNING) ||
-        !changelog_pair::valid(owner->changelog_pair())) {
+        (owner->tablet_state() != PB_SHUTDOWN && owner->tablet_state() != PB_RUNNING)) {
+        return Status::Aborted("Missing or conflicting changelog cleanup owner");
+    }
+    RETURN_IF_ERROR(TabletMetaManager::overlay_preparation(dir, owner));
+    if (!changelog_pair::valid(owner->changelog_pair())) {
         return Status::Aborted("Missing or conflicting changelog cleanup owner");
     }
     return Status::OK();
@@ -1183,10 +1188,70 @@ static bool has_visible_changelog_prefix(Tablet* tablet, int64_t target) {
     return versions.size() == static_cast<size_t>(count) && covers_changelog_prefix(versions, target);
 }
 
+// A synced intent may outlive a busy installation or a lost reply. Read it
+// outside tablet locks. The transition registration excludes a new decision.
+Status TabletManager::_resume_preparation(Tablet* base, const ChangelogPreparationPB* synced) {
+    std::optional<ChangelogPreparationPB> pending;
+    if (!synced) {
+        PUniqueId uid;
+        {
+            std::shared_lock header(base->get_header_lock(), std::try_to_lock);
+            if (!header) {
+                return Status::Aborted("Busy changelog preparation owner");
+            }
+            if (base->is_changelog_tablet()) {
+                return Status::OK();
+            }
+            uid = base->tablet_uid().to_proto();
+        }
+        RETURN_IF_ERROR(TabletMetaManager::read_preparation(base->data_dir(), base->tablet_id(),
+                                                            uid, &pending));
+        if (!pending) {
+            return Status::OK();
+        }
+        synced = &*pending;
+    }
+    // Never wait for a checkpoint or publish. Only the switch has to retry.
+    std::unique_lock header(base->get_header_lock(), std::try_to_lock);
+    if (!header || !base->is_used() || base->tablet_state() != TabletState::TABLET_RUNNING ||
+        base->is_changelog_tablet()) {
+        return Status::Aborted("Unavailable changelog preparation owner");
+    }
+    const auto& meta = base->tablet_meta();
+    std::unique_lock metadata(meta->_meta_lock, std::try_to_lock);
+    if (!metadata) {
+        return Status::Aborted("Changelog preparation checkpoint busy");
+    }
+    TabletMetaPB owner;
+    *owner.mutable_tablet_uid() = base->tablet_uid().to_proto();
+    owner.set_table_id(base->table_id());
+    owner.set_partition_id(base->partition_id());
+    owner.set_tablet_id(base->tablet_id());
+    owner.set_replica_id(base->replica_id());
+    owner.set_schema_hash(base->schema_hash());
+    owner.set_tablet_state(PB_RUNNING);
+    owner.set_tablet_role(TABLET_ROLE_DATA);
+    owner.set_in_restore_mode(meta->in_restore_mode());
+    owner.set_changelog_tablet_id(meta->changelog_tablet_id());
+    if (meta->changelog_pair()) {
+        *owner.mutable_changelog_pair() = *meta->changelog_pair();
+    }
+    using State = changelog_pair::PreparationState;
+    auto state = changelog_pair::resolve_preparation(*synced, owner, base->data_dir()->path_hash());
+    if (state == State::CONFLICT || (!pending && state == State::SUPERSEDED)) {
+        return Status::Aborted("Changelog preparation superseded or conflicting");
+    }
+    if (state == State::INSTALL) {
+        meta->set_changelog_pair(synced->prepared());
+    }
+    return Status::OK();
+}
+
 static Status record_changelog_decision(const TChangelogPairRequest& op,
                                         const ChangelogPairPB& identity, Tablet* base,
                                         Tablet* companion, bool pending_companion_write,
-                                        const ChangelogPairPB* swept_origin) {
+                                        const ChangelogPairPB* swept_origin,
+                                        std::optional<ChangelogPreparationPB>* prepare) {
     using changelog_pair::Decision;
     const auto& req = op.companion;
     auto* dir = base->data_dir();
@@ -1254,7 +1319,22 @@ static Status record_changelog_decision(const TChangelogPairRequest& op,
             }
         }
     }
-    if (decision != Decision::REPLAY) {
+    if (decision == Decision::PREPARE) {
+        // Retry after a failed child Put reuses the original durable intent.
+        const auto& previous = meta->changelog_pair();
+        if (!previous || previous->phase() != ChangelogPairPB::PREPARED) {
+            auto& record = prepare->emplace();
+            *record.mutable_base_uid() = base->tablet_uid().to_proto();
+            record.set_table_id(base->table_id());
+            record.set_partition_id(base->partition_id());
+            record.set_base_schema_hash(base->schema_hash());
+            *record.mutable_prepared() = identity;
+            if (previous) {
+                *record.mutable_previous() = *previous;
+            }
+            record.set_verified_move(swept_origin != nullptr);
+        }
+    } else if (decision != Decision::REPLAY) {
         RETURN_IF_ERROR(meta->save_changelog_pair(dir, identity));
     }
     return Status::OK();
@@ -2119,6 +2199,7 @@ Status TabletManager::_apply_changelog_publish(const TChangelogPairRequest& op,
 }
 
 Status TabletManager::check_changelog_replacement(Tablet* old_tablet) {
+    RETURN_IF_ERROR(_resume_preparation(old_tablet));
     std::shared_lock lock(old_tablet->get_header_lock(), std::try_to_lock);
     if (!lock) {
         return Status::Aborted("Busy tablet before replacement");
@@ -2134,6 +2215,7 @@ Status TabletManager::check_changelog_replacement(Tablet* old_tablet) {
 // that point would leave the original CANCEL retry on the wrong disk. The
 // transition registration excludes new pair operations throughout migration.
 Status TabletManager::check_cancelled_changelog_migration(Tablet* base) {
+    RETURN_IF_ERROR(_resume_preparation(base));
     ChangelogPairPB pair;
     {
         std::shared_lock lock(base->get_header_lock(), std::try_to_lock);
@@ -2308,6 +2390,7 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
     // A synced decision must also fence a late CANCEL while the publisher
     // waits for its next installation opportunity. No tablet lock across I/O.
     if (auto current = get_tablet(req.base_tablet_id)) {
+        RETURN_IF_ERROR(_resume_preparation(current.get()));
         std::optional<ChangelogPairPB> tag;
         {
             std::shared_lock lock(current->get_header_lock(), std::try_to_lock);
@@ -2476,9 +2559,17 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
     }
     // A skipped registration check can authorize only a durable publish replay.
     const bool unverified = inspect_writes && companion && !registration.owns_lock();
+    std::optional<ChangelogPreparationPB> receipt;
     RETURN_IF_ERROR(record_changelog_decision(op, identity, base.get(), companion.get(),
                                              pending_companion_write || unverified,
-                                             swept_origin ? &*swept_origin : nullptr));
+                                             swept_origin ? &*swept_origin : nullptr, &receipt));
+    if (receipt) {
+        // Only shared map pins and transition registrations remain. An ordinary
+        // checkpoint during the Put cannot be overwritten by a stale snapshot.
+        RETURN_IF_ERROR(TabletMetaManager::save_preparation(dir, *receipt));
+        TEST_SYNC_POINT_RETURN_WITH_VALUE("TabletManager::prepare:after_intent", Status::OK());
+        RETURN_IF_ERROR(_resume_preparation(base.get(), &*receipt));
+    }
     if (cancel && companion) {
         TEST_SYNC_POINT_RETURN_WITH_VALUE("TabletManager::cancel:before_drop", Status::OK());
         // A previous holder of the companion pointer may have installed a rowset
@@ -2604,6 +2695,11 @@ Status TabletManager::create_tablet(const TCreateTabletReq& request, std::vector
             unregister_transition_tablet(request.base_tablet_id, "create changelog");
         }
     });
+    if (is_colocated_changelog) {
+        if (auto owner = get_tablet(request.base_tablet_id)) {
+            RETURN_IF_ERROR(_resume_preparation(owner.get()));
+        }
+    }
     bool is_schema_change_or_atomic_restore = has_base_tablet && !is_colocated_changelog;
     bool need_two_lock = has_base_tablet && ((_tablets_shards_mask & request.base_tablet_id) !=
                                              (_tablets_shards_mask & tablet_id));
@@ -2954,6 +3050,12 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
 
     RETURN_IF_ERROR(register_transition_tablet(tablet_id, "drop tablet"));
     Defer defer {[&]() { unregister_transition_tablet(tablet_id, "drop tablet"); }};
+
+    if (!had_held_shard_lock) {
+        if (auto owner = get_tablet(tablet_id)) {
+            RETURN_IF_ERROR(_resume_preparation(owner.get()));
+        }
+    }
 
     // Fetch tablet which need to be dropped
     TabletSharedPtr to_drop_tablet;

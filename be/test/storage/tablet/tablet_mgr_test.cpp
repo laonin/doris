@@ -3911,6 +3911,121 @@ TEST_F(ChangelogPairManagerTest, PrepareReservesChildThroughMapHandoff) {
     EXPECT_TRUE(mgr->switch_changelog_pair(catch_up(6)).ok());
 }
 
+TEST_F(ChangelogPairManagerTest, PrepareIntentSyncAllowsCheckpointAndColdReplay) {
+    op.companion.__set_tablet_id(105); // Same map shard as the base.
+    auto writer = op;
+    History history;
+    history.keys = {51, 52, 53};
+    auto* sync = SyncPoint::get_instance();
+    const bool enabled = sync->get_enable();
+    Defer restore([&] {
+        if (!enabled) {
+            sync->disable_processing();
+        }
+    });
+    std::promise<void> saving;
+    std::promise<void> written;
+    int puts = 0;
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "OlapMeta::put:before_sync_header",
+            [&](auto&&) {
+                if (++puts == 1) {
+                    saving.set_value();
+                    EXPECT_EQ(std::future_status::ready,
+                              written.get_future().wait_for(std::chrono::seconds(15)));
+                }
+            },
+            &guard);
+    sync->enable_processing();
+    auto prepare = std::async(std::launch::async, [&] { return mgr->switch_changelog_pair(op); });
+    ASSERT_EQ(std::future_status::ready, saving.get_future().wait_for(std::chrono::seconds(5)));
+    auto status = write_history(writer, &history);
+    written.set_value();
+    ASSERT_TRUE(status.ok());
+    ASSERT_TRUE(prepare.get().ok());
+    EXPECT_EQ(2, puts);
+    sync->clear_call_back("OlapMeta::put:before_sync_header");
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(open_store().ok());
+        ASSERT_TRUE(dir->load().ok());
+        auto base = mgr->get_tablet(101);
+        ASSERT_NE(nullptr, base);
+        ASSERT_TRUE(base->tablet_meta()->changelog_pair());
+        EXPECT_EQ(5, base->tablet_meta()->changelog_pair()->start_version());
+        ASSERT_NO_FATAL_FAILURE(check_base_identity(base, writer, history));
+        ASSERT_NO_FATAL_FAILURE(check_history(base, Version(6, 6), history));
+        EXPECT_TRUE(mgr->switch_changelog_pair(op).ok());
+        ASSERT_NE(nullptr, mgr->get_tablet(105));
+    }
+    ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(6)).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, LostIntentInstallKeepsOriginalOwnerAndBlocksLegacyCreate) {
+    auto* sync = SyncPoint::get_instance();
+    const bool enabled = sync->get_enable();
+    Defer restore([&] {
+        if (!enabled) {
+            sync->disable_processing();
+        }
+    });
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "TabletManager::prepare:after_intent",
+            [&](auto&& args) {
+                *try_any_cast_ret<Status>(args) = {Status::IOError("lost install"), true};
+            },
+            &guard);
+    sync->enable_processing();
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).is<ErrorCode::IO_ERROR>());
+    sync->clear_call_back("TabletManager::prepare:after_intent");
+    ASSERT_FALSE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    ASSERT_EQ(nullptr, mgr->get_tablet(102));
+    RuntimeProfile profile("ConflictingCreate");
+    EXPECT_FALSE(mgr->create_tablet(op.companion, {dir.get()}, &profile).ok());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+    EXPECT_FALSE(mgr->switch_changelog_pair(next_job()).ok());
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(102));
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    ASSERT_TRUE(mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    check_cancelled_identity(op, *mgr->get_tablet(101)->tablet_meta()->changelog_pair());
+    EXPECT_FALSE(mgr->switch_changelog_pair(op).ok());
+}
+
+TEST_F(ChangelogPairManagerTest, RestartWithUninstalledIntentDoesNotNeedChild) {
+    auto* sync = SyncPoint::get_instance();
+    const bool enabled = sync->get_enable();
+    Defer restore([&] {
+        if (!enabled) {
+            sync->disable_processing();
+        }
+    });
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "TabletManager::prepare:after_intent",
+            [&](auto&& args) {
+                *try_any_cast_ret<Status>(args) = {Status::IOError("restart before install"), true};
+            },
+            &guard);
+    sync->enable_processing();
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).is<ErrorCode::IO_ERROR>());
+    sync->clear_call_back("TabletManager::prepare:after_intent");
+    const auto uid = mgr->get_tablet(101)->tablet_uid();
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    auto owner = mgr->get_tablet(101);
+    ASSERT_NE(nullptr, owner);
+    EXPECT_EQ(uid, owner->tablet_uid());
+    ASSERT_TRUE(owner->tablet_meta()->changelog_pair());
+    EXPECT_EQ(ChangelogPairPB::PREPARED, owner->tablet_meta()->changelog_pair()->phase());
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+    EXPECT_TRUE(mgr->switch_changelog_pair(op).ok());
+    EXPECT_NE(nullptr, mgr->get_tablet(102));
+}
+
 TEST_F(ChangelogPairManagerTest, PreparePutFailureLeavesOnlyDurableBaseIntent) {
     const auto uid = mgr->get_tablet(101)->tablet_uid();
     ASSERT_FALSE(fail_pair_put(op, 1).ok());
@@ -4094,6 +4209,15 @@ TEST_F(ChangelogPairManagerTest, FailedCancelAndShutdownPutsRetrySameCompanionAf
 TEST_F(ChangelogPairManagerTest, CompanionTagAloneCannotRebuildBaseOwnership) {
     ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
     const auto uid = mgr->get_tablet(102)->tablet_uid();
+    // Fold and retire the independent intent before removing the only
+    // remaining base evidence. The companion alone cannot authorize replay.
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    std::optional<ChangelogPreparationPB> pending;
+    ASSERT_TRUE(TabletMetaManager::read_preparation(
+                        dir.get(), 101, mgr->get_tablet(101)->tablet_uid().to_proto(), &pending)
+                        .ok());
+    ASSERT_FALSE(pending);
     auto incomplete = std::make_shared<TabletMeta>();
     ASSERT_TRUE(TabletMetaManager::get_meta(dir.get(), 101, 3333, incomplete).ok());
     incomplete->set_changelog_pair(std::nullopt);

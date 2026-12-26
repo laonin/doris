@@ -290,6 +290,8 @@ private:
     TabletSharedPtr _get_tablet_unlocked(TTabletId tablet_id, bool include_deleted,
                                          std::string* err, bool* missing = nullptr);
 
+    static Status _resume_preparation(Tablet* base,
+                                      const ChangelogPreparationPB* synced = nullptr);
     Status _check_changelog_map_change(TTabletId id);
 
     // With a pair, the caller holds shared map locks and receives a durable
