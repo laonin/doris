@@ -112,4 +112,62 @@ suite("test_changelog_upsert_before_commit", "nonConcurrent") {
         ORDER BY k, v
     """
     assertEquals(expected, history)
+
+    // Repeat with compaction after the snapshot. Keep the first case above so
+    // an implementation that consumes an intervening rowset still fails there.
+    def table = "test_changelog_upsert_before_commit"
+    def dataTablets = sql_return_maparray("SHOW TABLETS FROM ${table}").findAll {
+        it.IsChangelog.toString() == "false"
+    }
+    assertEquals(1, dataTablets.size())
+    def tablet = dataTablets.first()
+    assertEquals(backend, tablet.BackendId.toString())
+    def activeVersions = {
+        def (code, out, err) = be_show_tablet_status(host, port.toString(), tablet.TabletId.toString())
+        assertEquals(0, code)
+        def status = parseJson(out.trim())
+        assertTrue(status.missing_rowsets.isEmpty())
+        status.rowsets.collect { it.tokenize().first() }.toSet()
+    }
+    def beforeCompaction = activeVersions()
+    assertTrue(beforeCompaction.containsAll(["[2-2]", "[3-3]", "[4-4]"]))
+    awaitUntil(10, 0.1) { flushing() == 0 }
+
+    def lastWrite
+    try {
+        debugPoint("add")
+        def start = System.nanoTime()
+        lastWrite = thread { write(4) }
+        awaitUntil(8, 0.1) { flushing() > 0 && !lastWrite.isDone() }
+        write(3)
+        def middle = readBase()
+        assertEquals(initial.size(), middle.size())
+        assertTrue(middle.every { it[1] == 3 })
+        trigger_and_wait_compaction(table, "cumulative", 6, [] as String[], [tablet.TabletId])
+        def compacted = activeVersions()
+        // A completion timestamp alone does not prove the input rowsets disappeared.
+        assertTrue(compacted.contains("[2-5]") || compacted.contains("[0-5]"))
+        assertTrue(compacted.intersect(["[2-2]", "[3-3]", "[4-4]", "[5-5]"]).isEmpty())
+        assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10))
+        assertFalse(lastWrite.isDone())
+        assertTrue(flushing() > 0)
+        logger.info("Compaction before flush on tablet ${tablet.TabletId}: ${beforeCompaction} -> ${compacted}")
+    } finally {
+        try {
+            debugPoint("remove")
+        } finally {
+            lastWrite?.get(30, TimeUnit.SECONDS)
+        }
+    }
+
+    assertEquals(initial.collect { row -> [row[0], 4] }, readBase())
+    def compactedHistory = sql """
+        SELECT k, v, __DORIS_CHANGELOG_BEFORE_v__
+        FROM changelog('table'='test_changelog_upsert_before_commit')
+        ORDER BY k, v
+    """
+    def expectedHistory = initial.collectMany { row ->
+        (0..4).collect { value -> [row[0], value, value == 0 ? null : value - 1] }
+    }
+    assertEquals(expectedHistory, compactedHistory)
 }
