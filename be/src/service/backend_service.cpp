@@ -772,8 +772,13 @@ static Status inspect_changelog_source(TxnManager& manager, const TChangelogInsp
     std::shared_ptr<const changelog_pair::StagedWriteSource> source;
     RowsetSharedPtr pinned;
     PStagedEventReceipt recovered;
-    if (!f.visible_version && !f.commit_tso && !f.base_only) {
-        RETURN_IF_ERROR(manager.inspect_staged_write(plan, pair, req.partition_id, &source));
+    const bool pending = !f.visible_version && !f.commit_tso && !f.base_only;
+    if (f.verify_pending_lsns && (!req.verify_pending_lsns || !pending || derive)) {
+        return Status::InvalidArgument("LSN verification requires a pending inspection");
+    }
+    if (pending) {
+        RETURN_IF_ERROR(manager.inspect_staged_write(plan, pair, req.partition_id, &source,
+                                                     f.verify_pending_lsns));
     } else if (f.visible_version && f.base_only && req.base_only && !f.commit_tso) {
         auto status = manager.inspect_base_only_write(plan, pair, req.partition_id,
                                                        req.visible_version, &source);

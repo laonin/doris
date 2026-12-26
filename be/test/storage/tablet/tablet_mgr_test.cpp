@@ -2575,6 +2575,9 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     index_storage_test::ScopedDebugPoint allow("BackendService.changelog_pair.11.11");
     ASSERT_TRUE(prepare_writer(false).ok());
     EXPECT_NE(TStatusCode::OK, round_trip(request).status.status_code);
+    auto strict = request;
+    strict.__set_verify_pending_lsns(true);
+    EXPECT_FALSE(round_trip(strict).__isset.observed);
     RowsetSharedPtr rows;
     PStagedChangelogWrite received;
     auto write = [&]() -> Status {
@@ -2643,6 +2646,33 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     EXPECT_EQ(13, result.load_id.hi);
     EXPECT_EQ(14, result.load_id.lo);
     EXPECT_EQ(result, round_trip(request));
+    if (!derive) {
+        auto disabled = request;
+        disabled.__set_verify_pending_lsns(false);
+        auto rejected = round_trip(disabled);
+        EXPECT_EQ(TStatusCode::INVALID_ARGUMENT, rejected.status.status_code);
+        EXPECT_FALSE(rejected.__isset.observed);
+
+        auto checked = round_trip(strict);
+        if (history || incomplete || overlap) {
+            // Ordinary flush has no LSNs. The overlap case repeats 57 in segment 1.
+            EXPECT_NE(TStatusCode::OK, checked.status.status_code);
+            EXPECT_FALSE(checked.__isset.observed);
+        } else {
+            // Two real staged segments, one row each (57, 56), bound to this job.
+            auto expected = result;
+            expected.__set_observed(strict);
+            ASSERT_EQ(expected, checked);
+            TChangelogDeriveRequest invalid;
+            invalid.__set_source(checked);
+            invalid.__set_prefix_version(5);
+            invalid.__set_lower_bound(500);
+            invalid.__set_event_tso(500);
+            auto reply = install_rpc(invalid);
+            EXPECT_EQ(TStatusCode::INVALID_ARGUMENT, reply.status.status_code);
+            EXPECT_FALSE(reply.__isset.observed);
+        }
+    }
     auto wrong = request;
     wrong.__set_base_schema_hash(3334);
     EXPECT_FALSE(round_trip(wrong).__isset.observed);
@@ -2671,8 +2701,38 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     EXPECT_FALSE(inspect(500).ok());
     TabletPublishStatistics stats;
     std::shared_ptr<TabletTxnInfo> lifetime;
-    auto published = txns->publish_txn(dir->get_meta(), 456, 73, 101, base->tablet_uid(),
-                                       Version(6, 6), &stats, lifetime, history ? -1 : 500);
+    auto publish = [&] {
+        return txns->publish_txn(dir->get_meta(), 456, 73, 101, base->tablet_uid(),
+                                 Version(6, 6), &stats, lifetime, history ? -1 : 500);
+    };
+    if (!history && !incomplete && !overlap && !derive) {
+        // Publish after segment I/O, then fail before saving. The transaction and
+        // COMMITTED disk record survive, but the live rowset is already VISIBLE.
+        auto* sync = SyncPoint::get_instance();
+        const bool enabled = sync->get_enable();
+        Defer restore([&] {
+            if (!enabled) {
+                sync->disable_processing();
+            }
+        });
+        sync->enable_processing();
+        SyncPoint::CallbackGuard guard;
+        bool hit = false;
+        sync->set_call_back("TxnManager::inspect_staged_write:before_recheck", [&](auto&&) {
+            hit = true;
+            index_storage_test::ScopedDebugPoint fail(
+                    "TxnManager.publish_txn.random_failed_after_save_rs_meta", {{"percent", "1"}});
+            EXPECT_FALSE(publish().ok());
+        }, &guard);
+        auto raced = round_trip(strict);
+        ASSERT_TRUE(hit);
+        EXPECT_FALSE(rows->is_pending());
+        EXPECT_NE(TStatusCode::OK, raced.status.status_code);
+        EXPECT_FALSE(raced.__isset.observed);
+        EXPECT_EQ(result, round_trip(request));
+        EXPECT_FALSE(round_trip(strict).__isset.observed);
+    }
+    auto published = publish();
     ASSERT_TRUE(published.ok()) << published;
     ASSERT_TRUE(base->add_inc_rowset(rows).ok());
     EXPECT_FALSE(round_trip(request).__isset.observed);
@@ -2724,6 +2784,13 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     auto published_reply = round_trip(visible);
     ASSERT_TRUE(published_reply.__isset.observed);
     EXPECT_EQ(visible, published_reply.observed);
+    if (!derive) {
+        auto invalid = visible;
+        invalid.__set_verify_pending_lsns(true);
+        auto rejected = round_trip(invalid);
+        EXPECT_EQ(TStatusCode::INVALID_ARGUMENT, rejected.status.status_code);
+        EXPECT_FALSE(rejected.__isset.observed);
+    }
     EXPECT_EQ(result.rowset_id, published_reply.rowset_id);
     EXPECT_EQ(result.load_id, published_reply.load_id);
     auto verify_source = [&]() {
@@ -2805,6 +2872,9 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         command.__set_lower_bound(500);
         command.__set_event_tso(500);
         auto stale = command;
+        stale.source.observed.__set_verify_pending_lsns(true);
+        EXPECT_FALSE(install_rpc(stale).__isset.observed);
+        stale = command;
         ++stale.source.base_uid.lo;
         EXPECT_FALSE(install_rpc(stale).__isset.observed);
         stale = command;

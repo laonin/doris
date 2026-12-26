@@ -55,6 +55,7 @@
 #include "storage/partial_update_info.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/pending_rowset_helper.h"
+#include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/rowset/rowset_meta_manager.h"
 #include "storage/schema_change/schema_change.h"
@@ -354,6 +355,16 @@ struct changelog_pair::PendingGroup {
     mutable std::atomic<bool> publishing {false};
 };
 
+// Keep only the committed manifest dimensions and identity. Reading the live
+// rowset protobuf, even under the txn map lock, can race with make_visible().
+struct changelog_pair::PendingStagedWrite {
+    RowsetSharedPtr rowset;
+    int64_t job_id;
+    int64_t num_segments;
+    int64_t num_rows;
+    mutable std::atomic<bool> publishing {false};
+};
+
 static std::shared_ptr<const changelog_pair::PendingGroup> capture_pending_group(
         const RowsetMetaPB& a, const RowsetMetaPB& b, const RowsetSharedPtr& base,
         const ChangelogTxnInfo& attached,
@@ -408,6 +419,7 @@ Status TxnManager::commit_txn(OlapMeta* meta, TPartitionId partition_id,
     }
 
     std::shared_ptr<const changelog_pair::PendingGroup> pending;
+    std::shared_ptr<changelog_pair::PendingStagedWrite> staged;
     const auto* group = rowset_ptr->rowset_meta()->changelog_group();
     const auto& companion = attach_changelog.rowset;
     if (group || (companion && companion->rowset_meta()->changelog_group())) {
@@ -450,6 +462,15 @@ Status TxnManager::commit_txn(OlapMeta* meta, TPartitionId partition_id,
         // get tx
         std::shared_lock rdlock(_get_txn_map_lock(transaction_id));
         auto rs_pb = rowset_ptr->rowset_meta()->get_rowset_pb();
+        if (rs_pb.has_staged_changelog() && rs_pb.rowset_state() == COMMITTED &&
+            !rs_pb.has_resource_id() && rs_pb.rowset_type() == BETA_ROWSET &&
+            rs_pb.segment_ids_size() == 0) {
+            staged = std::make_shared<changelog_pair::PendingStagedWrite>();
+            staged->rowset = rowset_ptr;
+            staged->job_id = rs_pb.staged_changelog().plan().job_id();
+            staged->num_segments = rs_pb.num_segments();
+            staged->num_rows = rs_pb.num_rows();
+        }
         // TODO(dx): remove log after fix partition id eq 0 bug
         if (!rs_pb.has_partition_id() || rs_pb.partition_id() == 0) {
             rowset_ptr->rowset_meta()->set_partition_id(partition_id);
@@ -600,6 +621,7 @@ Status TxnManager::commit_txn(OlapMeta* meta, TPartitionId partition_id,
                         new DeleteBitmap(load_info->attach_changelog.tablet->tablet_id()));
             }
         }
+        load_info->pending_staged = std::move(staged);
         load_info->commit();
 
         txn_tablet_map_t& txn_tablet_map = _get_txn_tablet_map(transaction_id);
@@ -627,8 +649,10 @@ Status TxnManager::commit_txn(OlapMeta* meta, TPartitionId partition_id,
 // map lock is released, so never inspect the live rowset metadata or the current schema here.
 Status TxnManager::inspect_staged_write(
         const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
-        std::shared_ptr<const changelog_pair::StagedWriteSource>* result) {
-    return _inspect_staged_write(plan, pair, partition_id, 0, 0, result, nullptr);
+        std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
+        bool verify_pending_lsns) {
+    return _inspect_staged_write(plan, pair, partition_id, 0, 0, result, nullptr, nullptr, nullptr,
+                                 verify_pending_lsns);
 }
 
 Status TxnManager::inspect_base_only_write(
@@ -642,7 +666,7 @@ Status TxnManager::inspect_base_only_write(
     return _inspect_staged_write(plan, pair, partition_id, version, -1, result, &local);
 }
 
-// Only inspect immutable, local, visible files after releasing the tablet header.
+// Read local files only through a pinned visible rowset or a detached pending snapshot.
 // A checkpoint may have absorbed the rowset metadata, but that does not prove that
 // every physical row retained its original identity during flush or segcompaction.
 static Status verify_staged_segments(const RowsetSharedPtr& visible, const RowsetMetaPB& rows,
@@ -1063,7 +1087,7 @@ Status TxnManager::_inspect_staged_write(
         const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
         int64_t version, int64_t commit_tso,
         std::shared_ptr<const changelog_pair::StagedWriteSource>* result, RowsetSharedPtr* pinned,
-        PendingChangelogEvents* draft, const StagedCommitOrder* order) {
+        PendingChangelogEvents* draft, const StagedCommitOrder* order, bool verify_pending_lsns) {
     result->reset();
     const auto txn_id = plan.write_txn_id();
     if (txn_id <= 0 || partition_id <= 0 || !changelog_pair::valid(pair) ||
@@ -1100,7 +1124,9 @@ Status TxnManager::_inspect_staged_write(
         }
         rowset_id = visible->rowset_id();
         load_id = visible->load_id();
-    } else {
+    }
+    std::shared_ptr<const TabletTxnInfo> registration;
+    auto check_pending = [&]() -> Status {
         std::shared_lock lock(_get_txn_map_lock(txn_id), std::try_to_lock);
         if (!lock) {
             return Status::Aborted("Busy transaction map for staged changelog");
@@ -1115,14 +1141,35 @@ Status TxnManager::_inspect_staged_write(
             return Status::Aborted("Missing staged changelog source replica");
         }
         const auto& info = *entry->second;
-        if (info.state != TxnState::COMMITTED || !info.rowset || info.attach_changelog.rowset ||
+        // PREPARED entries have no rowset and can be aborted under a shared map lock.
+        if (!info.rowset || info.state != TxnState::COMMITTED || info.attach_changelog.rowset ||
             info.attach_changelog.tablet || info.ingest ||
             (info.partial_update_info && info.partial_update_info->is_partial_update())) {
             return Status::Aborted("No eligible committed full-row write for transaction {}",
                                    txn_id);
         }
+        if (verify_pending_lsns) {
+            const auto& staged = info.pending_staged;
+            if (registration &&
+                (registration != entry->second || rowset_id != info.rowset->rowset_id() ||
+                 !changelog_pair::same_id(load_id, info.load_id))) {
+                return Status::Aborted("Pending staged write changed during inspection");
+            }
+            if (!staged || staged->rowset != info.rowset || staged->job_id != plan.job_id() ||
+                staged->publishing.load()) {
+                return Status::Aborted("Missing or publishing staged rowset");
+            }
+            if (registration) {
+                return Status::OK();
+            }
+            registration = entry->second;
+        }
         load_id = info.load_id;
         rowset_id = info.rowset->rowset_id();
+        return Status::OK();
+    };
+    if (!pinned) {
+        RETURN_IF_ERROR(check_pending());
     }
 
     // No tablet or transaction lock is held during disk I/O, decoding or UID resolution.
@@ -1181,6 +1228,28 @@ Status TxnManager::_inspect_staged_write(
     output->init_from_pb(destination.schema());
     std::shared_ptr<const changelog::ResolvedChangelogLayout> layout;
     RETURN_IF_ERROR(changelog::resolve_layout(input, output, plan.mapping(), &layout));
+    if (registration) {
+        // Open the files from the same COMMITTED snapshot, without blocking publish.
+        const auto& staged = *registration->pending_staged;
+        auto snapshot = std::make_shared<RowsetMeta>();
+        const auto& tablet_path = staged.rowset->tablet_path();
+        if (tablet_path != base->tablet_path() || rows.has_resource_id() ||
+            rows.segment_ids_size() != 0 || rows.has_start_version() || rows.has_end_version() ||
+            rows.num_segments() != staged.num_segments || rows.num_rows() != staged.num_rows ||
+            (rows.segments_file_size_size() != 0 &&
+             rows.segments_file_size_size() != rows.num_segments()) ||
+            !snapshot->init_from_pb(rows) || snapshot->rowset_id() != rowset_id) {
+            return Status::Aborted("Pending staged rowset manifest changed");
+        }
+        RowsetSharedPtr detached;
+        RETURN_IF_ERROR(RowsetFactory::create_rowset(input, tablet_path, snapshot, &detached));
+        RETURN_IF_ERROR(verify_staged_segments(detached, rows, plan.job_id()));
+        TEST_SYNC_POINT("TxnManager::inspect_staged_write:before_recheck");
+        if (!base->is_used() || !companion->is_used()) {
+            return Status::Aborted("Pending staged tablets changed during inspection");
+        }
+        RETURN_IF_ERROR(check_pending());
+    }
     if (pinned && commit_tso > 0) {
         RETURN_IF_ERROR(verify_staged_segments(visible, rows, plan.job_id()));
         if (draft) {
@@ -1352,6 +1421,9 @@ Status TxnManager::publish_txn(
     // re-enable the old registration as evidence, including on retry.
     if (const auto& pending = tablet_txn_info->pending_changelog) {
         pending->publishing.store(true);
+    }
+    if (const auto& staged = tablet_txn_info->pending_staged) {
+        staged->publishing.store(true);
     }
     rowset->make_visible(version, commit_tso);
 

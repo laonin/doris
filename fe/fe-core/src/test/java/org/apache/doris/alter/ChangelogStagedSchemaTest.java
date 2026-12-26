@@ -1293,6 +1293,132 @@ class ChangelogStagedSchemaTest {
         part.setNextVersion(through + 1);
     }
 
+    private ChangelogWritePlan.Probe pendingProbe(ChangelogSwitchInfo job, long txn, long partition) {
+        var placement = job.getPlacement();
+        var plan = new TStagedChangelogWrite().setWriteTxnId(txn).setDbId(job.getDbId())
+                .setTableId(job.getTableId()).setSchemaVersion(job.getSchemaVersion()).setJobId(job.getJobId())
+                .setSourcePeriodId(job.getSourcePeriodId()).setTargetPeriodId(job.getTargetPeriodId())
+                .setSourceIndexId(placement.getSourceIndexId()).setCompanionIndexId(placement.getIndexId())
+                .setMapping(placement.getMapping().toThrift());
+        var targets = new HashMap<>(placement.getPairs());
+        targets.values().removeIf(pair -> pair.getPartitionId() != partition);
+        var probe = Mockito.mock(ChangelogWritePlan.Probe.class);
+        Mockito.when(probe.toThrift()).thenReturn(plan);
+        Mockito.when(probe.getTargets()).thenReturn(targets);
+        return probe;
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void precommittedLsnsRequireEveryEchoBeforeClockAndCut() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Mockito.doCallRealMethod().when(env).recordChangelogCut(Mockito.any(), Mockito.any(), Mockito.any());
+        var job = startCleanupJob(env, table).prepared();
+        env.recordChangelogSwitchIntent(job);
+        var manager = env.getGlobalTransactionMgr();
+        var check = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        Mockito.when(manager.inspectChangelogCommits(Mockito.same(job))).thenReturn(check);
+        var first = pendingProbe(job, 73, 4);
+        var second = pendingProbe(job, 74, 5);
+        var committed = pendingProbe(job, 75, 4);
+        var status = ChangelogWritePlan.Status.BE_UNVERIFIED;
+        Mockito.when(check.getPendingWrites()).thenReturn(Map.of(73L, status, 74L, status, 75L, status));
+        Mockito.when(check.getPrecommitted()).thenReturn(Set.of(73L, 74L));
+        Mockito.when(check.getProbes()).thenReturn(Map.of(73L, first, 74L, second, 75L, committed));
+        Mockito.when(check.canFreeze(job, manager)).thenReturn(true);
+        var cut = job.withFrozenCut(500L, job.getPartitionVersions());
+        Assertions.assertFalse(env.recordChangelogCut(cut, check));
+        Assertions.assertFalse(env.recordChangelogCut(cut, check, null));
+
+        Mockito.when(env.getEpoch()).thenReturn(3L);
+        var cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        for (long id : List.of(9L, 10L)) {
+            Backend node = cleanupBackend(id, id + 2);
+            Mockito.when(cluster.getBackend(id)).thenReturn(node);
+        }
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        var client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        var sender = ChangelogPreparation.client(env, pool);
+        for (String mode : List.of("legacy", "changed", "incomplete", "lost", "writer", "ok")) {
+            Set<Long> seen = new HashSet<>();
+            Mockito.when(check.canFreeze(job, manager)).thenAnswer(call -> !mode.equals("writer") || seen.size() < 4);
+            Mockito.doAnswer(call -> {
+                TChangelogInspectRequest wire = call.getArgument(0);
+                Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                table.writeUnlock();
+                Assertions.assertTrue(wire.isSetVerifyPendingLsns() && wire.isVerifyPendingLsns());
+                Assertions.assertFalse(wire.isSetVisibleVersion() || wire.isSetCommitTso() || wire.isSetBaseOnly());
+                Assertions.assertEquals(wire.getPartitionId() == 4 ? 73L : 74L, wire.getPlan().getWriteTxnId());
+                Assertions.assertTrue(seen.add(wire.getBaseReplicaId()));
+                var node = cluster.getBackend(wire.getBackendId());
+                var peer = new TNetworkAddress(node.getHost(), 50233);
+                var grant = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
+                Assertions.assertEquals(wire, grant.getInspection());
+                var observed = wire.deepCopy();
+                observed.unsetDispatch();
+                var result = sourceReply(observed);
+                if (seen.size() == 4) {
+                    if (mode.equals("legacy")) {
+                        result.getObserved().unsetVerifyPendingLsns();
+                    } else if (mode.equals("changed")) {
+                        result.getObserved().setPathHash(1L);
+                    } else if (mode.equals("incomplete")) {
+                        result.setRowsetId("");
+                    } else if (mode.equals("lost")) {
+                        throw new TException("lost last response");
+                    }
+                }
+                return result;
+            }).when(client).inspectChangelogWrite(Mockito.any());
+            ChangelogPreparation.resume(env, table, sender);
+            Assertions.assertEquals(job.getPlacement().getPairs().keySet(), seen, mode);
+            if (!mode.equals("ok")) {
+                Mockito.verify(env.getTSOService(), Mockito.never()).tryChangelogLowerBound(env);
+                Assertions.assertSame(job, table.getChangelogSwitchIntent());
+                Assertions.assertFalse(table.hasPendingChangelogIntent());
+                Assertions.assertEquals(2, journal.size());
+            }
+        }
+        Mockito.verify(env.getTSOService()).tryChangelogLowerBound(env);
+        Assertions.assertEquals(3, journal.size());
+        Assertions.assertEquals(cut.getFrozenCut(), journal.get(2).getFrozenCut());
+        Assertions.assertFalse(table.hasChangelog());
+        Mockito.verify(client, Mockito.never()).deriveChangelogEvents(Mockito.any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void pendingLsnCheckCannotAuthorizeVisibleReadsOrDerivation() throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        var job = startCleanupJob(env, table).prepared();
+        env.recordChangelogSwitchIntent(job);
+        var probe = pendingProbe(job, 73, 4);
+        var read = ChangelogInspection.request(job, 73L, probe.toThrift(), 409L, probe.getTargets().get(409L));
+        var pending = read.deepCopy().setVerifyPendingLsns(true);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        var client = ChangelogPreparation.client(env, pool);
+        var sender = client.bind(table, job);
+        for (var invalid : List.of(read, read.deepCopy().setVerifyPendingLsns(false),
+                pending.deepCopy().setVisibleVersion(41).setBaseOnly(true),
+                pending.deepCopy().setCommitTso(500), pending.deepCopy().setBaseOnly(false))) {
+            Assertions.assertThrows(TException.class, () -> sender.inspect(invalid));
+        }
+        var derive = new TChangelogDeriveRequest().setSource(sourceReply(pending));
+        Assertions.assertThrows(TException.class, () -> sender.derive(derive));
+        Assertions.assertTrue(env.recordChangelogCut(job.withFrozenCut(500L, job.getPartitionVersions()),
+                env.getGlobalTransactionMgr().inspectChangelogCommits(job)));
+        var frozen = client.bind(table, table.getChangelogSwitchIntent());
+        Assertions.assertThrows(TException.class, () -> frozen.inspect(pending));
+        Assertions.assertThrows(TException.class, () -> frozen.inspect(read.deepCopy().setVerifyPendingLsns(false)));
+        Mockito.verifyNoInteractions(pool);
+    }
+
     @Test
     void onlyCutDefersForPendingOrNewlyArrivedLegacyWriters() throws Exception {
         OlapTable table = existingTable();

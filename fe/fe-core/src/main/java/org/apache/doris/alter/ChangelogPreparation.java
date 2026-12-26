@@ -588,7 +588,7 @@ public final class ChangelogPreparation {
         T invoke(BackendService.Client client, BooleanSupplier current) throws TException;
     }
 
-    // The frozen job and the FE commit-order scan determine the source. Never grant
+    // The durable intent and the FE commit-order scan determine the source. Never grant
     // a new operation from a replica's description of its own history.
     private static final Map<UUID, PendingEvidence> EVIDENCE = new ConcurrentHashMap<>();
 
@@ -642,14 +642,21 @@ public final class ChangelogPreparation {
 
     private static boolean validSource(ChangelogSwitchInfo job, TChangelogInspectRequest read,
             TChangelogDeriveRequest derive) throws AnalysisException {
-        if (job == null || job.getPlacement() == null || job.getFrozenCut() == null
-                || !read.isSetPlan() || read.isSetDispatch()) {
+        if (job == null || job.getPlacement() == null || !read.isSetPlan() || read.isSetDispatch()) {
             return false;
         }
         var pair = job.getPlacement().getPairs().get(read.getBaseReplicaId());
         var expected = pair == null ? null : ChangelogInspection.request(job, read.getPlan().getWriteTxnId(),
                 read.getPlan(), read.getBaseReplicaId(), pair);
         if (expected == null) {
+            return false;
+        }
+        if (read.isSetVerifyPendingLsns()) {
+            // The exact pending request has no visible version, commit TSO or base-only selector.
+            return read.isVerifyPendingLsns() && job.isAwaitingCut() && derive == null
+                    && expected.setVerifyPendingLsns(true).equals(read);
+        }
+        if (job.getFrozenCut() == null) {
             return false;
         }
         if (read.isSetVisibleVersion()) {
@@ -1167,15 +1174,73 @@ public final class ChangelogPreparation {
         }
     }
 
+    // Only freezeCut can issue this proof. It cannot authorize another sample, table or leader term.
+    public static final class PendingLsnCheck {
+        private final OlapTable table;
+        private final long epoch;
+        private final CommitCheck writers;
+        private final ChangelogSwitchInfo frozen;
+
+        private PendingLsnCheck(OlapTable table, long epoch, CommitCheck writers, ChangelogSwitchInfo frozen) {
+            this.table = table;
+            this.epoch = epoch;
+            this.writers = writers;
+            this.frozen = frozen;
+        }
+
+        public boolean matches(OlapTable target, long term, CommitCheck sample, ChangelogSwitchInfo cut) {
+            return table == target && epoch == term && writers == sample && frozen == cut;
+        }
+    }
+
+    // A successful base write can still have lost the first batch of staged LSNs. Check the
+    // sealed reports on the activation worker, before sampling the clock or taking the table lock.
+    private static boolean verifyPendingLsns(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
+            CommitCheck writers, ChangelogStagedSchema.PairSender sender) {
+        sender = sender.bind(table, job);
+        for (long txn : writers.getPrecommitted()) {
+            var probe = writers.getProbes().get(txn);
+            if (writers.getPendingWrites().get(txn) != Status.BE_UNVERIFIED
+                    || probe == null || probe.getTargets().isEmpty()) {
+                return false;
+            }
+            var plan = probe.toThrift();
+            for (var target : probe.getTargets().entrySet()) {
+                if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+                    return false;
+                }
+                try {
+                    var read = ChangelogInspection.request(job, txn, plan, target.getKey(), target.getValue());
+                    if (read == null) {
+                        return false;
+                    }
+                    read.setVerifyPendingLsns(true);
+                    if (!ChangelogInspection.matches(read, sender.inspect(read.deepCopy()))) {
+                        return false;
+                    }
+                } catch (AnalysisException | TException e) {
+                    LOG.debug("Unconfirmed pending LSNs for transaction {} replica {}", txn, target.getKey(), e);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // Sample commits awaiting visibility as well. The clock observation is local and
     // nonblocking. Copying the journal record and waiting for it must not hold the table.
-    private static ChangelogSwitchInfo freezeCut(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch)
-            throws UserException {
+    private static ChangelogSwitchInfo freezeCut(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
+            ChangelogStagedSchema.PairSender sender) throws UserException {
         // Classify in-flight sinks before taking a table lock. Old and late-bound
         // plans finish normally. Only the activation worker retries the sample.
         var manager = env.getGlobalTransactionMgr();
         CommitCheck writers = manager.inspectChangelogCommits(job);
         if (!writers.canFreeze(job, manager)) {
+            return null;
+        }
+        boolean pending = !writers.getPrecommitted().isEmpty();
+        if (pending && (!verifyPendingLsns(env, table, job, epoch, writers, sender)
+                || !ChangelogStagedSchema.isCurrent(env, table, job))) {
             return null;
         }
         Map<Long, CatchUpTarget> targets;
@@ -1188,7 +1253,7 @@ public final class ChangelogPreparation {
                 return null;
             }
             targets = catchUpTargets(table, job);
-            if (targets == null) {
+            if (targets == null || (pending && !writers.canFreeze(job, env.getGlobalTransactionMgr()))) {
                 return null;
             }
             TSOService clock = env.getTSOService();
@@ -1205,7 +1270,10 @@ public final class ChangelogPreparation {
         if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
             return null;
         }
-        if (!env.recordChangelogCut(frozen, writers)) {
+        boolean recorded = pending
+                ? env.recordChangelogCut(frozen, writers, new PendingLsnCheck(table, epoch, writers, frozen))
+                : env.recordChangelogCut(frozen, writers);
+        if (!recorded) {
             return null;
         }
         return env.getEpoch() == epoch && ChangelogStagedSchema.isCurrent(env, table, frozen) ? frozen : null;
@@ -2562,7 +2630,7 @@ public final class ChangelogPreparation {
             CommitCheck check = null;
             if (job.getState() == State.PREPARED) {
                 if (job.isAwaitingCut()) {
-                    job = freezeCut(env, table, job, epoch);
+                    job = freezeCut(env, table, job, epoch, sender);
                     if (job == null) {
                         return null;
                     }

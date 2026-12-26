@@ -20,6 +20,7 @@ package org.apache.doris.catalog;
 import org.apache.doris.alter.Alter;
 import org.apache.doris.alter.AlterJobV2;
 import org.apache.doris.alter.AlterJobV2.JobType;
+import org.apache.doris.alter.ChangelogPreparation.PendingLsnCheck;
 import org.apache.doris.alter.ChangelogStagedSchema.CleanupReceipts;
 import org.apache.doris.alter.MaterializedViewHandler;
 import org.apache.doris.alter.QuotaType;
@@ -2870,22 +2871,33 @@ public class Env {
         if (info.getState() == ChangelogSwitchInfo.State.PREPARED && info.getFrozenCut() != null) {
             throw new DdlException("Changelog cut requires an in-flight write inspection");
         }
-        recordChangelogSwitchIntent(info, null, null);
+        recordChangelogSwitchIntent(info, null, null, null);
     }
 
     public boolean recordChangelogCut(ChangelogSwitchInfo info, CommitCheck writers) throws UserException {
         if (writers == null || !info.hasValidFrozenCut()) {
             throw new DdlException("Invalid changelog cut or missing write inspection");
         }
-        return recordChangelogSwitchIntent(info, null, writers);
+        if (!writers.getPrecommitted().isEmpty()) {
+            return false;
+        }
+        return recordChangelogSwitchIntent(info, null, writers, null);
+    }
+
+    public boolean recordChangelogCut(ChangelogSwitchInfo info, CommitCheck writers, PendingLsnCheck proof)
+            throws UserException {
+        if (proof == null || writers == null || !info.hasValidFrozenCut()) {
+            return false;
+        }
+        return recordChangelogSwitchIntent(info, null, writers, proof);
     }
 
     public boolean recordChangelogCleanup(CleanupReceipts cleanup) throws UserException {
-        return recordChangelogSwitchIntent(cleanup.cleaned(), cleanup, null);
+        return recordChangelogSwitchIntent(cleanup.cleaned(), cleanup, null, null);
     }
 
     private boolean recordChangelogSwitchIntent(ChangelogSwitchInfo info, CleanupReceipts cleanup,
-            CommitCheck writers) throws UserException {
+            CommitCheck writers, PendingLsnCheck proof) throws UserException {
         if (info.getState() == ChangelogSwitchInfo.State.DISABLED) {
             throw new DdlException("Preparation cannot publish a changelog disable decision");
         }
@@ -2897,6 +2909,9 @@ public class Env {
         long term = getEpoch();
         EditLog journal = editLog;
         OlapTable table = changelogTable(info);
+        if (proof != null && !proof.matches(table, term, writers, info)) {
+            return false;
+        }
         EditLog.ChangelogSubmission submission = journal.prepareChangelogSwitchIntent(info);
         OlapTable.ChangelogTransition checked = table.checkChangelogTransition(info);
         EditLog.EditLogItem item;

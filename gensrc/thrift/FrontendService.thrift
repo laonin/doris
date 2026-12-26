@@ -2122,6 +2122,9 @@ struct TChangelogInspectRequest {
     14: optional bool base_only
     // Present only on the outbound RPC. Never store it in source evidence.
     15: optional TChangelogReplicaLookup dispatch
+    // Only for an unpublished two-phase source before the cut. A successful
+    // reply must echo this field after checking the staged LSN of every row.
+    16: optional bool verify_pending_lsns
 }
 
 // Evidence of one local source snapshot only. No publication or event acknowledgement.

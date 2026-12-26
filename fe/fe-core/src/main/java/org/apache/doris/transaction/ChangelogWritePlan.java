@@ -271,6 +271,11 @@ public final class ChangelogWritePlan {
                     && activity.startedFor(job.getTableId()) == before;
         }
 
+        /** Immutable subset of this sample that has finished sending but has no final version yet. */
+        public Set<Long> getPrecommitted() {
+            return precommitted;
+        }
+
         public boolean isPrecommitted(long txnId) {
             return precommitted.contains(txnId);
         }

@@ -56,6 +56,7 @@ class PChangelogGroupBinding;
 namespace changelog_pair {
 class StagedWriteSource;
 struct PendingGroup;
+struct PendingStagedWrite;
 } // namespace changelog_pair
 struct TabletPublishStatistics;
 struct PartialUpdateInfo;
@@ -114,6 +115,7 @@ struct TabletTxnInfo {
     TxnState state {TxnState::PREPARED};
     // Optional in-process proof for the activation observer. Never reconstructed from attach.
     std::shared_ptr<const changelog_pair::PendingGroup> pending_changelog;
+    std::shared_ptr<const changelog_pair::PendingStagedWrite> pending_staged;
     TabletTxnInfo() = default;
 
     TabletTxnInfo(PUniqueId load_id, RowsetSharedPtr rowset)
@@ -274,7 +276,8 @@ public:
     // Background observation, not an acknowledgement of a complete changelog rowset.
     Status inspect_staged_write(const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
                                 TPartitionId partition_id,
-                                std::shared_ptr<const changelog_pair::StagedWriteSource>* result);
+                                std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
+                                bool verify_pending_lsns = false);
 
     // Pre-activation history has no event timestamp. Do not export a rowset pin.
     Status inspect_base_only_write(
@@ -350,7 +353,7 @@ private:
             TPartitionId partition_id, int64_t version, int64_t commit_tso,
             std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
             RowsetSharedPtr* pinned, PendingChangelogEvents* draft = nullptr,
-            const StagedCommitOrder* order = nullptr);
+            const StagedCommitOrder* order = nullptr, bool verify_pending_lsns = false);
 
     using TxnKey = std::pair<int64_t, int64_t>; // partition_id, transaction_id;
 
