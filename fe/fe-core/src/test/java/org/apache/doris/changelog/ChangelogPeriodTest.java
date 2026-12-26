@@ -38,6 +38,7 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
@@ -758,6 +759,34 @@ class ChangelogPeriodTest {
                     () -> Assertions.assertThrows(AnalysisException.class,
                             () -> new OlapChangelogTableWrapper(restored)));
         }
+    }
+
+    @Test
+    void missingTtlAfterReopenCannotReviveExpiredCheckpoint() throws Exception {
+        OlapTable table = closed();
+        reopen(table);
+        long now = TSOTimestamp.composePhysicalTimestamp(TSOTimestamp.extractPhysicalTime(FOLLOWING) + 10_000);
+        var cursor = Map.of("incrementType", "DETAIL", "periodId", "103", "startTso", Long.toString(FOLLOWING));
+        long end = TSOTimestamp.nextTso(FOLLOWING);
+        var single = exact(103, FOLLOWING, end);
+        rejected(table, cursor, now, ChangelogUtils.CHANGELOG_OFFSET_EXPIRED);
+        rejected(table, single, now, ChangelogUtils.CHANGELOG_OFFSET_EXPIRED);
+
+        // Remove only the persisted duration. The table, period and checkpoint stay unchanged.
+        var image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        var properties = image.getAsJsonObject("tp").getAsJsonObject("properties");
+        String key = PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS;
+        Assertions.assertEquals("10", properties.remove(key).getAsString());
+        OlapTable restored = GsonUtils.GSON.fromJson(image.deepCopy(), OlapTable.class);
+        Assertions.assertEquals(ChangelogConfig.TTL_SECONDS, restored.getChangelogConfig().getTtlSeconds());
+        rejected(restored, cursor, now, "Cannot verify changelog retention");
+        rejected(restored, single, now, "Cannot verify changelog retention");
+        rejected(restored, exact(101, FOLLOWING, end), now, "period mismatch");
+
+        // An explicitly recorded one-day policy is valid at exactly the same reference TSO.
+        properties.addProperty(key, Long.toString(ChangelogConfig.TTL_SECONDS));
+        OlapTable explicit = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        Assertions.assertEquals(Pair.of(FOLLOWING, null), scan(explicit, cursor, now));
     }
 
     @Test

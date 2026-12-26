@@ -20,6 +20,7 @@ package org.apache.doris.changelog;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.tso.TSOTimestamp;
 
@@ -43,10 +44,18 @@ public class ChangelogUtils {
     /** Include any irreversible expiration under an earlier retention policy. */
     public static long retentionCutoff(OlapTable table, long referenceTso) {
         long cutoff = TSOTimestamp.calculateCutoff(referenceTso, table.getChangelogConfig().getTtlSeconds());
-        if (table.getChangelogPeriodId() == 0 || table.getTableProperty() == null) {
+        if (table.getChangelogPeriodId() == 0) {
             return cutoff;
         }
-        String stored = table.getTableProperty().getProperties().get(TableProperty.CHANGELOG_EXPIRED_THROUGH);
+        // Activation persists the TTL even when it equals the default. A missing key on restore
+        // would otherwise turn a shorter retention window into the one-day creation default.
+        TableProperty property = table.getTableProperty();
+        if (property == null
+                || property.getProperties().get(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS) == null) {
+            throw new AnalysisException("Cannot verify changelog retention without stored changelog.ttl_seconds"
+                    + " for period_id=" + table.getChangelogPeriodId());
+        }
+        String stored = property.getProperties().get(TableProperty.CHANGELOG_EXPIRED_THROUGH);
         if (stored == null) {
             return cutoff;
         }
