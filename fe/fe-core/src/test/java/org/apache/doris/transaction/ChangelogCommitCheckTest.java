@@ -323,6 +323,29 @@ class ChangelogCommitCheckTest {
     }
 
     @Test
+    void oldSinkAndUnresolvedGroupActivityDeferTheCutUntilCommit() throws Exception {
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(global);
+            var first = global.inspectChangelogCommits(job);
+            Assertions.assertTrue(first.canFreeze(job, global));
+            try (var group = new ChangelogWritePlan.GroupDispatch(1, 2)) {
+                Assertions.assertFalse(first.canFreeze(job, global));
+                Assertions.assertFalse(global.inspectChangelogCommits(job).canFreeze(job, global));
+            }
+            TransactionState load = admit(22, LoadJobSourceType.BACKEND_STREAMING, 99);
+            Assertions.assertFalse(global.inspectChangelogCommits(job).canFreeze(job, global));
+            load.addTableId(2);
+            load.registerWriteSchema(22, TxnWriteSchemaSnapshot.capture(table, false));
+            load.setTransactionStatus(TransactionStatus.PRECOMMITTED);
+            Assertions.assertFalse(global.inspectChangelogCommits(job).canFreeze(job, global));
+            load.setTransactionStatus(TransactionStatus.COMMITTED);
+            var committed = global.inspectChangelogCommits(job);
+            Assertions.assertTrue(committed.canFreeze(job, global));
+            Assertions.assertFalse(committed.stillClearFor(job));
+        }
+    }
+
+    @Test
     void registrationAndLateTableMutationsInvalidateIndependentChecks() throws Exception {
         TransactionState load = admit(22, LoadJobSourceType.BACKEND_STREAMING, 99);
         CommitCheck first = global.inspectChangelogCommits(job);

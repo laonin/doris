@@ -2971,7 +2971,14 @@ public class DatabaseTransactionMgr {
                 }
             }
         });
-        return new CommitCheck(job, changelogActivity, before, pending, probes, precommitted, publishedSources(job));
+        // Registration, commit and removal all participate in the activity check.
+        // Losing a transaction during this scan defers just the cut, never a write.
+        boolean cutCompatible = job.isAwaitingCut() && pending.keySet().stream().allMatch(id -> {
+            TransactionState txn = idToRunningTransactionState.get(id);
+            return txn != null && txn.canCrossChangelogCut(job);
+        });
+        return new CommitCheck(job, changelogActivity, before, pending, probes, precommitted,
+                publishedSources(job), cutCompatible);
     }
 
     public CommitStatus recheckChangelogCommits(OlapTable table, CommitCheck check) {

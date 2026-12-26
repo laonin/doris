@@ -241,9 +241,12 @@ public final class ChangelogWritePlan {
         private final Map<Long, Probe> probes;
         private final Set<Long> precommitted;
         private final Map<Long, Published> published;
+        private final boolean cutCompatible;
 
         CommitCheck(ChangelogSwitchInfo job, Activity activity, long before, Map<Long, Status> pendingWrites,
-                Map<Long, Probe> probes, Set<Long> precommitted, Map<Long, Published> published) {
+                Map<Long, Probe> probes, Set<Long> precommitted, Map<Long, Published> published,
+                boolean cutCompatible) {
+            this.cutCompatible = cutCompatible;
             this.job = job;
             this.activity = activity;
             this.before = before;
@@ -259,6 +262,13 @@ public final class ChangelogWritePlan {
 
         public Map<Long, Probe> getProbes() {
             return probes;
+        }
+
+        /** A cut may be sampled while compatible writes are still pending. This cannot authorize activation. */
+        public boolean canFreeze(ChangelogSwitchInfo expected, GlobalTransactionMgrIface manager) {
+            return job == expected && job.isAwaitingCut() && cutCompatible
+                    && activity == activityFor(manager, job.getDbId())
+                    && activity.startedFor(job.getTableId()) == before;
         }
 
         public boolean isPrecommitted(long txnId) {

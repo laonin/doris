@@ -126,6 +126,50 @@ class ChangelogWritePlanTest {
     }
 
     @Test
+    void freezeDistinguishesOriginalSinkFromObservationAndRetry() throws Exception {
+        ChangelogSwitchInfo ready = mappedJob();
+        Mockito.when(table.getChangelogSwitchIntent()).thenReturn(ready);
+        GlobalTransactionMgr global = new GlobalTransactionMgr(Mockito.mock(Env.class));
+        global.addDatabaseTransactionMgr(1L);
+        DatabaseTransactionMgr manager = global.getDatabaseTransactionMgr(1);
+        TransactionState load = Mockito.spy(txn(20, LoadJobSourceType.BACKEND_STREAMING, 2L));
+        Mockito.doNothing().when(load).replaySetTransactionStatus();
+        manager.replayUpsertTransactionState(load);
+        Assertions.assertFalse(manager.inspectChangelogCommits(ready).canFreeze(ready, global));
+
+        OlapTableSink sink = new OlapTableSink(table, new TupleDescriptor(new TupleId(1)), List.of());
+        sink.init(new TUniqueId(1, 2), 20, 1, 60, 1, false, false, 60);
+        TOlapTableSchemaParam schema = Deencapsulation.invoke(sink, "createSchema", 1L, table);
+        Assertions.assertTrue(schema.isSetStagedChangelogWrite());
+        TxnWriteSchemaSnapshot attached = Deencapsulation.getField(sink, "writeSchemaSnapshot");
+        load.registerWriteSchema(20, attached);
+        var sample = manager.inspectChangelogCommits(ready);
+        Assertions.assertTrue(sample.canFreeze(ready, global));
+        Assertions.assertFalse(sample.stillClearFor(ready));
+        Assertions.assertFalse(sample.canFreeze(mappedJob(), global));
+        Assertions.assertEquals(Map.of(20L, Status.COLLECTING), sample.getPendingWrites());
+
+        TransactionState twoPhase = txn(21, LoadJobSourceType.BACKEND_STREAMING, 2L);
+        TOlapTableSchemaParam wire = new TOlapTableSchemaParam().setDbId(1).setTableId(2).setVersion(4);
+        twoPhase.registerWriteSchema(21, plan(21).attachStagedWrite(wire, 21, table));
+        Assertions.assertTrue(twoPhase.canCrossChangelogCut(ready));
+        twoPhase.setTransactionStatus(TransactionStatus.PRECOMMITTED);
+        Assertions.assertFalse(twoPhase.canCrossChangelogCut(ready));
+
+        // A retry can use the same layout without carrying the staged description.
+        load.registerWriteSchema(20, plan(20));
+        Assertions.assertFalse(sample.canFreeze(ready, global));
+        Assertions.assertFalse(manager.inspectChangelogCommits(ready).canFreeze(ready, global));
+        load.setTransactionStatus(TransactionStatus.COMMITTED);
+        var committed = manager.inspectChangelogCommits(ready);
+        Assertions.assertTrue(committed.canFreeze(ready, global));
+        Assertions.assertFalse(committed.stillClearFor(ready));
+        global.removeDatabaseTransactionMgr(1L);
+        global.addDatabaseTransactionMgr(1L);
+        Assertions.assertFalse(committed.canFreeze(ready, global));
+    }
+
+    @Test
     void retryWithoutWireCandidateDowngradesBothOrdersEvenAcrossReplay() throws Exception {
         ChangelogSwitchInfo intent = mappedJob();
         Mockito.when(table.getChangelogSwitchIntent()).thenReturn(intent);

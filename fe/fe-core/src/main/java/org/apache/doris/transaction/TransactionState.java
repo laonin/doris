@@ -537,6 +537,33 @@ public class TransactionState implements Writable, GsonPostProcessable {
         }
     }
 
+    // Only used to choose the provisional cut. A committed transaction already
+    // must be covered by the subsequent table-locked prefix sample. An open sink needs an attachment,
+    // not just an observation of the job. It must still prove the events later.
+    boolean canCrossChangelogCut(ChangelogSwitchInfo job) {
+        TransactionStatus state = transactionStatus;
+        if (state == TransactionStatus.COMMITTED) {
+            return true;
+        }
+        if (state == TransactionStatus.PRECOMMITTED) {
+            // The sink already finished sending. Attachment alone cannot establish
+            // that any staged replica reported success for this two-phase write.
+            return getChangelogProbe(job) != null;
+        }
+        if (state != TransactionStatus.PREPARE || subTxnIds != null || sourceType == null
+                || dbId != job.getDbId()) {
+            return false;
+        }
+        Map<Long, Map<Long, TxnWriteSchemaSnapshot>> schemas = writeSchemas;
+        if (schemas.size() != 1) {
+            return false;
+        }
+        TxnWriteSchemaSnapshot snapshot = schemas.getOrDefault(transactionId, Map.of()).get(job.getTableId());
+        return snapshot != null && snapshot.hasStagedAttachment()
+                && snapshot.getChangelogWritePlan() != null
+                && snapshot.getChangelogWritePlan().matches(transactionId, job);
+    }
+
     ChangelogWritePlan.Probe getChangelogProbe(ChangelogSwitchInfo job) {
         if (getChangelogWriteStatus(job) != Status.BE_UNVERIFIED) {
             return null;
