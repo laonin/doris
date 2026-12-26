@@ -863,6 +863,19 @@ message ChangelogPairPB {
     optional Activation activation = 11;
 }
 
+// Local metadata only. A PREPARE receipt never contains a rowset snapshot.
+// The prior cancellation, if any, is the exact predecessor checked before
+// syncing the new job, including a verified move to another data directory.
+message ChangelogPreparationPB {
+    optional PUniqueId base_uid = 1;
+    optional int64 table_id = 2;
+    optional int64 partition_id = 3;
+    optional int32 base_schema_hash = 4;
+    optional ChangelogPairPB prepared = 5;
+    optional ChangelogPairPB previous = 6;
+    optional bool verified_move = 7;
+}
+
 message TabletMetaPB {
     optional int64 table_id = 1;    // ?
     optional int64 partition_id = 2;    // ?

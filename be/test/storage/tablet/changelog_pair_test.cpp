@@ -173,5 +173,123 @@ TEST(ChangelogPairTest, RejectUnownedAndConflictingCompanions) {
     EXPECT_EQ(Decision::REJECT, decide(old, 0, p, true));
     EXPECT_EQ(Decision::REJECT, decide(old, 97, request(Pair::PUBLISHED), true));
 }
+ChangelogPreparationPB preparation() {
+    ChangelogPreparationPB record;
+    record.mutable_base_uid()->set_hi(66);
+    record.mutable_base_uid()->set_lo(67);
+    record.set_table_id(12);
+    record.set_partition_id(13);
+    record.set_base_schema_hash(0);
+    *record.mutable_prepared() = request(Pair::PREPARED);
+    return record;
+}
+
+TabletMetaPB base_owner(const ChangelogPreparationPB& record) {
+    TabletMetaPB owner;
+    *owner.mutable_tablet_uid() = record.base_uid();
+    owner.set_table_id(record.table_id());
+    owner.set_partition_id(record.partition_id());
+    owner.set_tablet_id(record.prepared().base_tablet_id());
+    owner.set_replica_id(record.prepared().base_replica_id());
+    owner.set_schema_hash(record.base_schema_hash());
+    owner.set_tablet_state(PB_RUNNING);
+    owner.set_tablet_role(TABLET_ROLE_DATA);
+    return owner;
+}
+
+TEST(ChangelogPairTest, PreparationReplayRetainsConcurrentCheckpoint) {
+    auto record = preparation();
+    auto owner = base_owner(record);
+    const auto path = static_cast<uint64_t>(record.prepared().path_hash());
+    const auto bytes = record.SerializeAsString();
+    owner.set_cumulative_layer_point(43);
+    auto* row = owner.add_rs_metas();
+    row->set_start_version(41);
+    row->set_end_version(41);
+    row->set_rowset_id(21);
+    auto original = owner.SerializeAsString();
+    ChangelogPreparationPB saved;
+    ASSERT_TRUE(saved.ParseFromString(bytes));
+    EXPECT_EQ(PreparationState::INSTALL, resolve_preparation(saved, owner, path));
+    *owner.mutable_changelog_pair() = saved.prepared();
+    EXPECT_EQ(PreparationState::PRESENT, resolve_preparation(saved, owner, path));
+    owner.clear_changelog_pair();
+    EXPECT_EQ(original, owner.SerializeAsString());
+}
+
+TEST(ChangelogPairTest, PreparationFailsClosedForDifferentOrIncompleteOwner) {
+    auto record = preparation();
+    auto owner = base_owner(record);
+    const auto path = static_cast<uint64_t>(record.prepared().path_hash());
+    auto reject = [&](auto change) {
+        auto other = owner;
+        change(other);
+        EXPECT_EQ(PreparationState::CONFLICT, resolve_preparation(record, other, path));
+    };
+    reject([](auto& o) { o.clear_schema_hash(); });
+    reject([](auto& o) { o.set_schema_hash(1); });
+    reject([](auto& o) { o.set_table_id(22); });
+    reject([](auto& o) { o.set_partition_id(21); });
+    reject([](auto& o) { o.set_tablet_id(9); });
+    reject([](auto& o) { o.set_replica_id(41); });
+    reject([](auto& o) { o.mutable_tablet_uid()->set_hi(100); });
+    reject([](auto& o) { o.set_tablet_role(TABLET_ROLE_CHANGELOG); });
+    reject([](auto& o) { o.set_in_restore_mode(true); });
+    reject([](auto& o) { o.set_changelog_tablet_id(30); });
+    reject([](auto& o) { o.set_tablet_state(PB_SHUTDOWN); });
+    EXPECT_EQ(PreparationState::CONFLICT, resolve_preparation(record, owner, path + 1));
+    record.clear_base_schema_hash();
+    EXPECT_FALSE(valid_preparation(record));
+    record = preparation();
+    record.mutable_prepared()->mutable_activation();
+    EXPECT_FALSE(valid_preparation(record));
+    record = preparation();
+    record.mutable_base_uid()->clear_hi();
+    EXPECT_FALSE(valid_preparation(record));
+}
+
+TEST(ChangelogPairTest, PreparationDoesNotUndoCancellationOrPublication) {
+    auto record = preparation();
+    auto owner = base_owner(record);
+    const auto path = static_cast<uint64_t>(record.prepared().path_hash());
+    auto* at = owner.mutable_changelog_pair();
+    *at = request(Pair::CANCELLED);
+    EXPECT_EQ(PreparationState::SUPERSEDED, resolve_preparation(record, owner, path));
+    at->set_job_id(11);
+    EXPECT_EQ(PreparationState::CONFLICT, resolve_preparation(record, owner, path));
+    at->set_period_id(13);
+    EXPECT_EQ(PreparationState::SUPERSEDED, resolve_preparation(record, owner, path));
+    *at = request(Pair::PUBLISHED);
+    EXPECT_EQ(PreparationState::CONFLICT, resolve_preparation(record, owner, path));
+    owner.set_changelog_tablet_id(30);
+    EXPECT_EQ(PreparationState::SUPERSEDED, resolve_preparation(record, owner, path));
+    at->set_companion_replica_id(32);
+    EXPECT_EQ(PreparationState::CONFLICT, resolve_preparation(record, owner, path));
+}
+
+TEST(ChangelogPairTest, PreparationRequiresExactSweptPredecessor) {
+    auto record = preparation();
+    auto owner = base_owner(record);
+    const auto path = static_cast<uint64_t>(record.prepared().path_hash());
+    auto* old = record.mutable_previous();
+    *old = request(Pair::CANCELLED);
+    old->set_job_id(8);
+    old->set_period_id(9);
+    old->set_companion_tablet_id(50);
+    old->set_companion_replica_id(51);
+    EXPECT_EQ(PreparationState::CONFLICT, resolve_preparation(record, owner, path));
+    *owner.mutable_changelog_pair() = *old;
+    EXPECT_EQ(PreparationState::INSTALL, resolve_preparation(record, owner, path));
+    old->set_path_hash(711);
+    *owner.mutable_changelog_pair() = *old;
+    EXPECT_EQ(PreparationState::CONFLICT, resolve_preparation(record, owner, path));
+    record.set_verified_move(true);
+    EXPECT_EQ(PreparationState::INSTALL, resolve_preparation(record, owner, path));
+    owner.mutable_changelog_pair()->set_start_version(39);
+    EXPECT_EQ(PreparationState::CONFLICT, resolve_preparation(record, owner, path));
+    old->set_companion_tablet_id(30);
+    EXPECT_FALSE(valid_preparation(record));
+}
+
 } // namespace
 } // namespace doris::changelog_pair
