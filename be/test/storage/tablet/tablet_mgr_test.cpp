@@ -760,6 +760,57 @@ protected:
         EXPECT_EQ(Version(6, 6), staged->max_version());
     }
 
+    void check_cancel_child_save(int64_t child, bool fail) {
+        op.companion.__set_tablet_id(child);
+        ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+        auto original = mgr->get_tablet(child);
+        ASSERT_NE(nullptr, original);
+        auto* sync = SyncPoint::get_instance();
+        const bool enabled = sync->get_enable();
+        std::promise<void> saving;
+        std::promise<void> written;
+        int puts = 0;
+        SyncPoint::CallbackGuard guard;
+        sync->set_call_back(
+                "OlapMeta::put:before_sync_header",
+                [&](auto&& args) {
+                    if (++puts != 2) {
+                        return;
+                    }
+                    saving.set_value();
+                    EXPECT_EQ(std::future_status::ready,
+                              written.get_future().wait_for(std::chrono::seconds(5)));
+                    if (fail) {
+                        *try_any_cast_ret<Status>(args) = {
+                                Status::IOError("injected companion shutdown failure"), true};
+                    }
+                },
+                &guard);
+        sync->enable_processing();
+        Defer restore([&] {
+            if (!enabled) {
+                sync->disable_processing();
+            }
+        });
+        auto result = std::async(std::launch::async, [&] { return cancel(op); });
+        ASSERT_EQ(std::future_status::ready, saving.get_future().wait_for(std::chrono::seconds(5)));
+        auto write = advance(101, 6);
+        written.set_value();
+        ASSERT_TRUE(write.ok());
+        ASSERT_EQ(!fail, result.get().ok());
+        EXPECT_EQ(2, puts);
+        sync->clear_call_back("OlapMeta::put:before_sync_header");
+        if (fail) {
+            ASSERT_EQ(original, mgr->get_tablet(child));
+            EXPECT_EQ(TabletState::TABLET_RUNNING, original->tablet_state());
+            ASSERT_TRUE(cancel(op).ok());
+        }
+        EXPECT_EQ(nullptr, mgr->get_tablet(child));
+        EXPECT_EQ(TabletState::TABLET_SHUTDOWN, original->tablet_state());
+        EXPECT_EQ(Version(6, 6), mgr->get_tablet(101)->max_version());
+        EXPECT_TRUE(cancel(op).ok());
+    }
+
     Status save_intent(const ChangelogPairPB& intent) {
         auto base = mgr->get_tablet(101);
         std::lock_guard lock(base->get_header_lock());
@@ -3864,6 +3915,48 @@ TEST_F(ChangelogPairManagerTest, CatchUpSaveFailureDoesNotHoldBaseOrAdvanceMemor
     sync->clear_call_back("TabletManager::catch_up:before_save");
     ASSERT_TRUE(mgr->switch_changelog_pair(catch_up(6)).ok());
     EXPECT_EQ(Version(6, 6), mgr->get_tablet(105)->max_version());
+}
+
+TEST_F(ChangelogPairManagerTest, CancelChildSaveAllowsSameShardWrite) {
+    check_cancel_child_save(105, false);
+}
+
+TEST_F(ChangelogPairManagerTest, CancelChildSaveFailureAllowsSameShardWriteAndRetry) {
+    check_cancel_child_save(105, true);
+}
+
+TEST_F(ChangelogPairManagerTest, CancelChildSaveAllowsCrossShardWrite) {
+    check_cancel_child_save(102, false);
+}
+
+TEST_F(ChangelogPairManagerTest, CancelReservesChildThroughMapHandoff) {
+    ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
+    auto original = mgr->get_tablet(102);
+    ASSERT_NE(nullptr, original);
+    auto* sync = SyncPoint::get_instance();
+    const bool enabled = sync->get_enable();
+    Defer restore([&] {
+        if (!enabled) {
+            sync->disable_processing();
+        }
+    });
+    SyncPoint::CallbackGuard guard;
+    bool observed = false;
+    sync->set_call_back(
+            "TabletManager::cancel:before_erase",
+            [&](auto&&) {
+                observed = true;
+                EXPECT_EQ(TabletState::TABLET_SHUTDOWN, original->tablet_state());
+                EXPECT_FALSE(load(102, 4444).ok());
+                EXPECT_TRUE(advance(101, 6).ok());
+            },
+            &guard);
+    sync->enable_processing();
+    ASSERT_TRUE(cancel(op).ok());
+    ASSERT_TRUE(observed);
+    EXPECT_EQ(nullptr, mgr->get_tablet(102));
+    EXPECT_EQ(original, mgr->get_tablet(102, true));
+    EXPECT_TRUE(cancel(op).ok());
 }
 
 TEST_F(ChangelogPairManagerTest, PrepareChildSaveAllowsSameShardWrite) {

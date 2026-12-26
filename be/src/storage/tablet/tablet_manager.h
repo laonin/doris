@@ -284,7 +284,7 @@ private:
 
     Status _drop_tablet(TTabletId tablet_id, TReplicaId replica_id, bool keep_files,
                         bool is_drop_table_or_partition, bool had_held_shard_lock,
-                        bool shutdown_saved = false);
+                        const Tablet* cancelled = nullptr);
 
     TabletSharedPtr _get_tablet_unlocked(TTabletId tablet_id);
     TabletSharedPtr _get_tablet_unlocked(TTabletId tablet_id, bool include_deleted,

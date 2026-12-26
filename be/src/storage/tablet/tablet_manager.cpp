@@ -2313,7 +2313,7 @@ static Status verify_moved_cancellation(Tablet* base, const TChangelogPairReques
     return Status::OK();
 }
 
-static constexpr char kPrepareChangelogPair[] = "prepare changelog pair";
+static constexpr char kPairMapChange[] = "install or retire changelog pair";
 
 // The shard is exclusive here. During the shared-to-exclusive handoff, direct
 // CREATE and metadata reload must not claim either reserved ID. Drop, clone
@@ -2323,8 +2323,8 @@ Status TabletManager::_check_changelog_map_change(TTabletId id) {
     std::lock_guard lock(shard.lock_for_transition);
     auto it = shard.tablets_under_transition.find(id);
     if (it != shard.tablets_under_transition.end() &&
-        std::get<0>(it->second) == kPrepareChangelogPair) {
-        return Status::Aborted("Changelog preparation owns this tablet");
+        std::get<0>(it->second) == kPairMapChange) {
+        return Status::Aborted("Changelog map change owns this tablet");
     }
     return Status::OK();
 }
@@ -2345,7 +2345,8 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
     // Serialize jobs targeting different destinations on the same base and
     // refuse concurrent clone, migration or drop instead of waiting for them.
     const bool prepare = op.action == TChangelogPairAction::PREPARE;
-    const char* reason = prepare ? kPrepareChangelogPair : "switch changelog pair";
+    const bool cancel = op.action == TChangelogPairAction::CANCEL;
+    const char* reason = (prepare || cancel) ? kPairMapChange : "switch changelog pair";
     RETURN_IF_ERROR(register_transition_tablet(req.base_tablet_id, reason));
     Defer release_base([&] { unregister_transition_tablet(req.base_tablet_id, reason); });
     RETURN_IF_ERROR(register_transition_tablet(req.tablet_id, reason));
@@ -2490,14 +2491,12 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
             }
         }
     }
-    // PREPARE builds a private tablet. Only the final map insertion needs an
-    // exclusive shard, even when both IDs share the same shard.
+    // Preparing or shutting down a private tablet needs only a shared pin.
+    // Take the exclusive shard for the map change, never the synchronous Put.
     std::unique_lock destination(dest, std::defer_lock);
     std::shared_lock lookup(dest, std::defer_lock);
     std::shared_lock origin(source, std::defer_lock);
-    const bool pinned = op.action == TChangelogPairAction::CANCEL ? destination.try_lock()
-                                                                 : lookup.try_lock();
-    if (!pinned || (&source != &dest && !origin.try_lock())) {
+    if (!lookup.try_lock() || (&source != &dest && !origin.try_lock())) {
         return Status::Aborted("Changelog pair shard busy");
     }
     auto base = _get_tablet_unlocked(req.base_tablet_id);
@@ -2522,7 +2521,6 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
     }
 
     auto* dir = base->data_dir();
-    const bool cancel = op.action == TChangelogPairAction::CANCEL;
     if (!companion) {
         RETURN_IF_ERROR(check_changelog_companion_absent(base.get(), identity, cancel));
     }
@@ -2586,8 +2584,18 @@ Status TabletManager::switch_changelog_pair(const TChangelogPairRequest& op) {
                                                       cancellation_header, base.get()));
             RETURN_IF_ERROR(companion->tablet_meta()->save_changelog_companion(dir, true));
         }
-        return _drop_tablet(req.tablet_id, req.replica_id, false, false, true,
-                            /*shutdown_saved=*/true);
+        // Keep both transition registrations and the companion migration pin.
+        // Recheck the exact object under the exclusive shard, then release the
+        // shard before cache eviction and shutdown-list maintenance.
+        if (old_shard.owns_lock()) {
+            old_shard.unlock();
+        }
+        if (origin.owns_lock()) {
+            origin.unlock();
+        }
+        lookup.unlock();
+        TEST_SYNC_POINT("TabletManager::cancel:before_erase");
+        return _drop_tablet(req.tablet_id, req.replica_id, false, false, false, companion.get());
     }
     if (prepare && !companion) {
         RuntimeProfile profile("PrepareChangelog");
@@ -3042,7 +3050,8 @@ Status TabletManager::drop_tablet(TTabletId tablet_id, TReplicaId replica_id,
 // Drop specified tablet.
 Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, bool keep_files,
                                    bool is_drop_table_or_partition, bool had_held_shard_lock,
-                                   bool shutdown_saved) {
+                                   const Tablet* cancelled) {
+    bool shutdown_saved = cancelled != nullptr;
     LOG(INFO) << "begin drop tablet. tablet_id=" << tablet_id << ", replica_id=" << replica_id
               << ", is_drop_table_or_partition=" << is_drop_table_or_partition
               << ", keep_files=" << keep_files;
@@ -3051,7 +3060,7 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
     RETURN_IF_ERROR(register_transition_tablet(tablet_id, "drop tablet"));
     Defer defer {[&]() { unregister_transition_tablet(tablet_id, "drop tablet"); }};
 
-    if (!had_held_shard_lock) {
+    if (!had_held_shard_lock && !cancelled) {
         if (auto owner = get_tablet(tablet_id)) {
             RETURN_IF_ERROR(_resume_preparation(owner.get()));
         }
@@ -3067,6 +3076,11 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
             wlock.lock();
         }
         to_drop_tablet = _get_tablet_unlocked(tablet_id);
+        if (cancelled &&
+            (to_drop_tablet.get() != cancelled || !cancelled->is_changelog_tablet() ||
+             cancelled->tablet_state() != TabletState::TABLET_SHUTDOWN)) {
+            return Status::Aborted("Changelog companion changed before removal");
+        }
         if (to_drop_tablet == nullptr) {
             LOG(WARNING) << "fail to drop tablet because it does not exist. "
                          << "tablet_id=" << tablet_id;
@@ -3080,7 +3094,7 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
                                    replica_id);
         }
 
-        if (!had_held_shard_lock && !to_drop_tablet->is_changelog_tablet()) {
+        if (!had_held_shard_lock && !cancelled && !to_drop_tablet->is_changelog_tablet()) {
             std::shared_lock header(to_drop_tablet->get_header_lock(), std::try_to_lock);
             if (!header) {
                 return Status::Aborted("Busy owner before drop");
@@ -3099,8 +3113,8 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
         }
 
         // FE drops may arrive after a report, including a legacy request with no
-        // replica ID. Internal cancellation already holds the shards and checks pending writes.
-        if (!had_held_shard_lock && to_drop_tablet->is_changelog_tablet()) {
+        // replica ID. Internal cancellation already checked writes under its migration pin.
+        if (!had_held_shard_lock && !cancelled && to_drop_tablet->is_changelog_tablet()) {
             StagedCompanionIdentity id;
             std::shared_lock tag_lock(to_drop_tablet->get_header_lock(), std::try_to_lock);
             if (!tag_lock) {
@@ -3624,6 +3638,8 @@ Status TabletManager::load_tablet_from_meta(DataDir* data_dir, TTabletId tablet_
     if (tablet->tablet_meta()->tablet_state() == TabletState::TABLET_SHUTDOWN) {
         {
             std::lock_guard<std::shared_mutex> shutdown_tablets_wrlock(_shutdown_tablets_lock);
+            // A reload during cancellation must not enqueue the same shutdown twice.
+            RETURN_IF_ERROR(_check_changelog_map_change(tablet_id));
             _shutdown_tablets.push_back(tablet);
         }
         return Status::Error<TABLE_ALREADY_DELETED_ERROR>(
