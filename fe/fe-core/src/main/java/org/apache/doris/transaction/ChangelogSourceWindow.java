@@ -284,7 +284,7 @@ public final class ChangelogSourceWindow {
 
         // Old sinks can commit on either side of an ordinary mapped write. Follow
         // only the consecutive staged suffix in descending commit order. A native
-        // receipt must refer to the exact same first hole. It never proves a source.
+        // receipt can precede a continuous report. It never proves a source.
         Pending pending(ChangelogSwitchInfo job, long partition, long gap, long visible, long visibleTso,
                 long currentTso, Map<Long, TransactionState> retained, Map<TransactionState, Published> sources) {
             List<Published> staged = new ArrayList<>();
@@ -297,12 +297,22 @@ public final class ChangelogSourceWindow {
                 }
                 if (slot.deferred) {
                     TransactionState receipt = priorReceipt(job, partition, version, slot.tso, retained);
-                    if (receipt == null || receipt.changelogGap(partition) != gap) {
+                    if (receipt == null || receipt.changelogGap(partition) > gap) {
                         return null;
                     }
                     Published first = predecessor(job, partition, gap, slot.tso, retained, sources);
                     if (first == null) {
                         return null;
+                    }
+                    long prior = receipt.changelogGap(partition);
+                    if (prior < gap) {
+                        // The replica has advanced since the previous writer finished. Confirm the
+                        // old anchor and the newly exposed event in order, on the same placement.
+                        Published anchor = predecessor(job, partition, prior, first.getEventTso(), retained, sources);
+                        if (anchor == null) {
+                            return null;
+                        }
+                        staged.add(anchor);
                     }
                     staged.add(first);
                     return new Pending(staged, receipt);

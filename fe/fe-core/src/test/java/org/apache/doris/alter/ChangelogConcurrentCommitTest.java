@@ -2215,15 +2215,24 @@ class ChangelogConcurrentCommitTest {
 
     @Test
     void nativeReceiptCannotSubstituteForAnExpiredOrRevokedSource() throws Exception {
-        checkStreamAfterReplay(true, 2, true, 0, true);
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.LOSE_SOURCE);
+    }
+
+    @Test
+    void partialCatchUpMovesOnlyTheReportedPartitionToTheNextSource() throws Exception {
+        checkStreamAfterReplay(true, 3, true, 1, Recovery.PARTIAL);
+    }
+
+    private enum Recovery {
+        STANDARD, LOSE_SOURCE, PARTIAL
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
-        checkStreamAfterReplay(sealed, followups, restart, delayed, false);
+        checkStreamAfterReplay(sealed, followups, restart, delayed, Recovery.STANDARD);
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed,
-            boolean removeProof) throws Exception {
+            Recovery recovery) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2350,9 +2359,21 @@ class ChangelogConcurrentCommitTest {
                     var recovered = manager.getTransactionState(db2.getId(), writer);
                     Assertions.assertEquals(later.getChangelogWriteMappings(writer),
                             recovered.getChangelogWriteMappings(writer));
-                    var loss = removeProof ? new GapReplay(id, originalSchema, visibleRecord,
-                            following.get(0).getTransactionId(), record.getPrepared()) : null;
+                    GapReplay loss = switch (recovery) {
+                        case STANDARD -> null;
+                        case LOSE_SOURCE -> new GapReplay(id, originalSchema, visibleRecord,
+                                following.get(0).getTransactionId(), record.getPrepared(), null);
+                        case PARTIAL -> new GapReplay(oldWriter, originalSchema,
+                                GsonUtils.GSON.toJson(following.get(0)), following.get(1).getTransactionId(),
+                                record.getPrepared(), visibleRecord);
+                    };
                     publishNextWriter(manager, db2, restored, a, b, followups, writer, loss);
+                    if (recovery == Recovery.PARTIAL) {
+                        var gaps = GsonUtils.GSON.toJsonTree(recovered).getAsJsonObject()
+                                .getAsJsonObject("changelogGapVersions");
+                        Assertions.assertEquals(a + 2, gaps.get(String.valueOf(first.getId())).getAsLong());
+                        Assertions.assertEquals(b + 1, gaps.get(String.valueOf(second.getId())).getAsLong());
+                    }
                     latest = GsonUtils.GSON.toJson(recovered);
                 }
                 manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(latest, TransactionState.class));
@@ -2389,8 +2410,9 @@ class ChangelogConcurrentCommitTest {
                 var child = partition.getIndex(childId).getTablets().get(0).getReplicas().get(0);
                 long version = upper.get(partition.getId());
                 Assertions.assertEquals(version + followups, partition.getVisibleVersion());
-                Assertions.assertEquals(after.get(partition.getId()).longValue(), child.getVersion());
-                Assertions.assertTrue(child.getLastSuccessVersion() < version);
+                long caught = recovery == Recovery.PARTIAL && partition.getId() == first.getId() ? 1 : 0;
+                Assertions.assertEquals(after.get(partition.getId()) + caught, child.getVersion());
+                Assertions.assertTrue(child.getLastSuccessVersion() < version + caught);
                 Assertions.assertTrue(child.getLastFailedVersion() < 0);
             }
         } finally {
@@ -2399,7 +2421,11 @@ class ChangelogConcurrentCommitTest {
     }
 
     private record GapReplay(long first, TxnWriteSchemaSnapshot schema, String source,
-            long prior, ChangelogSwitchInfo job) {
+            long prior, ChangelogSwitchInfo job, String prefix) {
+        boolean partial() {
+            return prefix != null;
+        }
+
         private void check(GlobalTransactionMgr manager, long db, TransactionState pending) throws Exception {
             // Simulate a mixed retry losing the staging envelope but retaining its index entry.
             var original = manager.getTransactionState(db, first);
@@ -2408,14 +2434,23 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertNull(original.getPublishedChangelogSource(job));
             assertStillPending(manager, db, pending);
 
-            // Replaying the expiry record must also remove the original registration.
-            manager.replayBatchRemoveTransactions(new BatchRemoveTransactionsOperation(Map.of(db, List.of(first))));
+            // Expiry only removes the queue head. Replay the complete final-state prefix.
+            var oldest = partial() ? GsonUtils.GSON.fromJson(prefix, TransactionState.class) : null;
+            var expired = oldest == null ? List.of(first) : List.of(oldest.getTransactionId(), first);
+            manager.replayBatchRemoveTransactions(new BatchRemoveTransactionsOperation(Map.of(db, expired)));
+            if (oldest != null) {
+                Assertions.assertNull(manager.getTransactionState(db, oldest.getTransactionId()));
+            }
             Assertions.assertNull(manager.getTransactionState(db, first));
             Assertions.assertNotNull(manager.getTransactionState(db, prior));
             assertStillPending(manager, db, pending);
 
             // Recover the exact original in the fixture, then replay a prior native
             // receipt without its optional gap evidence. Neither half is sufficient.
+            if (oldest != null) {
+                manager.replayUpsertTransactionState(oldest);
+                assertStillPending(manager, db, pending);
+            }
             manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(source, TransactionState.class));
             Assertions.assertNotNull(manager.getTransactionState(db, first).getPublishedChangelogSource(job));
             var receipt = manager.getTransactionState(db, prior);
@@ -2498,6 +2533,12 @@ class ChangelogConcurrentCommitTest {
         } finally {
             leg.setCommitTso(1000L + step);
         }
+        if (loss != null && loss.partial()) {
+            // A continuous report has arrived for only the first event of the first partition.
+            // Neither the previous publish ACK nor this report proves the second event.
+            var first = table.getPartition(CatalogTestUtil.testPartitionId2).getIndex(companion);
+            first.getTablets().get(0).getReplicaByBackendId(backend).updateVersion(a + 1);
+        }
         if (loss != null) {
             loss.check(global, db.getId(), txn);
         }
@@ -2509,9 +2550,12 @@ class ChangelogConcurrentCommitTest {
         for (var part : table.getPartitions()) {
             long childId = table.getBaseIndexMeta().getChangelogIndexId();
             var child = part.getIndex(childId).getTablets().get(0).getReplicas().get(0);
-            Assertions.assertEquals(prior.get(part.getId()).longValue(), child.getVersion(),
-                    "newer event hid the missing old version");
-            Assertions.assertTrue(child.getLastSuccessVersion() <= prior.get(part.getId()));
+            long frontier = prior.get(part.getId());
+            if (loss != null && loss.partial() && part.getId() == CatalogTestUtil.testPartitionId2) {
+                frontier++;
+            }
+            Assertions.assertEquals(frontier, child.getVersion(), "newer event hid the missing old version");
+            Assertions.assertTrue(child.getLastSuccessVersion() <= frontier);
             Assertions.assertTrue(child.getLastFailedVersion() < 0);
         }
     }
