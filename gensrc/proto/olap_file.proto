@@ -1008,6 +1008,8 @@ message TabletMetaCloudPB {
     // ATTN(changelog-rename): formerly "binlog_tablet_id"
     optional int64 changelog_tablet_id = 42;
     optional RowTtlConfigPB row_ttl_config = 43;
+    optional ChangelogPairPB changelog_pair = 44;
+    optional ChangelogMigrationPB changelog_migration = 45;
 
     // Use for selectdb-cloud
     optional string table_name = 101;

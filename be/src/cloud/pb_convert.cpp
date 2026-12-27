@@ -874,6 +874,18 @@ void doris_tablet_meta_to_cloud(TabletMetaCloudPB* out, const TabletMetaPB& in) 
     }
     if (in.has_changelog_tablet_id()) {
         out->set_changelog_tablet_id(in.changelog_tablet_id());
+    } else {
+        out->clear_changelog_tablet_id();
+    }
+    if (in.has_changelog_pair()) {
+        out->mutable_changelog_pair()->CopyFrom(in.changelog_pair());
+    } else {
+        out->clear_changelog_pair();
+    }
+    if (in.has_changelog_migration()) {
+        out->mutable_changelog_migration()->CopyFrom(in.changelog_migration());
+    } else {
+        out->clear_changelog_migration();
     }
     out->set_compaction_policy(in.compaction_policy());
     out->set_time_series_compaction_goal_size_mbytes(in.time_series_compaction_goal_size_mbytes());
@@ -965,6 +977,18 @@ void doris_tablet_meta_to_cloud(TabletMetaCloudPB* out, TabletMetaPB&& in) {
     }
     if (in.has_changelog_tablet_id()) {
         out->set_changelog_tablet_id(in.changelog_tablet_id());
+    } else {
+        out->clear_changelog_tablet_id();
+    }
+    if (in.has_changelog_pair()) {
+        out->mutable_changelog_pair()->CopyFrom(in.changelog_pair());
+    } else {
+        out->clear_changelog_pair();
+    }
+    if (in.has_changelog_migration()) {
+        out->mutable_changelog_migration()->CopyFrom(in.changelog_migration());
+    } else {
+        out->clear_changelog_migration();
     }
     out->set_compaction_policy(in.compaction_policy());
     out->set_time_series_compaction_goal_size_mbytes(in.time_series_compaction_goal_size_mbytes());
@@ -1063,6 +1087,18 @@ void cloud_tablet_meta_to_doris(TabletMetaPB* out, const TabletMetaCloudPB& in) 
     }
     if (in.has_changelog_tablet_id()) {
         out->set_changelog_tablet_id(in.changelog_tablet_id());
+    } else {
+        out->clear_changelog_tablet_id();
+    }
+    if (in.has_changelog_pair()) {
+        out->mutable_changelog_pair()->CopyFrom(in.changelog_pair());
+    } else {
+        out->clear_changelog_pair();
+    }
+    if (in.has_changelog_migration()) {
+        out->mutable_changelog_migration()->CopyFrom(in.changelog_migration());
+    } else {
+        out->clear_changelog_migration();
     }
     out->set_compaction_policy(in.compaction_policy());
     out->set_time_series_compaction_goal_size_mbytes(in.time_series_compaction_goal_size_mbytes());
@@ -1154,6 +1190,18 @@ void cloud_tablet_meta_to_doris(TabletMetaPB* out, TabletMetaCloudPB&& in) {
     }
     if (in.has_changelog_tablet_id()) {
         out->set_changelog_tablet_id(in.changelog_tablet_id());
+    } else {
+        out->clear_changelog_tablet_id();
+    }
+    if (in.has_changelog_pair()) {
+        out->mutable_changelog_pair()->CopyFrom(in.changelog_pair());
+    } else {
+        out->clear_changelog_pair();
+    }
+    if (in.has_changelog_migration()) {
+        out->mutable_changelog_migration()->CopyFrom(in.changelog_migration());
+    } else {
+        out->clear_changelog_migration();
     }
     out->set_compaction_policy(in.compaction_policy());
     out->set_time_series_compaction_goal_size_mbytes(in.time_series_compaction_goal_size_mbytes());

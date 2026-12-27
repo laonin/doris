@@ -185,6 +185,50 @@ auto set_diff = [](auto a, auto b) {
 
 // ensure that PBs need to be converted have identical fields, so that they can
 // be inter-converted
+TEST(PbConvert, TabletPairAndMigrationFollowTheSourceOnReuse) {
+    TabletMetaPB source;
+    source.set_changelog_tablet_id(73);
+    source.mutable_changelog_pair()->set_job_id(123);
+    source.mutable_changelog_pair()->set_companion_tablet_id(73);
+    source.mutable_changelog_migration()->set_version(18);
+    source.mutable_changelog_migration()->set_destination_path(-9);
+    TabletMetaCloudPB cloud_meta;
+    TabletMetaPB restored;
+    const TabletMetaPB empty;
+    const TabletMetaCloudPB old;
+    for (bool move : {false, true}) {
+        if (move) {
+            doris_tablet_meta_to_cloud(&cloud_meta, TabletMetaPB(source));
+            cloud_tablet_meta_to_doris(&restored, TabletMetaCloudPB(cloud_meta));
+        } else {
+            doris_tablet_meta_to_cloud(&cloud_meta, source);
+            cloud_tablet_meta_to_doris(&restored, cloud_meta);
+        }
+        ASSERT_TRUE(cloud_meta.has_changelog_pair());
+        ASSERT_TRUE(cloud_meta.has_changelog_migration());
+        EXPECT_EQ(73, restored.changelog_tablet_id());
+        EXPECT_EQ(source.changelog_pair().SerializeAsString(),
+                  restored.changelog_pair().SerializeAsString());
+        EXPECT_EQ(source.changelog_migration().SerializeAsString(),
+                  restored.changelog_migration().SerializeAsString());
+
+        // An older tablet may have none of these fields. Do not inherit the last pairing.
+        if (move) {
+            doris_tablet_meta_to_cloud(&cloud_meta, TabletMetaPB(empty));
+            cloud_tablet_meta_to_doris(&restored, TabletMetaCloudPB(old));
+        } else {
+            doris_tablet_meta_to_cloud(&cloud_meta, empty);
+            cloud_tablet_meta_to_doris(&restored, old);
+        }
+        EXPECT_FALSE(cloud_meta.has_changelog_tablet_id());
+        EXPECT_FALSE(cloud_meta.has_changelog_pair());
+        EXPECT_FALSE(cloud_meta.has_changelog_migration());
+        EXPECT_FALSE(restored.has_changelog_tablet_id());
+        EXPECT_FALSE(restored.has_changelog_pair());
+        EXPECT_FALSE(restored.has_changelog_migration());
+    }
+}
+
 TEST(PbConvert, VariantDescFingerprintRoundTrip) {
     RowsetMetaPB local;
     local.set_rowset_id(0);
