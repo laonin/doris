@@ -113,6 +113,11 @@ public final class ChangelogDisableCheck {
         if (Config.isCloudMode() || table.getBaseIndexMeta() == null) {
             throw new AnalysisException("Cannot verify local changelog versions for table " + tableId);
         }
+        // Retirement clears the installed activation. Do not archive a restored period
+        // that disagrees with its original job or frozen cut, even if every partition is empty.
+        if (table.conflictsWithChangelogActivation()) {
+            throw new AnalysisException("Changelog period conflicts with installed activation for table " + tableId);
+        }
         sourceTable = table;
         // In local mode this is the next business version assigned by DatabaseTransactionMgr.
         nextTableVersion = table.getNextVersion();

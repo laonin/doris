@@ -173,21 +173,28 @@ class ChangelogDisableCheckTest {
     }
 
     private ChangelogSwitchInfo installDisable() throws Exception {
+        return installDisable(42, Map.of(4L, table.getPartition(4).getVisibleVersion(),
+                5L, table.getPartition(5).getVisibleVersion()));
+    }
+
+    private ChangelogSwitchInfo installDisable(long jobId, Map<Long, Long> versions) throws Exception {
         Mockito.when(env.getInternalCatalog().getDbOrMetaException(1L)).thenReturn(db);
         Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(table);
         Mockito.doCallRealMethod().when(env).replayChangelogSwitchIntent(Mockito.any());
         ChangelogConfig target = ChangelogAlterPlan.analyze("t", table.getChangelogConfig(),
                 Map.of("changelog.enable", "false")).getTarget();
-        ChangelogSwitchInfo job = new ChangelogSwitchInfo(1, 2, 42, 0, 7,
-                Map.of(4L, table.getPartition(4).getVisibleVersion(), 5L, table.getPartition(5).getVisibleVersion()),
-                table.getChangelogConfig(), target);
+        ChangelogSwitchInfo job = new ChangelogSwitchInfo(1, 2, jobId, table.getChangelogPeriodId(),
+                table.getBaseSchemaVersion(), versions, table.getChangelogConfig(), target);
         env.replayChangelogSwitchIntent(job);
         Assertions.assertSame(job, table.getChangelogSwitchIntent());
         return job;
     }
 
     private ChangelogSwitchInfo simulatedClose() throws Exception {
-        ChangelogSwitchInfo job = installDisable();
+        return simulatedClose(installDisable());
+    }
+
+    private ChangelogSwitchInfo simulatedClose(ChangelogSwitchInfo job) throws Exception {
         Mockito.when(clock.getTSO()).thenReturn(NOW, NOW, NOW + 1, NOW + 2);
         try (MockedStatic<ChangelogDisableCheck> proof = Mockito.mockStatic(
                 ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS)) {
@@ -219,6 +226,68 @@ class ChangelogDisableCheckTest {
             Assertions.assertEquals(3L, row.get(6));
             Assertions.assertEquals("100%", row.get(11));
         }
+    }
+
+    @Test
+    void disableCannotArchiveTheGapBeforeAReopenedPeriod() throws Exception {
+        ChangelogTabletRegistryTest fixture = new ChangelogTabletRegistryTest();
+        fixture.restorePreparedImage();
+        Deencapsulation.invoke(fixture, "reopenOriginalBuckets", false);
+        OlapTable reopened = Deencapsulation.getField(fixture, "restored");
+        long start = reopened.getChangelogPeriodStartTso();
+        long gap = reopened.getRetiredChangelogPeriod(101).getClosedPeriod().getEndTso() + 1;
+        Assertions.assertEquals(start - 1, gap);
+        ChangelogDisableCheck.inspect(1, reopened, start + 1);
+
+        // Both outer timestamps still follow the last close. Only the frozen cut
+        // distinguishes this unrecorded tick from the start of period 103.
+        JsonObject image = GsonUtils.GSON.toJsonTree(reopened).getAsJsonObject();
+        image.addProperty("changelogPeriodStartTso", gap);
+        image.getAsJsonObject("installedChangelogActivation").addProperty("startTso", gap);
+        OlapTable restored = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        Assertions.assertFalse(restored.conflictsWithRetiredChangelog());
+        AnalysisException failure = Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogDisableCheck.inspect(1, restored, start + 1));
+        Assertions.assertTrue(failure.getMessage().contains("conflicts with installed activation"),
+                failure.getMessage());
+        Assertions.assertTrue(restored.hasChangelog());
+        Assertions.assertNotNull(restored.getPartition(4).getIndex(21));
+    }
+
+    @Test
+    void disableJournalCannotDetachPairsFromAConflictingActivation() throws Exception {
+        ChangelogTabletRegistryTest fixture = new ChangelogTabletRegistryTest();
+        fixture.restorePreparedImage();
+        table = Deencapsulation.getField(fixture, "restored");
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table);
+        Mockito.when(db.getTables()).thenReturn(List.of(table));
+        ChangelogSwitchInfo decision = simulatedClose(installDisable(102, Map.of(4L, 40L)));
+        var encoded = JournalBatch.serialize(OperationType.OP_CHANGELOG_SWITCH_INTENT, decision);
+        JournalEntity journal = new JournalEntity();
+        journal.readFields(new DataInputStream(new ByteArrayInputStream(encoded.getBinaryData())));
+
+        JsonObject image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        OlapTable intact = GsonUtils.GSON.fromJson(image.deepCopy(), OlapTable.class);
+        image.getAsJsonObject("installedChangelogActivation").getAsJsonObject("prepared")
+                .getAsJsonObject("frozenCut").addProperty("lowerBound", table.getChangelogPeriodStartTso() + 1);
+        OlapTable restored = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        var intent = restored.getChangelogSwitchIntent();
+        Assertions.assertTrue(decision.follows(intent));
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(restored);
+        EditLog.loadJournal(env, 1L, journal);
+        Assertions.assertTrue(restored.hasChangelog());
+        Assertions.assertSame(intent, restored.getChangelogSwitchIntent());
+        Assertions.assertEquals(table.getChangelogConfig(), restored.getChangelogConfig());
+        Assertions.assertNull(restored.getRetiredChangelogPeriod(101));
+        Partition partition = restored.getPartition(4);
+        Assertions.assertEquals(partition.getIndex(20).getTablets().get(0).getId(),
+                partition.getBaseIndex().getTablets().get(0).getChangelogTabletId());
+
+        // The identical entry must still retire the intact source and preserve its owners.
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(intact);
+        EditLog.loadJournal(env, 1L, journal);
+        Assertions.assertFalse(intact.hasChangelog());
+        Assertions.assertNotNull(intact.getRetiredChangelogPreparation(101));
     }
 
     @Test
