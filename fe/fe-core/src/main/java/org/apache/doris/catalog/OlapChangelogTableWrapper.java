@@ -64,6 +64,7 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
         private final long companionId;
         private final int companionSchemaHash;
         private final ChangelogConfig retention;
+        private final String expiredThrough;
 
         public ScanBinding(OlapTable origin) {
             this(origin, false);
@@ -86,6 +87,7 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
                 throw new AnalysisException("Cannot verify changelog retention without positive changelog.ttl_seconds"
                         + " for period_id=" + period);
             }
+            expiredThrough = storedCutoff();
             baseIndex = origin.getBaseIndexId();
             MaterializedIndexMeta meta = origin.getChangelogIndexMeta();
             if (meta == null) {
@@ -93,6 +95,19 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             }
             companionId = meta.getIndexId();
             companionSchemaHash = meta.getSchemaHash();
+        }
+
+        // The persisted cutoff can move independently of the effective TTL
+        // during metadata recovery. Bind it to the same plan as the period.
+        private String storedCutoff() {
+            if (retention == null) {
+                return null;
+            }
+            var property = origin.getTableProperty();
+            if (property == null) {
+                throw staleScan();
+            }
+            return property.getProperties().get(TableProperty.CHANGELOG_EXPIRED_THROUGH);
         }
 
         private AnalysisException staleScan() {
@@ -106,7 +121,8 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
                     || !Objects.equals(name, origin.getName()) || !Objects.equals(database, origin.getQualifiedDbName())
                     || origin.getChangelogPeriodId() != period || origin.getChangelogPeriodStartTso() != start
                     || origin.getBaseIndexId() != baseIndex
-                    || (retention != null && !retention.equals(origin.getChangelogConfig()))) {
+                    || (retention != null && !retention.equals(origin.getChangelogConfig()))
+                    || !Objects.equals(expiredThrough, storedCutoff())) {
                 throw staleScan();
             }
             // A light schema change can replace the metadata while preserving the physical index.
@@ -311,12 +327,13 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
         return streamScan == other.streamScan && binding.period == other.binding.period
                 && binding.start == other.binding.start && binding.baseIndex == other.binding.baseIndex
                 && Objects.equals(binding.retention, other.binding.retention)
+                && Objects.equals(binding.expiredThrough, other.binding.expiredThrough)
                 && changelogIndexMeta.equals(other.changelogIndexMeta);
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(super.hashCode(), changelogIndexMeta.getChangelogIndexId(), streamScan,
-                binding.period, binding.start, binding.baseIndex, binding.retention);
+                binding.period, binding.start, binding.baseIndex, binding.retention, binding.expiredThrough);
     }
 }

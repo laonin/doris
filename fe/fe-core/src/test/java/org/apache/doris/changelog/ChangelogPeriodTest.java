@@ -708,6 +708,23 @@ class ChangelogPeriodTest {
     }
 
     @Test
+    void reopenedCheckpointRejectsChangedCutoffWithoutPolicyChange() throws Exception {
+        withReopenedScan((table, registry, previous, current, node) -> {
+            var policy = new ChangelogConfig(table.getChangelogConfig());
+            table.writeLock();
+            try {
+                table.getTableProperty().getProperties().put(TableProperty.CHANGELOG_EXPIRED_THROUGH,
+                        Long.toString(REOPEN));
+            } finally {
+                table.writeUnlock();
+            }
+            Assertions.assertEquals(policy, table.getChangelogConfig());
+            Assertions.assertEquals(REOPEN, ChangelogUtils.retentionCutoff(table, FOLLOWING));
+            assertStaleDispatch(node);
+        });
+    }
+
+    @Test
     void reopenedCheckpointCannotSkipAnUnavailableBucket() throws Exception {
         var args = resumeRead(103L, REOPEN).getScanParams();
         withReopenedScan((table, registry, previous, current, node) -> {
