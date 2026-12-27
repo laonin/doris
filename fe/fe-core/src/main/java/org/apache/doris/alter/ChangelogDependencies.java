@@ -25,6 +25,7 @@ import org.apache.doris.catalog.stream.TableStreamBaseTableInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
 import org.apache.doris.mtmv.MTMVRelation;
 
 import java.util.Collection;
@@ -185,6 +186,23 @@ final class ChangelogDependencies {
         Set<BaseTableInfo> expanded = relation.getBaseTablesOneLevelAndFromView();
         if (expanded != null && expanded != direct && expanded != bases) {
             checkIvmBases(dbId, tableId, consumer, expanded, databasesByName);
+        }
+        // ALTER VIEW invalidates the expansion without replacing the stored relation.
+        // A new registration snapshot can already include that invalidation.
+        Set<BaseTableInfo> views = relation.getBaseViews();
+        Set<BaseTableInfo> directViews = relation.getBaseViewsOneLevel();
+        if ((views != null && !views.isEmpty()) || (directViews != null && !directViews.isEmpty())) {
+            var status = mv.getStatus();
+            MTMVState state = status == null ? null : status.getState();
+            if (state != MTMVState.INIT && state != MTMVState.NORMAL) {
+                throw new AnalysisException("Cannot verify base view expansion for " + consumer);
+            }
+            if (views != null) {
+                checkIvmBases(dbId, tableId, consumer, views, databasesByName);
+            }
+            if (directViews != null && directViews != views) {
+                checkIvmBases(dbId, tableId, consumer, directViews, databasesByName);
+            }
         }
     }
 

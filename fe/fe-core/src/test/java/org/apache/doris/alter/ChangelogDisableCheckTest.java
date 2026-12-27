@@ -37,6 +37,7 @@ import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TabletBinlogConfig;
+import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.TableStreamBaseTableInfo;
@@ -54,7 +55,9 @@ import org.apache.doris.journal.JournalBatch;
 import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVCacheManager;
+import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
 import org.apache.doris.mtmv.MTMVRelation;
+import org.apache.doris.mtmv.MTMVStatus;
 import org.apache.doris.mtmv.ivm.IvmInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyTablePropertiesOp;
 import org.apache.doris.persist.ChangelogDisableDecision;
@@ -1934,6 +1937,66 @@ class ChangelogDisableCheckTest {
         Assertions.assertThrows(AnalysisException.class, this::check);
         mv.setRelation(original);
         check().recheck(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
+    void baseViewChangedBeforeCommitSnapshotInvalidatesStoredIvmExpansion() throws Exception {
+        Mockito.when(db.getFullName()).thenReturn("source");
+        Mockito.when(db.getTableNullable("t")).thenReturn(table);
+        Database other = Mockito.spy(new Database(8, "consumers"));
+        InternalCatalog catalog = env.getInternalCatalog();
+        Mockito.when(catalog.getName()).thenReturn(InternalCatalog.INTERNAL_CATALOG_NAME);
+        Mockito.when(catalog.getDbs()).thenReturn(List.of(db, other));
+        Mockito.doReturn(catalog).when(other).getCatalog();
+        OlapTable items = new OlapTable(24, "items", table.getBaseSchema(), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new RandomDistributionInfo(1));
+        Assertions.assertTrue(other.registerTable(items));
+        View view = Mockito.spy(new View(25, "v", table.getBaseSchema()));
+        Mockito.doReturn(other).when(view).getDatabase();
+        view.setInlineViewDefWithSessionVariables("select k from consumers.items", Map.of());
+        Assertions.assertTrue(other.registerTable(view));
+        Set<BaseTableInfo> views = Set.of(new BaseTableInfo(view));
+        Set<BaseTableInfo> bases = Set.of(new BaseTableInfo(items, other.getId()));
+        MTMV mv = new MTMV();
+        mv.setId(23);
+        mv.setStatus(new MTMVStatus(MTMVState.NORMAL, null));
+        mv.getIvmInfo().setEnableIvm(true);
+        mv.setRelation(new MTMVRelation(bases, Set.of(), bases, views, views));
+        other.getIdToTableRef().put(mv.getId(), mv);
+        var job = installDisable();
+        var before = check();
+        long sequence = Database.getConsumerChangeSequence();
+
+        // ALTER VIEW completes before recheckForCommit captures the MV generation.
+        MTMVCacheManager cache = Mockito.mock(MTMVCacheManager.class);
+        Mockito.when(env.getMtmvCacheManager()).thenReturn(cache);
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            view.setInlineViewDefWithSessionVariables("select k from source.t", Map.of());
+            mv.processBaseViewChange("The base view has been updated: consumers.v");
+        }
+        Assertions.assertSame(bases, mv.getRelation().getBaseTables());
+        Assertions.assertEquals(sequence, Database.getConsumerChangeSequence());
+        Mockito.when(clock.getTSO()).thenReturn(NOW, NOW + 1, NOW + 2);
+        try (MockedStatic<ChangelogDisableCheck> proof = Mockito.mockStatic(
+                ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS)) {
+            proof.when(() -> ChangelogDisableCheck.externalConsumers(env, db, table))
+                    .thenReturn(ExternalConsumers.DETACHED);
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogDisableDecision.atCommit(before, env, db, table, job));
+            Assertions.assertTrue(error.getMessage().contains("base view expansion"), error.getMessage());
+        }
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+
+        // Once refreshed, the new expansion must identify the actual dependency.
+        table.setQualifiedDbName("source");
+        Set<BaseTableInfo> updated = Set.of(new BaseTableInfo(table, db.getId()));
+        mv.setRelation(new MTMVRelation(updated, Set.of(), updated, views, views));
+        mv.setStatus(new MTMVStatus(MTMVState.NORMAL, null));
+        AnalysisException active = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(active.getMessage().contains("depends on this table"), active.getMessage());
     }
 
     @Test
