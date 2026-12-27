@@ -241,7 +241,9 @@ public final class ChangelogDisableCheck {
     }
 
     static ChangelogDisableCheck prepareDisable(Env env, Database db, OlapTable table) throws UserException {
-        return check(env, db, table, externalConsumers(env, db, table));
+        // A reader can start and finish while the external detachment proof is in flight.
+        CatalogCheck catalogCheck = new CatalogCheck(env, db, table.getId());
+        return check(env, db, table, externalConsumers(env, db, table), catalogCheck);
     }
 
     // Preserve a positive observation even if the query finishes before the next scan.
@@ -252,7 +254,11 @@ public final class ChangelogDisableCheck {
 
     static ChangelogDisableCheck check(Env env, Database db, OlapTable table, ExternalConsumers consumers)
             throws UserException {
-        CatalogCheck catalogCheck = new CatalogCheck(env, db, table.getId());
+        return check(env, db, table, consumers, new CatalogCheck(env, db, table.getId()));
+    }
+
+    private static ChangelogDisableCheck check(Env env, Database db, OlapTable table, ExternalConsumers consumers,
+            CatalogCheck catalogCheck) throws UserException {
         verifyIdentity(env, db, table);
         ChangelogDisableCheck snapshot = inspect(db.getId(), table, leaderTso(env), catalogCheck);
         verifyTransactions(env, db.getId(), table.getId());

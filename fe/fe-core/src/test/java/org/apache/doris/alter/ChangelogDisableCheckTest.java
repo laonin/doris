@@ -747,6 +747,28 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void completedReaderDuringExternalProofInvalidatesPreflight() throws Exception {
+        commit(4, 2, EXPIRED);
+        var restored = reader(table.getId());
+        try (MockedStatic<ChangelogDisableCheck> proof = Mockito.mockStatic(
+                ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS)) {
+            proof.when(() -> ChangelogDisableCheck.externalConsumers(env, db, table)).thenAnswer(call -> {
+                // A checkpoint resumes after detachment was observed but before the reply arrives.
+                finishReader(new TUniqueId(44101L, 1L), restored);
+                return ExternalConsumers.DETACHED;
+            }).thenReturn(ExternalConsumers.DETACHED);
+
+            AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogDisableCheck.prepareDisable(env, db, table));
+            Assertions.assertTrue(stale.getMessage().contains("Changelog reader activity"), stale.getMessage());
+            ChangelogDisableCheck.prepareDisable(env, db, table).recheck(env, db, table, ExternalConsumers.DETACHED);
+        }
+        Assertions.assertEquals(ExternalConsumers.UNKNOWN, ChangelogDisableCheck.externalConsumers(env, db, table));
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+    }
+
+    @Test
     void completedReaderDuringPreflightInvalidatesSnapshot() throws Exception {
         var restored = reader(table.getId());
         Mockito.when(clock.getTSO()).thenAnswer(call -> {
