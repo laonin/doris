@@ -2620,7 +2620,7 @@ public final class ChangelogPreparation {
             cancel(env, table, job, epoch, sender, CancelReason.TIMEOUT);
             return null;
         }
-        // Retry the journal transition for this exact intent before any further PREPARE.
+        // Retry the journal transition for this exact intent before further PREPARE or CATCH_UP calls.
         // A replayed intent or a new leader must decide from the durable state alone.
         if (recovery != null && recovery.rejected.get(job.getTableId()) == job) {
             if (recovery.discoveredEpoch == epoch && env.getEpoch() == epoch) {
@@ -2690,9 +2690,9 @@ public final class ChangelogPreparation {
             cancel(env, table, job, epoch, sender, CancelReason.VERIFICATION_LIMIT);
             return null;
         } catch (AnalysisException e) {
-            // A failed placement check can disappear on the next report while a writer
-            // prevents us from journaling CANCELLED. Keep the same hint as for a replica rejection.
-            if (job.getState() == State.PREPARING) {
+            // A placement failure can disappear on the next report while a writer blocks
+            // CANCELLED. The PREPARED intent may already own every staged replica.
+            if (job.isPreparing()) {
                 rememberRejection(env, job, epoch, recovery);
             }
             cancel(env, table, job, epoch, sender, CancelReason.PREPARATION_FAILED);

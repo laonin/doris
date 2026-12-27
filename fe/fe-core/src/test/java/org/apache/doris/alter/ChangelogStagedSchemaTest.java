@@ -6777,6 +6777,76 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void preparedPlacementFailureRetriesCancellationBeforeCatchUpAndCleansAfterReplay() throws Exception {
+        QuietPass quiet = new QuietPass();
+        OlapTable table = quiet.table;
+        var recovery = new ChangelogPreparation.Recovery();
+        var replica = table.getPartition(4).getBaseIndex().getTablet(104).getReplicaByBackendId(9);
+        long original = replica.getPathHash();
+        var pairs = table.getChangelogSwitchIntent().getPlacement().getPairs();
+        quiet.missing = replica.getId();
+        quiet.mutate = op -> {
+            if (quiet.replies.size() == pairs.size()) {
+                replica.setPathHash(999);
+            }
+        };
+        try (PendingWrite write = new PendingWrite()) {
+            // A writer wins the reservation after the post-RPC scan detects the move.
+            Mockito.doAnswer(call -> {
+                ChangelogSwitchInfo intent = call.getArgument(0);
+                Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, intent.getState());
+                write.begin(table);
+                return call.callRealMethod();
+            }).doCallRealMethod().when(quiet.env).recordChangelogSwitchIntent(Mockito.any());
+            recovery.schedule(quiet.env, Runnable::run, quiet);
+            Assertions.assertTrue(table.isWriteLocked());
+        }
+        Assertions.assertEquals(pairs.keySet(), quiet.replies.keySet());
+        Assertions.assertEquals(3, quiet.journal.size());
+        ChangelogSwitchInfo prepared = table.getChangelogSwitchIntent();
+        Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARED, prepared.getState());
+
+        // Restoring the path must not turn the failed attempt back into a catch-up pass.
+        replica.setPathHash(original);
+        Map<Long, TChangelogPairRequest> sent = new HashMap<>();
+        recovery.schedule(quiet.env, Runnable::run, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, quiet.journal.get(3).getState());
+            Assertions.assertEquals(pairs.get(op.getBaseReplicaId()).getBackendId(), be);
+            Assertions.assertNull(sent.put(op.getBaseReplicaId(), op.deepCopy()));
+            if (sent.size() == 1) {
+                throw new TException("lost cancellation reply");
+            }
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(pairs.keySet(), sent.keySet());
+        Assertions.assertEquals(4, quiet.journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.CancelReason.PREPARATION_FAILED,
+                quiet.journal.get(3).getCancelReason());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, table.getChangelogSwitchIntent().getState());
+        var cancelled = prepared.cancelled();
+        for (long id : pairs.keySet()) {
+            Assertions.assertEquals(ChangelogStagedSchema.requestFor(cancelled, id), sent.get(id));
+        }
+
+        OlapTable restored = existingTable();
+        Env leader = journalLeader(restored, quiet.journal);
+        for (var entry : quiet.journal) {
+            leader.replayChangelogSwitchIntent(reload(entry));
+        }
+        new ChangelogPreparation.Recovery().schedule(leader, Runnable::run, (be, op) -> {
+            Assertions.assertEquals(pairs.get(op.getBaseReplicaId()).getBackendId(), be);
+            Assertions.assertEquals(sent.remove(op.getBaseReplicaId()), op);
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertTrue(sent.isEmpty());
+        Assertions.assertEquals(5, quiet.journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, quiet.journal.get(4).getState());
+        Assertions.assertEquals(prepared.getSourcePeriodId(), restored.getChangelogPeriodId());
+        Assertions.assertFalse(restored.hasChangelog());
+    }
+
+    @Test
     void rejectedReplicaSurvivesBusyTableAndLostCancelReply() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
