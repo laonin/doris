@@ -273,7 +273,7 @@ public final class ChangelogSourceWindow {
             }
         }
 
-        // Aligned groups of consecutive staged versions. The only shared objects are
+        // Aligned groups of staged events or native receipts. The only shared objects are
         // immutable physical pairs from the installed placement. No transaction, job,
         // probe or row data is kept here. Replay can insert the leaves in any order.
         private record Block(long table, long partition, long start, long width) {
@@ -282,11 +282,11 @@ public final class ChangelogSourceWindow {
             }
         }
 
-        private record Span(long job, long low, long high, boolean nativeRun,
+        private record Span(long job, long low, long high, long earliestGap,
                 Map<Long, ChangelogSwitchInfo.ReplicaPair> pairs) {
             static Span merge(Span left, Span right) {
                 if (left == null || right == null || left.job != right.job || left.high >= right.low
-                        || left.nativeRun != right.nativeRun) {
+                        || (left.earliestGap == 0) != (right.earliestGap == 0)) {
                     return null;
                 }
                 // Only parents present in both halves with the same installed pair
@@ -294,7 +294,8 @@ public final class ChangelogSourceWindow {
                 var common = new HashMap<>(left.pairs);
                 common.entrySet().removeIf(e -> right.pairs.get(e.getKey()) != e.getValue());
                 return common.isEmpty() ? null
-                        : new Span(left.job, left.low, right.high, left.nativeRun, Map.copyOf(common));
+                        : new Span(left.job, left.low, right.high, Math.min(left.earliestGap, right.earliestGap),
+                                Map.copyOf(common));
             }
         }
 
@@ -322,7 +323,7 @@ public final class ChangelogSourceWindow {
                 }
             });
             if (state.hasDeferredChangelog()) {
-                coverAdjacentReceipts(state, job, retained, owner);
+                coverNativeReceipts(state, job, retained, owner);
                 return;
             }
             Published source = state.getPublishedChangelogSource(job);
@@ -339,7 +340,7 @@ public final class ChangelogSourceWindow {
                     continue;
                 }
                 long tso = source.getEventTso();
-                var leaf = new Span(job.getJobId(), tso, tso, false,
+                var leaf = new Span(job.getJobId(), tso, tso, 0,
                         Map.copyOf(targets.get(key.partition)));
                 var ready = spans.compute(Block.at(key, 1), (block, ignored) -> {
                     Slot slot = slots.get(key);
@@ -353,15 +354,14 @@ public final class ChangelogSourceWindow {
             }
         }
 
-        // A receipt can summarize only an edge to the immediately preceding version.
-        // The summary cannot certify a staged event or a continuous report.
-        private void coverAdjacentReceipts(TransactionState state, ChangelogSwitchInfo job,
+        // Zero identifies a staged span. Every native edge must point strictly backwards.
+        // Keep its earliest dependency so a jump cannot skip a missing event.
+        private void coverNativeReceipts(TransactionState state, ChangelogSwitchInfo job,
                 Map<Long, TransactionState> retained, Registration owner) {
             long txn = state.getTransactionId();
             long tso = state.getCommitTSO();
             for (Key key : owner.keys) {
                 if (key.table != job.getTableId() || key.version <= 1
-                        || state.changelogGap(key.partition) != key.version - 1
                         || priorReceipt(job, key.partition, key.version, tso, retained) != state) {
                     continue;
                 }
@@ -374,7 +374,8 @@ public final class ChangelogSourceWindow {
                 if (pairs.isEmpty()) {
                     continue;
                 }
-                var leaf = new Span(job.getJobId(), tso, tso, true, Map.copyOf(pairs));
+                var leaf = new Span(job.getJobId(), tso, tso, state.changelogGap(key.partition),
+                        Map.copyOf(pairs));
                 var ready = spans.compute(Block.at(key, 1), (block, ignored) -> {
                     Slot slot = slots.get(key);
                     return !owner.revoked && byTransaction.get(txn) == owner && retained.get(txn) == state
@@ -438,7 +439,7 @@ public final class ChangelogSourceWindow {
                     for (; width > 1; width >>= 1) {
                         var block = new Block(job.getTableId(), partition, version - width + 1, width);
                         Span span = spans.get(block);
-                        if (span != null && !span.nativeRun && span.job == job.getJobId() && span.high < before
+                        if (span != null && span.earliestGap == 0 && span.job == job.getJobId() && span.high < before
                                 && span.low >= job.getFrozenCut().getLowerBound()) {
                             groups.put(block, span);
                             before = span.low;
@@ -543,13 +544,14 @@ public final class ChangelogSourceWindow {
                 if (source != null) {
                     return source;
                 }
-                // Skip only consecutive edges. The final origin still needs its retained
-                // staged event, and covers() rechecks each span and the exact replica.
+                // When all links end within this block or at its immediate predecessor,
+                // only that predecessor is left to prove. Preserve exact sparse lookups.
                 long width = Math.min(Long.lowestOneBit(origin + 1), Long.highestOneBit(origin));
                 for (; width > 1; width >>= 1) {
                     var block = new Block(job.getTableId(), partition, origin - width + 1, width);
                     Span span = spans.get(block);
-                    if (span != null && span.nativeRun && span.job == job.getJobId() && span.high < before
+                    if (span != null && span.earliestGap > 0 && span.earliestGap == block.start - 1
+                            && span.job == job.getJobId() && span.high < before
                             && span.low >= job.getFrozenCut().getLowerBound()) {
                         groups.put(block, span);
                         before = span.low;
@@ -571,6 +573,40 @@ public final class ChangelogSourceWindow {
                 receipts.add(previous);
                 before = earlier.tso;
                 origin = previous.changelogGap(partition);
+            }
+            return coveredOrigin(job, partition, origin, before, retained, sources, groups);
+        }
+
+        // A replica can stay several versions behind for more than one page. Prove every
+        // intervening receipt down to the earliest edge, including links crossing a block
+        // boundary. The first staged event must also be the earliest referenced version.
+        private Published coveredOrigin(ChangelogSwitchInfo job, long partition, long cursor, long before,
+                Map<Long, TransactionState> retained, Map<TransactionState, Published> sources,
+                Map<Block, Span> groups) {
+            long earliest = cursor;
+            // At most two aligned blocks per bit, irrespective of the number of writes.
+            for (int remaining = Long.SIZE * 2; remaining > 0 && cursor > 0; remaining--) {
+                Published source = predecessor(job, partition, cursor, before, retained, sources);
+                if (source != null) {
+                    return earliest == cursor ? source : null;
+                }
+                long width = Math.min(Long.lowestOneBit(cursor + 1), Long.highestOneBit(cursor));
+                for (; width > 0; width >>= 1) {
+                    var block = new Block(job.getTableId(), partition, cursor - width + 1, width);
+                    Span span = spans.get(block);
+                    if (span != null && span.job == job.getJobId() && span.high < before
+                            && span.earliestGap > 0 && span.earliestGap < block.start
+                            && span.low >= job.getFrozenCut().getLowerBound()) {
+                        groups.put(block, span);
+                        before = span.low;
+                        earliest = Math.min(earliest, span.earliestGap);
+                        cursor -= width;
+                        break;
+                    }
+                }
+                if (width == 0) {
+                    return null;
+                }
             }
             return null;
         }

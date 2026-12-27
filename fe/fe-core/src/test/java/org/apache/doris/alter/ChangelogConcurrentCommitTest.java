@@ -2284,6 +2284,11 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 4, true, 0, Recovery.TWO_BEHIND);
     }
 
+    @Test
+    void recoverTwoVersionsOfLagBeyondOnePageOfReceipts() throws Exception {
+        checkStreamAfterReplay(true, 258, true, 0, Recovery.TWO_BEHIND);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND
     }
