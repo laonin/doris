@@ -2306,7 +2306,6 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertEquals(org.apache.doris.persist.OperationType.OP_CHANGELOG_ACTIVATION, input.readShort());
             var record = ChangelogSwitchInfo.ActivationRecord.read(input);
             var originalSchema = TxnWriteSchemaSnapshot.capture(table, false);
-            int previousWidth = table.getBaseSchema(true).size();
             long id = beginStream(global, db, table, "handoff_replay");
             registerBase(global, db, table, id);
             var commits = new ArrayList<TabletCommitInfo>();
@@ -2332,10 +2331,12 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertFalse(global.inspectChangelogCommits(record.getPrepared())
                     .stillClearFor(record.getPrepared()));
             Config.enable_feature_changelog = true;
+            var priorGroup = recovery == Recovery.IMAGE ? groupSchema(db, table) : null;
             env.replayChangelogActivation(record);
             Assertions.assertTrue(table.hasChangelog());
+            var activeGroup = recovery == Recovery.IMAGE ? groupSchema(db, table) : null;
             if (recovery == Recovery.IMAGE) {
-                verifyGroupSuccessor(db, table, previousWidth);
+                verifyGroupSuccessor(priorGroup, activeGroup);
             }
             var original = env.getTSOService();
             var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
@@ -2401,6 +2402,16 @@ class ChangelogConcurrentCommitTest {
                         GsonUtils.GSON.toJson(intent), ChangelogSwitchInfo.class));
             }
             successor.replayChangelogActivation(record);
+            if (recovery == Recovery.IMAGE) {
+                // A delayed pre-activation group must remain a valid input after failover.
+                // A second delivery of the decision must not advertise a new generation.
+                var replayed = groupSchema(db2, restored);
+                verifyGroupSuccessor(priorGroup, replayed);
+                Assertions.assertEquals(activeGroup.getIndexes(), replayed.getIndexes());
+                Assertions.assertEquals(activeGroup.getChangelogIndexSchemas(), replayed.getChangelogIndexSchemas());
+                successor.replayChangelogActivation(record);
+                Assertions.assertEquals(replayed, groupSchema(db2, restored));
+            }
             manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(visibleRecord, TransactionState.class));
             manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(visibleRecord, TransactionState.class));
             for (var later : following) {
@@ -2520,7 +2531,7 @@ class ChangelogConcurrentCommitTest {
         }
     }
 
-    private void verifyGroupSuccessor(Database db, OlapTable table, int width) throws Exception {
+    private TOlapTableSchemaParam groupSchema(Database db, OlapTable table) throws Exception {
         var descriptors = new org.apache.doris.analysis.DescriptorTable();
         var tuple = descriptors.createTupleDescriptor();
         for (Column column : table.getBaseSchema(true)) {
@@ -2535,10 +2546,26 @@ class ChangelogConcurrentCommitTest {
         Assertions.assertEquals(db.getId(), schema.getDbId());
         Assertions.assertEquals(table.getId(), schema.getTableId());
         Assertions.assertEquals(table.getBaseSchemaVersion(), schema.getVersion());
-        Assertions.assertTrue(schema.isSetChangelogPreviousSlotCount());
-        Assertions.assertEquals(width, schema.getChangelogPreviousSlotCount());
         Assertions.assertFalse(schema.isSetStagedChangelogWrite());
         Assertions.assertEquals(1, schema.getIndexesSize());
+        return schema;
+    }
+
+    private void verifyGroupSuccessor(TOlapTableSchemaParam prior, TOlapTableSchemaParam schema) {
+        Assertions.assertFalse(prior.isSetChangelogPreviousSlotCount());
+        Assertions.assertEquals(prior.getDbId(), schema.getDbId());
+        Assertions.assertEquals(prior.getTableId(), schema.getTableId());
+        Assertions.assertEquals(prior.getVersion() + 1, schema.getVersion());
+        Assertions.assertEquals(prior.getIndexes().get(0).getId(), schema.getIndexes().get(0).getId());
+        Assertions.assertTrue(schema.isSetChangelogPreviousSlotCount());
+        Assertions.assertEquals(prior.getSlotDescsSize(), schema.getChangelogPreviousSlotCount());
+        for (int i = 0; i < prior.getSlotDescsSize(); i++) {
+            var before = prior.getSlotDescs().get(i);
+            var after = schema.getSlotDescs().get(i);
+            Assertions.assertEquals(before.getColName(), after.getColName());
+            Assertions.assertEquals(before.getSlotType(), after.getSlotType());
+            Assertions.assertEquals(before.getColUniqueId(), after.getColUniqueId());
+        }
         Assertions.assertEquals(1, schema.getChangelogIndexSchemasSize());
         var index = schema.getIndexes().get(0);
         Assertions.assertTrue(index.isSetChangelogColumnMappings());
