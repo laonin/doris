@@ -126,6 +126,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -1163,15 +1164,67 @@ public class OlapScanNode extends ScanNode {
         return alivePathHashes;
     }
 
+    private void validateChangelogDispatch() {
+        if (changelogBinding == null) {
+            return;
+        }
+        changelogBinding.validateForDispatch(changelogReplicas);
+        if (changelogReplicas.isEmpty()) {
+            return;
+        }
+
+        // Replay can leave retired tablets registered. Check the selected buckets against the
+        // live partition after the registry lookups, without holding a table lock across them.
+        OlapTable origin = ((OlapChangelogTableWrapper) olapTable).getOriginTable();
+        if (!origin.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                    "Cannot verify changelog scan during table change. Retry the query.");
+        }
+        try {
+            Partition partition = null;
+            MaterializedIndex index = null;
+            Tablet previous = null;
+            for (var route : changelogReplicas) {
+                Tablet tablet = route.tablet();
+                // Replica routes for one tablet are consecutive.
+                if (tablet == previous) {
+                    continue;
+                }
+                previous = tablet;
+                if (partition == null || partition.getId() != route.partitionId()) {
+                    partition = origin.getPartition(route.partitionId());
+                    index = partition == null ? null : olapTable.getPartitionIndex(partition, selectedIndexId);
+                }
+                if (index == null || !index.isChangelog() || index.getTablet(tablet.getId()) != tablet
+                        || !matchesChangelogBase(partition, tablet)) {
+                    throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                            "Stale changelog scan. Re-snapshot the table before resuming: table_id="
+                            + origin.getId() + ", period_id=" + origin.getChangelogPeriodId()
+                            + ", partition_id=" + route.partitionId() + ", tablet_id=" + tablet.getId());
+                }
+            }
+        } finally {
+            origin.readUnlock();
+        }
+    }
+
+    private static boolean matchesChangelogBase(Partition partition, Tablet tablet) {
+        // Older images can predate paired activation. Where a link exists, the base must
+        // still write to this companion, not to the retired tablet of an earlier period.
+        if (!tablet.hasChangelogBaseTabletId()) {
+            return true;
+        }
+        Tablet base = partition.getBaseIndex().getTablet(tablet.getChangelogBaseTabletId());
+        return base != null && base.hasChangelogTabletId() && base.getChangelogTabletId() == tablet.getId();
+    }
+
     /**
      * We query Palo Meta to get request's data location
      * extra result info will pass to backend ScanNode
      */
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
-        if (changelogBinding != null) {
-            changelogBinding.validateForDispatch(changelogReplicas);
-        }
+        validateChangelogDispatch();
         return scanRangeLocations;
     }
 
@@ -1491,9 +1544,7 @@ public class OlapScanNode extends ScanNode {
 
     @Override
     protected void toThrift(TPlanNode msg) {
-        if (changelogBinding != null) {
-            changelogBinding.validateForDispatch(changelogReplicas);
-        }
+        validateChangelogDispatch();
         ScanSchema schema = olapTable instanceof OlapChangelogTableWrapper
                 ? plannedChangelogSchema : buildScanSchema();
         msg.node_type = TPlanNodeType.OLAP_SCAN_NODE;

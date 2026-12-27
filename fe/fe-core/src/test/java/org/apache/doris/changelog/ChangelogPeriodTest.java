@@ -37,6 +37,7 @@ import org.apache.doris.catalog.RecyclePartitionParam;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.TableProperty;
+import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.View;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
@@ -658,6 +659,79 @@ class ChangelogPeriodTest {
 
     @Test
     void retiredReplicaCannotServeAnAlreadyPlannedRangeAfterReopen() throws Exception {
+        withReopenedScan((table, registry, previous, current, node) -> {
+            Replica retired = previous.getReplicaByBackendId(9);
+            Replica live = current.getReplicaByBackendId(9);
+            // Simulate a late, misdirected report after the two physical ranges were selected.
+            registry.addReplica(current.getId(), retired);
+            Assertions.assertSame(retired, registry.getReplica(current.getId(), 9));
+            assertStaleDispatch(node);
+            registry.addReplica(current.getId(), live);
+            Assertions.assertEquals(2, node.getScanRangeLocations(0).size());
+
+            // Even the right replica must not be dispatched under the retired index.
+            registry.deleteTablet(current.getId());
+            assertStale(() -> node.getScanRangeLocations(0));
+            registry.addTablet(current.getId(), registry.getTabletMeta(previous.getId()));
+            registry.addReplica(current.getId(), live);
+            Assertions.assertSame(live, registry.getReplica(current.getId(), 9));
+            assertStale(() -> node.getScanRangeLocations(0));
+        });
+    }
+
+    @Test
+    void reopenedRangeCannotFollowARetiredBaseLinkAfterPlanning() throws Exception {
+        withReopenedScan((table, registry, previous, current, node) -> {
+            var base = table.getPartition(4).getBaseIndex().getTablet(current.getChangelogBaseTabletId());
+            Assertions.assertEquals(current.getId(), base.getChangelogTabletId());
+            table.writeLock();
+            try {
+                base.setChangelogTabletId(previous.getId());
+            } finally {
+                table.writeUnlock();
+            }
+            Assertions.assertSame(current.getReplicaByBackendId(9), registry.getReplica(current.getId(), 9));
+            assertStaleDispatch(node);
+        });
+    }
+
+    @Test
+    void reopenedRangeCannotUseDetachedBucketWithLiveRegistration() throws Exception {
+        withReopenedScan((table, registry, previous, current, node) -> {
+            // Restore replaces only the last bucket. Even the tablet ID and both links match.
+            Partition partition = table.getPartition(4);
+            MaterializedIndex replacement = new MaterializedIndex(21, MaterializedIndex.IndexState.NORMAL);
+            replacement.setIsChangelog(true);
+            String image = GsonUtils.GSON.toJson(partition.getIndex(21));
+            Tablet restored = GsonUtils.GSON.fromJson(image, MaterializedIndex.class).getTablet(current.getId());
+            Assertions.assertNotSame(current, restored);
+            Assertions.assertEquals(current.getChangelogBaseTabletId(), restored.getChangelogBaseTabletId());
+            replacement.appendTablets(List.of(partition.getIndex(21).getTablets().get(0), restored));
+            table.writeLock();
+            try {
+                partition.createRollupIndex(replacement);
+            } finally {
+                table.writeUnlock();
+            }
+            Assertions.assertSame(restored, partition.getIndex(21).getTablet(current.getId()));
+            Assertions.assertSame(current.getReplicaByBackendId(9), registry.getReplica(current.getId(), 9));
+            assertStaleDispatch(node);
+        });
+    }
+
+    private static void assertStaleDispatch(OlapScanNode node) {
+        Assertions.assertAll(
+                () -> assertStale(() -> node.getScanRangeLocations(0)),
+                () -> assertStale(() -> Deencapsulation.invoke(node, "toThrift", new TPlanNode())));
+    }
+
+    @FunctionalInterface
+    private interface ReopenedScanCheck {
+        void verify(OlapTable table, LocalTabletInvertedIndex registry, Tablet previous, Tablet current,
+                OlapScanNode node);
+    }
+
+    private static void withReopenedScan(ReopenedScanCheck check) throws Exception {
         OlapTable table = recorded();
         table.setQualifiedDbName("db");
         var registry = new LocalTabletInvertedIndex();
@@ -719,22 +793,7 @@ class ChangelogPeriodTest {
             Assertions.assertEquals(FOLLOWING, range.getEndTso());
             Assertions.assertSame(retired, registry.getReplica(previous.getId(), 9));
 
-            // Simulate a late, misdirected report after the two physical ranges were selected.
-            registry.addReplica(current.getId(), retired);
-            Assertions.assertSame(retired, registry.getReplica(current.getId(), 9));
-            Assertions.assertAll(
-                    () -> assertStale(() -> node.getScanRangeLocations(0)),
-                    () -> assertStale(() -> Deencapsulation.invoke(node, "toThrift", new TPlanNode())));
-            registry.addReplica(current.getId(), live);
-            Assertions.assertEquals(2, node.getScanRangeLocations(0).size());
-
-            // Even the right replica must not be dispatched under the retired index.
-            registry.deleteTablet(current.getId());
-            assertStale(() -> node.getScanRangeLocations(0));
-            registry.addTablet(current.getId(), registry.getTabletMeta(previous.getId()));
-            registry.addReplica(current.getId(), live);
-            Assertions.assertSame(live, registry.getReplica(current.getId(), 9));
-            assertStale(() -> node.getScanRangeLocations(0));
+            check.verify(table, registry, previous, current, node);
         }
     }
 
