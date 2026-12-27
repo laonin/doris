@@ -323,7 +323,6 @@ public class TransactionState implements Writable, GsonPostProcessable {
     // commit tso of this transaction
     @SerializedName(value = "commitTSO")
     @Getter
-    @Setter
     private long commitTSO = -1;
 
     // stream update infos of this transaction
@@ -348,12 +347,21 @@ public class TransactionState implements Writable, GsonPostProcessable {
     private transient volatile ChangelogWritePlan.Activity changelogActivity;
     // A VISIBLE state can lose its optional staged binding on a mixed retry. No journal field.
     private transient volatile Runnable invalidateStagedRange;
+    private transient volatile boolean stagedRangeRevoked;
 
+    // Pair the volatile publications. A late update can start just before the
+    // observer is registered during replay. Neither side needs the other's lock.
     void watchStagedRange(Runnable invalidation) {
         invalidateStagedRange = invalidation;
+        if (stagedRangeRevoked) {
+            revokeStagedRange();
+        }
     }
 
     private void revokeStagedRange() {
+        if (transactionStatus == TransactionStatus.VISIBLE) {
+            stagedRangeRevoked = true;
+        }
         Runnable invalidate = invalidateStagedRange;
         if (invalidate != null) {
             invalidate.run();
@@ -922,7 +930,13 @@ public class TransactionState implements Writable, GsonPostProcessable {
         this.txnCommitAttachment = txnCommitAttachment;
     }
 
+    public void setCommitTSO(long commitTSO) {
+        revokeStagedRange();
+        this.commitTSO = commitTSO;
+    }
+
     public void addSubTxnTableCommitInfo(SubTransactionState subTransactionState, TableCommitInfo tableCommitInfo) {
+        revokeStagedRange();
         subTxnIdToTableCommitInfo.put(subTransactionState.getSubTransactionId(), tableCommitInfo);
     }
 
@@ -1202,6 +1216,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
         if (sealedStreamTableId != 0) {
             changeTrackedWrite(() -> idToTableCommitInfos.put(tableId, tableCommitInfo));
         } else {
+            revokeStagedRange();
             idToTableCommitInfos.put(tableId, tableCommitInfo);
         }
     }

@@ -69,6 +69,7 @@ import org.apache.doris.transaction.FakeTransactionIDGenerator;
 import org.apache.doris.transaction.GlobalTransactionMgr;
 import org.apache.doris.transaction.PublishVersionDaemon;
 import org.apache.doris.transaction.SubTransactionState;
+import org.apache.doris.transaction.TableCommitInfo;
 import org.apache.doris.transaction.TabletCommitInfo;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.transaction.TransactionState.LoadJobSourceType;
@@ -2503,6 +2504,31 @@ class ChangelogConcurrentCommitTest {
                     GsonUtils.GSON.toJson(manager.getTransactionState(db, id))).toList();
             int last = ids.size() - 1;
             long middle = ids.get(last);
+            // A delayed update to a VISIBLE source must break a previously complete
+            // interval, even when the transaction ID and both endpoints are unchanged.
+            for (String field : List.of("tso", "table", "subtransaction")) {
+                var changed = manager.getTransactionState(db, middle);
+                Assertions.assertNotNull(changed.getPublishedChangelogSource(job));
+                switch (field) {
+                    case "tso" -> changed.setCommitTSO(changed.getCommitTSO() + 1);
+                    case "table" -> changed.putIdToTableCommitInfo(job.getTableId(),
+                            new TableCommitInfo(job.getTableId()));
+                    case "subtransaction" -> {
+                        var child = Mockito.mock(SubTransactionState.class);
+                        Mockito.when(child.getSubTransactionId()).thenReturn(middle + 10000);
+                        changed.addSubTxnTableCommitInfo(child, changed.getTableCommitInfo(job.getTableId()));
+                    }
+                    default -> throw new AssertionError(field);
+                }
+                Assertions.assertNull(changed.getPublishedChangelogSource(job));
+                Map<Long, Long> moved = new HashMap<>();
+                manager.finishTransaction(db, pending.getTransactionId(), moved, new HashMap<>());
+                Assertions.assertEquals(TransactionStatus.COMMITTED, pending.getTransactionStatus(),
+                        "retired range accepted after changing " + field);
+                Assertions.assertTrue(moved.isEmpty());
+                var restored = GsonUtils.GSON.fromJson(records.get(last), TransactionState.class);
+                manager.replayUpsertTransactionState(restored);
+            }
             var stale = manager.getTransactionState(db, middle);
             Assertions.assertNotNull(stale.getPublishedChangelogSource(job));
             stale.registerWriteSchema(middle, schema);
