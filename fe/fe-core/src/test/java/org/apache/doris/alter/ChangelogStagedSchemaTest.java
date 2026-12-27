@@ -70,6 +70,7 @@ import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TChangelogReplicaLookup;
 import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TOlapTableSchemaParam;
 import org.apache.doris.thrift.TStagedChangelogWrite;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
@@ -3359,6 +3360,63 @@ class ChangelogStagedSchemaTest {
         Assertions.assertTrue(queue.isEmpty());
         Assertions.assertFalse(events.table.hasChangelog());
         Assertions.assertFalse(events.table.isWriteLockHeldByCurrentThread());
+    }
+
+    private TransactionState beforeSwitch(EventPass events, long id) {
+        var table = events.table;
+        var wire = new TOlapTableSchemaParam().setDbId(1).setTableId(2).setVersion(table.getBaseSchemaVersion());
+        var sink = TxnWriteSchemaSnapshot.captureForSink(1, id, table, false);
+        var state = writer(id);
+        state.registerWriteSchema(id, sink.attachStagedWrite(wire, id, table));
+        Assertions.assertTrue(wire.isSetStagedChangelogWrite());
+        return state;
+    }
+
+    @Test
+    void stagedWriterRetainsOriginalReportsAcrossActivationAndReplay() throws Exception {
+        var events = new EventPass();
+        var state = beforeSwitch(events, 84);
+        var decision = events.observe().activation;
+        Assertions.assertTrue(replayActivation(events.table, decision));
+        Assertions.assertTrue(ChangelogSourceFixture.reportAfterSwitch(state, events.table, 4));
+        ChangelogSourceFixture.publish(state, 2, 4, 44, 502);
+        String image = GsonUtils.GSON.toJson(state);
+        var replayed = GsonUtils.GSON.fromJson(image, TransactionState.class);
+        for (var observed : List.of(state, replayed)) {
+            var source = ChangelogSourceFixture.retained(observed, decision.getPrepared());
+            Assertions.assertNotNull(source);
+            Assertions.assertEquals(502, source.getCommitTso());
+            Assertions.assertEquals(502, source.getEventTso());
+            Assertions.assertFalse(source.isBaseOnly());
+            Assertions.assertEquals(Map.of(4L, 44L), source.getVersions());
+            Assertions.assertEquals(Set.of(409L, 410L), source.getProbe().getTargets().keySet());
+            Assertions.assertTrue(observed.getChangelogWriteMappings(84).isEmpty());
+            Assertions.assertNull(observed.getStagedChangelogPublish(84));
+        }
+    }
+
+    @Test
+    void stagedWriterCannotBorrowReportsFromReplacementOrAnotherSchema() throws Exception {
+        var events = new EventPass();
+        var table = events.table;
+        var valid = beforeSwitch(events, 84);
+        var stale = beforeSwitch(events, 85);
+        var moved = beforeSwitch(events, 86);
+        var observation = writer(87);
+        observation.registerWriteSchema(87, TxnWriteSchemaSnapshot.captureForSink(1, 87, table, false));
+        Assertions.assertTrue(replayActivation(table, events.observe().activation));
+        Assertions.assertFalse(ChangelogSourceFixture.reportAfterSwitch(observation, table, 4));
+        Assertions.assertTrue(ChangelogSourceFixture.reportAfterSwitch(valid, table, 4));
+        var replicas = table.getPartition(4).getBaseIndex().getTablets().get(0).getReplicas();
+        for (var replica : replicas) {
+            replica.setPathHash(999);
+        }
+        Assertions.assertFalse(ChangelogSourceFixture.reportAfterSwitch(moved, table, 4));
+        for (var replica : replicas) {
+            replica.setPathHash(300 + replica.getBackendIdWithoutException());
+        }
+        table.getBaseIndexMeta().setSchemaVersion(table.getBaseSchemaVersion() + 1);
+        Assertions.assertFalse(ChangelogSourceFixture.reportAfterSwitch(stale, table, 4));
     }
 
     @Test

@@ -17,13 +17,16 @@
 
 package org.apache.doris.transaction;
 
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 
 import org.mockito.Mockito;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Feed the actual version index and ordered merge from simulated publication manifests. */
 public final class ChangelogSourceFixture {
@@ -33,6 +36,47 @@ public final class ChangelogSourceFixture {
     public static ChangelogSourceWindow.Batch read(ChangelogSwitchInfo job, ChangelogSourceWindow cursor,
             Map<Long, ChangelogWritePlan.Published> sources) throws AnalysisException {
         return indexed(job, sources).read(cursor);
+    }
+
+    // Use the real report filter and transaction journal fields. Simulate only
+    // the successful backend replies and the subsequent visibility notification.
+    public static boolean reportAfterSwitch(TransactionState txn, OlapTable table, long partition) {
+        table.writeLock();
+        try {
+            var reports = txn.collectChangelogReports(table);
+            if (reports == null) {
+                return false;
+            }
+            var base = table.getPartition(partition).getBaseIndex();
+            for (var tablet : base.getTablets()) {
+                for (var replica : tablet.getReplicas()) {
+                    reports.add(base.getId(), partition, tablet.getId(), replica.getBackendIdWithoutException(),
+                            replica);
+                }
+            }
+            reports.finish();
+            synchronized (txn) {
+                txn.installChangelogReports(List.of(reports));
+            }
+            return txn.hasStagedSource(table.getId());
+        } finally {
+            table.writeUnlock();
+        }
+    }
+
+    public static void publish(TransactionState txn, long table, long partition, long version, long tso) {
+        TableCommitInfo commit = new TableCommitInfo(table);
+        commit.setCommitTSO(tso);
+        commit.addPartitionCommitInfo(new PartitionCommitInfo(partition, "", version, 1, false, tso));
+        txn.putIdToTableCommitInfo(table, commit);
+        txn.setErrorReplicas(Set.of());
+        txn.setCommitTSO(tso);
+        txn.setTransactionStatus(TransactionStatus.COMMITTED);
+        txn.setTransactionStatus(TransactionStatus.VISIBLE);
+    }
+
+    public static ChangelogWritePlan.Published retained(TransactionState txn, ChangelogSwitchInfo job) {
+        return txn.getPublishedChangelogSource(job);
     }
 
     public interface Pages {

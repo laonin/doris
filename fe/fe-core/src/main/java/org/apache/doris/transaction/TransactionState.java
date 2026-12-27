@@ -543,15 +543,20 @@ public class TransactionState implements Writable, GsonPostProcessable {
 
     Reports collectChangelogReports(OlapTable table) {
         TxnWriteSchemaSnapshot snapshot = writeSchemas.getOrDefault(transactionId, Map.of()).get(table.getId());
-        if (snapshot == null || !snapshot.hasStagedAttachment() || subTxnIds != null || table.hasChangelog()
+        if (snapshot == null || !snapshot.hasStagedAttachment() || subTxnIds != null
                 || snapshot.isPartialUpdate() || !snapshot.getChangelogMappings().isEmpty()) {
             return null;
         }
-        ChangelogSwitchInfo job = ChangelogWritePlan.writeIntent(table);
+        // A full-row sink can finish after its exact plan was installed. Keep
+        // its original reports without manufacturing an active writer mapping.
+        boolean installed = table.hasChangelog();
+        ChangelogSwitchInfo job = installed ? table.getChangelogHandoffSource() : ChangelogWritePlan.writeIntent(table);
+        ChangelogWritePlan plan = snapshot.getChangelogWritePlan();
         if (job == null || job.getState() != ChangelogSwitchInfo.State.PREPARED || job.getDbId() != dbId
-                || !job.matchesSource(table.getChangelogPeriodId(), table.getBaseSchemaVersion(),
-                        table.getChangelogConfig())
-                || !snapshot.getChangelogWritePlan().matches(transactionId, job)
+                || (!installed && !job.matchesSource(table.getChangelogPeriodId(), table.getBaseSchemaVersion(),
+                        table.getChangelogConfig()))
+                || plan == null || !plan.matches(transactionId, job)
+                || (installed && !plan.boundTo(table.getId(), snapshot.getIndexSchemaVersions()))
                 || job.getPlacement().getSourceIndexId() != table.getBaseIndexId()) {
             return null;
         }

@@ -549,6 +549,21 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return changelogSourceSlotCount;
     }
 
+    // The commit can follow activation in journal order before the activation caller
+    // gets its acknowledgement. Preserve reports for the original sink under the
+    // existing commit lock. This is not a publication or routing decision.
+    public ChangelogSwitchInfo getChangelogHandoffSource() {
+        ActivationDecision decision = installedChangelogActivation;
+        if (!isWriteLockHeldByCurrentThread() || decision == null || pendingChangelogIntent != null
+                || changelogSwitchIntent != null || getBaseIndexMeta() == null
+                || getChangelogGroupSourceWidth(getBaseSchemaVersion()) <= 0) {
+            return null;
+        }
+        ChangelogSwitchInfo job = decision.getPrepared();
+        return job.getTableId() == getId() && job.getJobId() == changelogPeriodId
+                && job.getTargetPeriodId() == changelogPeriodId ? job : null;
+    }
+
     public ChangelogSwitchInfo getChangelogSwitchIntent() {
         return pendingChangelogIntent == null ? changelogSwitchIntent : null;
     }
