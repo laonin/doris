@@ -59,6 +59,7 @@ import org.apache.doris.transaction.ChangelogWritePlan.CommitCheck;
 import org.apache.doris.transaction.ChangelogWritePlan.CommitStatus;
 import org.apache.doris.transaction.ChangelogWritePlan.Published;
 import org.apache.doris.transaction.ChangelogWritePlan.Status;
+import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.tso.TSOService;
 import org.apache.doris.tso.TSOTimestamp;
 
@@ -529,6 +530,9 @@ public final class ChangelogPreparation {
     private static ChangelogStagedSchema.PairSender client(Env env, GenericPool<BackendService.Client> pool,
             OlapTable table, ChangelogSwitchInfo job) {
         long epoch = env.getEpoch();
+        // A client bound before activation must never follow a different owner during an RPC.
+        ActivationDecision installed = job == null || table == null || job.getJobId() != table.getChangelogPeriodId()
+                ? null : table.captureChangelogActivation(job.getJobId());
         return new ChangelogStagedSchema.PairSender() {
             @Override
             public ChangelogStagedSchema.PairSender bind(OlapTable subject, ChangelogSwitchInfo intent) {
@@ -565,7 +569,20 @@ public final class ChangelogPreparation {
                     throw new TException("Invalid changelog inspection");
                 }
                 var grant = new TChangelogEvidenceGrant().setInspection(request.deepCopy());
-                return evidence(env, pool, table, job, epoch, grant,
+                TransactionState retained = null;
+                if (installed != null) {
+                    if (installed.getPrepared() != job || !request.isSetPlan() || !request.isSetCommitTso()
+                            || !request.isSetVisibleVersion() || request.isSetBaseOnly()
+                            || request.isSetVerifyPendingLsns()) {
+                        throw new TException("Invalid installed changelog read");
+                    }
+                    retained = env.getGlobalTransactionMgr().getTransactionState(job.getDbId(),
+                            request.getPlan().getWriteTxnId());
+                    if (retained == null) {
+                        throw new TException("Expired changelog source transaction");
+                    }
+                }
+                return evidence(env, pool, table, job, epoch, grant, installed, retained,
                         (client, wire) -> client.inspectChangelogWrite(wire.getInspection()));
             }
 
@@ -576,7 +593,10 @@ public final class ChangelogPreparation {
                     throw new TException("Invalid changelog derivation");
                 }
                 var grant = new TChangelogEvidenceGrant().setDerivation(request.deepCopy());
-                return evidence(env, pool, table, job, epoch, grant,
+                if (installed != null) {
+                    throw new TException("Cannot derive private events after activation");
+                }
+                return evidence(env, pool, table, job, epoch, grant, null, null,
                         (client, wire) -> client.deriveChangelogEvents(wire.getDerivation()));
             }
 
@@ -598,15 +618,57 @@ public final class ChangelogPreparation {
 
     private record PendingEvidence(Env env, OlapTable table, ChangelogSwitchInfo job, String host,
             TChangelogReplicaLookup dispatch, TChangelogEvidenceGrant grant, TChangelogInspectRequest read,
-            BooleanSupplier endpoint, AtomicBoolean answered) {
+            BooleanSupplier endpoint, AtomicBoolean answered, ActivationDecision installed, TransactionState retained) {
+        // Rebuild the original report outside the table lock. A native write can also
+        // carry a positive TSO. Only a staged full sink retains this exact mapping.
+        private boolean retainedSource() {
+            long txn = read.getPlan().getWriteTxnId();
+            if (!env.isMaster() || !env.isReady() || !grant.isSetInspection() || grant.isSetDerivation()
+                    || retained == null || retained.getTransactionId() != txn
+                    || env.getGlobalTransactionMgr().getTransactionState(job.getDbId(), txn) != retained) {
+                return false;
+            }
+            Database db = env.getInternalCatalog().getDbNullable(job.getDbId());
+            if (db == null || db.isDropped() || db.getTableNullable(job.getTableId()) != table) {
+                return false;
+            }
+            Published source = retained.getPublishedChangelogSource(job);
+            long partition = read.getPartitionId();
+            return source != null && !source.isBaseOnly() && source.getProbe() != null
+                    && read.getCommitTso() == source.getCommitTso() && read.getCommitTso() >= installed.getStartTso()
+                    && read.getCommitTso() > installed.getLastCommits().getOrDefault(partition, 0L)
+                    && read.getVisibleVersion() == source.getVersion(partition)
+                    && read.getVisibleVersion() > installed.getCommitted().getOrDefault(partition, Long.MAX_VALUE)
+                    && read.getPlan().equals(source.getProbe().toThrift())
+                    && job.getPlacement().getPairs().get(read.getBaseReplicaId())
+                            .equals(source.getProbe().getTargets().get(read.getBaseReplicaId()));
+        }
+
+        private boolean ownerCurrent() {
+            if (installed == null) {
+                return !job.isReleased() && !job.expiredAt(System.currentTimeMillis())
+                        && ChangelogStagedSchema.isCurrent(env, table, job);
+            }
+            return table.captureChangelogActivation(job.getJobId()) == installed
+                    && table.getChangelogGroupSourceWidth(table.getBaseSchemaVersion()) > 0;
+        }
+
+        private boolean companionCurrent(Partition part) {
+            var child = part.getIndex(installed.getCompanionIndexId());
+            var tablet = child == null ? null : child.getTablet(read.getCompanionTabletId());
+            var replica = tablet == null ? null : tablet.getReplicaByBackendId(read.getBackendId());
+            return replica != null && child.isChangelog() && tablet.hasChangelogBaseTabletId()
+                    && tablet.getChangelogBaseTabletId() == read.getBaseTabletId()
+                    && replica.getId() == read.getCompanionReplicaId() && replica.getPathHash() == read.getPathHash();
+        }
+
         boolean current() {
             if (env.getEpoch() != dispatch.getLeaderEpoch() || !endpoint.getAsBoolean()
-                    || !table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                    || (installed != null && !retainedSource()) || !table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
                 return false;
             }
             try {
-                if (job.isReleased() || table.hasPendingChangelogIntent() || job.expiredAt(System.currentTimeMillis())
-                        || !ChangelogStagedSchema.isCurrent(env, table, job)
+                if (table.hasPendingChangelogIntent() || !ownerCurrent()
                         || table.getBaseIndexId() != job.getPlacement().getSourceIndexId()) {
                     return false;
                 }
@@ -618,6 +680,8 @@ public final class ChangelogPreparation {
                 var tablet = part.getBaseIndex().getTablet(read.getBaseTabletId());
                 var replica = tablet == null ? null : tablet.getReplicaByBackendId(read.getBackendId());
                 return replica != null && replica.getId() == read.getBaseReplicaId()
+                        && (installed == null || (tablet.hasChangelogTabletId()
+                            && tablet.getChangelogTabletId() == read.getCompanionTabletId() && companionCurrent(part)))
                         && replica.getPathHash() == read.getPathHash() && env.getEpoch() == dispatch.getLeaderEpoch();
             } finally {
                 table.readUnlock();
@@ -691,7 +755,8 @@ public final class ChangelogPreparation {
     }
 
     private static <T> T evidence(Env env, GenericPool<BackendService.Client> pool, OlapTable table,
-            ChangelogSwitchInfo job, long epoch, TChangelogEvidenceGrant grant, EvidenceCall<T> call)
+            ChangelogSwitchInfo job, long epoch, TChangelogEvidenceGrant grant, ActivationDecision installed,
+            TransactionState retained, EvidenceCall<T> call)
             throws TException {
         TChangelogDeriveRequest derive = grant.getDerivation();
         var read = derive == null ? grant.getInspection() : derive.getSource().getObserved();
@@ -718,7 +783,7 @@ public final class ChangelogPreparation {
                 derive.setDispatch(ask);
             }
             var pending = new PendingEvidence(env, table, job, node.getHost(), ask, grant, read,
-                    current, new AtomicBoolean());
+                    current, new AtomicBoolean(), installed, retained);
             if (!pending.current() || EVIDENCE.putIfAbsent(id, pending) != null) {
                 throw new TException("Changelog evidence deferred");
             }

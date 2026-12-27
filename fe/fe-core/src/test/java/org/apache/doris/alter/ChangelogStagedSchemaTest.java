@@ -3365,6 +3365,129 @@ class ChangelogStagedSchemaTest {
         Assertions.assertFalse(events.table.isWriteLockHeldByCurrentThread());
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void installedSourceReadRequiresFreshBindingAndTheRetainedOldSink() throws Exception {
+        var events = new EventPass();
+        var table = events.table;
+        var state = beforeSwitch(events, 87);
+        var decision = events.observe().activation;
+        var env = events.env;
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        var old = ChangelogPreparation.client(env, pool).bind(table, events.job);
+        Assertions.assertTrue(replayActivation(table, decision));
+        Assertions.assertTrue(ChangelogSourceFixture.reportAfterSwitch(state, table, 4));
+        ChangelogSourceFixture.publish(state, 2, 4, 44, 502);
+        var replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class);
+        Mockito.when(env.getGlobalTransactionMgr().getTransactionState(1L, 87L)).thenReturn(replay);
+        var job = table.captureChangelogActivation(decision.getPeriodId()).getPrepared();
+        var source = ChangelogSourceFixture.retained(replay, job);
+        var pair = job.getPlacement().getPairs().get(409L);
+        var read = ChangelogInspection.request(job, 87, source.getProbe().toThrift(), 409L, pair)
+                .setVisibleVersion(44).setCommitTso(502);
+        var sender = ChangelogPreparation.client(env, pool).bind(table, job);
+        var node = cleanupBackend(9L, 11L);
+        var cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(node);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        var client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        var peer = new TNetworkAddress(node.getHost(), 50301);
+        List<TChangelogReplicaLookup> calls = new ArrayList<>();
+        Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            table.writeUnlock();
+            TChangelogInspectRequest wire = call.getArgument(0);
+            var ask = wire.getDispatch();
+            calls.add(ask.deepCopy());
+            var answer = ChangelogPreparation.lookupEvidence(peer, ask);
+            Assertions.assertEquals(wire, answer.getInspection());
+            Assertions.assertFalse(answer.isSetDerivation());
+            Assertions.assertFalse(ChangelogPreparation.lookupEvidence(peer, ask).isSetInspection());
+            return sourceReply(read);
+        });
+        var partition = table.getPartition(4);
+        Assertions.assertThrows(TException.class, () -> sender.inspect(read));
+        partition.setNextVersion(45);
+        partition.setVisibleVersionAndTime(44, 123459);
+        Assertions.assertThrows(TException.class, () -> old.inspect(read));
+        Assertions.assertThrows(TException.class, () -> sender.inspect(read.deepCopy().setCommitTso(503)));
+        Assertions.assertThrows(TException.class, () -> sender.inspect(read.deepCopy().setVisibleVersion(43)));
+        var privateRead = read.deepCopy().setBaseOnly(true);
+        privateRead.unsetCommitTso();
+        Assertions.assertThrows(TException.class, () -> sender.inspect(privateRead));
+        Assertions.assertThrows(TException.class, () -> sender.derive(new TChangelogDeriveRequest()
+                .setSource(sourceReply(privateRead)).setLowerBound(500).setEventTso(502).setPrefixVersion(43)));
+        Assertions.assertTrue(calls.isEmpty());
+        Assertions.assertTrue(ChangelogInspection.matches(read, Assertions.assertDoesNotThrow(
+                () -> sender.inspect(read))));
+        Assertions.assertEquals(1, calls.size());
+        Assertions.assertFalse(read.isSetDispatch());
+        Mockito.verify(client, Mockito.never()).deriveChangelogEvents(Mockito.any());
+        var child = partition.getIndex(decision.getCompanionIndexId()).getTablet(pair.getCompanionId())
+                .getReplicaByBackendId(9);
+        Assertions.assertEquals(43, child.getVersion());
+        child.setPathHash(999);
+        Assertions.assertThrows(TException.class, () -> sender.inspect(read));
+        child.setPathHash(309);
+        Mockito.when(env.getGlobalTransactionMgr().getTransactionState(1L, 87L)).thenReturn(null);
+        Assertions.assertThrows(TException.class, () -> sender.inspect(read));
+        Assertions.assertEquals(1, calls.size());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void installedReadDiscardsReplyOnSourceReplacementAndRereadsAfterReplay() throws Exception {
+        var events = new EventPass();
+        var table = events.table;
+        var state = beforeSwitch(events, 88);
+        var decision = events.observe().activation;
+        Assertions.assertTrue(replayActivation(table, decision));
+        Assertions.assertTrue(ChangelogSourceFixture.reportAfterSwitch(state, table, 4));
+        ChangelogSourceFixture.publish(state, 2, 4, 44, 502);
+        var copy = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class);
+        var job = table.captureChangelogActivation(decision.getPeriodId()).getPrepared();
+        var env = events.env;
+        var txns = env.getGlobalTransactionMgr();
+        Mockito.when(txns.getTransactionState(1L, 88L)).thenReturn(state);
+        var plan = ChangelogSourceFixture.retained(state, job).getProbe().toThrift();
+        var pair = job.getPlacement().getPairs().get(410L);
+        var read = ChangelogInspection.request(job, 88, plan, 410L, pair).setVisibleVersion(44).setCommitTso(502);
+        table.getPartition(4).setNextVersion(45);
+        table.getPartition(4).setVisibleVersionAndTime(44, 123459);
+        var node = cleanupBackend(10L, 12L);
+        var cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(cluster.getBackend(10L)).thenReturn(node);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        var client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        var sender = ChangelogPreparation.client(env, pool).bind(table, job);
+        var peer = new TNetworkAddress(node.getHost(), 50302);
+        List<TChangelogReplicaLookup> calls = new ArrayList<>();
+        Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
+            TChangelogInspectRequest wire = call.getArgument(0);
+            var ask = wire.getDispatch();
+            calls.add(ask.deepCopy());
+            Assertions.assertEquals(wire, ChangelogPreparation.lookupEvidence(peer, ask).getInspection());
+            if (calls.size() == 1) {
+                Mockito.when(txns.getTransactionState(1L, 88L)).thenReturn(copy);
+            }
+            return sourceReply(read);
+        });
+        Assertions.assertThrows(TException.class, () -> sender.inspect(read));
+        Assertions.assertEquals(1, calls.size(), "missing initial installed read");
+        Assertions.assertTrue(ChangelogInspection.matches(read, sender.inspect(read)));
+        Assertions.assertEquals(2, calls.size());
+        Assertions.assertNotEquals(calls.get(0), calls.get(1));
+        Mockito.when(env.getEpoch()).thenReturn(8L);
+        Assertions.assertThrows(TException.class, () -> sender.inspect(read));
+        Assertions.assertEquals(2, calls.size());
+        Assertions.assertTrue(ChangelogInspection.matches(read,
+                ChangelogPreparation.client(env, pool).bind(table, job).inspect(read)));
+        Assertions.assertEquals(3, calls.size());
+    }
+
     private TransactionState beforeSwitch(EventPass events, long id) {
         var table = events.table;
         var wire = new TOlapTableSchemaParam().setDbId(1).setTableId(2).setVersion(table.getBaseSchemaVersion());

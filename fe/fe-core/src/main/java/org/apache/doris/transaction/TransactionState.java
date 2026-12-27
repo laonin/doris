@@ -659,7 +659,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
 
     // Final state is retained in the transaction journal and image. Do not recover a
     // version from the latest partition, a transaction id, or the publication time.
-    ChangelogWritePlan.Published getPublishedChangelogSource(ChangelogSwitchInfo job) {
+    public ChangelogWritePlan.Published getPublishedChangelogSource(ChangelogSwitchInfo job) {
         if (transactionStatus != TransactionStatus.VISIBLE || subTxnIds != null
                 || !subTxnIdToTableCommitInfo.isEmpty() || !ChangelogWritePlan.isPreparingEnable(job)
                 || job.getDbId() != dbId || writeSchemas.size() != 1 || errorReplicas == null
