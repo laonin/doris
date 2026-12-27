@@ -2306,6 +2306,23 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 5, true, 2, Recovery.TWO_BEHIND);
     }
 
+    @Test
+    void receiptPathsCanReachStagedVersionsInReverseOrder() throws Exception {
+        checkStreamAfterReplay(true, 6, true, 2, Recovery.TWO_BEHIND);
+    }
+
+    @Test
+    void interveningReceiptRevocationBreaksTheLinkBetweenStagedEvents() throws Exception {
+        // Writer 7 links through 5, 3 and 1 to the initial event. Writer 8 points to event 6.
+        // Writer 4 is on neither path, but losing it invalidates the interval between them.
+        checkStreamAfterReplay(true, 9, true, 6, Recovery.TWO_BEHIND, 3);
+    }
+
+    @Test
+    void replicasCatchUpIndependentlyAcrossAnInterleavedStagedEvent() throws Exception {
+        checkStreamAfterReplay(true, 5, true, 2, Recovery.MIXED);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND
     }
@@ -2413,6 +2430,9 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertEquals(a + 1, first.getVisibleVersion());
             Assertions.assertEquals(b + 1, second.getVisibleVersion());
             List<TransactionState> following = new ArrayList<>();
+            // A delayed old writer never reports the companion. Keep the last explicit
+            // report across such commits, even if the next report advances by two.
+            int reported = 0;
             for (int step = 1; step <= followups; step++) {
                 Mockito.when(clock.getTSO()).thenReturn(1000L + step);
                 Deencapsulation.setField(env, "tsoService", clock);
@@ -2434,8 +2454,11 @@ class ChangelogConcurrentCommitTest {
                     Assertions.assertEquals(TransactionStatus.COMMITTED, current.getTransactionStatus());
                     if (!restart || step != followups) {
                         ReplayCheck advance = nativeGap && step > lag
-                                ? new NativeGap(step - lag, null, 0) : null;
+                                ? new NativeGap(step - lag, null, 0, reported) : null;
                         publishNextWriter(global, db, table, a, b, step, writer, advance);
+                        if (advance != null) {
+                            reported = advance.advance();
+                        }
                     }
                     following.add(current);
                 } finally {
@@ -2509,7 +2532,7 @@ class ChangelogConcurrentCommitTest {
                         case NATIVE_GAP, TWO_BEHIND -> new NativeGap(followups - lag,
                                 new GapReplay(id, originalSchema,
                                         visibleRecord, following.get(0).getTransactionId(), record.getPrepared(), null),
-                                probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0);
+                                probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
                         case LOSE_SOURCE -> new GapReplay(id, originalSchema, visibleRecord,
                                 following.get(0).getTransactionId(), record.getPrepared(), null);
                         case PARTIAL -> new GapReplay(oldWriter, originalSchema,
@@ -2580,10 +2603,11 @@ class ChangelogConcurrentCommitTest {
                 if (mixed && partition.getId() == SECOND_PARTITION) {
                     var midway = tablet.getReplicaByBackendId(CatalogTestUtil.testBackendId2);
                     var ready = tablet.getReplicaByBackendId(CatalogTestUtil.testBackendId3);
-                    Assertions.assertEquals(b + 1, midway.getVersion());
-                    Assertions.assertTrue(midway.getLastSuccessVersion() <= b + 1);
+                    long prefix = b + followups - 2;
+                    Assertions.assertEquals(prefix, midway.getVersion());
+                    Assertions.assertTrue(midway.getLastSuccessVersion() <= prefix);
                     Assertions.assertTrue(midway.getLastFailedVersion() < 0);
-                    Assertions.assertEquals(b + 4, ready.getVersion());
+                    Assertions.assertEquals(b + followups + 1, ready.getVersion());
                     Assertions.assertTrue(ready.getLastFailedVersion() < 0);
                 }
                 long version = upper.get(partition.getId());
@@ -2743,7 +2767,7 @@ class ChangelogConcurrentCommitTest {
         }
     }
 
-    private record NativeGap(int advance, GapReplay replay, long middle) implements ReplayCheck {
+    private record NativeGap(int advance, GapReplay replay, long middle, int reported) implements ReplayCheck {
         @Override
         public void check(GlobalTransactionMgr manager, long db, TransactionState pending) throws Exception {
             // On the new FE, check both the original staged source and the intermediate
@@ -2888,7 +2912,7 @@ class ChangelogConcurrentCommitTest {
             long previous = prior.get(part.getId());
             if (loss instanceof NativeGap progress && progress.replay() == null
                     && part.getId() == CatalogTestUtil.testPartitionId2) {
-                previous += progress.advance() - 1;
+                previous += progress.reported();
             }
             Assertions.assertEquals(previous, child.getReplicaByBackendId(backend).getVersion());
             Assertions.assertEquals(prior.get(part.getId()) + step, part.getVisibleVersion());
@@ -2929,9 +2953,9 @@ class ChangelogConcurrentCommitTest {
         } finally {
             leg.setCommitTso(1000L + step);
         }
-        if (backends.size() == 3 && step == 3) {
-            // Only the third replica has a continuous report including the earlier mapped event.
-            second.getReplicaByBackendId(CatalogTestUtil.testBackendId2).updateVersion(b + 1);
+        if (backends.size() == 3 && (step == 3 || step == 5)) {
+            // The second replica still lacks two events. Only the third has a continuous report.
+            second.getReplicaByBackendId(CatalogTestUtil.testBackendId2).updateVersion(b + step - 2);
             second.getReplicaByBackendId(CatalogTestUtil.testBackendId3).updateVersion(b + step);
             var extra = txn.getPublishVersionTasks().get(CatalogTestUtil.testBackendId2).get(0);
             extra.setSuccTablets(Map.of(SECOND_TABLET, 0L));
