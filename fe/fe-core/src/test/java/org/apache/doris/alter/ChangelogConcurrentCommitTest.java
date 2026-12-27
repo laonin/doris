@@ -2253,8 +2253,13 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 257, true, 1, Recovery.REBUILD);
     }
 
+    @Test
+    void imageLoadRebuildsLongStagedRunBeforeMappedPublish() throws Exception {
+        checkStreamAfterReplay(true, 193, true, 1, Recovery.IMAGE);
+    }
+
     private enum Recovery {
-        STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD
+        STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
@@ -2312,7 +2317,8 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
             }
             List<Long> sealedWriters = new ArrayList<>();
-            boolean burst = recovery == Recovery.BURST || recovery == Recovery.REBUILD;
+            boolean burst = recovery == Recovery.BURST || recovery == Recovery.REBUILD
+                    || recovery == Recovery.IMAGE;
             int count = burst ? followups - 1 : (delayed > 0 ? 1 : 0);
             for (int i = 0; i < count; i++) {
                 long participant = beginStream(global, db, table, "delayed_stream_" + i);
@@ -2397,12 +2403,37 @@ class ChangelogConcurrentCommitTest {
                 manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(latest, TransactionState.class));
                 if (restart && later == following.get(followups - 1)) {
                     long writer = later.getTransactionId();
+                    if (recovery == Recovery.IMAGE) {
+                        // Retain the installed catalog, but rebuild the transaction manager from its
+                        // binary checkpoint. No visible transaction is replayed into the new manager.
+                        var bytes = new java.io.ByteArrayOutputStream();
+                        try (var output = new java.io.DataOutputStream(bytes)) {
+                            manager.write(output);
+                        }
+                        var loaded = new GlobalTransactionMgr(successor);
+                        loaded.addDatabaseTransactionMgr(db2.getId());
+                        loaded.setEditLog(successor.getEditLog());
+                        Assertions.assertFalse(restored.isWriteLockHeldByCurrentThread());
+                        var data = new java.io.ByteArrayInputStream(bytes.toByteArray());
+                        try (var checkpoint = new java.io.DataInputStream(data)) {
+                            loaded.readFields(checkpoint);
+                            Assertions.assertEquals(-1, checkpoint.read());
+                        }
+                        long middle = sealedWriters.get(sealedWriters.size() / 2);
+                        var before = manager.getTransactionState(db2.getId(), middle);
+                        var afterLoad = loaded.getTransactionState(db2.getId(), middle);
+                        Assertions.assertNotSame(before, afterLoad);
+                        Assertions.assertNotNull(afterLoad.getPublishedChangelogSource(record.getPrepared()));
+                        Assertions.assertNotSame(manager.getTransactionState(db2.getId(), writer),
+                                loaded.getTransactionState(db2.getId(), writer));
+                        manager = loaded;
+                    }
                     var recovered = manager.getTransactionState(db2.getId(), writer);
                     Assertions.assertEquals(later.getChangelogWriteMappings(writer),
                             recovered.getChangelogWriteMappings(writer));
                     ReplayCheck loss = switch (recovery) {
                         case REBUILD -> new LostMiddle(id, sealedWriters, originalSchema, record.getPrepared());
-                        case STANDARD, MIXED, BURST -> null;
+                        case STANDARD, MIXED, BURST, IMAGE -> null;
                         case LOSE_SOURCE -> new GapReplay(id, originalSchema, visibleRecord,
                                 following.get(0).getTransactionId(), record.getPrepared(), null);
                         case PARTIAL -> new GapReplay(oldWriter, originalSchema,
