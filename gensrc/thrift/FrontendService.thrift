@@ -2137,7 +2137,7 @@ struct TChangelogInspectResult {
     6: optional string rowset_id
 }
 
-// Private derivation only. Echo a complete, previously observed local
+// Echo a complete, previously observed local
 // source and the independently journaled FE commit-order decision.
 // An empty-history request alone can never authorize event creation.
 struct TChangelogDeriveRequest {
@@ -2153,6 +2153,9 @@ struct TChangelogDeriveRequest {
 struct TChangelogEvidenceGrant {
     1: optional TChangelogInspectRequest inspection
     2: optional TChangelogDeriveRequest derivation
+    // Returned only by the leader for a previously inspected staged sink
+    // arriving after publication. Never inferred from a positive TSO alone.
+    3: optional TChangelogReplicaActivation installed
 }
 
 service FrontendService {
