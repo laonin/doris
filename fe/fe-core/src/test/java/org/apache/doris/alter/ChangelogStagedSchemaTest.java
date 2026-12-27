@@ -3497,7 +3497,12 @@ class ChangelogStagedSchemaTest {
         final ChangelogPreparation.Recovery recovery;
         final List<Long> reads = new ArrayList<>();
         final List<Long> publishes = new ArrayList<>();
+        final List<Long> deliveries = new ArrayList<>();
         final Map<Long, Backend> nodes = new HashMap<>();
+        boolean acknowledge;
+        boolean duplicate;
+        int lostDelivery;
+        Runnable beforeGrant = () -> {};
         int loseAt;
         boolean alias;
         Runnable afterRead = () -> {};
@@ -3571,6 +3576,41 @@ class ChangelogStagedSchemaTest {
                 afterRead.run();
                 return result;
             });
+            Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> {
+                Assertions.assertEquals(2, reads.size());
+                Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                table.writeUnlock();
+                TChangelogDeriveRequest wire = call.getArgument(0);
+                var read = wire.getSource().getObserved();
+                Assertions.assertFalse(read.isSetDispatch());
+                Assertions.assertFalse(read.isSetBaseOnly());
+                Assertions.assertEquals(502, wire.getEventTso());
+                Assertions.assertEquals(43, wire.getPrefixVersion());
+                Assertions.assertEquals(decision.getStartTso(), wire.getLowerBound());
+                var node = nodes.get(read.getBackendId());
+                var peer = new TNetworkAddress(node.getHost(), 50304);
+                beforeGrant.run();
+                var grant = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
+                if (!grant.isSetDerivation()) {
+                    return new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.ABORTED));
+                }
+                Assertions.assertTrue(grant.isSetInstalled());
+                Assertions.assertEquals(wire, grant.getDerivation());
+                Assertions.assertEquals(node.getProcessEpoch(), grant.getInstalled().getProcessEpoch());
+                Assertions.assertEquals(read.getBaseReplicaId(), grant.getInstalled().getBaseReplicaId());
+                Assertions.assertEquals(wire.getPrefixVersion(), grant.getInstalled().getCommitted());
+                Assertions.assertEquals(wire.getLowerBound(), grant.getInstalled().getStartTso());
+                Assertions.assertFalse(ChangelogPreparation.lookupEvidence(peer, wire.getDispatch())
+                        .isSetInstalled());
+                deliveries.add(read.getBaseReplicaId());
+                if (!acknowledge || deliveries.size() == lostDelivery) {
+                    throw new TException("lost event receipt");
+                }
+                var clean = wire.deepCopy();
+                clean.unsetDispatch();
+                return new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(clean)
+                        .setEventRowsetId("event-" + (duplicate ? 0 : read.getBaseReplicaId())).setEventRows(0);
+            });
             recovery = new ChangelogPreparation.Recovery(() -> pool);
         }
 
@@ -3586,6 +3626,35 @@ class ChangelogStagedSchemaTest {
             }
             return recovery.lastPass(job);
         }
+    }
+
+    @Test
+    void lateEventDeliveryNeedsEveryOriginalSourceAndEveryReceipt() throws Exception {
+        var pass = new InstalledRecovery();
+        pass.acknowledge = true;
+        pass.loseAt = 2;
+        Assertions.assertEquals("", pass.visit());
+        Assertions.assertTrue(pass.deliveries.isEmpty());
+        pass.loseAt = 0;
+        pass.lostDelivery = 2;
+        Assertions.assertTrue(pass.visit().contains("event publication unconfirmed"));
+        Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(pass.deliveries));
+        pass.duplicate = true;
+        Assertions.assertTrue(pass.visit().contains("event publication unconfirmed"));
+        pass.duplicate = false;
+        Assertions.assertTrue(pass.visit().contains("event receipts verified"));
+        Assertions.assertEquals(6, pass.deliveries.size());
+        Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(pass.deliveries.subList(4, 6)));
+    }
+
+    @Test
+    void installedGrantRechecksRetainedTransactionAtCallback() throws Exception {
+        var pass = new InstalledRecovery();
+        pass.acknowledge = true;
+        pass.beforeGrant = () -> Mockito.when(pass.env.getGlobalTransactionMgr()
+                .getTransactionState(1L, 98L)).thenReturn(null);
+        Assertions.assertTrue(pass.visit().isEmpty());
+        Assertions.assertTrue(pass.deliveries.isEmpty());
     }
 
     @Test

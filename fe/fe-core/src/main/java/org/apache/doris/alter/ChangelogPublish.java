@@ -32,6 +32,7 @@ import org.apache.doris.persist.ChangelogSwitchInfo.ActivationRecord;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.BackendService;
+import org.apache.doris.thrift.TChangelogDeriveRequest;
 import org.apache.doris.thrift.TChangelogInspectResult;
 import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogPairRequest;
@@ -45,6 +46,7 @@ import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.ChangelogSourceWindow;
 import org.apache.doris.transaction.ChangelogWriteMapping;
+import org.apache.doris.transaction.TransactionState;
 
 import com.google.common.net.InetAddresses;
 import org.apache.thrift.TException;
@@ -55,6 +57,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.UUID;
@@ -315,7 +318,8 @@ public final class ChangelogPublish {
         PENDING, COMPLETE, STALE
     }
 
-    record Handoff(ChangelogSwitchInfo owner, long transaction, Map<Long, TChangelogInspectResult> reads) {
+    record Handoff(ChangelogSwitchInfo owner, long transaction, Map<Long, TChangelogInspectResult> reads,
+            boolean confirmed) {
     }
 
     // One owner, one installed object and one leader term. Receipts are local
@@ -441,6 +445,35 @@ public final class ChangelogPublish {
                     entry.getValue().equals(endpoint(projection.baseReplicas.get(entry.getKey()))));
         }
 
+        // Never advance a replica from the RPC result. Reports must independently show the
+        // attached version. A partial delivery is retried with fresh reads of every replica.
+        private boolean deliver(GenericPool<BackendService.Client> pool, TransactionState state,
+                Map<Long, TChangelogInspectResult> reads) {
+            var ids = new HashSet<String>();
+            reads.values().forEach(source -> ids.add(source.getRowsetId()));
+            try {
+                for (var entry : reads.entrySet()) {
+                    if (!stillPublished()) {
+                        return false;
+                    }
+                    long id = entry.getKey();
+                    Replica replica = projection.baseReplicas.get(id);
+                    var local = projectReplica(projection, replica, confirmed.get(id), epoch, id);
+                    var expected = new TChangelogDeriveRequest().setSource(entry.getValue())
+                            .setPrefixVersion(local.getCommitted()).setLowerBound(local.getStartTso())
+                            .setEventTso(entry.getValue().getObserved().getCommitTso());
+                    var result = ChangelogPreparation.deliverInstalled(env, pool, table, installed,
+                            state, expected, local);
+                    if (!ChangelogInspection.matches(expected, result) || !ids.add(result.getEventRowsetId())) {
+                        return false;
+                    }
+                }
+                return !reads.isEmpty() && stillPublished();
+            } catch (TException unavailable) {
+                return false;
+            }
+        }
+
         // A complete set of inspections is local to this visit. Never cache a source
         // across a lost reply or use it to advance either the catalog or a reader.
         Handoff inspectHandoff(GenericPool<BackendService.Client> pool) {
@@ -480,9 +513,14 @@ public final class ChangelogPublish {
                     return null;
                 }
                 var replay = txns.readChangelogWindow(job, window);
-                return replay != null && ChangelogInspection.sameHandoff(source, replay.getOrdered().get(txn))
-                        && txns.getTransactionState(projection.dbId, txn) == state && stillPublished()
-                        ? new Handoff(job, txn, reads) : null;
+                if (replay == null || !ChangelogInspection.sameHandoff(source, replay.getOrdered().get(txn))
+                        || txns.getTransactionState(projection.dbId, txn) != state || !stillPublished()) {
+                    return null;
+                }
+                boolean complete = deliver(pool, state, reads);
+                return stillPublished() && txns.getTransactionState(projection.dbId, txn) == state
+                        && ChangelogInspection.sameHandoff(source, state.getPublishedChangelogSource(job))
+                        ? new Handoff(job, txn, reads, complete) : null;
             } catch (AnalysisException | TException unavailable) {
                 // A hole, an expired manifest or an unconfirmed RPC requires another visit.
                 return null;

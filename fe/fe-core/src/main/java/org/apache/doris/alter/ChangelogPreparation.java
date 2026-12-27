@@ -49,6 +49,7 @@ import org.apache.doris.thrift.TChangelogInspectResult;
 import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TChangelogPreparationGrant;
+import org.apache.doris.thrift.TChangelogReplicaActivation;
 import org.apache.doris.thrift.TChangelogReplicaLookup;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatus;
@@ -109,7 +110,7 @@ public final class ChangelogPreparation {
 
         // A committed activation replaces the preparation intent. Keep only a local
         // retry ledger, rebuilt on leadership changes from the installed catalog.
-        private record SourceObservation(ChangelogSwitchInfo job, long txn, int replicas) {
+        private record SourceObservation(ChangelogSwitchInfo job, long txn, int replicas, boolean confirmed) {
         }
 
         private static final class Publication {
@@ -153,7 +154,8 @@ public final class ChangelogPreparation {
             }
             if (source != null && source.job() == job) {
                 return ", last staged source inspection for transaction " + source.txn() + " on "
-                        + source.replicas() + " replicas, event publication unconfirmed";
+                        + source.replicas() + " replicas, " + (source.confirmed()
+                        ? "event receipts verified" : "event publication unconfirmed");
             }
             CatchUpPass pass = lastObservation(job);
             if (pass == null
@@ -320,7 +322,7 @@ public final class ChangelogPreparation {
                     if (source != null) {
                         // Keep only a description. Repeat every source read on the next visit.
                         hint.latest = new SourceObservation(source.owner(), source.transaction(),
-                                source.reads().size());
+                                source.reads().size(), source.confirmed());
                     }
                 }
             } catch (AnalysisException | RuntimeException e) {
@@ -646,7 +648,8 @@ public final class ChangelogPreparation {
         // carry a positive TSO. Only a staged full sink retains this exact mapping.
         private boolean retainedSource() {
             long txn = read.getPlan().getWriteTxnId();
-            if (!env.isMaster() || !env.isReady() || !grant.isSetInspection() || grant.isSetDerivation()
+            if (!env.isMaster() || !env.isReady() || grant.isSetInspection() == grant.isSetDerivation()
+                    || grant.isSetDerivation() != grant.isSetInstalled()
                     || retained == null || retained.getTransactionId() != txn
                     || env.getGlobalTransactionMgr().getTransactionState(job.getDbId(), txn) != retained) {
                 return false;
@@ -731,8 +734,18 @@ public final class ChangelogPreparation {
         return answer;
     }
 
+    // Only the recovery owner that confirmed all PUBLISH destinations can supply a projection.
+    // A regular PairSender still cannot turn an observation into a public event.
+    static TChangelogDeriveResult deliverInstalled(Env env, GenericPool<BackendService.Client> pool,
+            OlapTable table, ActivationDecision installed, TransactionState retained,
+            TChangelogDeriveRequest command, TChangelogReplicaActivation replica) throws TException {
+        var grant = new TChangelogEvidenceGrant().setDerivation(command.deepCopy()).setInstalled(replica);
+        return evidence(env, pool, table, installed.getPrepared(), replica.getLeaderEpoch(), grant,
+                installed, retained, (client, wire) -> client.deriveChangelogEvents(wire.getDerivation()));
+    }
+
     private static boolean validSource(ChangelogSwitchInfo job, TChangelogInspectRequest read,
-            TChangelogDeriveRequest derive) throws AnalysisException {
+            TChangelogDeriveRequest derive, ActivationDecision installed) throws AnalysisException {
         if (job == null || job.getPlacement() == null || !read.isSetPlan() || read.isSetDispatch()) {
             return false;
         }
@@ -763,6 +776,16 @@ public final class ChangelogPreparation {
                 return false;
             }
         }
+        if (installed != null && derive != null) {
+            return installed.getPrepared() == job && expected.equals(read) && read.isSetCommitTso()
+                    && read.isSetVisibleVersion() && !read.isSetBaseOnly() && !derive.isSetDispatch()
+                    && ChangelogInspection.matches(read, derive.getSource()) && derive.isSetPrefixVersion()
+                    && derive.getPrefixVersion() == installed.getCommitted().getOrDefault(read.getPartitionId(), -1L)
+                    && derive.getPrefixVersion() >= read.getStartVersion()
+                    && derive.getPrefixVersion() < read.getVisibleVersion() && derive.isSetLowerBound()
+                    && derive.getLowerBound() == installed.getStartTso() && derive.isSetEventTso()
+                    && derive.getEventTso() == read.getCommitTso();
+        }
         return expected.equals(read) && (derive == null || (read.isBaseOnly()
                 && ChangelogInspection.matches(read, derive.getSource()) && derive.isSetPrefixVersion()
                 && derive.getPrefixVersion() >= job.getFrozenCut().getCommitted().getOrDefault(
@@ -784,7 +807,7 @@ public final class ChangelogPreparation {
         TChangelogDeriveRequest derive = grant.getDerivation();
         var read = derive == null ? grant.getInspection() : derive.getSource().getObserved();
         try {
-            if (table == null || env.getEpoch() != epoch || !validSource(job, read, derive)) {
+            if (table == null || env.getEpoch() != epoch || !validSource(job, read, derive, installed)) {
                 throw new TException("Unbound or inconsistent changelog evidence");
             }
         } catch (AnalysisException e) {
@@ -804,6 +827,15 @@ public final class ChangelogPreparation {
                 read.setDispatch(ask);
             } else {
                 derive.setDispatch(ask);
+            }
+            if (grant.isSetInstalled()) {
+                var owner = grant.getInstalled();
+                if (installed == null || derive == null || owner.getLeaderEpoch() != epoch
+                        || owner.getProcessEpoch() != ask.getProcessEpoch()
+                        || owner.getBackendId() != ask.getBackendId() || owner.getPathHash() != ask.getPathHash()
+                        || owner.getBaseReplicaId() != ask.getBaseReplicaId()) {
+                    throw new TException("Installed changelog endpoint changed");
+                }
             }
             var pending = new PendingEvidence(env, table, job, node.getHost(), ask, grant, read,
                     current, new AtomicBoolean(), installed, retained);
