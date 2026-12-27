@@ -31,6 +31,7 @@ import org.apache.doris.catalog.LocalTabletInvertedIndex;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTableWrapper.PartitionScanState;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.RecyclePartitionParam;
@@ -69,6 +70,7 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TPlanNode;
+import org.apache.doris.thrift.TTabletInfo;
 import org.apache.doris.tso.TSOService;
 import org.apache.doris.tso.TSOTimestamp;
 
@@ -734,6 +736,57 @@ class ChangelogPeriodTest {
     }
 
     @Test
+    void reopenedFlinkAndStreamRejectReplicaPathChangeAfterPlanning() throws Exception {
+        var args = resumeRead(103L, REOPEN).getScanParams();
+        withReopenedScan((table, registry, previous, current, node) -> {
+            var flink = newReopenedScan(table, args);
+            var state = new PartitionScanState(Pair.of(REOPEN, FOLLOWING), null, null);
+            var stream = newChangelogScan(OlapChangelogTableWrapper.forStream(table, Map.of(4L, state)),
+                    new TableScanParams(TableScanParams.INCREMENTAL_READ,
+                            Map.of(OlapScanNode.OLAP_INCREMENT_TYPE, "DETAIL"), List.of()));
+            long id = current.getId();
+            Replica live = current.getReplicaByBackendId(9);
+            Assertions.assertEquals(309L, live.getPathHash());
+            for (var scan : List.of(flink, stream)) {
+                Assertions.assertDoesNotThrow(scan::init);
+                scan.finalizeForNereids();
+                var range = scan.getScanRangeLocations(0).get(1).getScanRange().getPaloScanRange();
+                Assertions.assertEquals(id, range.getTabletId());
+                Assertions.assertEquals(REOPEN, range.getStartTso());
+            }
+
+            // Re-register the same replica under a different partition, then restore the original mapping.
+            TabletMeta meta = registry.getTabletMeta(id);
+            registry.deleteTablet(id);
+            registry.addTablet(id, new TabletMeta(meta.getDbId(), meta.getTableId(), 5, meta.getIndexId(),
+                    meta.getOldSchemaHash(), meta.getStorageMedium(), true));
+            registry.addReplica(id, live);
+            assertStaleDispatch(flink);
+            assertStaleDispatch(stream);
+            table.writeLock();
+            try {
+                Assertions.assertTrue(current.deleteReplicaByBackendId(9));
+                registry.deleteTablet(id);
+                registry.addTablet(id, meta);
+                current.addReplica(live);
+            } finally {
+                table.writeUnlock();
+            }
+            for (var scan : List.of(flink, stream)) {
+                Assertions.assertEquals(2, scan.getScanRangeLocations(0).size());
+                Deencapsulation.invoke(scan, "toThrift", new TPlanNode());
+            }
+
+            // A later backend report changes only the disk on that same object.
+            Deencapsulation.invoke(registry, "updateReplicaBasicInfo", live, new TTabletInfo().setPathHash(310));
+            Assertions.assertEquals(310L, live.getPathHash());
+            Assertions.assertSame(live, current.getReplicaByBackendId(9));
+            Assertions.assertSame(live, registry.getReplica(id, 9));
+            Assertions.assertAll(() -> assertStaleDispatch(flink), () -> assertStaleDispatch(stream));
+        });
+    }
+
+    @Test
     void reopenedCheckpointRejectsRetiredReplicaSchemaAfterPlanning() throws Exception {
         var args = resumeRead(103L, REOPEN).getScanParams();
         withReopenedScan((table, registry, previous, current, node) -> {
@@ -858,7 +911,10 @@ class ChangelogPeriodTest {
     }
 
     private static OlapScanNode newReopenedScan(OlapTable table, TableScanParams args) {
-        var wrapper = bind(table, args, FOLLOWING);
+        return newChangelogScan(bind(table, args, FOLLOWING), args);
+    }
+
+    private static OlapScanNode newChangelogScan(OlapChangelogTableWrapper wrapper, TableScanParams args) {
         var tuple = new TupleDescriptor(new TupleId(1));
         tuple.setTable(wrapper);
         var node = new OlapScanNode(new PlanNodeId(1), tuple, "reopened", ScanContext.EMPTY);
@@ -903,7 +959,8 @@ class ChangelogPeriodTest {
         SystemInfoService info = Mockito.mock(SystemInfoService.class);
         Mockito.when(info.getAllBackendsByAllCluster()).thenReturn(ImmutableMap.of(9L, be));
         ConnectContext session = Mockito.mock(ConnectContext.class);
-        Mockito.when(session.getStatementContext()).thenReturn(Mockito.mock(StatementContext.class));
+        // Rebinding inside the connected session allocates real expression IDs.
+        Mockito.when(session.getStatementContext()).thenReturn(new StatementContext(0));
         Mockito.when(session.getState()).thenReturn(new QueryState());
         Mockito.when(session.getSessionVariable()).thenReturn(new SessionVariable());
         try (var env = Mockito.mockStatic(Env.class); var context = Mockito.mockStatic(ConnectContext.class)) {

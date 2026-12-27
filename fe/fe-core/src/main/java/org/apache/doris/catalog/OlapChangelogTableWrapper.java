@@ -48,7 +48,8 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
     private final ScanBinding binding;
 
     /** Selected by the physical scan, never shared across plans using the same wrapper. */
-    public record ScanReplica(long partitionId, Tablet tablet, long backendId, Replica replica, long readVersion) {
+    public record ScanReplica(long partitionId, Tablet tablet, long backendId, Replica replica, long readVersion,
+            long pathHash) {
     }
 
     /** Shared by changelog scans and the base-table branch of a time-travel or stream snapshot. */
@@ -137,13 +138,14 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             for (ScanReplica route : selected) {
                 long id = route.tablet().getId();
                 TabletMeta meta = registry.getTabletMeta(id);
-                // A report can change the same replica in place. As on replay, -1 means the
-                // image has no reported hash yet. The registration must still match the plan.
+                // Restored images can lack a reported schema or path (-1). A path known at
+                // planning must still match, even if the same replica object was re-registered.
                 int replicaSchemaHash = route.replica().getSchemaHash();
                 if (meta == null || !meta.isChangelog() || meta.getDbId() != dbId || meta.getTableId() != tableId
                         || meta.getPartitionId() != route.partitionId() || meta.getIndexId() != companionId
                         || meta.getOldSchemaHash() != companionSchemaHash
                         || (replicaSchemaHash != -1 && replicaSchemaHash != companionSchemaHash)
+                        || (route.pathHash() != -1 && route.replica().getPathHash() != route.pathHash())
                         || route.tablet().getReplicaByBackendId(route.backendId()) != route.replica()
                         || !route.replica().checkVersionCatchUp(route.readVersion(), false)) {
                     throw staleScan();
