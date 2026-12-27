@@ -61,6 +61,7 @@ import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TTabletCommitInfo;
 import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.ChangelogSourceWindow;
 import org.apache.doris.transaction.ChangelogWriteMapping;
 import org.apache.doris.transaction.ChangelogWritePlan;
 import org.apache.doris.transaction.FakeTransactionIDGenerator;
@@ -82,6 +83,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -2169,6 +2171,15 @@ class ChangelogConcurrentCommitTest {
 
     @Test
     void sealedStreamUsesFinalCommitTimeAfterActivationReplay() throws Exception {
+        checkStreamAfterReplay(true);
+    }
+
+    @Test
+    void streamCollectsBothPartitionReportsWhenCommitFollowsActivation() throws Exception {
+        checkStreamAfterReplay(false);
+    }
+
+    private void checkStreamAfterReplay(boolean sealed) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2178,7 +2189,10 @@ class ChangelogConcurrentCommitTest {
             Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
             OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
             setupTable(db, table);
-            ChangelogSwitchInfo job = replayPreparation(env, db, table);
+            var initial = buildPreparation(db, table);
+            var job = initial.prepared();
+            env.replayChangelogSwitchIntent(initial);
+            env.replayChangelogSwitchIntent(job);
             Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
             Partition second = table.getPartition(SECOND_PARTITION);
             long a = first.getCommittedVersion();
@@ -2198,13 +2212,15 @@ class ChangelogConcurrentCommitTest {
             var input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(raw));
             Assertions.assertEquals(org.apache.doris.persist.OperationType.OP_CHANGELOG_ACTIVATION, input.readShort());
             var record = ChangelogSwitchInfo.ActivationRecord.read(input);
-            long id = beginStream(global, db, table, "sealed_replay");
+            long id = beginStream(global, db, table, "handoff_replay");
             registerBase(global, db, table, id);
-            long backend = CatalogTestUtil.testBackendId1;
-            global.preCommitTransaction2PC(db, List.of(table), id, List.of(
-                    new TabletCommitInfo(CatalogTestUtil.testTabletId2, backend),
-                    new TabletCommitInfo(SECOND_TABLET, backend)), 1000, null);
-            Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
+            if (sealed) {
+                long backend = CatalogTestUtil.testBackendId1;
+                global.preCommitTransaction2PC(db, List.of(table), id, List.of(
+                        new TabletCommitInfo(CatalogTestUtil.testTabletId2, backend),
+                        new TabletCommitInfo(SECOND_TABLET, backend)), 1000, null);
+                Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
+            }
             Assertions.assertFalse(global.inspectChangelogCommits(record.getPrepared())
                     .stillClearFor(record.getPrepared()));
             Config.enable_feature_changelog = true;
@@ -2215,7 +2231,11 @@ class ChangelogConcurrentCommitTest {
             Mockito.when(clock.getTSO()).thenReturn(1000L);
             Deencapsulation.setField(env, "tsoService", clock);
             try {
-                global.commitTransaction2PC(db, List.of(table), id, 1000);
+                if (sealed) {
+                    global.commitTransaction2PC(db, List.of(table), id, 1000);
+                } else {
+                    commit(global, db, table, id);
+                }
             } finally {
                 Deencapsulation.setField(env, "tsoService", original);
             }
@@ -2226,15 +2246,44 @@ class ChangelogConcurrentCommitTest {
             finishBase(global, db, table, id);
             Assertions.assertEquals(a + 1, first.getVisibleVersion());
             Assertions.assertEquals(b + 1, second.getVisibleVersion());
-            TransactionState replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class);
-            for (TransactionState visible : List.of(state, replay)) {
+            // Rebuild the index from the final record on another FE, including a duplicate replay.
+            String visibleRecord = GsonUtils.GSON.toJson(state);
+            Env successor = CatalogTestUtil.createTestCatalog();
+            Database db2 = successor.getInternalCatalog().getDbOrMetaException(db.getId());
+            OlapTable restored = (OlapTable) db2.getTableOrMetaException(table.getId());
+            setupTable(db2, restored);
+            var manager = (GlobalTransactionMgr) successor.getGlobalTransactionMgr();
+            manager.setEditLog(successor.getEditLog());
+            for (var intent : List.of(initial, job, record.getPrepared())) {
+                successor.replayChangelogSwitchIntent(GsonUtils.GSON.fromJson(
+                        GsonUtils.GSON.toJson(intent), ChangelogSwitchInfo.class));
+            }
+            successor.replayChangelogActivation(record);
+            manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(visibleRecord, TransactionState.class));
+            manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(visibleRecord, TransactionState.class));
+            var after = Map.of(first.getId(), a, second.getId(), b);
+            var upper = Map.of(first.getId(), a + 1, second.getId(), b + 1);
+            for (var owner : List.of(global, manager)) {
+                var visible = owner.getTransactionState(db.getId(), id);
                 Assertions.assertTrue(visible.getChangelogWriteMappings(id).isEmpty());
                 var source = visible.getPublishedChangelogSource(record.getPrepared());
                 Assertions.assertNotNull(source);
                 Assertions.assertFalse(source.isBaseOnly());
                 Assertions.assertEquals(1000L, source.getEventTso());
-                Assertions.assertEquals(Map.of(first.getId(), a + 1, second.getId(), b + 1), source.getVersions());
+                Assertions.assertEquals(upper, source.getVersions());
                 Assertions.assertEquals(2, source.getProbe().getTargets().size());
+                var cursor = ChangelogSourceWindow.forHandoff(record.getDecision(), after, upper);
+                var batch = owner.readChangelogWindow(record.getPrepared(), cursor);
+                Assertions.assertEquals(Set.of(id), batch.getOrdered().keySet());
+                Assertions.assertEquals(upper, batch.getOrdered().get(id).getVersions());
+                Assertions.assertEquals(1000L, batch.getOrdered().get(id).getEventTso());
+                Assertions.assertTrue(batch.getNext().isComplete());
+            }
+            for (var partition : restored.getPartitions()) {
+                long childId = record.getDecision().getCompanionIndexId();
+                var child = partition.getIndex(childId).getTablets().get(0).getReplicas().get(0);
+                Assertions.assertEquals(upper.get(partition.getId()).longValue(), partition.getVisibleVersion());
+                Assertions.assertEquals(after.get(partition.getId()).longValue(), child.getVersion());
             }
         } finally {
             Config.enable_feature_changelog = enabled;
