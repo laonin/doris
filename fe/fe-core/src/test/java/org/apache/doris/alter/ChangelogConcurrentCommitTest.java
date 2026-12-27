@@ -2247,8 +2247,13 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 129, true, 1, Recovery.BURST);
     }
 
+    @Test
+    void revokeExpireAndReplayInsideALongPublishedRun() throws Exception {
+        checkStreamAfterReplay(true, 257, true, 1, Recovery.REBUILD);
+    }
+
     private enum Recovery {
-        STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST
+        STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
@@ -2306,7 +2311,8 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
             }
             List<Long> sealedWriters = new ArrayList<>();
-            int count = recovery == Recovery.BURST ? followups - 1 : (delayed > 0 ? 1 : 0);
+            boolean burst = recovery == Recovery.BURST || recovery == Recovery.REBUILD;
+            int count = burst ? followups - 1 : (delayed > 0 ? 1 : 0);
             for (int i = 0; i < count; i++) {
                 long participant = beginStream(global, db, table, "delayed_stream_" + i);
                 registerBase(global, db, table, participant);
@@ -2393,7 +2399,8 @@ class ChangelogConcurrentCommitTest {
                     var recovered = manager.getTransactionState(db2.getId(), writer);
                     Assertions.assertEquals(later.getChangelogWriteMappings(writer),
                             recovered.getChangelogWriteMappings(writer));
-                    GapReplay loss = switch (recovery) {
+                    ReplayCheck loss = switch (recovery) {
+                        case REBUILD -> new LostMiddle(id, sealedWriters, originalSchema, record.getPrepared());
                         case STANDARD, MIXED, BURST -> null;
                         case LOSE_SOURCE -> new GapReplay(id, originalSchema, visibleRecord,
                                 following.get(0).getTransactionId(), record.getPrepared(), null);
@@ -2430,7 +2437,7 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(upper, batch.getOrdered().get(id).getVersions());
                 Assertions.assertEquals(1000L, batch.getOrdered().get(id).getEventTso());
                 Assertions.assertTrue(batch.getNext().isComplete());
-                if (recovery == Recovery.BURST) {
+                if (burst) {
                     for (int i = 1; i <= sealedWriters.size(); i++) {
                         var start = Map.of(first.getId(), a + i, second.getId(), b + i);
                         var end = Map.of(first.getId(), a + i + 1, second.getId(), b + i + 1);
@@ -2476,13 +2483,64 @@ class ChangelogConcurrentCommitTest {
         }
     }
 
+    private interface ReplayCheck {
+        void check(GlobalTransactionMgr manager, long db, TransactionState pending) throws Exception;
+
+        default boolean partial() {
+            return false;
+        }
+    }
+
+    private record LostMiddle(long first, List<Long> following, TxnWriteSchemaSnapshot schema,
+            ChangelogSwitchInfo job) implements ReplayCheck {
+        @Override
+        public void check(GlobalTransactionMgr manager, long db, TransactionState pending) throws Exception {
+            // Expire a prefix through an interior leaf, then rebuild it out of order.
+            List<Long> ids = new ArrayList<>();
+            ids.add(first);
+            ids.addAll(following.subList(0, following.size() / 2));
+            List<String> records = ids.stream().map(id ->
+                    GsonUtils.GSON.toJson(manager.getTransactionState(db, id))).toList();
+            int last = ids.size() - 1;
+            long middle = ids.get(last);
+            var stale = manager.getTransactionState(db, middle);
+            Assertions.assertNotNull(stale.getPublishedChangelogSource(job));
+            stale.registerWriteSchema(middle, schema);
+            Assertions.assertNull(stale.getPublishedChangelogSource(job));
+            assertStillPending(manager, db, pending);
+            var valid = GsonUtils.GSON.fromJson(records.get(last), TransactionState.class);
+            manager.replayUpsertTransactionState(valid);
+
+            // A different retained state with the same transaction ID and version must
+            // invalidate all enclosing groups, even though both endpoints still match.
+            var replaced = GsonUtils.GSON.fromJson(records.get(last), TransactionState.class);
+            replaced.setErrorReplicas(Set.copyOf(valid.getPublishedChangelogSource(job).getProbe().getTargets()
+                    .keySet()));
+            Assertions.assertNull(replaced.getPublishedChangelogSource(job));
+            manager.replayUpsertTransactionState(replaced);
+            assertStillPending(manager, db, pending);
+            manager.replayUpsertTransactionState(valid);
+            manager.replayBatchRemoveTransactions(new BatchRemoveTransactionsOperation(Map.of(db, ids)));
+            Assertions.assertNull(manager.getTransactionState(db, middle));
+            Assertions.assertNotNull(manager.getTransactionState(db, following.get(last)));
+            for (int pos = last - 1; pos >= 0; pos--) {
+                manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(records.get(pos), TransactionState.class));
+            }
+            Assertions.assertNotNull(manager.getTransactionState(db, first).getPublishedChangelogSource(job));
+            assertStillPending(manager, db, pending);
+            manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(records.get(last), TransactionState.class));
+        }
+    }
+
     private record GapReplay(long first, TxnWriteSchemaSnapshot schema, String source,
-            long prior, ChangelogSwitchInfo job, String prefix) {
-        boolean partial() {
+            long prior, ChangelogSwitchInfo job, String prefix) implements ReplayCheck {
+        @Override
+        public boolean partial() {
             return prefix != null;
         }
 
-        private void check(GlobalTransactionMgr manager, long db, TransactionState pending) throws Exception {
+        @Override
+        public void check(GlobalTransactionMgr manager, long db, TransactionState pending) throws Exception {
             // Simulate a mixed retry losing the staging envelope but retaining its index entry.
             var original = manager.getTransactionState(db, first);
             Assertions.assertNotNull(original.getPublishedChangelogSource(job));
@@ -2516,18 +2574,18 @@ class ChangelogConcurrentCommitTest {
             assertStillPending(manager, db, pending);
             manager.replayUpsertTransactionState(receipt);
         }
+    }
 
-        private void assertStillPending(GlobalTransactionMgr manager, long db, TransactionState pending)
-                throws Exception {
-            Map<Long, Long> visible = new HashMap<>();
-            manager.finishTransaction(db, pending.getTransactionId(), visible, new HashMap<>());
-            Assertions.assertTrue(visible.isEmpty());
-            Assertions.assertEquals(TransactionStatus.COMMITTED, pending.getTransactionStatus());
-        }
+    private static void assertStillPending(GlobalTransactionMgr manager, long db, TransactionState pending)
+            throws Exception {
+        Map<Long, Long> visible = new HashMap<>();
+        manager.finishTransaction(db, pending.getTransactionId(), visible, new HashMap<>());
+        Assertions.assertTrue(visible.isEmpty());
+        Assertions.assertEquals(TransactionStatus.COMMITTED, pending.getTransactionStatus());
     }
 
     private void publishNextWriter(GlobalTransactionMgr global, Database db, OlapTable table,
-            long a, long b, int step, long id, GapReplay loss) throws Exception {
+            long a, long b, int step, long id, ReplayCheck loss) throws Exception {
         var txn = global.getTransactionState(db.getId(), id);
         Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
         Assertions.assertEquals(1000L + step, txn.getCommitTSO());
