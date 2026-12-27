@@ -1185,10 +1185,19 @@ public class TransactionState implements Writable, GsonPostProcessable {
 
     public synchronized void refreshLoadedTableIndexesAfterVisible(OlapTable table) {
         Set<Long> indexIds = loadedTblIndexes.computeIfAbsent(table.getId(), k -> Sets.newHashSet());
-        // always equal the index ids
         indexIds.clear();
-        // include the changelog companion index so it joins commit/publish quorum
         indexIds.addAll(table.getIndexIdToMeta(true).keySet());
+        // A full-row sink opened before activation only published the base. Replay
+        // must not attribute the new companion to it, even if reports were lost.
+        if (table.getChangelogPeriodId() > 0 && subTxnIds == null && table.getBaseIndexMeta() != null) {
+            var snapshot = writeSchemas.getOrDefault(transactionId, Map.of()).get(table.getId());
+            long companion = table.getBaseIndexMeta().getChangelogIndexId();
+            if (companion > 0 && snapshot != null && snapshot.hasStagedAttachment()
+                    && snapshot.getIndexIds().contains(table.getBaseIndexId())
+                    && !snapshot.getIndexIds().contains(companion) && snapshot.getChangelogMappings().isEmpty()) {
+                indexIds.remove(companion);
+            }
+        }
     }
 
     public Map<Long, Set<Long>> getLoadedTblIndexes() {

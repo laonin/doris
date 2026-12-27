@@ -56,6 +56,7 @@ import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.service.FrontendServiceImpl;
+import org.apache.doris.statistics.analysis.AnalysisManager;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.BackendHbResponse;
 import org.apache.doris.system.Frontend;
@@ -82,9 +83,11 @@ import org.apache.doris.transaction.ChangelogSourceFixture;
 import org.apache.doris.transaction.ChangelogSourceWindow;
 import org.apache.doris.transaction.ChangelogWriteMapping;
 import org.apache.doris.transaction.ChangelogWritePlan;
+import org.apache.doris.transaction.DatabaseTransactionMgr;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.transaction.TransactionStatus;
+import org.apache.doris.transaction.TxnStateCallbackFactory;
 import org.apache.doris.transaction.TxnWriteSchemaSnapshot;
 import org.apache.doris.tso.TSOService;
 
@@ -3370,6 +3373,67 @@ class ChangelogStagedSchemaTest {
         state.registerWriteSchema(id, sink.attachStagedWrite(wire, id, table));
         Assertions.assertTrue(wire.isSetStagedChangelogWrite());
         return state;
+    }
+
+    @Test
+    void replayOfStagedWriterDoesNotInventCompanionPublication() throws Exception {
+        var events = new EventPass();
+        var table = events.table;
+        var state = beforeSwitch(events, 89);
+        var decision = events.observe().activation;
+        Assertions.assertTrue(replayActivation(table, decision));
+        Assertions.assertTrue(ChangelogSourceFixture.reportAfterSwitch(state, table, 4));
+        var partition = table.getPartition(4);
+        long previous = partition.getVisibleVersion();
+        long childId = decision.getCompanionIndexId();
+        var paired = partition.getIndex(childId);
+        Assertions.assertTrue(paired.isChangelog());
+        var child = paired.getTablets().get(0).getReplicas().get(0);
+        Assertions.assertEquals(previous, child.getVersion());
+        long priorSuccess = child.getLastSuccessVersion();
+        var base = partition.getBaseIndex().getTablets().get(0).getReplicas().get(0);
+        base.updateVersionWithFailed(previous, -1, previous);
+        ChangelogSourceFixture.publish(state, 2, 4, previous + 1, 502);
+        var replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class);
+        var env = events.env;
+        var db = env.getInternalCatalog().getDbOrMetaException(1L);
+        Mockito.doReturn(List.of(table)).when(db).getTablesOnIdOrderIfExist(Mockito.anyList());
+        Mockito.when(env.getAnalysisManager()).thenReturn(Mockito.mock(AnalysisManager.class));
+        var txns = env.getGlobalTransactionMgr();
+        Mockito.when(txns.getCallbackFactory()).thenReturn(Mockito.mock(TxnStateCallbackFactory.class));
+        var manager = new DatabaseTransactionMgr(1, env, null);
+        try (var current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(txns);
+            manager.replayUpsertTransactionState(replay);
+            Assertions.assertEquals(previous + 1, partition.getVisibleVersion());
+            Assertions.assertEquals(previous + 1, base.getVersion());
+            Assertions.assertEquals(previous, child.getVersion(), "unpublished companion advanced");
+            Assertions.assertEquals(priorSuccess, child.getLastSuccessVersion());
+            Assertions.assertFalse(replay.getLoadedTblIndexes().get(2L).contains(childId));
+            Assertions.assertNotNull(ChangelogSourceFixture.retained(replay, decision.getPrepared()));
+            manager.replayUpsertTransactionState(replay);
+            Assertions.assertEquals(previous, child.getVersion());
+            Assertions.assertFalse(replay.getLoadedTblIndexes().get(2L).contains(childId));
+        }
+    }
+
+    @Test
+    void visibleIndexRefreshDistinguishesOldAndNativeSinks() throws Exception {
+        var events = new EventPass();
+        var table = events.table;
+        var old = beforeSwitch(events, 90);
+        var decision = events.observe().activation;
+        Assertions.assertTrue(replayActivation(table, decision));
+        long childId = decision.getCompanionIndexId();
+        var active = writer(91);
+        active.registerWriteSchema(91, TxnWriteSchemaSnapshot.capture(table, false));
+        active.refreshLoadedTableIndexesAfterVisible(table);
+        Assertions.assertTrue(active.getLoadedTblIndexes().get(2L).contains(childId));
+        // Even lost reports cannot retroactively add a second sink to a frozen schema.
+        old.refreshLoadedTableIndexesAfterVisible(table);
+        Assertions.assertTrue(old.getLoadedTblIndexes().get(2L).contains(table.getBaseIndexId()));
+        Assertions.assertFalse(old.getLoadedTblIndexes().get(2L).contains(childId), "old sink gained a child");
     }
 
     @Test

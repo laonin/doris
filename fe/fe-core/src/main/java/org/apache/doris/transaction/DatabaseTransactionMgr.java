@@ -2800,6 +2800,12 @@ public class DatabaseTransactionMgr {
                 List<MaterializedIndex> allIndices = partition
                         .getMaterializedIndices(MaterializedIndex.IndexExtState.ALL, true);
                 for (MaterializedIndex index : allIndices) {
+                    // The partition version still advances. A companion outside this sink's
+                    // publish set must retain its own version until its event is confirmed.
+                    if (index.isChangelog() && table.getChangelogPeriodId() > 0
+                            && !transactionState.getLoadedTblIndexes().get(tableId).contains(index.getId())) {
+                        continue;
+                    }
                     for (Tablet tablet : index.getTablets()) {
                         for (Replica replica : tablet.getReplicas()) {
                             long lastFailedVersion = replica.getLastFailedVersion();
