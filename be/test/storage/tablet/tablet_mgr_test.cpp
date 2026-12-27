@@ -962,11 +962,17 @@ protected:
     void prepare_mapped_pair(TChangelogWriteColumnMappings& mapping);
     void check_reopened_private_event(bool empty_bucket);
 
+    struct DeferredPublish {
+        TPublishVersionRequest request;
+        PStagedPendingPublish order;
+    };
+
+    void check_deferred_publish(bool conflicting_version);
     void check_published_source(bool history, bool incomplete = false, bool overlap = false,
-                                bool derive = false, bool install = false, bool leave_private = false,
-                                TChangelogDeriveResult* lost = nullptr,
-                                TChangelogInspectResult* ready = nullptr,
-                                bool empty_bucket = false);
+                                bool derive = false, bool install = false,
+                                bool leave_private = false, TChangelogDeriveResult* lost = nullptr,
+                                TChangelogInspectResult* ready = nullptr, bool empty_bucket = false,
+                                DeferredPublish* deferred = nullptr);
 
     // Install through the normal derive path, lose the reply, then compact
     // the real two-segment source into [0,6]. Reopen without a stale index so
@@ -2359,6 +2365,94 @@ TEST_F(ChangelogPairManagerTest, InspectPublishedBaseOnlyThroughService) {
     check_published_source(true);
 }
 
+TEST_F(ChangelogPairManagerTest, QueuedOrderSurvivesReopenUntilBasePublication) {
+    DeferredPublish pending;
+    ASSERT_NO_FATAL_FAILURE(check_published_source(true, false, false, true, false, false, nullptr,
+                                                   nullptr, false, &pending));
+    const auto& expected = pending.order;
+    {
+        auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+        engine.add_async_publish_task(456, 101, 6, 73, false, -1, nullptr,
+                                      std::make_shared<const PStagedPendingPublish>(expected));
+        ASSERT_EQ(6, engine.get_pending_publish_min_version(101));
+    }
+    auto count_pending = [&] {
+        int found = 0;
+        auto st = TabletMetaManager::traverse_pending_publish(
+                dir->get_meta(), [&](int64_t id, int64_t version, std::string_view info) {
+                    if (id == 101 && version == 6) {
+                        PendingPublishInfoPB record;
+                        EXPECT_TRUE(
+                                record.ParseFromArray(info.data(), static_cast<int>(info.size())));
+                        EXPECT_EQ(73, record.transaction_id());
+                        EXPECT_EQ(456, record.partition_id());
+                        EXPECT_EQ(-1, record.commit_tso());
+                        EXPECT_EQ(expected.SerializeAsString(),
+                                  record.staged_publish().SerializeAsString());
+                        ++found;
+                    }
+                    return true;
+                });
+        EXPECT_TRUE(st.ok()) << st;
+        return found;
+    };
+    ASSERT_EQ(1, count_pending());
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    {
+        auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+        ASSERT_EQ(6, engine.get_pending_publish_min_version(101));
+        ASSERT_TRUE(ThreadPoolBuilder("RecoveredChangelogOrder")
+                            .set_min_threads(0)
+                            .set_max_threads(1)
+                            .build(&engine._tablet_publish_txn_thread_pool)
+                            .ok());
+        auto* pool = engine.tablet_publish_txn_thread_pool();
+        // Queue the publish behind a deliberately occupied worker. The pending
+        // record must still be present after dispatch, before any worker I/O.
+        std::promise<void> release;
+        ASSERT_TRUE(pool->submit_func([ready = release.get_future().share()] {
+                            EXPECT_EQ(std::future_status::ready,
+                                      ready.wait_for(std::chrono::seconds(30)));
+                        }).ok());
+        engine._process_async_publish();
+        EXPECT_EQ(1, count_pending());
+        EXPECT_EQ(INT64_MAX, engine.get_pending_publish_min_version(101));
+        release.set_value();
+        ASSERT_TRUE(pool->wait_for(std::chrono::seconds(30)));
+        ASSERT_EQ(0, count_pending());
+    }
+    std::string first;
+    for (int reopen = 0; reopen <= 1; ++reopen) {
+        if (reopen) {
+            ASSERT_TRUE(open_store().ok());
+            ASSERT_TRUE(dir->load().ok());
+        }
+        auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
+        EXPECT_EQ(INT64_MAX, engine.get_pending_publish_min_version(101));
+        EXPECT_EQ(0, count_pending());
+        auto base = mgr->get_tablet(101);
+        ASSERT_TRUE(base);
+        EXPECT_EQ(Version(6, 6), base->max_version());
+        std::shared_lock lock(base->get_header_lock());
+        auto rows = base->get_rowset_by_version({6, 6});
+        ASSERT_TRUE(rows);
+        const auto record = rows->rowset_meta()->get_rowset_pb();
+        EXPECT_EQ(73, record.txn_id());
+        EXPECT_EQ(-1, record.commit_tso().start_tso());
+        EXPECT_EQ(-1, record.commit_tso().end_tso());
+        ASSERT_TRUE(record.has_staged_publish());
+        EXPECT_EQ(expected.stamp().SerializeAsString(),
+                  record.staged_publish().SerializeAsString());
+        if (reopen) {
+            EXPECT_EQ(first, record.rowset_id_v2());
+        } else {
+            first = record.rowset_id_v2();
+            ASSERT_FALSE(first.empty());
+        }
+    }
+}
+
 TEST_F(ChangelogPairManagerTest, InspectEmptyBucketBeforeAndAfterPublish) {
     check_published_source(false, false, false, true, false, false, nullptr, nullptr,
                            /*empty_bucket=*/true);
@@ -2672,7 +2766,8 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
                                                       bool derive, bool install, bool leave_private,
                                                       TChangelogDeriveResult* lost,
                                                       TChangelogInspectResult* ready,
-                                                      bool empty_bucket) {
+                                                      bool empty_bucket,
+                                                      DeferredPublish* deferred) {
     auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
     auto service = std::make_shared<BackendService>(engine);
     BackendServiceProcessor processor(service);
@@ -2943,7 +3038,15 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         publish_order.set_partition_id(partition.partition_id);
         publish_order.mutable_stamp()->set_version(partition.version);
         publish_order.mutable_stamp()->set_event_tso(hint.event_tso);
+        if (deferred != nullptr) {
+            wire.__set_base_tablet_ids({101});
+            wire.__set_changelog_column_mappings({});
+            deferred->request = wire;
+            deferred->order = publish_order;
+            return;
+        }
     }
+    ASSERT_EQ(nullptr, deferred);
     auto publish = [&] {
         return txns->publish_txn(dir->get_meta(), 456, 73, 101, base->tablet_uid(), Version(6, 6),
                                  &stats, lifetime, history ? -1 : 500, nullptr,
@@ -4323,6 +4426,69 @@ static void check_base_republish(const TPublishVersionRequest& req, bool child_s
     EXPECT_FALSE(errors.contains(101));
     EXPECT_EQ(child_success, success.contains(102));
     EXPECT_EQ(child_error, errors.contains(102));
+}
+
+void ChangelogPairManagerTest::check_deferred_publish(bool conflicting_version) {
+    DeferredPublish pending;
+    ASSERT_NO_FATAL_FAILURE(check_published_source(true, false, false, true, false, false, nullptr,
+                                                   nullptr, false, &pending));
+    if (conflicting_version) {
+        pending.request.staged_publish.versions.at(456) = 7;
+    }
+    // Restart after commit but before the first publish arrives. Exercise the
+    // real Thrift request and worker, not only the transaction helper.
+    ASSERT_TRUE(open_store().ok());
+    ASSERT_TRUE(dir->load().ok());
+    auto transport = std::make_shared<apache::thrift::transport::TMemoryBuffer>();
+    apache::thrift::protocol::TBinaryProtocol protocol(transport);
+    pending.request.write(&protocol);
+    TPublishVersionRequest request;
+    request.read(&protocol);
+    ASSERT_TRUE(request.__isset.staged_publish);
+    ASSERT_NO_FATAL_FAILURE(check_base_republish(request, false, false));
+    auto base = mgr->get_tablet(101);
+    ASSERT_TRUE(base);
+    ASSERT_EQ(Version(6, 6), base->max_version());
+    auto visible = [&]() -> RowsetSharedPtr {
+        std::shared_lock lock(base->get_header_lock());
+        return base->get_rowset_by_version({6, 6});
+    };
+    auto rows = visible();
+    ASSERT_TRUE(rows);
+    auto read_back = [&]() {
+        auto restored = std::make_shared<RowsetMeta>();
+        auto st = RowsetMetaManager::get_rowset_meta(dir->get_meta(), base->tablet_uid(),
+                                                     rows->rowset_id(), restored);
+        EXPECT_TRUE(st.ok()) << st;
+        if (!st.ok()) {
+            return RowsetMetaPB();
+        }
+        return restored->get_rowset_pb();
+    };
+    auto saved = read_back();
+    ASSERT_EQ(73, saved.txn_id());
+    ASSERT_EQ(-1, saved.commit_tso().start_tso());
+    ASSERT_EQ(-1, saved.commit_tso().end_tso());
+    ASSERT_EQ(!conflicting_version, saved.has_staged_publish());
+    if (!conflicting_version) {
+        EXPECT_EQ(pending.order.stamp().SerializeAsString(),
+                  saved.staged_publish().SerializeAsString());
+    }
+    // A late retry has no pending transaction. It may acknowledge the base
+    // version but cannot attach a new time or replace an existing one.
+    request.staged_publish.versions.at(456) = 6;
+    request.staged_publish.__set_event_tso(501);
+    ASSERT_NO_FATAL_FAILURE(check_base_republish(request, false, false));
+    EXPECT_EQ(rows, visible());
+    EXPECT_EQ(saved.SerializeAsString(), read_back().SerializeAsString());
+}
+
+TEST_F(ChangelogPairManagerTest, NativePublishRestoresOriginalOrderAfterCommitRestart) {
+    check_deferred_publish(false);
+}
+
+TEST_F(ChangelogPairManagerTest, ConflictingOrderDoesNotRejectOrRestampBasePublish) {
+    check_deferred_publish(true);
 }
 
 static TPublishVersionRequest base_republish_request() {
