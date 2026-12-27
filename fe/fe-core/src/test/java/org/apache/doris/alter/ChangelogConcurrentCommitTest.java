@@ -2198,7 +2198,21 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(sealed, followups, false);
     }
 
+    @Test
+    void mappedWriteAfterTwoSealedStreamsPreservesBothEvents() throws Exception {
+        checkStreamAfterReplay(true, 3, true, 1);
+    }
+
+    @Test
+    void successorPublishesAcrossInterleavedSealedAndMappedWrites() throws Exception {
+        checkStreamAfterReplay(true, 3, true, 2);
+    }
+
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart) throws Exception {
+        checkStreamAfterReplay(sealed, followups, restart, 0);
+    }
+
+    private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2240,6 +2254,15 @@ class ChangelogConcurrentCommitTest {
                         new TabletCommitInfo(SECOND_TABLET, backend)), 1000, null);
                 Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
             }
+            long oldWriter = -1;
+            if (delayed > 0) {
+                oldWriter = beginStream(global, db, table, "second_sealed_stream");
+                registerBase(global, db, table, oldWriter);
+                long backend = CatalogTestUtil.testBackendId1;
+                global.preCommitTransaction2PC(db, List.of(table), oldWriter, List.of(
+                        new TabletCommitInfo(CatalogTestUtil.testTabletId2, backend),
+                        new TabletCommitInfo(SECOND_TABLET, backend)), 1000, null);
+            }
             Assertions.assertFalse(global.inspectChangelogCommits(record.getPrepared())
                     .stillClearFor(record.getPrepared()));
             Config.enable_feature_changelog = true;
@@ -2270,6 +2293,15 @@ class ChangelogConcurrentCommitTest {
                 Mockito.when(clock.getTSO()).thenReturn(1000L + step);
                 Deencapsulation.setField(env, "tsoService", clock);
                 try {
+                    if (step == delayed) {
+                        global.commitTransaction2PC(db, List.of(table), oldWriter, 1000);
+                        finishBase(global, db, table, oldWriter);
+                        var visible = global.getTransactionState(db.getId(), oldWriter);
+                        Assertions.assertEquals(TransactionStatus.VISIBLE, visible.getTransactionStatus());
+                        Assertions.assertEquals(1000L + step, visible.getCommitTSO());
+                        following.add(visible);
+                        continue;
+                    }
                     long writer = beginStream(global, db, table, "native_after_old_stream_" + step);
                     global.registerWriteSchema(db.getId(), writer, plan(db, table, writer));
                     commitMapped(global, db, table, writer);
@@ -2328,6 +2360,15 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(upper, batch.getOrdered().get(id).getVersions());
                 Assertions.assertEquals(1000L, batch.getOrdered().get(id).getEventTso());
                 Assertions.assertTrue(batch.getNext().isComplete());
+                if (delayed > 0) {
+                    var start = Map.of(first.getId(), a + delayed, second.getId(), b + delayed);
+                    var end = Map.of(first.getId(), a + delayed + 1, second.getId(), b + delayed + 1);
+                    var next = ChangelogSourceWindow.forHandoff(record.getDecision(), start, end);
+                    var event = owner.readChangelogWindow(record.getPrepared(), next);
+                    Assertions.assertEquals(Set.of(oldWriter), event.getOrdered().keySet());
+                    Assertions.assertEquals(1000L + delayed, event.getOrdered().get(oldWriter).getEventTso());
+                    Assertions.assertEquals(end, event.getOrdered().get(oldWriter).getVersions());
+                }
             }
             for (var partition : restored.getPartitions()) {
                 long childId = record.getDecision().getCompanionIndexId();

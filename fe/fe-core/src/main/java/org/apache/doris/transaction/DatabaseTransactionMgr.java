@@ -97,6 +97,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -1754,7 +1755,7 @@ public class DatabaseTransactionMgr {
     // receipt says nothing about the older event. Match both legs to the frozen
     // placement and leave the companion behind until a continuous report arrives.
     private final class HandoffReceipts {
-        private final Map<Long, ChangelogWritePlan.Published> sources = new HashMap<>();
+        private final Map<TransactionState, ChangelogWritePlan.Published> sources = new IdentityHashMap<>();
         private final Map<PublishVersionTask, Boolean> requests = new HashMap<>();
 
         boolean beyondHole(TransactionState state, OlapTable table, Partition part,
@@ -1776,17 +1777,9 @@ public class DatabaseTransactionMgr {
             if (gap <= 0 || gap > visible || part.getTso() >= state.getCommitTSO()) {
                 return false;
             }
-            TransactionState last = null;
-            if (gap < visible) {
-                last = changelogSources.priorReceipt(job, part.getId(), visible, part.getTso(),
-                        idToFinalStatusTransactionState);
-                if (last == null || last.changelogGap(part.getId()) != gap) {
-                    return false;
-                }
-            }
-            var previous = changelogSources.predecessor(job, part.getId(), gap,
-                    last == null ? state.getCommitTSO() : part.getTso(), idToFinalStatusTransactionState, sources);
-            if (previous == null || (last == null && previous.getEventTso() != part.getTso())) {
+            var history = changelogSources.pending(job, part.getId(), gap, visible, part.getTso(),
+                    state.getCommitTSO(), idToFinalStatusTransactionState, sources);
+            if (history == null) {
                 return false;
             }
             Set<Long> seen = new HashSet<>();
@@ -1794,12 +1787,11 @@ public class DatabaseTransactionMgr {
                 long backend = replica.getBackendIdWithoutException();
                 Replica parent = base.getReplicaByBackendId(backend);
                 if (!seen.add(backend) || !healthy(parent) || !healthy(replica)
-                        || parent.getVersion() < visible || replica.getVersion() != gap - 1
-                        || (last != null && !last.defersChangelogReplica(replica.getId()))) {
+                        || parent.getVersion() < visible || replica.getVersion() != gap - 1) {
                     return false;
                 }
                 var pair = job.getPlacement().getPairs().get(parent.getId());
-                if (pair == null || !pair.equals(previous.getProbe().getTargets().get(parent.getId()))
+                if (pair == null || !history.covers(parent.getId(), pair)
                         || pair.getReplicaId() != replica.getId() || pair.getCompanionId() != child.getId()
                         || pair.getBackendId() != backend || pair.getBaseTabletId() != base.getId()
                         || pair.getPartitionId() != part.getId() || pair.getPathHash() != parent.getPathHash()

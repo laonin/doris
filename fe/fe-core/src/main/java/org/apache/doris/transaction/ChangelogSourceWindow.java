@@ -168,7 +168,7 @@ public final class ChangelogSourceWindow {
     private record Key(long table, long partition, long version) {
     }
 
-    private record Slot(long txn, long tso, int owners) {
+    private record Slot(long txn, long tso, int owners, boolean deferred) {
     }
 
     // Rebuilt by ordinary final-state replay. Store no state, job, or probe references.
@@ -201,7 +201,7 @@ public final class ChangelogSourceWindow {
         private void discard(List<Key> keys) {
             for (Key key : keys) {
                 slots.computeIfPresent(key, (ignored, old) ->
-                        old.owners == 1 ? null : new Slot(0, 0, old.owners - 1));
+                        old.owners == 1 ? null : new Slot(0, 0, old.owners - 1, false));
             }
         }
 
@@ -232,7 +232,7 @@ public final class ChangelogSourceWindow {
                     return;
                 }
                 long tso = table.getCommitTSO() == -1 ? table.getStagedCommitTso() : table.getCommitTSO();
-                Slot slot = new Slot(txn, tso, 1);
+                Slot slot = new Slot(txn, tso, 1, deferred);
                 if (pending == null) {
                     pending = new HashMap<>();
                 }
@@ -253,7 +253,8 @@ public final class ChangelogSourceWindow {
             boolean installed = false;
             try {
                 for (var entry : pending.entrySet()) {
-                    slots.merge(entry.getKey(), entry.getValue(), (old, ignored) -> new Slot(0, 0, old.owners + 1));
+                    slots.merge(entry.getKey(), entry.getValue(),
+                            (old, ignored) -> new Slot(0, 0, old.owners + 1, false));
                     registration.keys.add(entry.getKey());
                 }
                 installed = byTransaction.putIfAbsent(txn, registration) == null;
@@ -267,14 +268,64 @@ public final class ChangelogSourceWindow {
             }
         }
 
-        // Only the immediately preceding native write can carry a gap forward. Check
-        // its final record and the original staged source separately, without scanning
-        // intervening transactions or confusing a native receipt with a staged event.
-        TransactionState priorReceipt(ChangelogSwitchInfo job, long partition, long version, long tso,
+        record Pending(List<Published> staged, TransactionState receipt) {
+            boolean covers(long parent, ChangelogSwitchInfo.ReplicaPair pair) {
+                if (receipt != null && !receipt.defersChangelogReplica(pair.getReplicaId())) {
+                    return false;
+                }
+                for (Published source : staged) {
+                    if (!pair.equals(source.getProbe().getTargets().get(parent))) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+
+        // Old sinks can commit on either side of an ordinary mapped write. Follow
+        // only the consecutive staged suffix in descending commit order. A native
+        // receipt must refer to the exact same first hole. It never proves a source.
+        Pending pending(ChangelogSwitchInfo job, long partition, long gap, long visible, long visibleTso,
+                long currentTso, Map<Long, TransactionState> retained, Map<TransactionState, Published> sources) {
+            List<Published> staged = new ArrayList<>();
+            long before = currentTso;
+            for (long version = visible; version >= gap && staged.size() < PAGE_SIZE; version--) {
+                Slot slot = slots.get(new Key(job.getTableId(), partition, version));
+                if (slot == null || slot.owners != 1 || slot.txn <= 0 || slot.tso <= 0 || slot.tso >= before
+                        || (version == visible && slot.tso != visibleTso)) {
+                    return null;
+                }
+                if (slot.deferred) {
+                    TransactionState receipt = priorReceipt(job, partition, version, slot.tso, retained);
+                    if (receipt == null || receipt.changelogGap(partition) != gap) {
+                        return null;
+                    }
+                    Published first = predecessor(job, partition, gap, slot.tso, retained, sources);
+                    if (first == null) {
+                        return null;
+                    }
+                    staged.add(first);
+                    return new Pending(staged, receipt);
+                }
+                Published source = predecessor(job, partition, version, before, retained, sources);
+                if (source == null || source.getEventTso() != slot.tso) {
+                    return null;
+                }
+                staged.add(source);
+                if (version == gap) {
+                    return new Pending(staged, null);
+                }
+                before = slot.tso;
+            }
+            // Never perform an unbounded history scan under a writer lock.
+            return null;
+        }
+
+        private TransactionState priorReceipt(ChangelogSwitchInfo job, long partition, long version, long tso,
                 Map<Long, TransactionState> retained) {
             Key key = new Key(job.getTableId(), partition, version);
             Slot slot = slots.get(key);
-            if (slot == null || slot.owners != 1 || slot.txn <= 0 || slot.tso != tso) {
+            if (slot == null || !slot.deferred || slot.owners != 1 || slot.txn <= 0 || slot.tso != tso) {
                 return null;
             }
             Registration registration = byTransaction.get(slot.txn);
@@ -296,11 +347,11 @@ public final class ChangelogSourceWindow {
 
         // A missing historical event may explain a lagging companion. This lookup
         // never proves its durability and never moves the read cursor.
-        Published predecessor(ChangelogSwitchInfo job, long partition, long version, long nextTso,
-                Map<Long, TransactionState> retained, Map<Long, Published> sources) {
+        private Published predecessor(ChangelogSwitchInfo job, long partition, long version, long nextTso,
+                Map<Long, TransactionState> retained, Map<TransactionState, Published> sources) {
             Key key = new Key(job.getTableId(), partition, version);
             Slot slot = slots.get(key);
-            if (slot == null || slot.owners != 1 || slot.txn <= 0 || job.getFrozenCut() == null
+            if (slot == null || slot.deferred || slot.owners != 1 || slot.txn <= 0 || job.getFrozenCut() == null
                     || slot.tso < job.getFrozenCut().getLowerBound() || slot.tso >= nextTso) {
                 return null;
             }
@@ -309,7 +360,7 @@ public final class ChangelogSourceWindow {
             if (registration == null || previous == null || !previous.hasStagedSource(job.getTableId())) {
                 return null;
             }
-            Published source = sources.computeIfAbsent(slot.txn, ignored -> previous.getPublishedChangelogSource(job));
+            Published source = sources.computeIfAbsent(previous, txn -> txn.getPublishedChangelogSource(job));
             return source != null && !source.isBaseOnly() && source.getEventTso() == slot.tso
                     && source.getVersion(partition) == version && retained.get(slot.txn) == previous
                     && slots.get(key) == slot && byTransaction.get(slot.txn) == registration ? source : null;
@@ -317,7 +368,7 @@ public final class ChangelogSourceWindow {
 
         Slot require(Key key) throws AnalysisException {
             Slot slot = slots.get(key);
-            if (slot == null || slot.txn <= 0 || !byTransaction.containsKey(slot.txn)) {
+            if (slot == null || slot.deferred || slot.txn <= 0 || !byTransaction.containsKey(slot.txn)) {
                 throw new AnalysisException("Missing, expired or ambiguous changelog source for partition "
                         + key.partition + " version " + key.version);
             }
