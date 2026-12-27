@@ -16,7 +16,7 @@
 # under the License.
 #
 ---
-name: Add Scope Labeler
+name: Fork Scope Label
 
 on:
   pull_request:
@@ -30,7 +30,10 @@ permissions:
 jobs:
   label:
     # Pull requests from other repositories receive a read-only token.
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    if: >-
+      github.repository == 'laonin/doris' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
     runs-on: ubuntu-24.04
     steps:
       # Fetch rules via the API without checking out PR code.
