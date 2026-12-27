@@ -965,6 +965,15 @@ class ChangelogConcurrentCommitTest {
         long b = commits.getPartitionCommitInfo(SECOND_PARTITION).getVersion();
         report.setSuccTablets(Map.of(CatalogTestUtil.testTabletId2, a, SECOND_TABLET, b));
         state.addPublishVersionTask(be, report);
+        for (var replica : table.getPartition(SECOND_PARTITION).getBaseIndex().getTablet(SECOND_TABLET).getReplicas()) {
+            long other = replica.getBackendIdWithoutException();
+            if (other != be) {
+                var extra = new PublishVersionTask(other, id, db.getId(), null, System.currentTimeMillis());
+                extra.setFinished(true);
+                extra.setSuccTablets(Map.of(SECOND_TABLET, b));
+                state.addPublishVersionTask(other, extra);
+            }
+        }
         Map<Long, Long> visible = new HashMap<>();
         global.finishTransaction(db.getId(), id, visible, new HashMap<>());
         Assertions.assertEquals(TransactionStatus.VISIBLE, state.getTransactionStatus());
@@ -2223,8 +2232,13 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 3, true, 1, Recovery.PARTIAL);
     }
 
+    @Test
+    void mixedReplicaWatermarksPreserveEachOutstandingVersion() throws Exception {
+        checkStreamAfterReplay(true, 3, true, 1, Recovery.MIXED);
+    }
+
     private enum Recovery {
-        STANDARD, LOSE_SOURCE, PARTIAL
+        STANDARD, LOSE_SOURCE, PARTIAL, MIXED
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
@@ -2242,6 +2256,10 @@ class ChangelogConcurrentCommitTest {
             Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
             OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
             setupTable(db, table);
+            boolean mixed = recovery == Recovery.MIXED;
+            if (mixed) {
+                addSecondPartitionReplicas(table);
+            }
             var initial = buildPreparation(db, table);
             var job = initial.prepared();
             env.replayChangelogSwitchIntent(initial);
@@ -2268,21 +2286,20 @@ class ChangelogConcurrentCommitTest {
             var originalSchema = TxnWriteSchemaSnapshot.capture(table, false);
             long id = beginStream(global, db, table, "handoff_replay");
             registerBase(global, db, table, id);
+            var commits = new ArrayList<TabletCommitInfo>();
+            commits.add(new TabletCommitInfo(CatalogTestUtil.testTabletId2, CatalogTestUtil.testBackendId1));
+            for (var replica : second.getBaseIndex().getTablet(SECOND_TABLET).getReplicas()) {
+                commits.add(new TabletCommitInfo(SECOND_TABLET, replica.getBackendIdWithoutException()));
+            }
             if (sealed) {
-                long backend = CatalogTestUtil.testBackendId1;
-                global.preCommitTransaction2PC(db, List.of(table), id, List.of(
-                        new TabletCommitInfo(CatalogTestUtil.testTabletId2, backend),
-                        new TabletCommitInfo(SECOND_TABLET, backend)), 1000, null);
+                global.preCommitTransaction2PC(db, List.of(table), id, commits, 1000, null);
                 Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
             }
             long oldWriter = -1;
             if (delayed > 0) {
                 oldWriter = beginStream(global, db, table, "second_sealed_stream");
                 registerBase(global, db, table, oldWriter);
-                long backend = CatalogTestUtil.testBackendId1;
-                global.preCommitTransaction2PC(db, List.of(table), oldWriter, List.of(
-                        new TabletCommitInfo(CatalogTestUtil.testTabletId2, backend),
-                        new TabletCommitInfo(SECOND_TABLET, backend)), 1000, null);
+                global.preCommitTransaction2PC(db, List.of(table), oldWriter, commits, 1000, null);
             }
             Assertions.assertFalse(global.inspectChangelogCommits(record.getPrepared())
                     .stillClearFor(record.getPrepared()));
@@ -2342,6 +2359,9 @@ class ChangelogConcurrentCommitTest {
             Database db2 = successor.getInternalCatalog().getDbOrMetaException(db.getId());
             OlapTable restored = (OlapTable) db2.getTableOrMetaException(table.getId());
             setupTable(db2, restored);
+            if (mixed) {
+                addSecondPartitionReplicas(restored);
+            }
             var manager = (GlobalTransactionMgr) successor.getGlobalTransactionMgr();
             manager.setEditLog(successor.getEditLog());
             for (var intent : List.of(initial, job, record.getPrepared())) {
@@ -2360,7 +2380,7 @@ class ChangelogConcurrentCommitTest {
                     Assertions.assertEquals(later.getChangelogWriteMappings(writer),
                             recovered.getChangelogWriteMappings(writer));
                     GapReplay loss = switch (recovery) {
-                        case STANDARD -> null;
+                        case STANDARD, MIXED -> null;
                         case LOSE_SOURCE -> new GapReplay(id, originalSchema, visibleRecord,
                                 following.get(0).getTransactionId(), record.getPrepared(), null);
                         case PARTIAL -> new GapReplay(oldWriter, originalSchema,
@@ -2368,10 +2388,11 @@ class ChangelogConcurrentCommitTest {
                                 record.getPrepared(), visibleRecord);
                     };
                     publishNextWriter(manager, db2, restored, a, b, followups, writer, loss);
-                    if (recovery == Recovery.PARTIAL) {
+                    if (recovery == Recovery.PARTIAL || mixed) {
                         var gaps = GsonUtils.GSON.toJsonTree(recovered).getAsJsonObject()
                                 .getAsJsonObject("changelogGapVersions");
-                        Assertions.assertEquals(a + 2, gaps.get(String.valueOf(first.getId())).getAsLong());
+                        Assertions.assertEquals(mixed ? a + 1 : a + 2, gaps.get(String.valueOf(first.getId()))
+                                .getAsLong());
                         Assertions.assertEquals(b + 1, gaps.get(String.valueOf(second.getId())).getAsLong());
                     }
                     latest = GsonUtils.GSON.toJson(recovered);
@@ -2388,7 +2409,7 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertFalse(source.isBaseOnly());
                 Assertions.assertEquals(1000L, source.getEventTso());
                 Assertions.assertEquals(upper, source.getVersions());
-                Assertions.assertEquals(2, source.getProbe().getTargets().size());
+                Assertions.assertEquals(mixed ? 4 : 2, source.getProbe().getTargets().size());
                 var cursor = ChangelogSourceWindow.forHandoff(record.getDecision(), after, upper);
                 var batch = owner.readChangelogWindow(record.getPrepared(), cursor);
                 Assertions.assertEquals(Set.of(id), batch.getOrdered().keySet());
@@ -2407,7 +2428,17 @@ class ChangelogConcurrentCommitTest {
             }
             for (var partition : restored.getPartitions()) {
                 long childId = record.getDecision().getCompanionIndexId();
-                var child = partition.getIndex(childId).getTablets().get(0).getReplicas().get(0);
+                var tablet = partition.getIndex(childId).getTablets().get(0);
+                var child = tablet.getReplicaByBackendId(CatalogTestUtil.testBackendId1);
+                if (mixed && partition.getId() == SECOND_PARTITION) {
+                    var midway = tablet.getReplicaByBackendId(CatalogTestUtil.testBackendId2);
+                    var ready = tablet.getReplicaByBackendId(CatalogTestUtil.testBackendId3);
+                    Assertions.assertEquals(b + 1, midway.getVersion());
+                    Assertions.assertTrue(midway.getLastSuccessVersion() <= b + 1);
+                    Assertions.assertTrue(midway.getLastFailedVersion() < 0);
+                    Assertions.assertEquals(b + 4, ready.getVersion());
+                    Assertions.assertTrue(ready.getLastFailedVersion() < 0);
+                }
                 long version = upper.get(partition.getId());
                 Assertions.assertEquals(version + followups, partition.getVisibleVersion());
                 long caught = recovery == Recovery.PARTIAL && partition.getId() == first.getId() ? 1 : 0;
@@ -2479,11 +2510,13 @@ class ChangelogConcurrentCommitTest {
         long backend = CatalogTestUtil.testBackendId1;
         var daemon = Mockito.mock(PublishVersionDaemon.class, Mockito.CALLS_REAL_METHODS);
         var batch = new AgentBatchTask();
+        var backends = table.getPartition(SECOND_PARTITION).getBaseIndex().getTablet(SECOND_TABLET)
+                .getReplicas().stream().map(Replica::getBackendIdWithoutException).toList();
         try (var queue = Mockito.mockStatic(AgentTaskQueue.class)) {
-            Deencapsulation.invoke(daemon, "genPublishTask", List.of(backend), txn, System.currentTimeMillis(),
+            Deencapsulation.invoke(daemon, "genPublishTask", backends, txn, System.currentTimeMillis(),
                     new HashMap<>(), batch);
         }
-        Assertions.assertEquals(1, batch.getAllTasks().size());
+        Assertions.assertEquals(backends.size(), batch.getAllTasks().size());
         var report = txn.getPublishVersionTasks().get(backend).get(0);
         var request = report.toThrift();
         Assertions.assertEquals(1, request.getChangelogColumnMappingsSize());
@@ -2510,6 +2543,13 @@ class ChangelogConcurrentCommitTest {
         report.setFinished(true);
         long companion = table.getBaseIndexMeta().getChangelogIndexId();
         var second = table.getPartition(SECOND_PARTITION).getIndex(companion).getTablets().get(0);
+        for (long other : backends) {
+            if (other != backend) {
+                var extra = txn.getPublishVersionTasks().get(other).get(0);
+                extra.setSuccTablets(Map.of(SECOND_TABLET, 0L, second.getId(), 0L));
+                extra.setFinished(true);
+            }
+        }
         var partial = new HashMap<>(successes);
         partial.remove(second.getId());
         report.setSuccTablets(partial);
@@ -2533,6 +2573,16 @@ class ChangelogConcurrentCommitTest {
         } finally {
             leg.setCommitTso(1000L + step);
         }
+        if (backends.size() == 3 && step == 3) {
+            // Only the third replica has a continuous report including the earlier mapped event.
+            second.getReplicaByBackendId(CatalogTestUtil.testBackendId2).updateVersion(b + 1);
+            second.getReplicaByBackendId(CatalogTestUtil.testBackendId3).updateVersion(b + step);
+            var extra = txn.getPublishVersionTasks().get(CatalogTestUtil.testBackendId2).get(0);
+            extra.setSuccTablets(Map.of(SECOND_TABLET, 0L));
+            global.finishTransaction(db.getId(), id, new HashMap<>(), new HashMap<>());
+            Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
+            extra.setSuccTablets(Map.of(SECOND_TABLET, 0L, second.getId(), 0L));
+        }
         if (loss != null && loss.partial()) {
             // A continuous report has arrived for only the first event of the first partition.
             // Neither the previous publish ACK nor this report proves the second event.
@@ -2549,7 +2599,7 @@ class ChangelogConcurrentCommitTest {
         Assertions.assertEquals(expected, visible);
         for (var part : table.getPartitions()) {
             long childId = table.getBaseIndexMeta().getChangelogIndexId();
-            var child = part.getIndex(childId).getTablets().get(0).getReplicas().get(0);
+            var child = part.getIndex(childId).getTablets().get(0).getReplicaByBackendId(backend);
             long frontier = prior.get(part.getId());
             if (loss != null && loss.partial() && part.getId() == CatalogTestUtil.testPartitionId2) {
                 frontier++;

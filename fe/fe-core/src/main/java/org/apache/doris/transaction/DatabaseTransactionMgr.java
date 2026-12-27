@@ -1726,7 +1726,7 @@ public class DatabaseTransactionMgr {
                         if (receipts.beyondHole(transactionState, table, partition, index, tablet)) {
                             for (Replica lagging : tabletVersionFailedReplicas) {
                                 deferred.add(lagging.getId());
-                                gaps.put(partitionId, lagging.getVersion() + 1);
+                                gaps.merge(partitionId, lagging.getVersion() + 1, Math::min);
                             }
                             continue;
                         }
@@ -1773,30 +1773,36 @@ public class DatabaseTransactionMgr {
                 return false;
             }
             long visible = part.getVisibleVersion();
-            long gap = child.getReplicas().get(0).getVersion() + 1;
-            if (gap <= 0 || gap > visible || part.getTso() >= state.getCommitTSO()) {
+            if (part.getTso() >= state.getCommitTSO()) {
                 return false;
             }
-            var history = changelogSources.pending(job, part.getId(), gap, visible, part.getTso(),
-                    state.getCommitTSO(), idToFinalStatusTransactionState, sources);
-            if (history == null) {
-                return false;
-            }
+            // Reports advance independently. A partition retains the earliest hole, while
+            // each lagging replica must still prove its own next staged event.
+            Map<Long, ChangelogSourceWindow.Index.Pending> histories = new HashMap<>();
             Set<Long> seen = new HashSet<>();
             for (Replica replica : child.getReplicas()) {
                 long backend = replica.getBackendIdWithoutException();
                 Replica parent = base.getReplicaByBackendId(backend);
                 if (!seen.add(backend) || !healthy(parent) || !healthy(replica)
-                        || parent.getVersion() < visible || replica.getVersion() != gap - 1) {
+                        || parent.getVersion() < visible || replica.getVersion() < 0
+                        || replica.getVersion() > visible) {
                     return false;
                 }
                 var pair = job.getPlacement().getPairs().get(parent.getId());
-                if (pair == null || !history.covers(parent.getId(), pair)
-                        || pair.getReplicaId() != replica.getId() || pair.getCompanionId() != child.getId()
+                if (pair == null || pair.getReplicaId() != replica.getId() || pair.getCompanionId() != child.getId()
                         || pair.getBackendId() != backend || pair.getBaseTabletId() != base.getId()
                         || pair.getPartitionId() != part.getId() || pair.getPathHash() != parent.getPathHash()
                         || pair.getPathHash() != replica.getPathHash() || pair.getPathHash() == -1) {
                     return false;
+                }
+                if (replica.getVersion() < visible) {
+                    long gap = replica.getVersion() + 1;
+                    var history = histories.computeIfAbsent(gap, key -> changelogSources.pending(job, part.getId(),
+                            key, visible, part.getTso(), state.getCommitTSO(),
+                            idToFinalStatusTransactionState, sources));
+                    if (history == null || !history.covers(parent.getId(), pair)) {
+                        return false;
+                    }
                 }
                 var tasks = state.getPublishVersionTasks().get(backend);
                 if (tasks == null || tasks.size() != 1 || tasks.get(0) == null) {
