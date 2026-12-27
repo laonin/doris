@@ -2623,7 +2623,8 @@ public class DatabaseTransactionMgr {
     // there may be no writer lock or active decision. Only use an immediate local sample.
     private void indexStagedRange(TransactionState state, boolean replay) {
         var infos = state.getIdToTableCommitInfos();
-        if (infos.size() != 1) {
+        // A retained image can lack table commit data. Like Index.add, leave it unindexed.
+        if (infos == null || infos.size() != 1) {
             return;
         }
         var info = infos.values().iterator().next();
