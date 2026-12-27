@@ -264,6 +264,27 @@ public final class ChangelogSourceWindow {
             }
         }
 
+        // A missing historical event may explain a lagging companion. This lookup
+        // never proves its durability and never moves the read cursor.
+        Published predecessor(ChangelogSwitchInfo job, long partition, long version, long nextTso,
+                Map<Long, TransactionState> retained, Map<Long, Published> sources) {
+            Key key = new Key(job.getTableId(), partition, version);
+            Slot slot = slots.get(key);
+            if (slot == null || slot.owners != 1 || slot.txn <= 0 || job.getFrozenCut() == null
+                    || slot.tso < job.getFrozenCut().getLowerBound() || slot.tso >= nextTso) {
+                return null;
+            }
+            Registration registration = byTransaction.get(slot.txn);
+            TransactionState previous = retained.get(slot.txn);
+            if (registration == null || previous == null || !previous.hasStagedSource(job.getTableId())) {
+                return null;
+            }
+            Published source = sources.computeIfAbsent(slot.txn, ignored -> previous.getPublishedChangelogSource(job));
+            return source != null && !source.isBaseOnly() && source.getEventTso() == slot.tso
+                    && source.getVersion(partition) == version && retained.get(slot.txn) == previous
+                    && slots.get(key) == slot && byTransaction.get(slot.txn) == registration ? source : null;
+        }
+
         Slot require(Key key) throws AnalysisException {
             Slot slot = slots.get(key);
             if (slot == null || slot.txn <= 0 || !byTransaction.containsKey(slot.txn)) {

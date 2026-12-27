@@ -1397,12 +1397,14 @@ public class DatabaseTransactionMgr {
         try {
             // add all commit errors and publish errors to a single set
             Set<Long> errorReplicaIds = transactionState.getErrorReplicas();
+            Set<Long> deferred = new HashSet<>();
             if (transactionState.getSubTxnIds() == null) {
                 List<Pair<OlapTable, Partition>> relatedTblPartitions = Lists.newArrayList();
                 if (!finishCheckPartitionVersion(transactionState, db, relatedTblPartitions)) {
                     return;
                 }
-                publishResult = finishCheckQuorumReplicas(transactionState, relatedTblPartitions, errorReplicaIds);
+                publishResult = finishCheckQuorumReplicas(transactionState, relatedTblPartitions, errorReplicaIds,
+                        deferred);
                 if (publishResult == PublishResult.FAILED) {
                     return;
                 }
@@ -1419,6 +1421,7 @@ public class DatabaseTransactionMgr {
             EditLog.EditLogItem logItem = null;
             synchronized (transactionState) {
                 transactionState.setErrorReplicas(errorReplicaIds);
+                transactionState.deferChangelogReplicas(deferred);
                 transactionState.setFinishTime(System.currentTimeMillis());
                 transactionState.clearErrorMsg();
                 transactionState.setTransactionStatus(TransactionStatus.VISIBLE);
@@ -1644,7 +1647,7 @@ public class DatabaseTransactionMgr {
 
     private PublishResult finishCheckQuorumReplicas(TransactionState transactionState,
             List<Pair<OlapTable, Partition>> relatedTblPartitions,
-            Set<Long> errorReplicaIds) {
+            Set<Long> errorReplicaIds, Set<Long> deferred) {
         long now = System.currentTimeMillis();
         long firstPublishVersionTime = transactionState.getFirstPublishVersionTime();
         boolean allowPublishOneSucc = false;
@@ -1660,6 +1663,7 @@ public class DatabaseTransactionMgr {
 
         Map<Long, List<PublishVersionTask>> publishTasks = transactionState.getPublishVersionTasks();
         PublishResult publishResult = PublishResult.QUORUM_SUCC;
+        HandoffReceipts receipts = null;
         for (Pair<OlapTable, Partition> pair : relatedTblPartitions) {
             OlapTable table = pair.key();
             Partition partition = pair.value();
@@ -1708,6 +1712,22 @@ public class DatabaseTransactionMgr {
                                 tabletWriteFailedReplicas, tabletVersionFailedReplicas);
                     }
 
+                    // The base still needs its ordinary continuous quorum. On the companion
+                    // require every current pair, not the timeout or single-success fallback.
+                    if (index.isChangelog() && !tabletVersionFailedReplicas.isEmpty()
+                            && tabletWriteFailedReplicas.isEmpty()
+                            && tablet.getReplicas().size() >= loadRequiredReplicaNum
+                            && table.getChangelogPeriodId() > 0 && Config.isNotCloudMode()) {
+                        if (receipts == null) {
+                            receipts = new HandoffReceipts();
+                        }
+                        if (receipts.beyondHole(transactionState, table, partition, index, tablet)) {
+                            for (Replica lagging : tabletVersionFailedReplicas) {
+                                deferred.add(lagging.getId());
+                            }
+                            continue;
+                        }
+                    }
                     publishResult = checkQuorumReplicas(transactionState, tableId, partition, tablet,
                             loadRequiredReplicaNum, allowPublishOneSucc, newVersion, tabletSuccReplicas,
                             tabletWriteFailedReplicas, tabletVersionFailedReplicas, publishResult, logs);
@@ -1726,6 +1746,97 @@ public class DatabaseTransactionMgr {
         }
 
         return publishResult;
+    }
+
+    // Local to one finish attempt under the existing table write lock. A current BE
+    // receipt says nothing about the older event. Match both legs to the frozen
+    // placement and leave the companion behind until a continuous report arrives.
+    private final class HandoffReceipts {
+        private final Map<Long, ChangelogWritePlan.Published> sources = new HashMap<>();
+        private final Map<PublishVersionTask, Boolean> requests = new HashMap<>();
+
+        boolean beyondHole(TransactionState state, OlapTable table, Partition part,
+                MaterializedIndex index, Tablet child) {
+            ChangelogSwitchInfo job = table.getChangelogHandoffSource();
+            if (job == null || job.getPlacement() == null || job.getPlacement().getIndexId() != index.getId()
+                    || job.getPlacement().getSourceIndexId() != table.getBaseIndexId()
+                    || !state.matchesHandoffSink(job) || !child.hasChangelogBaseTabletId()) {
+                return false;
+            }
+            Tablet base = part.getBaseIndex().getTablet(child.getChangelogBaseTabletId());
+            if (base == null || !base.hasChangelogTabletId() || base.getChangelogTabletId() != child.getId()
+                    || base.getReplicas().size() != child.getReplicas().size()) {
+                return false;
+            }
+            long visible = part.getVisibleVersion();
+            var previous = changelogSources.predecessor(job, part.getId(), visible, state.getCommitTSO(),
+                    idToFinalStatusTransactionState, sources);
+            if (previous == null || previous.getEventTso() != part.getTso()) {
+                return false;
+            }
+            Set<Long> seen = new HashSet<>();
+            for (Replica replica : child.getReplicas()) {
+                long backend = replica.getBackendIdWithoutException();
+                Replica parent = base.getReplicaByBackendId(backend);
+                if (!seen.add(backend) || !healthy(parent) || !healthy(replica)
+                        || parent.getVersion() < visible || replica.getVersion() != visible - 1) {
+                    return false;
+                }
+                var pair = job.getPlacement().getPairs().get(parent.getId());
+                if (pair == null || !pair.equals(previous.getProbe().getTargets().get(parent.getId()))
+                        || pair.getReplicaId() != replica.getId() || pair.getCompanionId() != child.getId()
+                        || pair.getBackendId() != backend || pair.getBaseTabletId() != base.getId()
+                        || pair.getPartitionId() != part.getId() || pair.getPathHash() != parent.getPathHash()
+                        || pair.getPathHash() != replica.getPathHash() || pair.getPathHash() == -1) {
+                    return false;
+                }
+                var tasks = state.getPublishVersionTasks().get(backend);
+                if (tasks == null || tasks.size() != 1 || tasks.get(0) == null) {
+                    return false;
+                }
+                var task = tasks.get(0);
+                var ack = task.getSuccTablets();
+                if (task.getBackendId() != backend || !task.isFinished() || ack == null
+                        || !Long.valueOf(0).equals(ack.get(base.getId()))
+                        || !Long.valueOf(0).equals(ack.get(child.getId()))
+                        || !requests.computeIfAbsent(task, t -> matchesRequest(state, job, t))) {
+                    return false;
+                }
+            }
+            return !seen.isEmpty();
+        }
+
+        private boolean healthy(Replica replica) {
+            return replica != null && replica.isAlive() && replica.getState() == Replica.ReplicaState.NORMAL
+                    && replica.getLastFailedVersion() < 0;
+        }
+
+        private boolean matchesRequest(TransactionState state, ChangelogSwitchInfo job, PublishVersionTask task) {
+            var info = state.getIdToTableCommitInfos().get(job.getTableId());
+            if (info == null || info.getTableId() != job.getTableId() || info.getCommitTSO() != state.getCommitTSO()
+                    || task.getTransactionId() != state.getTransactionId() || task.getDbId() != state.getDbId()
+                    || task.getPartitionVersionInfos() == null || !task.getErrorTablets().isEmpty()) {
+                return false;
+            }
+            var plan = job.getPlacement();
+            var mappings = ChangelogWriteMapping.toThrift(Map.of(plan.getSourceIndexId(), plan.getMapping()));
+            if (!mappings.equals(task.toThrift().getChangelogColumnMappings())) {
+                return false;
+            }
+            Set<Long> seen = new HashSet<>();
+            for (var leg : task.getPartitionVersionInfos()) {
+                if (leg == null || !seen.add(leg.getPartitionId())) {
+                    return false;
+                }
+                var commit = info.getPartitionCommitInfo(leg.getPartitionId());
+                if (commit == null || commit.isTempPartition() || commit.getPartitionId() != leg.getPartitionId()
+                        || commit.getVersion() != leg.getVersion() || leg.getCommitTso() != state.getCommitTSO()
+                        || commit.getTso() != leg.getCommitTso()) {
+                    return false;
+                }
+            }
+            return seen.equals(info.getIdToPartitionCommitInfo().keySet());
+        }
     }
 
     private long getMaxAlterWaterschedTxnId(OlapTable table) {
@@ -2808,6 +2919,10 @@ public class DatabaseTransactionMgr {
                     }
                     for (Tablet tablet : index.getTablets()) {
                         for (Replica replica : tablet.getReplicas()) {
+                            if (index.isChangelog() && table.getChangelogPeriodId() > 0
+                                    && transactionState.defersChangelogReplica(replica.getId())) {
+                                continue;
+                            }
                             long lastFailedVersion = replica.getLastFailedVersion();
                             long newVersion = replica.getVersion();
                             long lastSuccessVersion = replica.getLastSuccessVersion();

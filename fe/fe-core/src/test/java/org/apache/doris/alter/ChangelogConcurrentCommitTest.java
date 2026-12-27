@@ -2171,15 +2171,20 @@ class ChangelogConcurrentCommitTest {
 
     @Test
     void sealedStreamUsesFinalCommitTimeAfterActivationReplay() throws Exception {
-        checkStreamAfterReplay(true);
+        checkStreamAfterReplay(true, false);
     }
 
     @Test
     void streamCollectsBothPartitionReportsWhenCommitFollowsActivation() throws Exception {
-        checkStreamAfterReplay(false);
+        checkStreamAfterReplay(false, false);
     }
 
-    private void checkStreamAfterReplay(boolean sealed) throws Exception {
+    @Test
+    void nextMappedStreamFinishesWithoutCoveringAPreviousHole() throws Exception {
+        checkStreamAfterReplay(true, true);
+    }
+
+    private void checkStreamAfterReplay(boolean sealed, boolean followup) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2246,6 +2251,16 @@ class ChangelogConcurrentCommitTest {
             finishBase(global, db, table, id);
             Assertions.assertEquals(a + 1, first.getVisibleVersion());
             Assertions.assertEquals(b + 1, second.getVisibleVersion());
+            TransactionState later = null;
+            if (followup) {
+                Mockito.when(clock.getTSO()).thenReturn(1001L);
+                Deencapsulation.setField(env, "tsoService", clock);
+                try {
+                    later = publishNextWriter(global, db, table, a, b);
+                } finally {
+                    Deencapsulation.setField(env, "tsoService", original);
+                }
+            }
             // Rebuild the index from the final record on another FE, including a duplicate replay.
             String visibleRecord = GsonUtils.GSON.toJson(state);
             Env successor = CatalogTestUtil.createTestCatalog();
@@ -2261,6 +2276,11 @@ class ChangelogConcurrentCommitTest {
             successor.replayChangelogActivation(record);
             manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(visibleRecord, TransactionState.class));
             manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(visibleRecord, TransactionState.class));
+            if (later != null) {
+                String latest = GsonUtils.GSON.toJson(later);
+                manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(latest, TransactionState.class));
+                manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(latest, TransactionState.class));
+            }
             var after = Map.of(first.getId(), a, second.getId(), b);
             var upper = Map.of(first.getId(), a + 1, second.getId(), b + 1);
             for (var owner : List.of(global, manager)) {
@@ -2282,12 +2302,97 @@ class ChangelogConcurrentCommitTest {
             for (var partition : restored.getPartitions()) {
                 long childId = record.getDecision().getCompanionIndexId();
                 var child = partition.getIndex(childId).getTablets().get(0).getReplicas().get(0);
-                Assertions.assertEquals(upper.get(partition.getId()).longValue(), partition.getVisibleVersion());
+                long version = upper.get(partition.getId());
+                Assertions.assertEquals(followup ? version + 1 : version, partition.getVisibleVersion());
                 Assertions.assertEquals(after.get(partition.getId()).longValue(), child.getVersion());
+                Assertions.assertTrue(child.getLastSuccessVersion() < version);
+                Assertions.assertTrue(child.getLastFailedVersion() < 0);
             }
         } finally {
             Config.enable_feature_changelog = enabled;
         }
+    }
+
+    private TransactionState publishNextWriter(GlobalTransactionMgr global, Database db, OlapTable table,
+            long a, long b) throws Exception {
+        long id = beginStream(global, db, table, "native_after_old_stream");
+        global.registerWriteSchema(db.getId(), id, plan(db, table, id));
+        commitMapped(global, db, table, id);
+        var txn = global.getTransactionState(db.getId(), id);
+        Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
+        Assertions.assertEquals(1001L, txn.getCommitTSO());
+        Assertions.assertEquals(1, txn.getChangelogWriteMappings(id).size());
+        long backend = CatalogTestUtil.testBackendId1;
+        var daemon = Mockito.mock(PublishVersionDaemon.class, Mockito.CALLS_REAL_METHODS);
+        var batch = new AgentBatchTask();
+        try (var queue = Mockito.mockStatic(AgentTaskQueue.class)) {
+            Deencapsulation.invoke(daemon, "genPublishTask", List.of(backend), txn, System.currentTimeMillis(),
+                    new HashMap<>(), batch);
+        }
+        Assertions.assertEquals(1, batch.getAllTasks().size());
+        var report = txn.getPublishVersionTasks().get(backend).get(0);
+        var request = report.toThrift();
+        Assertions.assertEquals(1, request.getChangelogColumnMappingsSize());
+        var prior = Map.of(CatalogTestUtil.testPartitionId2, a, SECOND_PARTITION, b);
+        Map<Long, Long> expected = new HashMap<>();
+        for (var part : request.getPartitionVersionInfos()) {
+            Assertions.assertEquals(1001, part.getCommitTso());
+            Assertions.assertEquals(prior.get(part.getPartitionId()) + 2, part.getVersion());
+            expected.put(part.getPartitionId(), part.getVersion());
+        }
+        Assertions.assertEquals(prior.keySet(), expected.keySet());
+        Map<Long, Long> successes = new HashMap<>();
+        for (var part : table.getPartitions()) {
+            var parent = part.getBaseIndex().getTablets().get(0);
+            long childId = table.getBaseIndexMeta().getChangelogIndexId();
+            var child = part.getIndex(childId).getTablet(parent.getChangelogTabletId());
+            Assertions.assertEquals(prior.get(part.getId()).longValue(), child.getReplicaByBackendId(backend)
+                    .getVersion());
+            Assertions.assertEquals(prior.get(part.getId()) + 1, part.getVisibleVersion());
+            successes.put(parent.getId(), 0L);
+            successes.put(child.getId(), 0L);
+        }
+        Assertions.assertEquals(4, successes.size());
+        report.setFinished(true);
+        long companion = table.getBaseIndexMeta().getChangelogIndexId();
+        var second = table.getPartition(SECOND_PARTITION).getIndex(companion).getTablets().get(0);
+        var partial = new HashMap<>(successes);
+        partial.remove(second.getId());
+        report.setSuccTablets(partial);
+        global.finishTransaction(db.getId(), id, new HashMap<>(), new HashMap<>());
+        Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
+        report.setSuccTablets(successes);
+        var moved = second.getReplicaByBackendId(backend);
+        long path = moved.getPathHash();
+        try {
+            moved.setPathHash(path + 1);
+            global.finishTransaction(db.getId(), id, new HashMap<>(), new HashMap<>());
+            Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
+        } finally {
+            moved.setPathHash(path);
+        }
+        var leg = request.getPartitionVersionInfos().get(0);
+        try {
+            leg.setCommitTso(1000);
+            global.finishTransaction(db.getId(), id, new HashMap<>(), new HashMap<>());
+            Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
+        } finally {
+            leg.setCommitTso(1001);
+        }
+        Map<Long, Long> visible = new HashMap<>();
+        global.finishTransaction(db.getId(), id, visible, new HashMap<>());
+        Assertions.assertEquals(TransactionStatus.VISIBLE, txn.getTransactionStatus(),
+                "next writer stalled behind the unconfirmed companion");
+        Assertions.assertEquals(expected, visible);
+        for (var part : table.getPartitions()) {
+            long childId = table.getBaseIndexMeta().getChangelogIndexId();
+            var child = part.getIndex(childId).getTablets().get(0).getReplicas().get(0);
+            Assertions.assertEquals(prior.get(part.getId()).longValue(), child.getVersion(),
+                    "newer event hid the missing old version");
+            Assertions.assertTrue(child.getLastSuccessVersion() <= prior.get(part.getId()));
+            Assertions.assertTrue(child.getLastFailedVersion() < 0);
+        }
+        return txn;
     }
 
     @Test

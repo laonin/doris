@@ -236,6 +236,10 @@ public class TransactionState implements Writable, GsonPostProcessable {
     // error replica ids
     @SerializedName(value = "errorReplicas")
     private Set<Long> errorReplicas;
+    // A later rowset was acknowledged, but the preceding event is still outstanding.
+    // Replay must not turn that acknowledgement into a continuous replica watermark.
+    @SerializedName("deferredChangelogReplicas")
+    private Set<Long> deferredChangelogReplicas;
     // this latch will be counted down when txn status change to VISIBLE
     private CountDownLatch visibleLatch;
 
@@ -422,6 +426,31 @@ public class TransactionState implements Writable, GsonPostProcessable {
     boolean hasStagedSource(long tableId) {
         TxnWriteSchemaSnapshot snapshot = writeSchemas.getOrDefault(transactionId, Map.of()).get(tableId);
         return snapshot != null && snapshot.hasStagedReports();
+    }
+
+    void deferChangelogReplicas(Set<Long> replicas) {
+        deferredChangelogReplicas = replicas.isEmpty() ? null : Set.copyOf(replicas);
+    }
+
+    boolean defersChangelogReplica(long replica) {
+        return deferredChangelogReplicas != null && deferredChangelogReplicas.contains(replica);
+    }
+
+    boolean matchesHandoffSink(ChangelogSwitchInfo job) {
+        var schemas = writeSchemas;
+        var tables = schemas.get(transactionId);
+        if (schemas.size() != 1 || tables == null || tables.size() != 1 || subTxnIds != null
+                || !subTxnIdToTableCommitInfo.isEmpty() || dbId != job.getDbId() || idToTableCommitInfos.size() != 1
+                || transactionStatus != TransactionStatus.COMMITTED || commitTSO <= 0) {
+            return false;
+        }
+        var snapshot = tables.get(job.getTableId());
+        var placement = job.getPlacement();
+        return snapshot != null && snapshot.getTableId() == job.getTableId() && !snapshot.isPartialUpdate()
+                && snapshot.getIndexIds().equals(loadedTblIndexes.get(job.getTableId()))
+                && snapshot.getIndexIds().contains(placement.getSourceIndexId())
+                && snapshot.getIndexIds().contains(placement.getIndexId()) && placement.getMapping() != null
+                && snapshot.getChangelogMappings().equals(Map.of(placement.getSourceIndexId(), placement.getMapping()));
     }
 
     public boolean hasChangelogWriteMappings() {
