@@ -2334,8 +2334,14 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 278, true, 6, Recovery.INTERLEAVED_REBUILD);
     }
 
+    @Test
+    void staggeredOldAndNativeWritersCanAlternateBeyondTheReceiptBudget() throws Exception {
+        checkStreamAfterReplay(true, 389, true, 2, Recovery.ALTERNATING);
+    }
+
     private enum Recovery {
-        STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND, INTERLEAVED_REBUILD
+        STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
+        INTERLEAVED_REBUILD, ALTERNATING
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
@@ -2359,7 +2365,9 @@ class ChangelogConcurrentCommitTest {
             OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
             setupTable(db, table);
             boolean mixed = recovery == Recovery.MIXED;
-            boolean twoBehind = recovery == Recovery.TWO_BEHIND || recovery == Recovery.INTERLEAVED_REBUILD;
+            boolean alternating = recovery == Recovery.ALTERNATING;
+            boolean twoBehind = alternating || recovery == Recovery.TWO_BEHIND
+                    || recovery == Recovery.INTERLEAVED_REBUILD;
             boolean nativeGap = recovery == Recovery.NATIVE_GAP || twoBehind;
             int lag = twoBehind ? 2 : 1;
             if (mixed) {
@@ -2404,6 +2412,9 @@ class ChangelogConcurrentCommitTest {
             boolean burst = recovery == Recovery.BURST || recovery == Recovery.REBUILD
                     || recovery == Recovery.IMAGE;
             int count = burst ? followups - 1 : (delayed > 0 ? 1 : 0);
+            if (alternating) {
+                count = followups / 2;
+            }
             for (int i = 0; i < count; i++) {
                 long participant = beginStream(global, db, table, "delayed_stream_" + i);
                 registerBase(global, db, table, participant);
@@ -2449,8 +2460,12 @@ class ChangelogConcurrentCommitTest {
                 Mockito.when(clock.getTSO()).thenReturn(1000L + step);
                 Deencapsulation.setField(env, "tsoService", clock);
                 try {
-                    if (step >= delayed && step - delayed < sealedWriters.size()) {
-                        long participant = sealedWriters.get(step - delayed);
+                    int oldIndex = step - delayed;
+                    if (alternating) {
+                        oldIndex = step % 2 == 0 ? step / 2 - 1 : -1;
+                    }
+                    if (oldIndex >= 0 && oldIndex < sealedWriters.size()) {
+                        long participant = sealedWriters.get(oldIndex);
                         global.commitTransaction2PC(db, List.of(table), participant, 1000);
                         finishBase(global, db, table, participant);
                         var visible = global.getTransactionState(db.getId(), participant);
@@ -2545,7 +2560,7 @@ class ChangelogConcurrentCommitTest {
                                 following.stream().map(TransactionState::getTransactionId).toList(),
                                 delayed, originalSchema, record.getPrepared(), followups - lag);
                         case STANDARD, MIXED, BURST, IMAGE -> null;
-                        case NATIVE_GAP, TWO_BEHIND -> new NativeGap(followups - lag,
+                        case NATIVE_GAP, TWO_BEHIND, ALTERNATING -> new NativeGap(followups - lag,
                                 new GapReplay(id, originalSchema,
                                         visibleRecord, following.get(0).getTransactionId(), record.getPrepared(), null),
                                 probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -2591,13 +2606,14 @@ class ChangelogConcurrentCommitTest {
                     Assertions.assertThrows(org.apache.doris.common.AnalysisException.class,
                             () -> owner.readChangelogWindow(record.getPrepared(), next));
                 }
-                if (burst) {
-                    for (int i = 1; i <= sealedWriters.size(); i++) {
+                if (burst || alternating) {
+                    for (int index = 0; index < sealedWriters.size(); index++) {
+                        int i = (index + 1) * (alternating ? 2 : 1);
                         var start = Map.of(first.getId(), a + i, second.getId(), b + i);
                         var end = Map.of(first.getId(), a + i + 1, second.getId(), b + i + 1);
                         var next = ChangelogSourceWindow.forHandoff(record.getDecision(), start, end);
                         var item = owner.readChangelogWindow(record.getPrepared(), next);
-                        long writer = sealedWriters.get(i - 1);
+                        long writer = sealedWriters.get(index);
                         Assertions.assertEquals(Set.of(writer), item.getOrdered().keySet());
                         Assertions.assertEquals(1000L + i, item.getOrdered().get(writer).getEventTso());
                         Assertions.assertEquals(end, item.getOrdered().get(writer).getVersions());
