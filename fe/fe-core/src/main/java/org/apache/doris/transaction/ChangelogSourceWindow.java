@@ -357,10 +357,12 @@ public final class ChangelogSourceWindow {
             }
         }
 
-        record Pending(List<Published> staged, TransactionState receipt, Map<Block, Span> groups, Index owner) {
+        record Pending(List<Published> staged, List<TransactionState> receipts, Map<Block, Span> groups, Index owner) {
             boolean covers(long parent, ChangelogSwitchInfo.ReplicaPair pair) {
-                if (receipt != null && !receipt.defersChangelogReplica(pair.getReplicaId())) {
-                    return false;
+                for (var receipt : receipts) {
+                    if (!receipt.defersChangelogReplica(pair.getReplicaId())) {
+                        return false;
+                    }
                 }
                 for (var entry : groups.entrySet()) {
                     Span span = entry.getValue();
@@ -418,7 +420,11 @@ public final class ChangelogSourceWindow {
                     }
                     Published first = predecessor(job, partition, gap, slot.tso, retained, sources);
                     if (first == null) {
-                        return null;
+                        // A continuous report may end immediately before a mapped version.
+                        // Prove that exact native gap separately, without moving the watermark
+                        // or allowing a native receipt to become a staged event.
+                        return nativeGap(job, partition, gap, version, slot.tso, receipt,
+                                retained, sources, staged, groups);
                     }
                     long prior = receipt.changelogGap(partition);
                     if (prior < gap) {
@@ -431,7 +437,7 @@ public final class ChangelogSourceWindow {
                         staged.add(anchor);
                     }
                     staged.add(first);
-                    return new Pending(staged, receipt, groups, this);
+                    return new Pending(staged, List.of(receipt), groups, this);
                 }
                 Published source = predecessor(job, partition, version, before, retained, sources);
                 if (source == null || source.getEventTso() != slot.tso) {
@@ -439,12 +445,38 @@ public final class ChangelogSourceWindow {
                 }
                 staged.add(source);
                 if (version == gap) {
-                    return new Pending(staged, null, groups, this);
+                    return new Pending(staged, List.of(), groups, this);
                 }
                 before = slot.tso;
             }
             // Never perform an unbounded history scan under a writer lock.
             return null;
+        }
+
+        private Pending nativeGap(ChangelogSwitchInfo job, long partition, long gap, long version, long tso,
+                TransactionState latest, Map<Long, TransactionState> retained, Map<TransactionState, Published> sources,
+                List<Published> staged, Map<Block, Span> groups) {
+            Slot slot = slots.get(new Key(job.getTableId(), partition, gap));
+            if (slot == null || !slot.deferred || slot.tso <= 0 || (gap < version && slot.tso >= tso)) {
+                return null;
+            }
+            TransactionState head = priorReceipt(job, partition, gap, slot.tso, retained);
+            if (head == null || (gap == version && head != latest)) {
+                return null;
+            }
+            // Require the original retained source even after it has been reported. A
+            // subsequent receipt may point at this same gap, but not at an unrelated one.
+            long origin = head.changelogGap(partition);
+            long prior = latest.changelogGap(partition);
+            if (prior != origin && prior != gap) {
+                return null;
+            }
+            Published source = predecessor(job, partition, origin, slot.tso, retained, sources);
+            if (source == null) {
+                return null;
+            }
+            staged.add(source);
+            return new Pending(staged, head == latest ? List.of(head) : List.of(head, latest), groups, this);
         }
 
         private TransactionState priorReceipt(ChangelogSwitchInfo job, long partition, long version, long tso,

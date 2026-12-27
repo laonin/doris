@@ -2259,8 +2259,13 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 193, true, 1, Recovery.IMAGE);
     }
 
+    @Test
+    void mappedWriterKeepsFlowingWhenTheNextMissingVersionIsNative() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.NATIVE_GAP);
+    }
+
     private enum Recovery {
-        STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE
+        STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
@@ -2450,6 +2455,8 @@ class ChangelogConcurrentCommitTest {
                     ReplayCheck loss = switch (recovery) {
                         case REBUILD -> new LostMiddle(id, sealedWriters, originalSchema, record.getPrepared());
                         case STANDARD, MIXED, BURST, IMAGE -> null;
+                        case NATIVE_GAP -> new NativeGap(new GapReplay(id, originalSchema, visibleRecord,
+                                following.get(0).getTransactionId(), record.getPrepared(), null));
                         case LOSE_SOURCE -> new GapReplay(id, originalSchema, visibleRecord,
                                 following.get(0).getTransactionId(), record.getPrepared(), null);
                         case PARTIAL -> new GapReplay(oldWriter, originalSchema,
@@ -2457,7 +2464,7 @@ class ChangelogConcurrentCommitTest {
                                 record.getPrepared(), visibleRecord);
                     };
                     publishNextWriter(manager, db2, restored, a, b, followups, writer, loss);
-                    if (recovery == Recovery.PARTIAL || mixed) {
+                    if (recovery == Recovery.PARTIAL || recovery == Recovery.NATIVE_GAP || mixed) {
                         var gaps = GsonUtils.GSON.toJsonTree(recovered).getAsJsonObject()
                                 .getAsJsonObject("changelogGapVersions");
                         Assertions.assertEquals(mixed ? a + 1 : a + 2, gaps.get(String.valueOf(first.getId()))
@@ -2485,6 +2492,13 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(upper, batch.getOrdered().get(id).getVersions());
                 Assertions.assertEquals(1000L, batch.getOrdered().get(id).getEventTso());
                 Assertions.assertTrue(batch.getNext().isComplete());
+                if (recovery == Recovery.NATIVE_GAP) {
+                    // A publish receipt can explain lag. It must never be returned as a staged event.
+                    var next = ChangelogSourceWindow.forHandoff(record.getDecision(), upper,
+                            Map.of(first.getId(), a + 2, second.getId(), b + 2));
+                    Assertions.assertThrows(org.apache.doris.common.AnalysisException.class,
+                            () -> owner.readChangelogWindow(record.getPrepared(), next));
+                }
                 if (burst) {
                     for (int i = 1; i <= sealedWriters.size(); i++) {
                         var start = Map.of(first.getId(), a + i, second.getId(), b + i);
@@ -2521,7 +2535,8 @@ class ChangelogConcurrentCommitTest {
                 }
                 long version = upper.get(partition.getId());
                 Assertions.assertEquals(version + followups, partition.getVisibleVersion());
-                long caught = recovery == Recovery.PARTIAL && partition.getId() == first.getId() ? 1 : 0;
+                boolean partial = recovery == Recovery.PARTIAL || recovery == Recovery.NATIVE_GAP;
+                long caught = partial && partition.getId() == first.getId() ? 1 : 0;
                 Assertions.assertEquals(after.get(partition.getId()) + caught, child.getVersion());
                 Assertions.assertTrue(child.getLastSuccessVersion() < version + caught);
                 Assertions.assertTrue(child.getLastFailedVersion() < 0);
@@ -2672,6 +2687,20 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertNotNull(manager.getTransactionState(db, first).getPublishedChangelogSource(job));
             assertStillPending(manager, db, pending);
             manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(records.get(last), TransactionState.class));
+        }
+    }
+
+    private record NativeGap(GapReplay replay) implements ReplayCheck {
+        @Override
+        public boolean partial() {
+            return true;
+        }
+
+        @Override
+        public void check(GlobalTransactionMgr manager, long db, TransactionState pending) throws Exception {
+            // The first partition has reported the staged write, but the first mapped write
+            // still lacks a continuous report. Its earlier staged origin remains mandatory.
+            replay.check(manager, db, pending);
         }
     }
 
