@@ -3779,6 +3779,51 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void installedFrontierRejectsUnrelatedReverseLink() throws Exception {
+        var pass = new InstalledRecovery();
+        pass.acknowledge = true;
+        var index = pass.table.getPartition(5).getIndex(pass.job.getPlacement().getIndexId());
+        var child = index.getTablets().get(0);
+        long owner = child.getChangelogBaseTabletId();
+        child.setChangelogBaseTabletId(104);
+        pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertTrue(pass.reads.isEmpty(), "wrong reverse link supplied a frontier");
+        Assertions.assertTrue(pass.deliveries.isEmpty());
+        child.setChangelogBaseTabletId(owner);
+        Assertions.assertTrue(pass.visit().contains("event receipts verified"));
+    }
+
+    @Test
+    void installedRecoveryRechecksForwardLinkOnUntouchedPartition() throws Exception {
+        var pass = new InstalledRecovery();
+        pass.acknowledge = true;
+        var base = pass.table.getPartition(5).getBaseIndex().getTablet(105);
+        long companion = base.getChangelogTabletId();
+        long other = pass.table.getPartition(4).getBaseIndex().getTablet(104).getChangelogTabletId();
+        pass.afterRead = () -> base.setChangelogTabletId(other);
+        Assertions.assertEquals("", pass.visit(), "changed forward link allowed delivery");
+        Assertions.assertTrue(pass.deliveries.isEmpty());
+        pass.afterRead = () -> {};
+        base.setChangelogTabletId(companion);
+        Assertions.assertTrue(pass.visit().contains("event receipts verified"));
+        Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(pass.deliveries));
+    }
+
+    @Test
+    void installedFrontierRejectsDisplacedBaseReplica() throws Exception {
+        var pass = new InstalledRecovery();
+        pass.acknowledge = true;
+        var replica = pass.table.getPartition(5).getBaseIndex().getTablet(105).getReplicaByBackendId(10);
+        long path = replica.getPathHash();
+        replica.setPathHash(path + 1);
+        pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertTrue(pass.reads.isEmpty(), "moved base supplied a frontier");
+        Assertions.assertTrue(pass.deliveries.isEmpty());
+        replica.setPathHash(path);
+        Assertions.assertTrue(pass.visit().contains("event receipts verified"));
+    }
+
+    @Test
     void installedFrontierRejectsACloningCompanion() throws Exception {
         var pass = new InstalledRecovery();
         pass.acknowledge = true;

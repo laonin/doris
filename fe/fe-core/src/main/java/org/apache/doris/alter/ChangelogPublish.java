@@ -406,10 +406,22 @@ public final class ChangelogPublish {
                     if (index == null || !index.isChangelog()) {
                         return null;
                     }
+                    // Even a partition with no pending reads contributes a bound to the
+                    // commit-ordered window. Do not use a report from a displaced pair.
+                    var base = part.getBaseIndex().getTablet(replica.pair.getBaseTabletId());
+                    var parent = base == null ? null : base.getReplicaByBackendId(replica.backendId);
+                    if (parent == null || parent.getId() != replica.baseReplicaId || !parent.isAlive()
+                            || parent.getPathHash() != replica.pair.getPathHash()
+                            || !base.hasChangelogTabletId()
+                            || base.getChangelogTabletId() != replica.pair.getCompanionId()) {
+                        return null;
+                    }
                     var bucket = index.getTablet(replica.pair.getCompanionId());
                     var child = bucket == null ? null : bucket.getReplicaByBackendId(replica.backendId);
                     if (child == null || child.getId() != replica.pair.getReplicaId() || !child.isAlive()
-                            || child.getPathHash() != replica.pair.getPathHash()) {
+                            || child.getPathHash() != replica.pair.getPathHash()
+                            || !bucket.hasChangelogBaseTabletId()
+                            || bucket.getChangelogBaseTabletId() != replica.pair.getBaseTabletId()) {
                         return null;
                     }
                     long version = child.getVersion();
