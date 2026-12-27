@@ -2168,6 +2168,80 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void sealedStreamUsesFinalCommitTimeAfterActivationReplay() throws Exception {
+        boolean enabled = Config.enable_feature_changelog;
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            ChangelogSwitchInfo job = replayPreparation(env, db, table);
+            Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
+            Partition second = table.getPartition(SECOND_PARTITION);
+            long a = first.getCommittedVersion();
+            long b = second.getCommittedVersion();
+            env.replayChangelogSwitchIntent(job.withFrozenCut(500, Map.of(first.getId(), a, second.getId(), b)));
+            Env leader = Mockito.mock(Env.class);
+            Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
+            Mockito.when(leader.isReady()).thenReturn(true);
+            Mockito.when(leader.isMaster()).thenReturn(true);
+            Mockito.when(leader.getInternalCatalog()).thenReturn(env.getInternalCatalog());
+            ChangelogPreparation.CatchUpPass pass = ChangelogPreparation.resume(leader, table,
+                    (be, op) -> new TStatus(TStatusCode.OK));
+            Assertions.assertNotNull(pass);
+            Assertions.assertNotNull(pass.activation);
+            // Exercise recovery of a previously encoded record, independently of live admission.
+            byte[] raw = pass.activation.serializeForReplay().getBinaryData();
+            var input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(raw));
+            Assertions.assertEquals(org.apache.doris.persist.OperationType.OP_CHANGELOG_ACTIVATION, input.readShort());
+            var record = ChangelogSwitchInfo.ActivationRecord.read(input);
+            long id = beginStream(global, db, table, "sealed_replay");
+            registerBase(global, db, table, id);
+            long backend = CatalogTestUtil.testBackendId1;
+            global.preCommitTransaction2PC(db, List.of(table), id, List.of(
+                    new TabletCommitInfo(CatalogTestUtil.testTabletId2, backend),
+                    new TabletCommitInfo(SECOND_TABLET, backend)), 1000, null);
+            Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
+            Assertions.assertFalse(global.inspectChangelogCommits(record.getPrepared())
+                    .stillClearFor(record.getPrepared()));
+            Config.enable_feature_changelog = true;
+            env.replayChangelogActivation(record);
+            Assertions.assertTrue(table.hasChangelog());
+            var original = env.getTSOService();
+            var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
+            Mockito.when(clock.getTSO()).thenReturn(1000L);
+            Deencapsulation.setField(env, "tsoService", clock);
+            try {
+                global.commitTransaction2PC(db, List.of(table), id, 1000);
+            } finally {
+                Deencapsulation.setField(env, "tsoService", original);
+            }
+            TransactionState state = global.getTransactionState(db.getId(), id);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+            Assertions.assertEquals(1000L, state.getCommitTSO());
+            Assertions.assertNull(state.getPublishedChangelogSource(record.getPrepared()));
+            finishBase(global, db, table, id);
+            Assertions.assertEquals(a + 1, first.getVisibleVersion());
+            Assertions.assertEquals(b + 1, second.getVisibleVersion());
+            TransactionState replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class);
+            for (TransactionState visible : List.of(state, replay)) {
+                Assertions.assertTrue(visible.getChangelogWriteMappings(id).isEmpty());
+                var source = visible.getPublishedChangelogSource(record.getPrepared());
+                Assertions.assertNotNull(source);
+                Assertions.assertFalse(source.isBaseOnly());
+                Assertions.assertEquals(1000L, source.getEventTso());
+                Assertions.assertEquals(Map.of(first.getId(), a + 1, second.getId(), b + 1), source.getVersions());
+                Assertions.assertEquals(2, source.getProbe().getTargets().size());
+            }
+        } finally {
+            Config.enable_feature_changelog = enabled;
+        }
+    }
+
+    @Test
     void twoPhasePublicationWaitsForBothFinalVersions() throws Exception {
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
