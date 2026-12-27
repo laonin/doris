@@ -658,6 +658,36 @@ class ChangelogPeriodTest {
     }
 
     @Test
+    void reopenedCheckpointCannotResumeFromPartiallyRestoredBuckets() throws Exception {
+        var args = resumeRead(103L, REOPEN).getScanParams();
+        withReopenedScan((table, registry, previous, current, node) -> {
+            MaterializedIndex index = table.getPartition(4).getIndex(21);
+            List<Tablet> buckets = List.copyOf(index.getTablets());
+            Assertions.assertEquals(2, buckets.size());
+            // Re-plan from the same open-ended checkpoint as the index is restored.
+            // The registry still has every replica, even for buckets missing from this index.
+            for (int count = 0; count <= buckets.size(); count++) {
+                table.writeLock();
+                try {
+                    index.clearTabletsForRestore();
+                    index.appendTablets(buckets.subList(0, count));
+                } finally {
+                    table.writeUnlock();
+                }
+                if (count < buckets.size()) {
+                    Assertions.assertSame(current.getReplicaByBackendId(9), registry.getReplica(current.getId(), 9));
+                    assertStale(() -> newReopenedScan(table, args).init());
+                }
+            }
+            var resumed = newReopenedScan(table, args);
+            Assertions.assertDoesNotThrow(resumed::init);
+            var ranges = resumed.getScanRangeLocations(0);
+            Assertions.assertEquals(2, ranges.size());
+            Assertions.assertEquals(REOPEN, ranges.get(1).getScanRange().getPaloScanRange().getStartTso());
+        });
+    }
+
+    @Test
     void retiredReplicaCannotServeAnAlreadyPlannedRangeAfterReopen() throws Exception {
         withReopenedScan((table, registry, previous, current, node) -> {
             Replica retired = previous.getReplicaByBackendId(9);
@@ -731,6 +761,17 @@ class ChangelogPeriodTest {
                 OlapScanNode node);
     }
 
+    private static OlapScanNode newReopenedScan(OlapTable table, TableScanParams args) {
+        var wrapper = bind(table, args, FOLLOWING);
+        var tuple = new TupleDescriptor(new TupleId(1));
+        tuple.setTable(wrapper);
+        var node = new OlapScanNode(new PlanNodeId(1), tuple, "reopened", ScanContext.EMPTY);
+        node.setSelectedPartitionIds(List.of(4L));
+        node.setSelectedIndexInfo(21, false, "DETAIL");
+        node.setScanParams(args);
+        return node;
+    }
+
     private static void withReopenedScan(ReopenedScanCheck check) throws Exception {
         OlapTable table = recorded();
         table.setQualifiedDbName("db");
@@ -749,13 +790,7 @@ class ChangelogPeriodTest {
         Replica live = current.getReplicaByBackendId(9);
         Assertions.assertNotEquals(retired.getId(), live.getId());
         var args = new TableScanParams("incr", exact(103, REOPEN, FOLLOWING), List.of());
-        var wrapper = bind(table, args, FOLLOWING);
-        var tuple = new TupleDescriptor(new TupleId(1));
-        tuple.setTable(wrapper);
-        var node = new OlapScanNode(new PlanNodeId(1), tuple, "reopened", ScanContext.EMPTY);
-        node.setSelectedPartitionIds(List.of(4L));
-        node.setSelectedIndexInfo(21, false, "DETAIL");
-        node.setScanParams(args);
+        var node = newReopenedScan(table, args);
 
         Database db = Mockito.mock(Database.class);
         Mockito.when(db.getId()).thenReturn(1L);

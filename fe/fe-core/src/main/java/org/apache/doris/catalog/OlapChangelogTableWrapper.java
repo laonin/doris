@@ -253,17 +253,21 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             throw binding.staleScan();
         }
         MaterializedIndex index = partition.getIndex(indexId);
-        if (index != null) {
+        if (indexId != binding.companionId) {
             return index;
         }
         // Only legacy metadata can represent a changelog without a physical companion.
-        if (indexId == changelogIndexMeta.getIndexId()) {
-            if (binding.period != 0) {
-                throw binding.staleScan();
-            }
-            return partition.getIndex(originTable.getBaseIndexId());
+        if (!binding.hasRecordingPeriod()) {
+            return index != null ? index : partition.getIndex(originTable.getBaseIndexId());
         }
-        return null;
+        // Check the full layout before pruning. A partially restored index can produce valid
+        // routes for every remaining tablet while silently skipping a bucket on resume.
+        int buckets = partition.getDistributionInfo().getBucketNum();
+        if (index == null || !index.isChangelog() || buckets <= 0
+                || index.getTablets().size() != buckets || partition.getBaseIndex().getTablets().size() != buckets) {
+            throw binding.staleScan();
+        }
+        return index;
     }
 
     @Override
