@@ -2274,6 +2274,11 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 130, true, 0, Recovery.NATIVE_GAP);
     }
 
+    @Test
+    void refreshInMiddleOfNativeReceiptsRevokesTheRange() throws Exception {
+        checkStreamAfterReplay(true, 133, true, 0, Recovery.NATIVE_GAP);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP
     }
@@ -2395,7 +2400,7 @@ class ChangelogConcurrentCommitTest {
                     Assertions.assertEquals(TransactionStatus.COMMITTED, current.getTransactionStatus());
                     if (!restart || step != followups) {
                         ReplayCheck advance = recovery == Recovery.NATIVE_GAP && step >= 2
-                                ? new NativeGap(step - 1, null) : null;
+                                ? new NativeGap(step - 1, null, 0) : null;
                         publishNextWriter(global, db, table, a, b, step, writer, advance);
                     }
                     following.add(current);
@@ -2468,7 +2473,8 @@ class ChangelogConcurrentCommitTest {
                         case REBUILD -> new LostMiddle(id, sealedWriters, originalSchema, record.getPrepared());
                         case STANDARD, MIXED, BURST, IMAGE -> null;
                         case NATIVE_GAP -> new NativeGap(followups - 1, new GapReplay(id, originalSchema,
-                                visibleRecord, following.get(0).getTransactionId(), record.getPrepared(), null));
+                                visibleRecord, following.get(0).getTransactionId(), record.getPrepared(), null),
+                                followups == 133 ? following.get(followups / 2).getTransactionId() : 0);
                         case LOSE_SOURCE -> new GapReplay(id, originalSchema, visibleRecord,
                                 following.get(0).getTransactionId(), record.getPrepared(), null);
                         case PARTIAL -> new GapReplay(oldWriter, originalSchema,
@@ -2702,7 +2708,7 @@ class ChangelogConcurrentCommitTest {
         }
     }
 
-    private record NativeGap(int advance, GapReplay replay) implements ReplayCheck {
+    private record NativeGap(int advance, GapReplay replay, long middle) implements ReplayCheck {
         @Override
         public void check(GlobalTransactionMgr manager, long db, TransactionState pending) throws Exception {
             // On the new FE, check both the original staged source and the intermediate
@@ -2710,6 +2716,39 @@ class ChangelogConcurrentCommitTest {
             if (replay != null) {
                 replay.check(manager, db, pending);
             }
+            if (middle > 0) {
+                checkMiddle(manager, db, pending);
+            }
+        }
+
+        private void checkMiddle(GlobalTransactionMgr manager, long db, TransactionState pending) throws Exception {
+            long tableId = replay.job().getTableId();
+            var receipt = manager.getTransactionState(db, middle);
+            String saved = GsonUtils.GSON.toJson(receipt);
+            var changed = Mockito.mock(OlapTable.class);
+            Mockito.when(changed.getId()).thenReturn(tableId);
+            Mockito.when(changed.getIndexIdToMeta(true)).thenReturn(Map.of());
+            Assertions.assertFalse(receipt.getLoadedTblIndexes().get(tableId).isEmpty());
+            receipt.refreshLoadedTableIndexesAfterVisible(changed);
+            Assertions.assertTrue(receipt.getLoadedTblIndexes().get(tableId).isEmpty());
+            Map<Long, Long> visible = new HashMap<>();
+            manager.finishTransaction(db, pending.getTransactionId(), visible, new HashMap<>());
+            Assertions.assertEquals(TransactionStatus.COMMITTED, pending.getTransactionStatus(),
+                    "stale native indexes accepted");
+            Assertions.assertTrue(visible.isEmpty());
+            var restored = GsonUtils.GSON.fromJson(saved, TransactionState.class);
+            var alias = restored.getLoadedTblIndexes();
+            var indexes = alias.get(tableId);
+            manager.replayUpsertTransactionState(restored);
+            indexes.clear();
+            alias.clear();
+            var frozen = restored.getLoadedTblIndexes();
+            Assertions.assertFalse(frozen.get(tableId).isEmpty());
+            Assertions.assertThrows(UnsupportedOperationException.class, () -> frozen.remove(tableId));
+            Assertions.assertThrows(UnsupportedOperationException.class, () -> frozen.get(tableId).clear());
+            Deencapsulation.invoke(restored, "deferChangelogReplicas", Set.of(), Map.of());
+            assertStillPending(manager, db, pending);
+            manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(saved, TransactionState.class));
         }
     }
 

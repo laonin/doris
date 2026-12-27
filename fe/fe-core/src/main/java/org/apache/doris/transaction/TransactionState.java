@@ -352,7 +352,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
     // Pair the volatile publications. A late update can start just before the
     // observer is registered during replay. Neither side needs the other's lock.
     void watchStagedRange(Runnable invalidation) {
-        // Only positive, staged, single-table VISIBLE sources reach this path.
+        // Only single-table VISIBLE sources or deferred native receipts reach this path.
         // Preserve the mutable commit and quorum collections for ordinary writers.
         if (transactionStatus != TransactionStatus.VISIBLE || idToTableCommitInfos.size() != 1
                 || errorReplicas == null || !subTxnIdToTableCommitInfo.isEmpty()) {
@@ -364,6 +364,12 @@ public class TransactionState implements Writable, GsonPostProcessable {
         idToTableCommitInfos = committed;
         subTxnIdToTableCommitInfo = new TreeMap<>(subTxnIdToTableCommitInfo);
         errorReplicas = Sets.newHashSet(errorReplicas);
+        if (hasDeferredChangelog()) {
+            // References obtained before replay must not change the sink behind a cached receipt.
+            Map<Long, Set<Long>> detached = new HashMap<>();
+            loadedTblIndexes.forEach((id, indexes) -> detached.put(id, Sets.newHashSet(indexes)));
+            loadedTblIndexes = detached;
+        }
         invalidateStagedRange = invalidation;
         if (stagedRangeRevoked) {
             revokeStagedRange();
@@ -466,6 +472,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
     }
 
     void deferChangelogReplicas(Set<Long> replicas, Map<Long, Long> gaps) {
+        revokeStagedRange();
         deferredChangelogReplicas = replicas.isEmpty() ? null : Set.copyOf(replicas);
         changelogGapVersions = gaps.isEmpty() ? null : Map.copyOf(gaps);
     }
@@ -1274,7 +1281,11 @@ public class TransactionState implements Writable, GsonPostProcessable {
     }
 
     public synchronized void refreshLoadedTableIndexesAfterVisible(OlapTable table) {
-        Set<Long> indexIds = loadedTblIndexes.computeIfAbsent(table.getId(), k -> Sets.newHashSet());
+        // Ordinary visibility processing refreshes these indexes immediately after registration.
+        // An identical refresh must leave the range available. A different set retires it first.
+        boolean watched = invalidateStagedRange != null && hasDeferredChangelog();
+        Set<Long> indexIds = watched ? Sets.newHashSet()
+                : loadedTblIndexes.computeIfAbsent(table.getId(), k -> Sets.newHashSet());
         indexIds.clear();
         indexIds.addAll(table.getIndexIdToMeta(true).keySet());
         // Use the original sink schema. A retry can revoke the staged plan and its reports
@@ -1288,10 +1299,19 @@ public class TransactionState implements Writable, GsonPostProcessable {
                 indexIds.remove(companion);
             }
         }
+        if (watched && !indexIds.equals(loadedTblIndexes.get(table.getId()))) {
+            revokeStagedRange();
+            loadedTblIndexes.put(table.getId(), indexIds);
+        }
     }
 
     public Map<Long, Set<Long>> getLoadedTblIndexes() {
-        return loadedTblIndexes;
+        if (invalidateStagedRange == null || !hasDeferredChangelog()) {
+            return loadedTblIndexes;
+        }
+        Map<Long, Set<Long>> copy = new HashMap<>();
+        loadedTblIndexes.forEach((id, indexes) -> copy.put(id, Set.copyOf(indexes)));
+        return Map.copyOf(copy);
     }
 
     @Override
