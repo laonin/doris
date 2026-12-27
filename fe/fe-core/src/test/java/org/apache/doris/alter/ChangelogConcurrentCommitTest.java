@@ -2323,6 +2323,11 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 5, true, 2, Recovery.MIXED);
     }
 
+    @Test
+    void olderNativeEdgeAcrossDelayedStagedWriteBeyondOnePage() throws Exception {
+        checkStreamAfterReplay(true, 262, true, 2, Recovery.TWO_BEHIND);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND
     }

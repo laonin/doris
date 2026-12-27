@@ -623,16 +623,31 @@ public final class ChangelogSourceWindow {
 
         // A replica can stay several versions behind for more than one page. Prove every
         // intervening receipt down to the earliest edge, including links crossing a block
-        // boundary. The first staged event must also be the earliest referenced version.
+        // boundary. A delayed staged event may be inside the range. It cannot terminate
+        // verification while an earlier edge is outstanding.
         private Published coveredOrigin(ChangelogSwitchInfo job, long partition, long cursor, long before,
                 Map<Long, TransactionState> retained, Map<TransactionState, Published> sources,
                 Map<Block, Span> groups) {
             long earliest = cursor;
-            // At most two aligned blocks per bit, irrespective of the number of writes.
+            // Bound work even if many delayed events interrupt otherwise contiguous native blocks.
             for (int remaining = Long.SIZE * 2; remaining > 0 && cursor > 0; remaining--) {
                 Published source = predecessor(job, partition, cursor, before, retained, sources);
                 if (source != null) {
-                    return earliest == cursor ? source : null;
+                    if (earliest == cursor) {
+                        return source;
+                    }
+                    // A native receipt points past this delayed event. Keep its exact
+                    // placement and recheck its identity along with the native blocks.
+                    var event = new Block(job.getTableId(), partition, cursor, 1);
+                    Span leaf = spans.get(event);
+                    if (leaf == null || leaf.job != job.getJobId() || leaf.earliestGap != 0
+                            || leaf.low != source.getEventTso() || leaf.high != leaf.low) {
+                        return null;
+                    }
+                    groups.put(event, leaf);
+                    before = leaf.low;
+                    cursor--;
+                    continue;
                 }
                 long width = Math.min(Long.lowestOneBit(cursor + 1), Long.highestOneBit(cursor));
                 for (; width > 0; width >>= 1) {
