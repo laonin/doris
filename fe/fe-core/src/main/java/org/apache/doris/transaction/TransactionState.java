@@ -1187,12 +1187,12 @@ public class TransactionState implements Writable, GsonPostProcessable {
         Set<Long> indexIds = loadedTblIndexes.computeIfAbsent(table.getId(), k -> Sets.newHashSet());
         indexIds.clear();
         indexIds.addAll(table.getIndexIdToMeta(true).keySet());
-        // A full-row sink opened before activation only published the base. Replay
-        // must not attribute the new companion to it, even if reports were lost.
+        // Use the original sink schema. A retry can revoke the staged plan and its reports
+        // without adding the new companion to the set of indexes this transaction wrote.
         if (table.getChangelogPeriodId() > 0 && subTxnIds == null && table.getBaseIndexMeta() != null) {
             var snapshot = writeSchemas.getOrDefault(transactionId, Map.of()).get(table.getId());
             long companion = table.getBaseIndexMeta().getChangelogIndexId();
-            if (companion > 0 && snapshot != null && snapshot.hasStagedAttachment()
+            if (companion > 0 && snapshot != null
                     && snapshot.getIndexIds().contains(table.getBaseIndexId())
                     && !snapshot.getIndexIds().contains(companion) && snapshot.getChangelogMappings().isEmpty()) {
                 indexIds.remove(companion);

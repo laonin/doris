@@ -3924,8 +3924,18 @@ class ChangelogStagedSchemaTest {
 
     @Test
     void replayOfStagedWriterDoesNotInventCompanionPublication() throws Exception {
+        checkOldPublication(false);
+    }
+
+    @Test
+    void lateRetryRevokingStagedReportsCannotAdvanceTheCompanionOnReplay() throws Exception {
+        checkOldPublication(true);
+    }
+
+    private void checkOldPublication(boolean lateRetry) throws Exception {
         var events = new EventPass();
         var table = events.table;
+        var original = TxnWriteSchemaSnapshot.capture(table, false);
         var state = beforeSwitch(events, 89);
         var decision = events.observe().activation;
         Assertions.assertTrue(replayActivation(table, decision));
@@ -3941,6 +3951,12 @@ class ChangelogStagedSchemaTest {
         var base = partition.getBaseIndex().getTablets().get(0).getReplicas().get(0);
         base.updateVersionWithFailed(previous, -1, previous);
         ChangelogSourceFixture.publish(state, 2, 4, previous + 1, 502);
+        Assertions.assertNotNull(ChangelogSourceFixture.retained(state, decision.getPrepared()));
+        if (lateRetry) {
+            // An old request repeats the same schema without the optional staging envelope.
+            state.registerWriteSchema(89, original);
+            Assertions.assertNull(ChangelogSourceFixture.retained(state, decision.getPrepared()));
+        }
         var replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class);
         var env = events.env;
         var db = env.getInternalCatalog().getDbOrMetaException(1L);
@@ -3958,11 +3974,25 @@ class ChangelogStagedSchemaTest {
             Assertions.assertEquals(previous, child.getVersion(), "unpublished companion advanced");
             Assertions.assertEquals(priorSuccess, child.getLastSuccessVersion());
             Assertions.assertFalse(replay.getLoadedTblIndexes().get(2L).contains(childId));
-            Assertions.assertNotNull(ChangelogSourceFixture.retained(replay, decision.getPrepared()));
+            Assertions.assertEquals(!lateRetry,
+                    ChangelogSourceFixture.retained(replay, decision.getPrepared()) != null);
             manager.replayUpsertTransactionState(replay);
             Assertions.assertEquals(previous, child.getVersion());
             Assertions.assertFalse(replay.getLoadedTblIndexes().get(2L).contains(childId));
         }
+    }
+
+    @Test
+    void anUnattachedBaseSchemaCannotPublishANewCompanion() throws Exception {
+        var events = new EventPass();
+        var old = writer(92);
+        old.registerWriteSchema(92, TxnWriteSchemaSnapshot.capture(events.table, false));
+        var decision = events.observe().activation;
+        Assertions.assertTrue(replayActivation(events.table, decision));
+        old.refreshLoadedTableIndexesAfterVisible(events.table);
+        Assertions.assertTrue(old.getLoadedTblIndexes().get(2L).contains(events.table.getBaseIndexId()));
+        Assertions.assertFalse(old.getLoadedTblIndexes().get(2L).contains(decision.getCompanionIndexId()),
+                "unattached sink gained a child");
     }
 
     @Test
