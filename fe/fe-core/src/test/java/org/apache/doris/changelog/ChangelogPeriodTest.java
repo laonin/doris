@@ -735,15 +735,58 @@ class ChangelogPeriodTest {
         });
     }
 
+    private static OlapScanNode newReopenedStreamScan(OlapTable table) {
+        var state = new PartitionScanState(Pair.of(REOPEN, FOLLOWING), null, null);
+        return newChangelogScan(OlapChangelogTableWrapper.forStream(table, Map.of(4L, state)),
+                new TableScanParams(TableScanParams.INCREMENTAL_READ,
+                        Map.of(OlapScanNode.OLAP_INCREMENT_TYPE, "DETAIL"), List.of()));
+    }
+
+    @Test
+    void reopenedFlinkAndStreamRejectRetiredDiskBeforeReplicaReport() throws Exception {
+        var args = resumeRead(103L, REOPEN).getScanParams();
+        withReopenedScan((table, registry, previous, current, node) -> {
+            var flink = newReopenedScan(table, args);
+            var stream = newReopenedStreamScan(table);
+            for (var scan : List.of(flink, stream)) {
+                Assertions.assertDoesNotThrow(scan::init);
+                scan.finalizeForNereids();
+                Assertions.assertEquals(2, scan.getScanRangeLocations(0).size());
+                Deencapsulation.invoke(scan, "toThrift", new TPlanNode());
+            }
+
+            // Only the disk report changes. A different live path on this backend cannot serve path 309.
+            Backend be = Env.getCurrentSystemInfo().getBackend(9L);
+            var original = be.getDisks();
+            DiskInfo offline = Mockito.mock(DiskInfo.class);
+            Mockito.when(offline.getPathHash()).thenReturn(309L);
+            Mockito.when(offline.isAlive()).thenReturn(false);
+            DiskInfo other = new DiskInfo("/other");
+            other.setPathHash(310);
+            be.setDisks(ImmutableMap.of("/test", offline, other.getRootPath(), other));
+            Replica live = current.getReplicaByBackendId(9);
+            Assertions.assertSame(live, registry.getReplica(current.getId(), 9));
+            Assertions.assertEquals(309L, live.getPathHash());
+            Assertions.assertTrue(be.isQueryAvailable());
+            Assertions.assertTrue(other.isAlive());
+            Assertions.assertAll(() -> assertStaleDispatch(flink), () -> assertStaleDispatch(stream));
+
+            be.setDisks(ImmutableMap.of(other.getRootPath(), other));
+            Assertions.assertAll(() -> assertStaleDispatch(flink), () -> assertStaleDispatch(stream));
+            be.setDisks(ImmutableMap.copyOf(original));
+            for (var scan : List.of(flink, stream)) {
+                Assertions.assertEquals(2, scan.getScanRangeLocations(0).size());
+                Deencapsulation.invoke(scan, "toThrift", new TPlanNode());
+            }
+        });
+    }
+
     @Test
     void reopenedFlinkAndStreamRejectReplicaPathChangeAfterPlanning() throws Exception {
         var args = resumeRead(103L, REOPEN).getScanParams();
         withReopenedScan((table, registry, previous, current, node) -> {
             var flink = newReopenedScan(table, args);
-            var state = new PartitionScanState(Pair.of(REOPEN, FOLLOWING), null, null);
-            var stream = newChangelogScan(OlapChangelogTableWrapper.forStream(table, Map.of(4L, state)),
-                    new TableScanParams(TableScanParams.INCREMENTAL_READ,
-                            Map.of(OlapScanNode.OLAP_INCREMENT_TYPE, "DETAIL"), List.of()));
+            var stream = newReopenedStreamScan(table);
             long id = current.getId();
             Replica live = current.getReplicaByBackendId(9);
             Assertions.assertEquals(309L, live.getPathHash());
@@ -958,6 +1001,7 @@ class ChangelogPeriodTest {
         be.setDisks(ImmutableMap.of(disk.getRootPath(), disk));
         SystemInfoService info = Mockito.mock(SystemInfoService.class);
         Mockito.when(info.getAllBackendsByAllCluster()).thenReturn(ImmutableMap.of(9L, be));
+        Mockito.when(info.getBackend(9L)).thenReturn(be);
         ConnectContext session = Mockito.mock(ConnectContext.class);
         // Rebinding inside the connected session allocates real expression IDs.
         Mockito.when(session.getStatementContext()).thenReturn(new StatementContext(0));

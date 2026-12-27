@@ -1177,6 +1177,26 @@ public class OlapScanNode extends ScanNode {
         // Replay can leave retired tablets registered. Check the selected buckets against the
         // live partition after the registry lookups, without holding a table lock across them.
         OlapTable origin = ((OlapChangelogTableWrapper) olapTable).getOriginTable();
+        // A disk report can retire a path before the replica report changes its hash.
+        // Refresh once per selected backend on each dispatch, before taking the table lock.
+        Map<Long, Set<Long>> alivePaths = Maps.newHashMap();
+        for (var route : changelogReplicas) {
+            if (route.pathHash() == -1) {
+                continue;
+            }
+            Set<Long> paths = alivePaths.computeIfAbsent(route.backendId(), id -> {
+                Backend backend = Env.getCurrentSystemInfo().getBackend(id);
+                return backend == null ? Set.of() : getBackendAlivePathHashes(backend);
+            });
+            if (!paths.contains(route.pathHash())) {
+                throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                        "Stale changelog scan. Re-snapshot the table before resuming: table_id="
+                        + origin.getId() + ", period_id=" + origin.getChangelogPeriodId()
+                        + ", tablet_id=" + route.tablet().getId() + ", backend_id=" + route.backendId()
+                        + ", path_hash=" + route.pathHash());
+            }
+        }
+
         if (!origin.tryReadLock(0, TimeUnit.MILLISECONDS)) {
             throw new org.apache.doris.nereids.exceptions.AnalysisException(
                     "Cannot verify changelog scan during table change. Retry the query.");
