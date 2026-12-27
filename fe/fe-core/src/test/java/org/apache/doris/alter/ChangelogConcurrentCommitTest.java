@@ -40,6 +40,7 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.persist.BatchRemoveTransactionsOperation;
 import org.apache.doris.persist.ChangelogActivationDecisionTest;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
@@ -2212,7 +2213,17 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(sealed, followups, restart, 0);
     }
 
+    @Test
+    void nativeReceiptCannotSubstituteForAnExpiredOrRevokedSource() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, true);
+    }
+
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
+        checkStreamAfterReplay(sealed, followups, restart, delayed, false);
+    }
+
+    private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed,
+            boolean removeProof) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2245,6 +2256,7 @@ class ChangelogConcurrentCommitTest {
             var input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(raw));
             Assertions.assertEquals(org.apache.doris.persist.OperationType.OP_CHANGELOG_ACTIVATION, input.readShort());
             var record = ChangelogSwitchInfo.ActivationRecord.read(input);
+            var originalSchema = TxnWriteSchemaSnapshot.capture(table, false);
             long id = beginStream(global, db, table, "handoff_replay");
             registerBase(global, db, table, id);
             if (sealed) {
@@ -2308,7 +2320,7 @@ class ChangelogConcurrentCommitTest {
                     var current = global.getTransactionState(db.getId(), writer);
                     Assertions.assertEquals(TransactionStatus.COMMITTED, current.getTransactionStatus());
                     if (!restart || step != followups) {
-                        publishNextWriter(global, db, table, a, b, step, writer);
+                        publishNextWriter(global, db, table, a, b, step, writer, null);
                     }
                     following.add(current);
                 } finally {
@@ -2338,7 +2350,9 @@ class ChangelogConcurrentCommitTest {
                     var recovered = manager.getTransactionState(db2.getId(), writer);
                     Assertions.assertEquals(later.getChangelogWriteMappings(writer),
                             recovered.getChangelogWriteMappings(writer));
-                    publishNextWriter(manager, db2, restored, a, b, followups, writer);
+                    var loss = removeProof ? new GapReplay(id, originalSchema, visibleRecord,
+                            following.get(0).getTransactionId(), record.getPrepared()) : null;
+                    publishNextWriter(manager, db2, restored, a, b, followups, writer, loss);
                     latest = GsonUtils.GSON.toJson(recovered);
                 }
                 manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(latest, TransactionState.class));
@@ -2384,8 +2398,45 @@ class ChangelogConcurrentCommitTest {
         }
     }
 
+    private record GapReplay(long first, TxnWriteSchemaSnapshot schema, String source,
+            long prior, ChangelogSwitchInfo job) {
+        private void check(GlobalTransactionMgr manager, long db, TransactionState pending) throws Exception {
+            // Simulate a mixed retry losing the staging envelope but retaining its index entry.
+            var original = manager.getTransactionState(db, first);
+            Assertions.assertNotNull(original.getPublishedChangelogSource(job));
+            original.registerWriteSchema(first, schema);
+            Assertions.assertNull(original.getPublishedChangelogSource(job));
+            assertStillPending(manager, db, pending);
+
+            // Replaying the expiry record must also remove the original registration.
+            manager.replayBatchRemoveTransactions(new BatchRemoveTransactionsOperation(Map.of(db, List.of(first))));
+            Assertions.assertNull(manager.getTransactionState(db, first));
+            Assertions.assertNotNull(manager.getTransactionState(db, prior));
+            assertStillPending(manager, db, pending);
+
+            // Recover the exact original in the fixture, then replay a prior native
+            // receipt without its optional gap evidence. Neither half is sufficient.
+            manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(source, TransactionState.class));
+            Assertions.assertNotNull(manager.getTransactionState(db, first).getPublishedChangelogSource(job));
+            var receipt = manager.getTransactionState(db, prior);
+            var incomplete = GsonUtils.GSON.toJsonTree(receipt).getAsJsonObject();
+            Assertions.assertNotNull(incomplete.remove("changelogGapVersions"));
+            manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(incomplete, TransactionState.class));
+            assertStillPending(manager, db, pending);
+            manager.replayUpsertTransactionState(receipt);
+        }
+
+        private void assertStillPending(GlobalTransactionMgr manager, long db, TransactionState pending)
+                throws Exception {
+            Map<Long, Long> visible = new HashMap<>();
+            manager.finishTransaction(db, pending.getTransactionId(), visible, new HashMap<>());
+            Assertions.assertTrue(visible.isEmpty());
+            Assertions.assertEquals(TransactionStatus.COMMITTED, pending.getTransactionStatus());
+        }
+    }
+
     private void publishNextWriter(GlobalTransactionMgr global, Database db, OlapTable table,
-            long a, long b, int step, long id) throws Exception {
+            long a, long b, int step, long id, GapReplay loss) throws Exception {
         var txn = global.getTransactionState(db.getId(), id);
         Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
         Assertions.assertEquals(1000L + step, txn.getCommitTSO());
@@ -2446,6 +2497,9 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
         } finally {
             leg.setCommitTso(1000L + step);
+        }
+        if (loss != null) {
+            loss.check(global, db.getId(), txn);
         }
         Map<Long, Long> visible = new HashMap<>();
         global.finishTransaction(db.getId(), id, visible, new HashMap<>());
