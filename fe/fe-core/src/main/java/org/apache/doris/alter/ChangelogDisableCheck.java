@@ -60,9 +60,11 @@ public final class ChangelogDisableCheck {
         private final Database sourceDb;
         private final long epoch;
         private final long drops;
+        private final long consumerSequence;
         private final long readerVersion;
 
         CatalogCheck(Env env, Database db, long tableId) throws AnalysisException {
+            consumerSequence = Database.getConsumerChangeSequence();
             readerVersion = QeProcessorImpl.getChangelogReaderVersion(tableId);
             sourceDb = db;
             epoch = env.getEpoch();
@@ -253,7 +255,7 @@ public final class ChangelogDisableCheck {
         verifyNoLocalReaders(table.getId());
         catalogCheck.verify(env);
         requireDetached(consumers);
-        snapshot.verifyReaderActivity();
+        snapshot.verifyConsumerActivity();
         return snapshot;
     }
 
@@ -498,9 +500,7 @@ public final class ChangelogDisableCheck {
 
     private void verifyFinalState(Env env, ChangelogSwitchInfo job, long endTso, long intentEpoch,
             ActivityCheck activity, ChangelogDependencies.Registrations registrations) throws AnalysisException {
-        // Extend the registration observation through the local policy and activity checks.
         // Never walk the catalog while holding the source lock.
-        long changes = Database.getConsumerChangeSequence();
         registrations.verify(catalogCheck.catalog.getDbs());
         verifyNoLocalReaders(tableId);
         // Sample the whole source after the final catalog walk, using the original
@@ -528,13 +528,10 @@ public final class ChangelogDisableCheck {
             // Recheck the original leader and drop marker after the last activity read.
             // This only reads local state and does not enumerate the catalog under the lock.
             catalogCheck.verify(env);
-            if (changes != Database.getConsumerChangeSequence()) {
-                throw new AnalysisException("Consumer registration changed or IVM relation updated during disable");
-            }
         } finally {
             sourceTable.readUnlock();
         }
-        verifyReaderActivity();
+        verifyConsumerActivity();
         // Group dispatch can start and finish while the drop marker or reader
         // version is being checked. Do not resample the baseline or take a writer lock.
         if (!activity.noNewStarts()) {
@@ -544,9 +541,14 @@ public final class ChangelogDisableCheck {
 
     // Compare with the original preflight even after encoding. A completed reader is
     // absent from both query snapshots and cannot establish checkpoint retirement.
-    private void verifyReaderActivity() throws AnalysisException {
+    private void verifyConsumerActivity() throws AnalysisException {
         if (!QeProcessorImpl.unchangedChangelogReaders(tableId, catalogCheck.readerVersion)) {
             throw new AnalysisException("Changelog reader activity changed during disable for table " + tableId);
+        }
+        // Keep the same sequence across scans. Replay can enable and disable IVM on
+        // an existing view without changing the DB registration or final MV generation.
+        if (catalogCheck.consumerSequence != Database.getConsumerChangeSequence()) {
+            throw new AnalysisException("Consumer registration changed or IVM relation updated during disable");
         }
     }
 

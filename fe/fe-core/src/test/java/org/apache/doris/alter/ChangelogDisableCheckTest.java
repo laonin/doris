@@ -744,6 +744,98 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void transientStreamDuringTransactionScanInvalidatesPreflight() throws Exception {
+        commit(4, 2, EXPIRED);
+        Database other = new Database(8, "consumers");
+        Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(db, other));
+        OlapTableStream stream = sourceStream();
+        Mockito.doAnswer(call -> {
+            // The transaction scan precedes the first copy of the consumer database.
+            Assertions.assertTrue(other.registerTable(stream));
+            other.unregisterTable(stream.getId());
+            return List.of();
+        }).doReturn(List.of()).when(transactions).getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of());
+
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(stale.getMessage().contains("Consumer registration changed"), stale.getMessage());
+        Assertions.assertTrue(other.getTables().isEmpty());
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+    }
+
+    @Test
+    void transientStreamBetweenPreflightAndRecheckRequiresFreshInspection() throws Exception {
+        commit(4, 2, EXPIRED);
+        Database other = new Database(8, "consumers");
+        Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(db, other));
+        ChangelogDisableCheck before = check();
+        OlapTableStream stream = sourceStream();
+        Assertions.assertTrue(other.registerTable(stream));
+        other.unregisterTable(stream.getId());
+        Assertions.assertTrue(other.getTables().isEmpty());
+
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> before.recheck(env, db, table, ExternalConsumers.DETACHED));
+        Assertions.assertTrue(stale.getMessage().contains("Consumer registration changed"), stale.getMessage());
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogDisableCheck.preflight(env, db, table));
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+    }
+
+    @Test
+    void transientIvmModeDuringEncodingInvalidatesDecisionEvenWithSameGeneration() throws Exception {
+        commit(4, 2, EXPIRED);
+        Database other = new Database(8, "consumers");
+        MTMV mv = new MTMV();
+        mv.setId(23);
+        table.setQualifiedDbName("source");
+        mv.setRelation(new MTMVRelation(Set.of(new BaseTableInfo(table, 1L)), null, null, null, null));
+        other.getIdToTableRef().put(mv.getId(), mv);
+        Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(db, other));
+        long registration = other.getConsumerRegistrationVersion();
+        long generation = mv.getChangelogRelationVersion();
+        IvmInfo enabled = new IvmInfo();
+        enabled.setEnableIvm(true);
+
+        rejectDuringEncoding(() -> {
+            mv.alterIvmInfo(enabled);
+            AnalysisException active = Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogDependencies.checkInternal(1L, 2L, List.of(db, other)));
+            Assertions.assertTrue(active.getMessage().contains("depends on this table"), active.getMessage());
+            mv.alterIvmInfo(new IvmInfo());
+            Assertions.assertEquals(registration, other.getConsumerRegistrationVersion());
+            Assertions.assertEquals(generation, mv.getChangelogRelationVersion());
+        }, ExternalConsumers.DETACHED, "IVM relation updated");
+
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+        Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+    }
+
+    @Test
+    void streamJoiningDuringFinalReaderCheckInvalidatesEncodedDecision() throws Exception {
+        Database other = new Database(8, "consumers");
+        Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(db, other));
+        OlapTableStream stream = sourceStream();
+        try (MockedStatic<QeProcessorImpl> readers = Mockito.mockStatic(
+                QeProcessorImpl.class, Mockito.CALLS_REAL_METHODS)) {
+            rejectDuringEncoding(() -> {
+                // Only intercept the reader check after the journal bytes have been produced.
+                long id = table.getId();
+                long version = QeProcessorImpl.getChangelogReaderVersion(id);
+                readers.when(() -> QeProcessorImpl.unchangedChangelogReaders(id, version)).thenAnswer(call -> {
+                    Assertions.assertTrue(other.registerTable(stream));
+                    return call.callRealMethod();
+                });
+            }, ExternalConsumers.DETACHED, "Consumer registration changed");
+        }
+        Assertions.assertSame(stream, other.getTableNullable(stream.getId()));
+        AnalysisException active = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(active.getMessage().contains("consumers.late"), active.getMessage());
+    }
+
+    @Test
     void transientCrossDatabaseStreamInvalidatesEncodedDecision() throws Exception {
         Database other = new Database(8, "consumers");
         Mockito.when(env.getInternalCatalog().getDbs()).thenReturn(List.of(db, other));
