@@ -92,7 +92,8 @@ final class ChangelogDependencies {
             // Reading a later DB or view may overlap a mutation in an earlier one.
             // Another walk of the same maps would only move that race.
             if (changes != Database.getConsumerChangeSequence()) {
-                throw new AnalysisException("Consumer registration changed or IVM relation updated during verification");
+                throw new AnalysisException(
+                        "Consumer registration changed or IVM relation updated during verification");
             }
         }
     }

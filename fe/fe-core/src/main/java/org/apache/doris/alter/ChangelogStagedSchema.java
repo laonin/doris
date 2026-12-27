@@ -172,7 +172,8 @@ public final class ChangelogStagedSchema {
         return staged;
     }
 
-    public static ChangelogStagedSchema restoreDescriptor(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
+    public static ChangelogStagedSchema restoreDescriptor(OlapTable table, ChangelogSwitchInfo job)
+            throws AnalysisException {
         int hash = frozenSchemaHash(job);
         ChangelogStagedSchema staged = capture(table, job.getTarget(), job.getPlacement().getIndexId(),
                 hash, job.getPartitionVersions(), false).build();
