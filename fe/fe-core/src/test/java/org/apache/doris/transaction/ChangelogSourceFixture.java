@@ -49,17 +49,23 @@ public final class ChangelogSourceFixture {
     // Use the real report filter and transaction journal fields. Simulate only
     // the successful backend replies and the subsequent visibility notification.
     public static boolean reportAfterSwitch(TransactionState txn, OlapTable table, long partition) {
+        return reportAfterSwitch(txn, table, Set.of(partition));
+    }
+
+    public static boolean reportAfterSwitch(TransactionState txn, OlapTable table, Set<Long> partitions) {
         table.writeLock();
         try {
             var reports = txn.collectChangelogReports(table);
             if (reports == null) {
                 return false;
             }
-            var base = table.getPartition(partition).getBaseIndex();
-            for (var tablet : base.getTablets()) {
-                for (var replica : tablet.getReplicas()) {
-                    reports.add(base.getId(), partition, tablet.getId(), replica.getBackendIdWithoutException(),
-                            replica);
+            for (long partition : partitions) {
+                var base = table.getPartition(partition).getBaseIndex();
+                for (var tablet : base.getTablets()) {
+                    for (var replica : tablet.getReplicas()) {
+                        reports.add(base.getId(), partition, tablet.getId(), replica.getBackendIdWithoutException(),
+                                replica);
+                    }
                 }
             }
             reports.finish();
@@ -73,9 +79,14 @@ public final class ChangelogSourceFixture {
     }
 
     public static void publish(TransactionState txn, long table, long partition, long version, long tso) {
+        publish(txn, table, Map.of(partition, version), tso);
+    }
+
+    public static void publish(TransactionState txn, long table, Map<Long, Long> versions, long tso) {
         TableCommitInfo commit = new TableCommitInfo(table);
         commit.setCommitTSO(tso);
-        commit.addPartitionCommitInfo(new PartitionCommitInfo(partition, "", version, 1, false, tso));
+        versions.forEach((id, version) ->
+                commit.addPartitionCommitInfo(new PartitionCommitInfo(id, "", version, 1, false, tso)));
         txn.putIdToTableCommitInfo(table, commit);
         txn.setErrorReplicas(Set.of());
         txn.setCommitTSO(tso);

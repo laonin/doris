@@ -3507,29 +3507,44 @@ class ChangelogStagedSchemaTest {
         boolean alias;
         Runnable afterRead = () -> {};
 
-        @SuppressWarnings("unchecked")
         InstalledRecovery() throws Exception {
+            this(false);
+        }
+
+        @SuppressWarnings("unchecked")
+        InstalledRecovery(boolean split) throws Exception {
             events = new EventPass();
             env = events.env;
             table = events.table;
             var state = beforeSwitch(events, 98);
             var decision = events.observe().activation;
             Assertions.assertTrue(replayActivation(table, decision));
-            Assertions.assertTrue(ChangelogSourceFixture.reportAfterSwitch(state, table, 4));
-            ChangelogSourceFixture.publish(state, 2, 4, 44, 502);
+            var versions = split ? Map.of(4L, 44L, 5L, 52L) : Map.of(4L, 44L);
+            Assertions.assertTrue(ChangelogSourceFixture.reportAfterSwitch(state, table, versions.keySet()));
+            ChangelogSourceFixture.publish(state, 2, versions, 502);
             retained = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class);
             job = table.captureChangelogActivation(decision.getPeriodId()).getPrepared();
             var part = table.getPartition(4);
             part.setNextVersion(45);
             part.setVisibleVersionAndTime(44, 123462, 502);
+            if (split) {
+                // The second partition already reported the original event before failover.
+                var other = table.getPartition(5);
+                other.setNextVersion(53);
+                other.setVisibleVersionAndTime(52, 123462, 502);
+                var child = other.getIndex(job.getPlacement().getIndexId());
+                for (var replica : child.getTablets().get(0).getReplicas()) {
+                    replica.updateVersion(52);
+                }
+            }
             var txns = env.getGlobalTransactionMgr();
             Mockito.when(txns.getTransactionState(1L, 98L)).thenReturn(retained);
             Mockito.doAnswer(call -> {
                 Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
                 table.writeUnlock();
                 ChangelogSourceWindow cursor = call.getArgument(1);
-                Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), cursor.getAfter());
-                Assertions.assertEquals(Map.of(4L, 44L, 5L, 51L), cursor.getUpper());
+                Assertions.assertEquals(Map.of(4L, 43L, 5L, split ? 52L : 51L), cursor.getAfter());
+                Assertions.assertEquals(Map.of(4L, 44L, 5L, split ? 52L : 51L), cursor.getUpper());
                 return ChangelogSourceFixture.readRetained(job, cursor, retained);
             }).when(txns).readChangelogWindow(Mockito.same(job), Mockito.any());
             var cluster = Mockito.mock(SystemInfoService.class);
@@ -3561,7 +3576,7 @@ class ChangelogStagedSchemaTest {
                 var peer = new TNetworkAddress(node.getHost(), 50304);
                 var grant = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
                 Assertions.assertEquals(wire, grant.getInspection());
-                Assertions.assertEquals(44, wire.getVisibleVersion());
+                Assertions.assertEquals(versions.get(wire.getPartitionId()).longValue(), wire.getVisibleVersion());
                 Assertions.assertEquals(502, wire.getCommitTso());
                 Assertions.assertFalse(wire.isSetBaseOnly());
                 long id = wire.getBaseReplicaId();
@@ -3577,7 +3592,7 @@ class ChangelogStagedSchemaTest {
                 return result;
             });
             Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> {
-                Assertions.assertEquals(2, reads.size());
+                Assertions.assertEquals(split ? 4 : 2, reads.size());
                 Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
                 table.writeUnlock();
                 TChangelogDeriveRequest wire = call.getArgument(0);
@@ -3585,7 +3600,7 @@ class ChangelogStagedSchemaTest {
                 Assertions.assertFalse(read.isSetDispatch());
                 Assertions.assertFalse(read.isSetBaseOnly());
                 Assertions.assertEquals(502, wire.getEventTso());
-                Assertions.assertEquals(43, wire.getPrefixVersion());
+                Assertions.assertEquals(read.getPartitionId() == 4 ? 43 : 51, wire.getPrefixVersion());
                 Assertions.assertEquals(decision.getStartTso(), wire.getLowerBound());
                 var node = nodes.get(read.getBackendId());
                 var peer = new TNetworkAddress(node.getHost(), 50304);
@@ -3625,6 +3640,83 @@ class ChangelogStagedSchemaTest {
                 Assertions.assertEquals(43, replica.getVersion());
             }
             return recovery.lastPass(job);
+        }
+    }
+
+    @Test
+    void laterCrossPartitionEventCannotBlockTheFirstCompleteHandoff() throws Exception {
+        var pass = new InstalledRecovery();
+        pass.acknowledge = true;
+        var other = pass.table.getPartition(5);
+        other.setNextVersion(53);
+        other.setVisibleVersionAndTime(52, 123465, 503);
+        var part = pass.table.getPartition(4);
+        part.setNextVersion(46);
+        part.setVisibleVersionAndTime(45, 123465, 503);
+        var later = pass.events.published(99, Map.of(4L, 45L, 5L, 52L), 503);
+        Mockito.when(later.isBaseOnly()).thenReturn(false);
+        Mockito.when(later.getCommitTso()).thenReturn(503L);
+        var original = ChangelogSourceFixture.retained(pass.retained, pass.job);
+        var pages = ChangelogSourceFixture.indexed(pass.job, Map.of(98L, original, 99L, later));
+        var txns = pass.env.getGlobalTransactionMgr();
+        Mockito.doAnswer(call -> {
+            ChangelogSourceWindow cursor = call.getArgument(1);
+            Assertions.assertEquals(Map.of(4L, 44L, 5L, 52L), cursor.getUpper());
+            return pages.read(cursor);
+        }).when(txns).readChangelogWindow(Mockito.same(pass.job), Mockito.any());
+        Assertions.assertTrue(pass.visit().contains("event receipts verified"));
+        Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(pass.deliveries));
+    }
+
+    @Test
+    void installedReportCannotHideMissingOrConflictingTransactionLeg() throws Exception {
+        var pass = new InstalledRecovery(true);
+        var decision = pass.table.captureChangelogActivation(pass.job.getJobId());
+        var after = Map.of(4L, 43L, 5L, 53L);
+        var upper = Map.of(4L, 44L, 5L, 53L);
+        var cursor = ChangelogSourceWindow.forHandoff(decision, after, upper);
+        var original = ChangelogSourceFixture.retained(pass.retained, pass.job);
+        var batch = ChangelogSourceFixture.read(pass.job, cursor, Map.of(98L, original));
+        Assertions.assertEquals(Map.of(98L, original), batch.getOrdered());
+        Assertions.assertEquals(upper, batch.getNext().getAfter(), "a later report cannot move backwards");
+
+        var privatePage = ChangelogSourceWindow.freeze(pass.job, after, upper, decision.getStartTso());
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogSourceFixture.read(pass.job, privatePage, Map.of(98L, original)));
+        var alias = pass.events.published(100, Map.of(5L, 52L), 503);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogSourceFixture.read(pass.job, cursor, Map.of(98L, original, 100L, alias)));
+        for (long version : List.of(51L, 54L)) {
+            var invalid = pass.events.published(98, Map.of(4L, 44L, 5L, version), 502);
+            Mockito.when(invalid.isBaseOnly()).thenReturn(false);
+            Mockito.when(invalid.getCommitTso()).thenReturn(502L);
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogSourceFixture.read(pass.job, cursor, Map.of(98L, invalid)));
+        }
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogSourceWindow.forHandoff(decision, after, Map.of(4L, 45L, 5L, 53L)));
+    }
+
+    @Test
+    void partialPartitionReportStillRequiresAllOriginalEventReceipts() throws Exception {
+        var pass = new InstalledRecovery(true);
+        pass.acknowledge = true;
+        pass.lostDelivery = 2;
+        pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertEquals(4, pass.reads.size());
+        Assertions.assertTrue(pass.recovery.lastPass(pass.job).contains("event publication unconfirmed"));
+        pass.reads.clear();
+        pass.deliveries.clear();
+        pass.lostDelivery = 0;
+        pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertEquals(4, pass.reads.size());
+        Assertions.assertEquals(pass.job.getPlacement().getPairs().keySet(), Set.copyOf(pass.deliveries));
+        Assertions.assertTrue(pass.recovery.lastPass(pass.job).contains("event receipts verified"));
+        for (long id : List.of(4L, 5L)) {
+            var child = pass.table.getPartition(id).getIndex(pass.job.getPlacement().getIndexId());
+            for (var replica : child.getTablets().get(0).getReplicas()) {
+                Assertions.assertEquals(id == 4 ? 43 : 52, replica.getVersion());
+            }
         }
     }
 

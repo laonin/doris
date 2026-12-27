@@ -45,14 +45,16 @@ public final class ChangelogSourceWindow {
     private final Map<Long, Long> upper;
     private final long lastTso;
     private final Map<Long, Long> visibilityLimits;
+    private final Map<Long, Long> installedCut;
 
     private ChangelogSourceWindow(ChangelogSwitchInfo job, Map<Long, Long> after, Map<Long, Long> upper,
             long lastTso) {
-        this(job, after, upper, lastTso, Map.of());
+        this(job, after, upper, lastTso, Map.of(), Map.of());
     }
 
     private ChangelogSourceWindow(ChangelogSwitchInfo job, Map<Long, Long> after, Map<Long, Long> upper,
-            long lastTso, Map<Long, Long> visibilityLimits) {
+            long lastTso, Map<Long, Long> visibilityLimits, Map<Long, Long> installedCut) {
+        this.installedCut = Map.copyOf(installedCut);
         this.visibilityLimits = Map.copyOf(visibilityLimits);
         this.job = job;
         this.after = Map.copyOf(after);
@@ -75,6 +77,27 @@ public final class ChangelogSourceWindow {
             }
         }
         return new ChangelogSourceWindow(job, cut, upper, lowerBound - 1);
+    }
+
+    // Sample one head per partition. Reading a second transaction could require
+    // another version beyond this sample, even when the first is fully known.
+    public static ChangelogSourceWindow forHandoff(ChangelogSwitchInfo.ActivationDecision decision,
+            Map<Long, Long> after, Map<Long, Long> upper) throws AnalysisException {
+        long lower = decision.getStartTso();
+        for (long last : decision.getLastCommits().values()) {
+            lower = Math.max(lower, Math.addExact(last, 1L));
+        }
+        var window = freeze(decision.getPrepared(), after, upper, lower);
+        var cut = decision.getCommitted();
+        if (cut.isEmpty() || !cut.keySet().equals(window.after.keySet())) {
+            throw new AnalysisException("Incomplete installed changelog cut");
+        }
+        for (var entry : window.after.entrySet()) {
+            if (entry.getValue() < cut.get(entry.getKey()) || window.upper.get(entry.getKey()) - entry.getValue() > 1) {
+                throw new AnalysisException("Invalid installed changelog frontier");
+            }
+        }
+        return new ChangelogSourceWindow(window.job, window.after, window.upper, window.lastTso, Map.of(), cut);
     }
 
     /** Extend a fully acknowledged range without moving the lower cut or resetting event order. */
@@ -109,7 +132,7 @@ public final class ChangelogSourceWindow {
             }
         }
         return limits.isEmpty() && visibilityLimits.isEmpty() ? this
-                : new ChangelogSourceWindow(job, after, upper, lastTso, limits);
+                : new ChangelogSourceWindow(job, after, upper, lastTso, limits, installedCut);
     }
 
     public Map<Long, Long> getAfter() {
@@ -266,6 +289,27 @@ public final class ChangelogSourceWindow {
         heads.computeIfAbsent(head.tso, ignored -> new HashSet<>()).add(partition);
     }
 
+    // A lost reply can leave some partitions reporting the event and others
+    // still one version behind. Revisit every original leg, including the ones
+    // already reported. Only those at the frontier can move the cursor.
+    private boolean matchesHeads(Published source, Set<Long> heads) {
+        Map<Long, Long> versions = source.getVersions();
+        if (installedCut.isEmpty()) {
+            return versions.keySet().equals(heads);
+        }
+        if (source.isBaseOnly() || !versions.keySet().containsAll(heads)) {
+            return false;
+        }
+        for (var leg : versions.entrySet()) {
+            long id = leg.getKey();
+            Long cut = installedCut.get(id);
+            if (cut == null || leg.getValue() <= cut || (!heads.contains(id) && leg.getValue() > after.get(id))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     Batch read(ChangelogSwitchInfo current, Index index, Map<Long, TransactionState> retained)
             throws AnalysisException {
         if (current != job) {
@@ -285,14 +329,15 @@ public final class ChangelogSourceWindow {
             long txn = index.require(new Key(job.getTableId(), partition, through.get(partition) + 1)).txn;
             TransactionState state = retained.get(txn);
             Published source = state == null ? null : state.getPublishedChangelogSource(job);
-            // All legs must be at the frontier, inside the same cut, with one unique TSO.
+            // Require the entire original transaction with one unique TSO.
             if (source == null || source.getEventTso() != first.getKey()
-                    || !source.getVersions().keySet().equals(first.getValue()) || ordered.containsKey(txn)) {
+                    || !matchesHeads(source, first.getValue()) || ordered.containsKey(txn)) {
                 throw new AnalysisException("Missing or inconsistent changelog manifest for transaction " + txn);
             }
             boolean atLimit = false;
             for (var leg : source.getVersions().entrySet()) {
-                if (leg.getValue() != through.get(leg.getKey()) + 1
+                boolean head = first.getValue().contains(leg.getKey());
+                if ((head && leg.getValue() != through.get(leg.getKey()) + 1)
                         || index.require(new Key(job.getTableId(), leg.getKey(), leg.getValue())).txn != txn) {
                     throw new AnalysisException("Non-contiguous changelog transaction " + txn);
                 }
@@ -301,10 +346,12 @@ public final class ChangelogSourceWindow {
             ordered.put(txn, source);
             sampled.put(txn, state);
             previous = first.getKey();
-            through.putAll(source.getVersions());
+            for (long id : first.getValue()) {
+                through.put(id, source.getVersions().get(id));
+            }
             // Stop only after consuming the complete transaction. Once a partition's
             // next head is invisible it could precede every other known head.
-            if (ordered.size() == PAGE_SIZE || atLimit) {
+            if (!installedCut.isEmpty() || ordered.size() == PAGE_SIZE || atLimit) {
                 break;
             }
             for (var leg : source.getVersions().entrySet()) {

@@ -430,11 +430,7 @@ public final class ChangelogPublish {
             // A later native dual write is not in the staged-source index. Do not
             // scan across it or mistake its success for a receipt for the gap.
             visible.replaceAll((id, high) -> high.equals(after.get(id)) ? high : after.get(id) + 1);
-            long lower = projection.startTso;
-            for (long last : installed.getLastCommits().values()) {
-                lower = Math.max(lower, Math.addExact(last, 1L));
-            }
-            return ChangelogSourceWindow.freeze(installed.getPrepared(), after, visible, lower);
+            return ChangelogSourceWindow.forHandoff(installed, after, visible);
         }
 
         private boolean stillPublished() {
@@ -512,8 +508,9 @@ public final class ChangelogPublish {
                 if (latest == null || !window.getAfter().equals(latest.getAfter())) {
                     return null;
                 }
-                var replay = txns.readChangelogWindow(job, window);
-                if (replay == null || !ChangelogInspection.sameHandoff(source, replay.getOrdered().get(txn))
+                var replay = txns.readChangelogWindow(job, latest);
+                if (replay == null || replay.getOrdered().size() != 1
+                        || !ChangelogInspection.sameHandoff(source, replay.getOrdered().get(txn))
                         || txns.getTransactionState(projection.dbId, txn) != state || !stillPublished()) {
                     return null;
                 }
