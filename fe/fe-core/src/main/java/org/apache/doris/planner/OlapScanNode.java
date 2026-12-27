@@ -554,6 +554,8 @@ public class OlapScanNode extends ScanNode {
         maxVersion = Math.max(maxVersion, visibleVersion);
         sqlCachePartitionVersions.put(partition.getId(), visibleVersion);
 
+        boolean recordedChangelog = olapTable instanceof OlapChangelogTableWrapper
+                && changelogBinding.hasRecordingPeriod();
         int useFixReplica = -1;
         boolean skipMissingVersion = false;
         ConnectContext context = ConnectContext.get();
@@ -564,6 +566,11 @@ public class OlapScanNode extends ScanNode {
             if (useFixReplica == -1
                     && context.getState().isNereids() && context.getSessionVariable().getEnableQueryCache()) {
                 useFixReplica = 0;
+            }
+            // A checkpoint covers every selected bucket at the partition version. The BE can
+            // also skip missing versions, so changing only the FE replica selection is insufficient.
+            if (recordedChangelog && context.getSessionVariable().skipMissingVersion) {
+                throw new UserException("Changelog scans with a recording period cannot use skip_missing_version");
             }
             // if use_fix_replica is set to true, set skip_missing_version to false
             skipMissingVersion = useFixReplica == -1 && context.getSessionVariable().skipMissingVersion;
@@ -648,7 +655,7 @@ public class OlapScanNode extends ScanNode {
             locations.setLocations(new ArrayList<>(replicas.size()));
             paloRange.setHosts(new ArrayList<>(replicas.size()));
             if (replicas.isEmpty()) {
-                if (context.getSessionVariable().skipBadTablet) {
+                if (!recordedChangelog && context.getSessionVariable().skipBadTablet) {
                     continue;
                 }
                 LOG.warn("no queryable replica found in tablet {}. visible version {}", tabletId, visibleVersion);
@@ -796,7 +803,7 @@ public class OlapScanNode extends ScanNode {
                     errs.add(err);
                     continue;
                 }
-                if (olapTable instanceof OlapChangelogTableWrapper && changelogBinding.hasRecordingPeriod()) {
+                if (recordedChangelog) {
                     // A restore can rewind this replica, and a report can change its disk in place.
                     changelogReplicas.add(new OlapChangelogTableWrapper.ScanReplica(partition.getId(), tablet,
                             backendId, replica, tabletVisibleVersion, replica.getPathHash()));

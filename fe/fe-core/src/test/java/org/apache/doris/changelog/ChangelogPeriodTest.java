@@ -42,6 +42,7 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.View;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
@@ -690,6 +691,85 @@ class ChangelogPeriodTest {
         });
     }
 
+    private static void publishFirstReopenedChange(OlapTable table) {
+        Partition partition = table.getPartition(4);
+        table.writeLock();
+        try {
+            for (var index : List.of(partition.getBaseIndex(), partition.getIndex(21))) {
+                for (var tablet : index.getTablets()) {
+                    tablet.getReplicaByBackendId(9).updateVersion(41);
+                }
+            }
+            partition.setNextVersion(42);
+            partition.updateVisibleVersionAndTime(41, 123457, REOPEN + 1);
+        } finally {
+            table.writeUnlock();
+        }
+    }
+
+    @Test
+    void reopenedCheckpointCannotSkipAnUnavailableBucket() throws Exception {
+        var args = resumeRead(103L, REOPEN).getScanParams();
+        withReopenedScan((table, registry, previous, current, node) -> {
+            publishFirstReopenedChange(table);
+            ConnectContext.get().getSessionVariable().skipBadTablet = true;
+            var complete = newReopenedScan(table, args);
+            Assertions.assertDoesNotThrow(complete::init);
+            Assertions.assertEquals(2, complete.getScanRangeLocations(0).size());
+
+            table.writeLock();
+            try {
+                current.getReplicaByBackendId(9).setBad(true);
+            } finally {
+                table.writeUnlock();
+            }
+            var retry = newReopenedScan(table, args);
+            var error = Assertions.assertThrows(UserException.class, retry::init);
+            Assertions.assertTrue(error.getMessage().contains("no queryable replica found in tablet: "
+                    + current.getId()), error.getMessage());
+        });
+    }
+
+    @Test
+    void reopenedCheckpointCannotLowerOneBucketVersion() throws Exception {
+        var args = resumeRead(103L, REOPEN).getScanParams();
+        withReopenedScan((table, registry, previous, current, node) -> {
+            Partition partition = table.getPartition(4);
+            publishFirstReopenedChange(table);
+            table.writeLock();
+            try {
+                current.getReplicaByBackendId(9).updateVersionForRestore(40);
+            } finally {
+                table.writeUnlock();
+            }
+            // The open-ended read includes the first new commit. Reading versions 41 and 40
+            // with the same exclusive end would allow the checkpoint to pass the missing change.
+            Assertions.assertEquals(41, partition.getVisibleVersion());
+            Assertions.assertEquals(40, registry.getReplica(current.getId(), 9).getVersion());
+            ConnectContext.get().getSessionVariable().skipMissingVersion = true;
+            var retry = newReopenedScan(table, args);
+            var error = Assertions.assertThrows(UserException.class, retry::init);
+            Assertions.assertTrue(error.getMessage().contains("skip_missing_version"), error.getMessage());
+        });
+    }
+
+    @Test
+    void reopenedCheckpointRejectsBadReplicaOnRedispatch() throws Exception {
+        withReopenedScan((table, registry, previous, current, node) -> {
+            Replica live = current.getReplicaByBackendId(9);
+            // A report with used=false marks the same replica bad without rewinding its version.
+            table.writeLock();
+            try {
+                Assertions.assertTrue(live.setBad(true));
+            } finally {
+                table.writeUnlock();
+            }
+            Assertions.assertSame(live, registry.getReplica(current.getId(), 9));
+            Assertions.assertTrue(live.checkVersionCatchUp(40, false));
+            assertStaleDispatch(node);
+        });
+    }
+
     @Test
     void reopenedCheckpointRequiresReplicaAtPlannedReadVersion() throws Exception {
         var args = resumeRead(103L, REOPEN).getScanParams();
@@ -697,18 +777,7 @@ class ChangelogPeriodTest {
             Partition partition = table.getPartition(4);
             Replica live = current.getReplicaByBackendId(9);
             // Publish the first change after reopening, then plan a second read of the same bucket.
-            table.writeLock();
-            try {
-                for (var index : List.of(partition.getBaseIndex(), partition.getIndex(21))) {
-                    for (var tablet : index.getTablets()) {
-                        tablet.getReplicaByBackendId(9).updateVersion(41);
-                    }
-                }
-                partition.setNextVersion(42);
-                partition.updateVisibleVersionAndTime(41, 123457, REOPEN + 1);
-            } finally {
-                table.writeUnlock();
-            }
+            publishFirstReopenedChange(table);
             var resumed = newReopenedScan(table, args);
             Assertions.assertDoesNotThrow(resumed::init);
             resumed.finalizeForNereids();

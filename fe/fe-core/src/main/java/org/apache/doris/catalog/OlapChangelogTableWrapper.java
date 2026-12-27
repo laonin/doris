@@ -147,6 +147,7 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
                         || (replicaSchemaHash != -1 && replicaSchemaHash != companionSchemaHash)
                         || (route.pathHash() != -1 && route.replica().getPathHash() != route.pathHash())
                         || route.tablet().getReplicaByBackendId(route.backendId()) != route.replica()
+                        || route.replica().isBad()
                         || !route.replica().checkVersionCatchUp(route.readVersion(), false)) {
                     throw staleScan();
                 }
