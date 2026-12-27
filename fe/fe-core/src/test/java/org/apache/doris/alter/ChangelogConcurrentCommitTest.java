@@ -2189,7 +2189,16 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 3);
     }
 
+    @Test
+    void successorPublishesLastCommittedWriterWithoutAdvancingTheGap() throws Exception {
+        checkStreamAfterReplay(true, 3, true);
+    }
+
     private void checkStreamAfterReplay(boolean sealed, int followups) throws Exception {
+        checkStreamAfterReplay(sealed, followups, false);
+    }
+
+    private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2261,7 +2270,15 @@ class ChangelogConcurrentCommitTest {
                 Mockito.when(clock.getTSO()).thenReturn(1000L + step);
                 Deencapsulation.setField(env, "tsoService", clock);
                 try {
-                    following.add(publishNextWriter(global, db, table, a, b, step));
+                    long writer = beginStream(global, db, table, "native_after_old_stream_" + step);
+                    global.registerWriteSchema(db.getId(), writer, plan(db, table, writer));
+                    commitMapped(global, db, table, writer);
+                    var current = global.getTransactionState(db.getId(), writer);
+                    Assertions.assertEquals(TransactionStatus.COMMITTED, current.getTransactionStatus());
+                    if (!restart || step != followups) {
+                        publishNextWriter(global, db, table, a, b, step, writer);
+                    }
+                    following.add(current);
                 } finally {
                     Deencapsulation.setField(env, "tsoService", original);
                 }
@@ -2284,6 +2301,14 @@ class ChangelogConcurrentCommitTest {
             for (var later : following) {
                 String latest = GsonUtils.GSON.toJson(later);
                 manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(latest, TransactionState.class));
+                if (restart && later == following.get(followups - 1)) {
+                    long writer = later.getTransactionId();
+                    var recovered = manager.getTransactionState(db2.getId(), writer);
+                    Assertions.assertEquals(later.getChangelogWriteMappings(writer),
+                            recovered.getChangelogWriteMappings(writer));
+                    publishNextWriter(manager, db2, restored, a, b, followups, writer);
+                    latest = GsonUtils.GSON.toJson(recovered);
+                }
                 manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(latest, TransactionState.class));
             }
             var after = Map.of(first.getId(), a, second.getId(), b);
@@ -2318,11 +2343,8 @@ class ChangelogConcurrentCommitTest {
         }
     }
 
-    private TransactionState publishNextWriter(GlobalTransactionMgr global, Database db, OlapTable table,
-            long a, long b, int step) throws Exception {
-        long id = beginStream(global, db, table, "native_after_old_stream_" + step);
-        global.registerWriteSchema(db.getId(), id, plan(db, table, id));
-        commitMapped(global, db, table, id);
+    private void publishNextWriter(GlobalTransactionMgr global, Database db, OlapTable table,
+            long a, long b, int step, long id) throws Exception {
         var txn = global.getTransactionState(db.getId(), id);
         Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
         Assertions.assertEquals(1000L + step, txn.getCommitTSO());
@@ -2397,7 +2419,6 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertTrue(child.getLastSuccessVersion() <= prior.get(part.getId()));
             Assertions.assertTrue(child.getLastFailedVersion() < 0);
         }
-        return txn;
     }
 
     @Test
