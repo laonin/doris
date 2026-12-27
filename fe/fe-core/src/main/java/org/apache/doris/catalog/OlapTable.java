@@ -677,8 +677,16 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     // fixes both the period and its first logical tick independently of the archive.
     public boolean conflictsWithChangelogActivation() {
         ActivationDecision installed = installedChangelogActivation;
-        return installed != null && (installed.getPeriodId() != changelogPeriodId
-                || installed.getStartTso() != changelogPeriodStartTso);
+        if (installed == null) {
+            return false;
+        }
+        // Image restore bypasses the journal reader. Check the original job and frozen
+        // boundary even if the table and decision agree, without walking all partitions.
+        ChangelogSwitchInfo prepared = installed.getPrepared();
+        return installed.getPeriodId() != changelogPeriodId || installed.getStartTso() != changelogPeriodStartTso
+                || prepared == null || prepared.getTableId() != getId() || prepared.getJobId() != changelogPeriodId
+                || prepared.getFrozenCut() == null
+                || prepared.getFrozenCut().getLowerBound() != changelogPeriodStartTso;
     }
 
     // Under the table lock. A generation increase alone can be a retry or a shorter TTL.

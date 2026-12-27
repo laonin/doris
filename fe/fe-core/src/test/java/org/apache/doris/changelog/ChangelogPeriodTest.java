@@ -1008,6 +1008,82 @@ class ChangelogPeriodTest {
     }
 
     @Test
+    void restoredResumeCannotMoveBothStartCopiesIntoTheGap() throws Exception {
+        OlapTable table = closed();
+        reopen(table);
+        var image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        var decision = image.getAsJsonObject("installedChangelogActivation");
+        var cut = decision.getAsJsonObject("prepared").getAsJsonObject("frozenCut");
+        Assertions.assertEquals(REOPEN, cut.get("lowerBound").getAsLong());
+        var cursor = resumeRead(103L, GAP);
+        OlapTable intact = GsonUtils.GSON.fromJson(image.deepCopy(), OlapTable.class);
+        AnalysisException gap = Assertions.assertThrows(AnalysisException.class,
+                () -> bindScan(intact, cursor, FOLLOWING));
+        Assertions.assertTrue(gap.getMessage().contains("outside the current recording period"), gap.getMessage());
+        var fresh = bindScan(intact, resumeRead(103L, REOPEN), FOLLOWING);
+        Assertions.assertEquals(Pair.of(REOPEN, null),
+                ((OlapChangelogTableWrapper) fresh.getTable()).getPartitionOffset(5));
+
+        // Both copies agree and follow the archived end at GAP - 1. Only the frozen cut
+        // proves that the requested logical tick was never recorded.
+        image.addProperty("changelogPeriodStartTso", GAP);
+        decision.addProperty("startTso", GAP);
+        OlapTable restored = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        Assertions.assertFalse(restored.conflictsWithRetiredChangelog());
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> bindScan(restored, cursor, FOLLOWING));
+        Assertions.assertTrue(stale.getMessage().contains("conflicts with installed activation"), stale.getMessage());
+        Assertions.assertTrue(stale.getMessage().contains("Re-snapshot"), stale.getMessage());
+        rejected(restored, exact(103, GAP, FOLLOWING), FOLLOWING, "conflicts with installed activation");
+    }
+
+    @Test
+    void restoredResumeCannotRelabelThePreparedJob() throws Exception {
+        OlapTable table = closed();
+        reopen(table);
+        var image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        Assertions.assertNotNull(image.remove("retiredChangelogs"));
+        var decision = image.getAsJsonObject("installedChangelogActivation");
+        Assertions.assertEquals(103L, decision.getAsJsonObject("prepared").get("job").getAsLong());
+        // TAIL_REQUEST is inside the new time range. The old checkpoint must still fail
+        // when both outer period IDs say 101 but the prepared job is 103.
+        image.addProperty("changelogPeriodId", 101L);
+        decision.addProperty("periodId", 101L);
+        OlapTable restored = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        var cursor = resumeRead(101L, TAIL_REQUEST);
+        AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                () -> bindScan(restored, cursor, TAIL_REQUEST));
+        Assertions.assertTrue(stale.getMessage().contains("conflicts with installed activation"), stale.getMessage());
+        Assertions.assertTrue(stale.getMessage().contains("Re-snapshot"), stale.getMessage());
+    }
+
+    @Test
+    void restoredResumeDistinguishesLegacyAndIncompleteDecisions() throws Exception {
+        OlapTable table = closed();
+        reopen(table);
+        var image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        var legacy = image.deepCopy();
+        Assertions.assertNotNull(legacy.remove("installedChangelogActivation"));
+        OlapTable compatible = GsonUtils.GSON.fromJson(legacy, OlapTable.class);
+        var range = exact(103, REOPEN, FOLLOWING);
+        Assertions.assertEquals(Pair.of(REOPEN, FOLLOWING), scan(compatible, range, FOLLOWING));
+        rejected(compatible, exact(103, GAP, FOLLOWING), FOLLOWING, "outside the current recording period");
+
+        var decision = image.getAsJsonObject("installedChangelogActivation");
+        var prepared = decision.getAsJsonObject("prepared");
+        prepared.addProperty("table", table.getId() + 1);
+        rejected(GsonUtils.GSON.fromJson(image.deepCopy(), OlapTable.class), range, FOLLOWING,
+                "conflicts with installed activation");
+        prepared.addProperty("table", table.getId());
+        Assertions.assertNotNull(prepared.remove("frozenCut"));
+        rejected(GsonUtils.GSON.fromJson(image.deepCopy(), OlapTable.class), range, FOLLOWING,
+                "conflicts with installed activation");
+        Assertions.assertNotNull(decision.remove("prepared"));
+        rejected(GsonUtils.GSON.fromJson(image, OlapTable.class), range, FOLLOWING,
+                "conflicts with installed activation");
+    }
+
+    @Test
     void restoredCheckpointAfterReopen() throws Exception {
         OlapTable table = closed();
         rejected(table, exact(101, REQUEST, FOLLOWING), FOLLOWING, "requires changelog enabled");
