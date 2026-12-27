@@ -591,7 +591,10 @@ public final class ChangelogSwitchInfo implements Writable {
     }
 
     public boolean isReleased() {
-        return state == State.DISABLED || state == State.CLEANED || (state == State.CANCELLED && placement == null);
+        // cancelled() records -1 while replica cleanup is pending. Losing placement in an
+        // image must not turn that job into an undispatched legacy cancellation.
+        return state == State.DISABLED || state == State.CLEANED
+                || (state == State.CANCELLED && placement == null && finishTimeMs != -1);
     }
 
     public ChangelogSwitchInfo prepared() {

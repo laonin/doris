@@ -7677,6 +7677,41 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void lostPlacementCannotReleaseUnfinishedCancellationAfterFailover() throws Exception {
+        OlapTable original = existingTable();
+        Env first = journalLeader(original, new ArrayList<>());
+        startCleanupJob(first, original);
+        AtomicLong prepared = new AtomicLong();
+        ChangelogPreparation.resume(first, original, (be, op) -> {
+            if (op.getAction() == TChangelogPairAction.PREPARE) {
+                return new TStatus(prepared.compareAndSet(0, op.getBaseReplicaId())
+                        ? TStatusCode.OK : TStatusCode.INTERNAL_ERROR);
+            }
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            if (op.getBaseReplicaId() == prepared.get()) {
+                throw new TException("No cancellation receipt for the prepared replica");
+            }
+            return new TStatus(TStatusCode.OK);
+        });
+        JsonObject image = GsonUtils.GSON.toJsonTree(original).getAsJsonObject();
+        JsonObject intent = image.getAsJsonObject("changelogSwitchIntent");
+        JsonObject pairs = intent.getAsJsonObject("placement").getAsJsonObject("pairs");
+        Assertions.assertTrue(pairs.has(Long.toString(prepared.get())));
+        intent.remove("placement");
+        OlapTable restored = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env successor = journalLeader(restored, journal);
+        ChangelogSwitchInfo pending = restored.getChangelogSwitchIntent();
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, pending.getState());
+        Assertions.assertEquals(-1L, pending.getFinishTimeMs());
+        Assertions.assertThrows(DdlException.class, () -> CatalogRecycleBin.checkChangelogTableErasure(restored));
+        Assertions.assertThrows(DdlException.class, () -> startCleanupJob(successor, restored));
+        Mockito.verify(successor, Mockito.never()).getIdGeneratorBuffer(Mockito.anyLong());
+        Assertions.assertSame(pending, restored.getChangelogSwitchIntent());
+        Assertions.assertTrue(journal.isEmpty());
+    }
+
+    @Test
     void replayCannotReleaseCancellationWithAnEntirePartitionMissingFromPairs() throws Exception {
         OlapTable original = existingTable();
         Env first = journalLeader(original, new ArrayList<>());
