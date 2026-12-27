@@ -550,14 +550,15 @@ public final class ChangelogDisableCheck {
             // Recheck the original leader and drop marker after the last activity read.
             // This only reads local state and does not enumerate the catalog under the lock.
             catalogCheck.verify(env);
+            // Keep the verified TTL stable through the final local counters. A staged
+            // extension can otherwise publish while the reader version is sampled.
+            verifyConsumerActivity();
+            // A group dispatch can start and finish during either counter read.
+            if (!activity.noNewStarts()) {
+                throw new AnalysisException("Cannot verify stable transaction activity during changelog disable");
+            }
         } finally {
             sourceTable.readUnlock();
-        }
-        verifyConsumerActivity();
-        // Group dispatch can start and finish while the drop marker or reader
-        // version is being checked. Do not resample the baseline or take a writer lock.
-        if (!activity.noNewStarts()) {
-            throw new AnalysisException("Cannot verify stable transaction activity during changelog disable");
         }
     }
 

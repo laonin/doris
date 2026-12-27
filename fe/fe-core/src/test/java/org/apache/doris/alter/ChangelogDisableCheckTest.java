@@ -855,6 +855,19 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void readerReusingQueryIdDuringPostEncodingClockReadInvalidatesBoundary() throws Exception {
+        commit(4, 2, EXPIRED);
+        TUniqueId query = new TUniqueId(45701L, 1L);
+        finishReader(query, reader(table.getId()));
+        rejectDuringEncoding(() -> Mockito.when(clock.getTSO()).thenAnswer(call -> {
+            finishReader(query, reader(table.getId()));
+            return NOW + 2;
+        }).thenReturn(NOW + 3), ExternalConsumers.DETACHED, "Changelog reader activity");
+        Assertions.assertEquals(ExternalConsumers.UNKNOWN, ChangelogDisableCheck.externalConsumers(env, db, table));
+        check().recheck(env, db, table, ExternalConsumers.DETACHED);
+    }
+
+    @Test
     void completedReaderDuringEncodingInvalidatesBoundary() throws Exception {
         commit(4, 2, EXPIRED);
         var restored = reader(table.getId());
@@ -2306,6 +2319,58 @@ class ChangelogDisableCheckTest {
         staged.setConfigVersion(staged.getConfigVersion() + 1);
         publishRetention(staged);
         return staged;
+    }
+
+    @Test
+    void stagedTtlCannotPublishBetweenFinalRetentionAndReaderChecks() throws Exception {
+        commit(4, 2, EXPIRED);
+        EditLog log = Mockito.mock(EditLog.class);
+        ChangelogConfig staged = stageRetentionExtension(log);
+        ChangelogConfig extended = new ChangelogConfig(staged);
+        extended.setTtlSeconds(11);
+        var job = installDisable();
+        var before = check();
+        Mockito.when(clock.getTSO()).thenReturn(NOW, NOW + 1, NOW + 2);
+        try (MockedStatic<ChangelogDisableCheck> proof = Mockito.mockStatic(
+                ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS);
+                MockedStatic<QeProcessorImpl> readers = Mockito.mockStatic(
+                        QeProcessorImpl.class, Mockito.CALLS_REAL_METHODS)) {
+            proof.when(() -> ChangelogDisableCheck.externalConsumers(env, db, table))
+                    .thenReturn(ExternalConsumers.DETACHED);
+            var boundary = before.recheckForCommit(env, db, table, job);
+            long id = table.getId();
+            long version = QeProcessorImpl.getChangelogReaderVersion(id);
+            AtomicBoolean attempted = new AtomicBoolean();
+            readers.when(() -> QeProcessorImpl.unchangedChangelogReaders(id, version)).thenAnswer(call -> {
+                // Simulate the last TTL reply without waiting for the verifier to release its lock.
+                CompletableFuture.runAsync(() -> {
+                    attempted.set(true);
+                    if (table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+                        try {
+                            env.updateChangelogConfig(db, table, extended);
+                        } finally {
+                            table.writeUnlock();
+                        }
+                    }
+                }).get(5, TimeUnit.SECONDS);
+                return call.callRealMethod();
+            });
+            boundary.verifyAfterSerialization();
+            Assertions.assertTrue(attempted.get());
+            Assertions.assertEquals(10, table.getChangelogConfig().getTtlSeconds());
+
+            publishRetention(extended);
+            AnalysisException stale = Assertions.assertThrows(AnalysisException.class,
+                    boundary::verifyAfterSerialization);
+            Assertions.assertTrue(stale.getMessage().contains("retention changed"), stale.getMessage());
+        }
+        Mockito.verify(log, Mockito.times(2)).logUpdateBinlogConfig(Mockito.any());
+        Assertions.assertEquals(staged.getConfigVersion(), table.getChangelogConfig().getConfigVersion());
+        Assertions.assertEquals(11, table.getChangelogConfig().getTtlSeconds());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertTrue(table.hasChangelog());
+        AnalysisException live = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(live.getMessage().contains("still retained for partition 4"), live.getMessage());
     }
 
     @Test
