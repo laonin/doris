@@ -526,14 +526,55 @@ public final class ChangelogSourceWindow {
             if (source == null) {
                 return null;
             }
-            // With a lag of two or more, successive reports can expose different receipts.
-            // Both paths must reach the identical source cached by predecessor in this check.
-            if (prior != gap && prior != origin
-                    && nativeOrigin(job, partition, prior, slot.tso, retained, sources, receipts, groups) != source) {
-                return null;
+            // A delayed prepared transaction may separate two chains of native receipts.
+            // In that case prove the entire interval between the two original events.
+            if (prior != gap && prior != origin) {
+                Published other = nativeOrigin(job, partition, prior, slot.tso, retained, sources, receipts, groups);
+                if (other == null) {
+                    return null;
+                }
+                if (other != source) {
+                    boolean forward = source.getVersion(partition) < other.getVersion(partition);
+                    if (!connects(job, partition, forward ? source : other, forward ? other : source, groups)) {
+                        return null;
+                    }
+                    staged.add(other);
+                }
             }
             staged.add(source);
             return new Pending(staged, receipts, groups, this);
+        }
+
+        // The endpoints have already passed the exact retained-source checks. The interior
+        // must be complete, ordered and on the same placement. Keep the summaries for the
+        // identity check in Pending.covers so that expiry or replay revokes this proof too.
+        private boolean connects(ChangelogSwitchInfo job, long partition, Published earlier, Published later,
+                Map<Block, Span> groups) {
+            long lower = earlier.getVersion(partition);
+            long cursor = later.getVersion(partition) - 1;
+            long before = later.getEventTso();
+            if (cursor < lower || before <= earlier.getEventTso()) {
+                return false;
+            }
+            for (int remaining = Long.SIZE * 2; remaining > 0 && cursor > lower; remaining--) {
+                long width = Math.min(Long.lowestOneBit(cursor + 1), Long.highestOneBit(cursor - lower));
+                for (; width > 0; width >>= 1) {
+                    var block = new Block(job.getTableId(), partition, cursor - width + 1, width);
+                    Span span = spans.get(block);
+                    if (span != null && span.job == job.getJobId() && span.high < before
+                            && span.low > earlier.getEventTso()
+                            && (span.earliestGap == 0 || span.earliestGap >= lower)) {
+                        groups.put(block, span);
+                        before = span.low;
+                        cursor -= width;
+                        break;
+                    }
+                }
+                if (width == 0) {
+                    return false;
+                }
+            }
+            return cursor == lower;
         }
 
         private Published nativeOrigin(ChangelogSwitchInfo job, long partition, long origin, long before,

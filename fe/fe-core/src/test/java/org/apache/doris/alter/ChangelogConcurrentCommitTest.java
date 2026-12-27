@@ -2301,6 +2301,11 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 4, true, 2, Recovery.TWO_BEHIND);
     }
 
+    @Test
+    void nativeGapCanFollowADelayedStagedEventAcrossLeadershipChange() throws Exception {
+        checkStreamAfterReplay(true, 5, true, 2, Recovery.TWO_BEHIND);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND
     }
