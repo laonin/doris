@@ -2089,6 +2089,79 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void overlappingStreamsKeepEachPublishedPairOfVersionsThroughReplay() throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            ChangelogSwitchInfo job = replayPreparation(env, db, table);
+            Partition first = table.getPartition(CatalogTestUtil.testPartitionId2);
+            Partition second = table.getPartition(SECOND_PARTITION);
+            long a = first.getCommittedVersion();
+            long b = second.getCommittedVersion();
+            var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
+            var time = new AtomicLong(500);
+            Mockito.when(clock.tryAllocateStagedCommitTso(env)).thenAnswer(ignored -> time.incrementAndGet());
+            var original = env.getTSOService();
+            Deencapsulation.setField(env, "tsoService", clock);
+            try {
+                long be = CatalogTestUtil.testBackendId1;
+                long current = beginStream(global, db, table, "overlap_0");
+                registerBase(global, db, table, current);
+                // Start a new stream before committing its predecessor. Delay replay until later versions exist.
+                var journal = new java.util.ArrayList<String>();
+                for (int i = 1; i <= 16; i++) {
+                    long next = beginStream(global, db, table, "overlap_" + i);
+                    registerBase(global, db, table, next);
+                    if (i % 2 == 0) {
+                        global.preCommitTransaction2PC(db, List.of(table), current, List.of(
+                                new TabletCommitInfo(CatalogTestUtil.testTabletId2, be),
+                                new TabletCommitInfo(SECOND_TABLET, be)), 1000, null);
+                        global.commitTransaction2PC(db, List.of(table), current, 1000);
+                    } else {
+                        commit(global, db, table, current);
+                    }
+                    var committed = global.getTransactionState(db.getId(), current);
+                    Assertions.assertEquals(TransactionStatus.COMMITTED, committed.getTransactionStatus());
+                    Assertions.assertEquals(-1L, committed.getCommitTSO());
+                    journal.add(GsonUtils.GSON.toJson(log.getTransaction(current)));
+                    finishBase(global, db, table, current);
+                    var check = global.inspectChangelogCommits(job);
+                    Assertions.assertTrue(check.getPendingWrites().containsKey(next));
+                    Assertions.assertFalse(check.stillClearFor(job));
+                    current = next;
+                }
+                Assertions.assertEquals(a + 16, first.getVisibleVersion());
+                Assertions.assertEquals(b + 16, second.getVisibleVersion());
+                for (int i = journal.size() - 1; i >= 0; --i) {
+                    TransactionState replay = GsonUtils.GSON.fromJson(journal.get(i), TransactionState.class);
+                    long id = replay.getTransactionId();
+                    var versions = replay.getTableCommitInfo(table.getId()).generateTPartitionVersionInfos();
+                    var task = new PublishVersionTask(be, id, db.getId(), versions, 0);
+                    task.setChangelogSnapshot(PublishVersionTask.ChangelogSnapshot.capture(replay, id));
+                    var request = task.toThrift();
+                    Assertions.assertTrue(request.isSetStagedPublish());
+                    Assertions.assertEquals(id, request.getStagedPublish().getPlan().getWriteTxnId());
+                    Assertions.assertEquals(501L + i, request.getStagedPublish().getEventTso());
+                    Assertions.assertEquals(Map.of(first.getId(), a + i + 1, second.getId(), b + i + 1),
+                            request.getStagedPublish().getVersions());
+                    Assertions.assertTrue(versions.stream().allMatch(v -> v.getCommitTso() == -1));
+                }
+                commit(global, db, table, current);
+                finishBase(global, db, table, current);
+                Assertions.assertEquals(a + 17, first.getVisibleVersion());
+                Assertions.assertEquals(b + 17, second.getVisibleVersion());
+            } finally {
+                Deencapsulation.setField(env, "tsoService", original);
+            }
+        }
+    }
+
+    @Test
     void twoPhasePublicationWaitsForBothFinalVersions() throws Exception {
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
