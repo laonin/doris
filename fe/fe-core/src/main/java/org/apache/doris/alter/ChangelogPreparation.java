@@ -81,6 +81,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.LongStream;
 
@@ -540,8 +541,10 @@ public final class ChangelogPreparation {
                         || hasDispatchFields(request)) {
                     throw new TException("Missing frozen preparation destination");
                 }
-                return withClient(env, pool, backendId, request.getPathHash(), (client, current) ->
-                        dispatch(env, table, job, epoch, backendId, request, client, current));
+                return withClient(env, pool, backendId, request.getPathHash(),
+                        (client, current) -> dispatch(env, table, job, epoch, backendId, request, client, current),
+                        status -> request.getAction() == TChangelogPairAction.PREPARE
+                                && status.getStatusCode() != TStatusCode.OK);
             }
 
             @Override
@@ -935,6 +938,11 @@ public final class ChangelogPreparation {
 
     private static <T> T withClient(Env env, GenericPool<BackendService.Client> pool, long backendId,
             Long pathHash, Call<T> call) throws TException {
+        return withClient(env, pool, backendId, pathHash, call, ignored -> false);
+    }
+
+    private static <T> T withClient(Env env, GenericPool<BackendService.Client> pool, long backendId,
+            Long pathHash, Call<T> call, Predicate<T> rejected) throws TException {
         TNetworkAddress address = new TNetworkAddress();
         BooleanSupplier current = endpoint(env, backendId, pathHash, address);
         BackendService.Client client;
@@ -943,24 +951,33 @@ public final class ChangelogPreparation {
         } catch (Exception e) {
             throw new TException("Cannot connect to changelog backend " + backendId, e);
         }
+        T status;
         boolean completed = false;
         try {
             if (!current.getAsBoolean()) {
                 throw new TException("Changelog endpoint changed while borrowing client");
             }
-            T status = call.invoke(client, current);
+            status = call.invoke(client, current);
             if (!current.getAsBoolean()) {
                 throw new TException("Changelog endpoint changed during RPC");
             }
             completed = true;
-            return status;
         } finally {
-            if (completed) {
-                pool.returnObject(address, client);
-            } else {
+            if (!completed) {
                 pool.invalidateObject(address, client);
             }
         }
+        try {
+            pool.returnObject(address, client);
+        } catch (RuntimeException e) {
+            // A confirmed PREPARE rejection still requires cancellation of earlier replicas.
+            // Never count a positive receipt when returning the client failed.
+            if (!rejected.test(status)) {
+                throw e;
+            }
+            LOG.warn("Failed to return client after backend {} rejected changelog preparation", backendId, e);
+        }
+        return status;
     }
 
     // The caller must already have validated ALTER privileges and cluster capabilities.

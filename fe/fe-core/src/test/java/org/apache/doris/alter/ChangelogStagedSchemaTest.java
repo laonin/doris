@@ -6961,6 +6961,63 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void prepareRejectionSurvivesClientReturnFailureAndOfflineReplica() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        var pairs = job.getPlacement().getPairs();
+        var cancelled = job.cancelled();
+        Map<Long, TChangelogPairRequest> expected = new HashMap<>();
+        for (long id : pairs.keySet()) {
+            expected.put(id, ChangelogStagedSchema.requestFor(cancelled, id));
+        }
+        List<Long> prepares = new ArrayList<>();
+        Set<Long> cancels = new HashSet<>();
+        var pool = pairPool(env, (be, op) -> {
+            long id = op.getBaseReplicaId();
+            Assertions.assertEquals(pairs.get(id).getBackendId(), be);
+            if (op.getAction() == TChangelogPairAction.PREPARE) {
+                prepares.add(id);
+                return new TStatus(prepares.size() == 2 ? TStatusCode.IO_ERROR : TStatusCode.OK);
+            }
+            Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, journal.get(1).getState());
+            Assertions.assertEquals(expected.get(id), op);
+            Assertions.assertTrue(cancels.add(id));
+            return new TStatus(TStatusCode.OK);
+        });
+        // Both replies passed the one-shot lookup and endpoint checks. Lose the first
+        // prepared disk while returning the client for the second, rejected request.
+        Mockito.doNothing().doAnswer(call -> {
+            long first = pairs.get(prepares.get(0)).getBackendId();
+            env.getClusterInfo().getBackend(first).getDisks().get("/data").setState(DiskInfo.DiskState.OFFLINE);
+            throw new IllegalStateException("client return failed after rejection");
+        }).doNothing().when(pool).returnObject(Mockito.any(TNetworkAddress.class),
+                Mockito.any(BackendService.Client.class));
+
+        var recovery = new ChangelogPreparation.Recovery();
+        var sender = ChangelogPreparation.client(env, pool);
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertEquals(2, prepares.size());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.CancelReason.PREPARATION_FAILED, journal.get(1).getCancelReason());
+        long offline = pairs.get(prepares.get(0)).getBackendId();
+        Assertions.assertEquals(pairs.keySet().stream().filter(id -> pairs.get(id).getBackendId() != offline)
+                .collect(Collectors.toSet()), cancels);
+        Assertions.assertFalse(table.getChangelogSwitchIntent().isReleased());
+
+        env.getClusterInfo().getBackend(offline).getDisks().get("/data").setState(DiskInfo.DiskState.ONLINE);
+        cancels.clear();
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertEquals(2, prepares.size());
+        Assertions.assertEquals(pairs.keySet(), cancels);
+        Assertions.assertEquals(3, journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(2).getState());
+        Assertions.assertEquals(job.getSourcePeriodId(), table.getChangelogPeriodId());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
     void oldPrepareRejectionCannotCancelInNewTerm() throws Exception {
         checkTermChangeOnPrepareReturn(true);
     }
