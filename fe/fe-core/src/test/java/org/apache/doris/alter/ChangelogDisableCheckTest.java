@@ -1240,6 +1240,27 @@ class ChangelogDisableCheckTest {
         Assertions.assertTrue(table.existTempPartitions());
     }
 
+    @Test
+    void retainedChangeAtSamePartitionVersionAfterFinalScanVetoesDisable() throws Exception {
+        commit(4, 2, EXPIRED);
+        long next = table.getNextVersion();
+        rejectAfterFinalSourceScan(() -> commit(4, 2, LIVE), "partition history changed during disable");
+        Assertions.assertEquals(next, table.getNextVersion());
+        Assertions.assertEquals(2, table.getPartition(4).getVisibleVersion());
+        Assertions.assertEquals(LIVE, table.getPartition(4).getTso().longValue());
+    }
+
+    @Test
+    void committedButInvisiblePartitionAfterFinalScanVetoesDisable() throws Exception {
+        commit(4, 2, EXPIRED);
+        long next = table.getNextVersion();
+        var partition = table.getPartition(4);
+        rejectAfterFinalSourceScan(() -> partition.setNextVersion(4), "partition history changed during disable");
+        Assertions.assertEquals(next, table.getNextVersion());
+        Assertions.assertEquals(3, partition.getCommittedVersion());
+        Assertions.assertEquals(2, partition.getVisibleVersion());
+    }
+
     private void rejectAfterFinalSourceScan(Executable change, String reason) throws Exception {
         table = Mockito.spy(table);
         Mockito.when(db.getTableNullable(2L)).thenReturn(table);

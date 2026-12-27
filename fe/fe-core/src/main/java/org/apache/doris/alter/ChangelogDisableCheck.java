@@ -528,6 +528,9 @@ public final class ChangelogDisableCheck {
             if (sourceTable.getPartitionTopologyVersion() != topology || sourceTable.existTempPartitions()) {
                 throw new AnalysisException("Changelog partition set changed during disable for table " + tableId);
             }
+            if (job != null) {
+                verifyFinalPartitionHistory();
+            }
             if (job != null && sourceTable.getChangelogPlanEpoch() != intentEpoch) {
                 throw new AnalysisException("Changelog preparation changed during disable");
             }
@@ -547,6 +550,30 @@ public final class ChangelogDisableCheck {
         if (!activity.noNewStarts()) {
             throw new AnalysisException("Cannot verify stable transaction activity during changelog disable");
         }
+    }
+
+    // A partition restore or version reset can leave the table version and topology
+    // unchanged between the last scan and the final read lock. Reuse the captured
+    // identities and cutoff. Yield the lock as soon as a writer queues.
+    private void verifyFinalPartitionHistory() throws AnalysisException {
+        for (var entry : partitions.entrySet()) {
+            checkScanAvailable(sourceTable, false);
+            long id = entry.getKey();
+            Partition partition = entry.getValue();
+            long expected = versions.get(id);
+            Long last = lastCommits.get(id);
+            if (sourceTable.getPartition(id) != partition || partition.getState() != Partition.PartitionState.NORMAL
+                    || partition.getBaseIndex() != bases.get(id)
+                    || partition.getIndex(companionId) != companions.get(id)
+                    || bases.get(id).getState() != MaterializedIndex.IndexState.NORMAL
+                    || companions.get(id).getState() != MaterializedIndex.IndexState.NORMAL
+                    || partition.getVisibleVersion() != expected || partition.getCommittedVersion() != expected
+                    || partition.hasEmptyChangelogPeriod(periodId) != (last == null)
+                    || (last != null && !last.equals(partition.getTso()))) {
+                throw new AnalysisException("Changelog partition history changed during disable for partition " + id);
+            }
+        }
+        checkScanAvailable(sourceTable, false);
     }
 
     // Compare with the original preflight even after encoding. A completed reader is
