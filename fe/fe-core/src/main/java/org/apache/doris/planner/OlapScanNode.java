@@ -797,8 +797,9 @@ public class OlapScanNode extends ScanNode {
                     continue;
                 }
                 if (olapTable instanceof OlapChangelogTableWrapper && changelogBinding.hasRecordingPeriod()) {
+                    // A restore can rewind the same replica while the partition advances past this range.
                     changelogReplicas.add(new OlapChangelogTableWrapper.ScanReplica(
-                            partition.getId(), tablet, backendId, replica));
+                            partition.getId(), tablet, backendId, replica, tabletVisibleVersion));
                 }
                 scanReplicaIds.add(replica.getId());
                 String ip = backend.getHost();

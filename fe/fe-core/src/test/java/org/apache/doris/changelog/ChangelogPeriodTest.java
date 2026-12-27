@@ -688,6 +688,51 @@ class ChangelogPeriodTest {
     }
 
     @Test
+    void reopenedCheckpointRequiresReplicaAtPlannedReadVersion() throws Exception {
+        var args = resumeRead(103L, REOPEN).getScanParams();
+        withReopenedScan((table, registry, previous, current, node) -> {
+            Partition partition = table.getPartition(4);
+            Replica live = current.getReplicaByBackendId(9);
+            // Publish the first change after reopening, then plan a second read of the same bucket.
+            table.writeLock();
+            try {
+                for (var index : List.of(partition.getBaseIndex(), partition.getIndex(21))) {
+                    for (var tablet : index.getTablets()) {
+                        tablet.getReplicaByBackendId(9).updateVersion(41);
+                    }
+                }
+                partition.setNextVersion(42);
+                partition.updateVisibleVersionAndTime(41, 123457, REOPEN + 1);
+            } finally {
+                table.writeUnlock();
+            }
+            var resumed = newReopenedScan(table, args);
+            Assertions.assertDoesNotThrow(resumed::init);
+            resumed.finalizeForNereids();
+            var range = resumed.getScanRangeLocations(0).get(1).getScanRange().getPaloScanRange();
+            Assertions.assertEquals(current.getId(), range.getTabletId());
+            Assertions.assertEquals("41", range.getVersion());
+
+            // Restore in place. Only the older plan can still read its complete snapshot.
+            table.writeLock();
+            try {
+                live.updateVersionForRestore(40);
+            } finally {
+                table.writeUnlock();
+            }
+            Assertions.assertSame(live, registry.getReplica(current.getId(), 9));
+            Assertions.assertSame(live, current.getReplicaByBackendId(9));
+            Assertions.assertEquals(40L, live.getVersion());
+            Assertions.assertEquals(41L, partition.getVisibleVersion());
+            var olderRange = node.getScanRangeLocations(0).get(1).getScanRange().getPaloScanRange();
+            Assertions.assertEquals("40", olderRange.getVersion());
+            assertStaleDispatch(resumed);
+            live.updateVersion(41);
+            Assertions.assertEquals(2, resumed.getScanRangeLocations(0).size());
+        });
+    }
+
+    @Test
     void retiredReplicaCannotServeAnAlreadyPlannedRangeAfterReopen() throws Exception {
         withReopenedScan((table, registry, previous, current, node) -> {
             Replica retired = previous.getReplicaByBackendId(9);

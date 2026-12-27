@@ -48,7 +48,7 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
     private final ScanBinding binding;
 
     /** Selected by the physical scan, never shared across plans using the same wrapper. */
-    public record ScanReplica(long partitionId, Tablet tablet, long backendId, Replica replica) {
+    public record ScanReplica(long partitionId, Tablet tablet, long backendId, Replica replica, long readVersion) {
     }
 
     /** Shared by changelog scans and the base-table branch of a time-travel or stream snapshot. */
@@ -137,7 +137,8 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
                 TabletMeta meta = registry.getTabletMeta(id);
                 if (meta == null || !meta.isChangelog() || meta.getDbId() != dbId || meta.getTableId() != tableId
                         || meta.getPartitionId() != route.partitionId() || meta.getIndexId() != companionId
-                        || route.tablet().getReplicaByBackendId(route.backendId()) != route.replica()) {
+                        || route.tablet().getReplicaByBackendId(route.backendId()) != route.replica()
+                        || !route.replica().checkVersionCatchUp(route.readVersion(), false)) {
                     throw staleScan();
                 }
                 try {
