@@ -2690,14 +2690,17 @@ public final class ChangelogPreparation {
             cancel(env, table, job, epoch, sender, CancelReason.VERIFICATION_LIMIT);
             return null;
         } catch (AnalysisException e) {
+            // A failed placement check can disappear on the next report while a writer
+            // prevents us from journaling CANCELLED. Keep the same hint as for a replica rejection.
+            if (job.getState() == State.PREPARING) {
+                rememberRejection(env, job, epoch, recovery);
+            }
             cancel(env, table, job, epoch, sender, CancelReason.PREPARATION_FAILED);
             throw e;
         }
-        // Remember a definite negative result before the nonblocking ownership check.
         // DEFERRED and transport exceptions still retry the original preparation.
-        if (prepared == ChangelogStagedSchema.PrepareResult.REJECTED && recovery != null
-                && recovery.discoveredEpoch == epoch && env.getEpoch() == epoch) {
-            recovery.rejected.put(job.getTableId(), job);
+        if (prepared == ChangelogStagedSchema.PrepareResult.REJECTED) {
+            rememberRejection(env, job, epoch, recovery);
         }
         // Returning the last client or rechecking placement may outlive the RPC's term.
         // A new leader must obtain its own result, even for the same installed intent.
@@ -2711,6 +2714,12 @@ public final class ChangelogPreparation {
             cancel(env, table, job, epoch, sender, CancelReason.PREPARATION_FAILED);
         }
         return null;
+    }
+
+    private static void rememberRejection(Env env, ChangelogSwitchInfo job, long epoch, Recovery recovery) {
+        if (recovery != null && recovery.discoveredEpoch == epoch && env.getEpoch() == epoch) {
+            recovery.rejected.put(job.getTableId(), job);
+        }
     }
 
     private static void cancel(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,

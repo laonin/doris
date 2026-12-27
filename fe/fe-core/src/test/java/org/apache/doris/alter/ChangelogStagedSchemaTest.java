@@ -6724,6 +6724,59 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void placementFailureSurvivesBusyCancellationEvenIfOriginalPathReturns() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        var recovery = new ChangelogPreparation.Recovery();
+        var pairs = job.getPlacement().getPairs();
+        var replica = table.getPartition(4).getBaseIndex().getTablet(104).getReplicaByBackendId(9);
+        long original = replica.getPathHash();
+        Map<Long, TChangelogPairRequest> expected = new HashMap<>();
+        try (PendingWrite write = new PendingWrite()) {
+            // Lose the cancellation reservation after the final placement scan detected the move.
+            Mockito.doAnswer(call -> {
+                write.begin(table);
+                return call.callRealMethod();
+            }).doCallRealMethod().when(table).tryWriteLock(0, TimeUnit.MILLISECONDS);
+            recovery.schedule(env, Runnable::run, (be, op) -> {
+                Assertions.assertEquals(TChangelogPairAction.PREPARE, op.getAction());
+                expected.put(op.getBaseReplicaId(), op.deepCopy().setAction(TChangelogPairAction.CANCEL));
+                if (expected.size() == pairs.size()) {
+                    replica.setPathHash(999);
+                }
+                return new TStatus(TStatusCode.OK);
+            });
+            Assertions.assertTrue(table.isWriteLocked());
+        }
+        Mockito.verify(env).recordChangelogSwitchIntent(Mockito.argThat(info ->
+                info.getState() == ChangelogSwitchInfo.State.CANCELLED));
+        Assertions.assertEquals(pairs.keySet(), expected.keySet());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertEquals(1, journal.size());
+
+        // A fresh scan would now succeed. Retry the cancellation before any more PREPARE.
+        replica.setPathHash(original);
+        List<Long> cancelled = new ArrayList<>();
+        recovery.schedule(env, Runnable::run, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+            Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, journal.get(1).getState());
+            Assertions.assertEquals(pairs.get(op.getBaseReplicaId()).getBackendId(), be);
+            Assertions.assertEquals(expected.get(op.getBaseReplicaId()), op);
+            cancelled.add(op.getBaseReplicaId());
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(pairs.size(), cancelled.size());
+        Assertions.assertEquals(pairs.keySet(), Set.copyOf(cancelled));
+        Assertions.assertEquals(3, journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.CancelReason.PREPARATION_FAILED,
+                journal.get(1).getCancelReason());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(2).getState());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
     void rejectedReplicaSurvivesBusyTableAndLostCancelReply() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
