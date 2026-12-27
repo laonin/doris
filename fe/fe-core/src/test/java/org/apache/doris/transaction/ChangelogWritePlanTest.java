@@ -26,10 +26,12 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FakeEditLog;
 import org.apache.doris.catalog.FakeEnv;
 import org.apache.doris.catalog.LocalReplica;
+import org.apache.doris.catalog.LocalTabletInvertedIndex;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
+import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.journal.Journal;
@@ -42,11 +44,16 @@ import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.GroupCommitBlockSink;
 import org.apache.doris.planner.OlapTableSink;
+import org.apache.doris.task.AgentBatchTask;
+import org.apache.doris.task.AgentTaskQueue;
 import org.apache.doris.task.PublishVersionTask;
 import org.apache.doris.thrift.TChangelogWriteColumnMapping;
 import org.apache.doris.thrift.TChangelogWriteColumnMappings;
 import org.apache.doris.thrift.TOlapTableSchemaParam;
+import org.apache.doris.thrift.TPartitionVersionInfo;
+import org.apache.doris.thrift.TPublishVersionRequest;
 import org.apache.doris.thrift.TStagedChangelogWrite;
+import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.ChangelogWritePlan.Status;
 import org.apache.doris.transaction.TransactionState.LoadJobSourceType;
@@ -70,6 +77,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -478,6 +486,80 @@ class ChangelogWritePlanTest {
         return GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class);
     }
 
+    private TPublishVersionRequest publishWire(PublishVersionTask task) throws Exception {
+        byte[] bytes = new TSerializer(new TCompactProtocol.Factory()).serialize(task.toThrift());
+        TPublishVersionRequest decoded = new TPublishVersionRequest();
+        new TDeserializer(new TCompactProtocol.Factory()).deserialize(decoded, bytes);
+        return decoded;
+    }
+
+    private TPublishVersionRequest dispatch(TransactionState state, List<TPartitionVersionInfo> versions)
+            throws Exception {
+        // Invoke real fan-out without constructing daemon executors or dispatching to a backend.
+        AgentBatchTask batch = new AgentBatchTask();
+        try (var queue = Mockito.mockStatic(AgentTaskQueue.class)) {
+            Deencapsulation.invoke(PublishVersionDaemon.class, "addPublishVersionTask", Set.of(13L, 23L),
+                    state.getTransactionId(), state, versions, Map.of(13L, Set.of(12L)), 1L, batch);
+            queue.verify(() -> AgentTaskQueue.addTask(Mockito.any(PublishVersionTask.class)), Mockito.times(2));
+        }
+        Assertions.assertEquals(2, batch.getTaskNum());
+        TPublishVersionRequest first = publishWire(state.getPublishVersionTasks().get(13L).get(0));
+        TPublishVersionRequest second = publishWire(state.getPublishVersionTasks().get(23L).get(0));
+        Assertions.assertEquals(Set.of(12L), first.getBaseTabletIds());
+        Assertions.assertTrue(second.getBaseTabletIds().isEmpty());
+        Assertions.assertEquals(state.getTransactionId(), first.getTransactionId());
+        Assertions.assertEquals(versions, first.getPartitionVersionInfos());
+        Assertions.assertEquals(0, first.getChangelogColumnMappingsSize());
+        Assertions.assertEquals(first.getStagedPublish(), second.getStagedPublish());
+        return first;
+    }
+
+    private TPublishVersionRequest reportWire(TransactionState state, TabletMeta tablet, long backend)
+            throws Exception {
+        long txnId = state.getTransactionId();
+        Map<Long, Map<Long, PublishVersionTask.RepublishInfo>> reports = new HashMap<>();
+        Deencapsulation.invoke(new LocalTabletInvertedIndex(), "publishPartition", state, txnId, tablet,
+                tablet.getPartitionId(), reports);
+        PublishVersionTask.RepublishInfo report = reports.get(state.getDbId()).get(txnId);
+        return publishWire(report.createTask(backend, txnId, state.getDbId(), 0));
+    }
+
+    @Test
+    void visibleReplayRepublishesOnlyReportedOriginalVersions() throws Exception {
+        ChangelogSwitchInfo prepared = windowJob();
+        TransactionState replay = Mockito.spy(windowSource(73, 711, 11, 12));
+        TStagedChangelogWrite original = replay.getPublishedChangelogSource(prepared).getProbe().toThrift();
+        Mockito.when(table.getChangelogSwitchIntent()).thenReturn(prepared.cancelled());
+        LocalTabletInvertedIndex index = new LocalTabletInvertedIndex();
+        TabletMeta tablet = new TabletMeta(1, 2, 8, 3, 0, TStorageMedium.HDD, false);
+        Map<Long, Map<Long, PublishVersionTask.RepublishInfo>> reports = new HashMap<>();
+        Deencapsulation.invoke(index, "publishPartition", replay, 73L, tablet, 8L, reports);
+        Deencapsulation.invoke(index, "publishPartition", replay, 73L, tablet, 8L, reports);
+        PublishVersionTask.RepublishInfo report = reports.get(1L).get(73L);
+        PublishVersionTask single = report.createTask(23, 73, 1, 0);
+        TabletMeta other = new TabletMeta(1, 2, 5, 3, 0, TStorageMedium.HDD, false);
+        Deencapsulation.invoke(index, "publishPartition", replay, 73L, other, 5L, reports);
+        Mockito.verify(replay).getStagedChangelogPublish(73L);
+        TPublishVersionRequest request = publishWire(single);
+        Assertions.assertEquals(1, request.getPartitionVersionInfosSize());
+        Assertions.assertEquals(8, request.getPartitionVersionInfos().get(0).getPartitionId());
+        Assertions.assertEquals(12, request.getPartitionVersionInfos().get(0).getVersion());
+        Assertions.assertEquals(-1, request.getPartitionVersionInfos().get(0).getCommitTso());
+        Assertions.assertEquals(0, request.getChangelogColumnMappingsSize());
+        Assertions.assertTrue(request.isSetStagedPublish());
+        Assertions.assertEquals(original, request.getStagedPublish().getPlan());
+        Assertions.assertEquals(711, request.getStagedPublish().getEventTso());
+        Assertions.assertEquals(Map.of(8L, 12L), request.getStagedPublish().getVersions());
+        var mutable = single.toThrift().getStagedPublish();
+        mutable.getVersions().clear();
+        mutable.getPlan().setWriteTxnId(-1);
+        Assertions.assertEquals(request, publishWire(single));
+        Assertions.assertEquals(Map.of(5L, 11L, 8L, 12L),
+                publishWire(report.createTask(23, 73, 1, 0)).getStagedPublish().getVersions());
+        Assertions.assertFalse(publishWire(report.createTask(23, 74, 1, 0)).isSetStagedPublish());
+        Assertions.assertFalse(publishWire(report.createTask(23, 73, 9, 0)).isSetStagedPublish());
+    }
+
     @Test
     void frozenWindowPagesByVersionAcrossReplayAndDoesNotConsumeLaterWrites() throws Exception {
         ChangelogSwitchInfo prepared = windowJob();
@@ -862,11 +944,32 @@ class ChangelogWritePlanTest {
                 Assertions.assertEquals(TransactionStatus.COMMITTED, committed.getTransactionStatus());
                 String json = GsonUtils.GSON.toJson(committed);
                 TransactionState replay = GsonUtils.GSON.fromJson(json, TransactionState.class);
+                TableCommitInfo replayedTable = replay.getTableCommitInfo(dup.getId());
+                TPublishVersionRequest request = dispatch(replay, replayedTable.generateTPartitionVersionInfos());
+                Assertions.assertEquals(-1, request.getPartitionVersionInfos().get(0).getCommitTso(), mode);
+                if (mode.equals("normal") || mode.equals("two_phase")) {
+                    Assertions.assertTrue(request.isSetStagedPublish(), mode);
+                    Assertions.assertEquals(wire.getStagedChangelogWrite(), request.getStagedPublish().getPlan());
+                    Assertions.assertEquals(mode.equals("normal") ? 701L : 702L,
+                            request.getStagedPublish().getEventTso());
+                    long originalVersion = replayedTable.getPartitionCommitInfo(partition.getId()).getVersion();
+                    Assertions.assertTrue(originalVersion > partition.getVisibleVersion(), mode);
+                    Assertions.assertEquals(Map.of(partition.getId(), originalVersion),
+                            request.getStagedPublish().getVersions());
+                } else {
+                    Assertions.assertFalse(request.isSetStagedPublish(), mode);
+                }
                 ChangelogWritePlan.CommitCheck check = global.inspectChangelogCommits(prepared);
                 Assertions.assertTrue(check.getPendingWrites().containsKey(id));
                 Assertions.assertTrue(check.getPublished().isEmpty());
                 TransactionState visible = GsonUtils.GSON.fromJson(json, TransactionState.class);
                 visible.setTransactionStatus(TransactionStatus.VISIBLE);
+                TabletMeta reported = new TabletMeta(db.getId(), dup.getId(), partition.getId(), dup.getBaseIndexId(),
+                        0, TStorageMedium.HDD, false);
+                TPublishVersionRequest resent = reportWire(visible, reported, backend);
+                Assertions.assertEquals(request.getPartitionVersionInfos(), resent.getPartitionVersionInfos(), mode);
+                Assertions.assertEquals(request.getStagedPublish(), resent.getStagedPublish(), mode);
+                Assertions.assertEquals(0, resent.getChangelogColumnMappingsSize(), mode);
                 DatabaseTransactionMgr restored = new DatabaseTransactionMgr(db.getId(), env, null);
                 restored.unprotectUpdateInMemoryState(visible, true);
                 ChangelogWritePlan.CommitCheck after = restored.inspectChangelogCommits(prepared);
@@ -883,7 +986,10 @@ class ChangelogWritePlanTest {
                             .generateTPartitionVersionInfos().get(0).getCommitTso());
                     TransactionState old = GsonUtils.GSON.fromJson(json.replace("stagedCommitTso", "unknownTime"),
                             TransactionState.class);
+                    Assertions.assertFalse(dispatch(old, old.getTableCommitInfo(dup.getId())
+                            .generateTPartitionVersionInfos()).isSetStagedPublish());
                     old.setTransactionStatus(TransactionStatus.VISIBLE);
+                    Assertions.assertFalse(reportWire(old, reported, backend).isSetStagedPublish());
                     Assertions.assertEquals(-1L, old.getPublishedChangelogSource(prepared).getEventTso());
                     TransactionState incomplete = GsonUtils.GSON.fromJson(json, TransactionState.class);
                     incomplete.setTransactionStatus(TransactionStatus.VISIBLE);

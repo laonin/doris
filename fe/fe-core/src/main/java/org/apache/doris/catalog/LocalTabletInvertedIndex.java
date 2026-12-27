@@ -577,8 +577,7 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
         if (versionInfo != null) {
             synchronized (transactionsToPublish) {
                 transactionsToPublish.computeIfAbsent(transactionState.getDbId(), id -> Maps.newLinkedHashMap())
-                        .computeIfAbsent(transactionId, id ->
-                                new RepublishInfo(transactionState.getChangelogWriteMappings(id)))
+                        .computeIfAbsent(transactionId, id -> new RepublishInfo(transactionState, id))
                         .addPartition(versionInfo);
             }
         }

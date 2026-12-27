@@ -26,6 +26,8 @@ import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.thrift.TOlapTableSchemaParam;
+import org.apache.doris.thrift.TStagedChangelogPublish;
+import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableListMultimap;
@@ -207,6 +209,38 @@ public final class TxnWriteSchemaSnapshot implements GsonPostProcessable {
     // separately revalidates every report and all partition versions.
     boolean hasStagedReports() {
         return stagedAttached && stagedPlan != null && stagedReports != null && !stagedReports.isEmpty();
+    }
+
+    // A staged rowset belongs only to the job captured at the sink. Never infer
+    // its owner or the private event timestamp from the current catalog.
+    TStagedChangelogPublish stagedPublish(long dbId, long txnId, TableCommitInfo info) {
+        long eventTso = info.getStagedCommitTso();
+        if (!hasStagedReports() || partialUpdate || !changelogMappings.isEmpty()
+                || tableId != info.getTableId() || !stagedPlan.boundTo(tableId, indexSchemaVersions)
+                || eventTso <= 0 || eventTso > TSOTimestamp.MAX_REAL_TSO
+                || info.getIdToPartitionCommitInfo() == null) {
+            return null;
+        }
+        var plan = stagedPlan.toThrift();
+        if (plan.getDbId() != dbId || plan.getTableId() != tableId || plan.getWriteTxnId() != txnId
+                || plan.getJobId() != info.getBaseOnlyJob() || plan.getTargetPeriodId() <= 0
+                || plan.getSourcePeriodId() < 0 || plan.getTargetPeriodId() == plan.getSourcePeriodId()) {
+            return null;
+        }
+        Map<Long, Long> versions = new TreeMap<>();
+        for (ReplicaPair pair : stagedReports.values()) {
+            long id = pair.getPartitionId();
+            PartitionCommitInfo part = info.getPartitionCommitInfo(id);
+            if (id <= 0 || part == null || part.getPartitionId() != id || part.getVersion() <= 0
+                    || part.isTempPartition() || part.getTso() != info.getCommitTSO()) {
+                return null;
+            }
+            versions.put(id, part.getVersion());
+        }
+        if (!versions.keySet().equals(info.getIdToPartitionCommitInfo().keySet())) {
+            return null;
+        }
+        return new TStagedChangelogPublish().setPlan(plan).setEventTso(eventTso).setVersions(versions);
     }
 
     ChangelogWritePlan.Probe probe(long txnId, ChangelogSwitchInfo job) {

@@ -19,8 +19,11 @@ package org.apache.doris.task;
 
 import org.apache.doris.thrift.TPartitionVersionInfo;
 import org.apache.doris.thrift.TPublishVersionRequest;
+import org.apache.doris.thrift.TStagedChangelogPublish;
 import org.apache.doris.thrift.TTaskType;
 import org.apache.doris.transaction.ChangelogWriteMapping;
+import org.apache.doris.transaction.TransactionState;
+import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
@@ -38,13 +41,81 @@ import java.util.Set;
 public class PublishVersionTask extends AgentTask {
     private static final Logger LOG = LogManager.getLogger(PublishVersionTask.class);
 
+    /** Capture once per write, before fan-out. Never retain the transaction or consult the current table. */
+    public static final class ChangelogSnapshot {
+        private final Map<Long, ChangelogWriteMapping> mappings;
+        private final TStagedChangelogPublish staged;
+
+        private ChangelogSnapshot(Map<Long, ChangelogWriteMapping> mappings, TStagedChangelogPublish staged) {
+            this.mappings = ImmutableMap.copyOf(mappings);
+            this.staged = staged;
+        }
+
+        public static ChangelogSnapshot capture(TransactionState state, long txnId) {
+            Map<Long, ChangelogWriteMapping> mappings = state.getChangelogWriteMappings(txnId);
+            if (!mappings.isEmpty()) {
+                return new ChangelogSnapshot(mappings, null);
+            }
+            if (state.getSubTxnIds() != null || state.getTransactionId() != txnId) {
+                return EMPTY;
+            }
+            try {
+                TStagedChangelogPublish candidate = state.getStagedChangelogPublish(txnId);
+                if (candidate == null || !candidate.isSetPlan() || !candidate.isSetEventTso()
+                        || candidate.getEventTso() <= 0 || candidate.getEventTso() > TSOTimestamp.MAX_REAL_TSO
+                        || candidate.getVersionsSize() == 0) {
+                    return EMPTY;
+                }
+                var plan = candidate.getPlan();
+                var tables = state.getIdToTableCommitInfos();
+                if (!plan.isSetMapping() || plan.getDbId() != state.getDbId() || plan.getWriteTxnId() != txnId
+                        || tables == null || tables.size() != 1 || !tables.containsKey(plan.getTableId())) {
+                    return EMPTY;
+                }
+                return new ChangelogSnapshot(mappings, candidate.deepCopy());
+            } catch (RuntimeException e) {
+                // Optional staging must not block the original publish, including replay of older records.
+                LOG.warn("Skipping staged publish for transaction {}", txnId, e);
+                return EMPTY;
+            }
+        }
+
+        private TStagedChangelogPublish forRequest(long dbId, long txnId, List<TPartitionVersionInfo> partitions,
+                boolean republish) {
+            if (staged == null || staged.getPlan().getDbId() != dbId || staged.getPlan().getWriteTxnId() != txnId
+                    || partitions == null || partitions.isEmpty()
+                    || (!republish && partitions.size() != staged.getVersionsSize())) {
+                return null;
+            }
+            // Reports may cover a subset. A mismatch invalidates the entire optional payload, never the base write.
+            Map<Long, Long> versions = Maps.newHashMap();
+            for (TPartitionVersionInfo part : partitions) {
+                if (part == null || part.getPartitionId() <= 0 || part.getCommitTso() != -1) {
+                    return null;
+                }
+                long partitionId = part.getPartitionId();
+                Long original = staged.getVersions().get(partitionId);
+                if (original == null || original <= 0 || original != part.getVersion()
+                        || versions.put(partitionId, original) != null) {
+                    return null;
+                }
+            }
+            return new TStagedChangelogPublish().setPlan(staged.getPlan().deepCopy())
+                    .setEventTso(staged.getEventTso()).setVersions(versions);
+        }
+    }
+
     /** Partitions reported by one backend for one actual write transaction (including a child). */
     public static final class RepublishInfo {
         private final Set<TPartitionVersionInfo> partitions = new LinkedHashSet<>();
-        private final Map<Long, ChangelogWriteMapping> mappings;
+        private final ChangelogSnapshot changelog;
 
         public RepublishInfo(Map<Long, ChangelogWriteMapping> mappings) {
-            this.mappings = ImmutableMap.copyOf(mappings);
+            this.changelog = new ChangelogSnapshot(mappings, null);
+        }
+
+        public RepublishInfo(TransactionState state, long txnId) {
+            this.changelog = ChangelogSnapshot.capture(state, txnId);
         }
 
         public void addPartition(TPartitionVersionInfo partition) {
@@ -58,12 +129,15 @@ public class PublishVersionTask extends AgentTask {
         public PublishVersionTask createTask(long backendId, long txnId, long dbId, long createTime) {
             PublishVersionTask task = new PublishVersionTask(backendId, txnId, dbId, new ArrayList<>(partitions),
                     createTime);
-            task.setChangelogWriteMappings(mappings);
+            task.setChangelogSnapshot(changelog);
+            task.republish = true;
             return task;
         }
     }
 
-    private Map<Long, ChangelogWriteMapping> changelogWriteMappings = ImmutableMap.of();
+    private static final ChangelogSnapshot EMPTY = new ChangelogSnapshot(ImmutableMap.of(), null);
+    private ChangelogSnapshot changelog = EMPTY;
+    private boolean republish;
     private long transactionId;
     @Getter
     private List<TPartitionVersionInfo> partitionVersionInfos;
@@ -98,12 +172,20 @@ public class PublishVersionTask extends AgentTask {
         TPublishVersionRequest publishVersionRequest = new TPublishVersionRequest(transactionId,
                 partitionVersionInfos);
         publishVersionRequest.setBaseTabletIds(baseTabletsIds);
-        publishVersionRequest.setChangelogColumnMappings(ChangelogWriteMapping.toThrift(changelogWriteMappings));
+        publishVersionRequest.setChangelogColumnMappings(ChangelogWriteMapping.toThrift(changelog.mappings));
+        TStagedChangelogPublish staged = changelog.forRequest(dbId, transactionId, partitionVersionInfos, republish);
+        if (staged != null) {
+            publishVersionRequest.setStagedPublish(staged);
+        }
         return publishVersionRequest;
     }
 
     public void setChangelogWriteMappings(Map<Long, ChangelogWriteMapping> mappings) {
-        changelogWriteMappings = ImmutableMap.copyOf(mappings);
+        changelog = new ChangelogSnapshot(mappings, null);
+    }
+
+    public void setChangelogSnapshot(ChangelogSnapshot snapshot) {
+        changelog = snapshot;
     }
 
     public void setBaseTabletsIds(Set<Long> rollupTabletIds) {

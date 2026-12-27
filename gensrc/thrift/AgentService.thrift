@@ -528,6 +528,14 @@ enum TAgentServiceVersion {
     V1 = 0
 }
 
+// Private evidence for a staged base write only. This never changes the base
+// commit TSO, enables an index, or authorizes publishing a companion rowset.
+struct TStagedChangelogPublish {
+    1: optional Descriptors.TStagedChangelogWrite plan
+    2: optional i64 event_tso
+    3: optional map<Types.TPartitionId, Types.TVersion> versions
+}
+
 struct TPublishVersionRequest {
     1: required Types.TTransactionId transaction_id
     2: required list<TPartitionVersionInfo> partition_version_infos
@@ -537,6 +545,7 @@ struct TPublishVersionRequest {
     4: optional set<Types.TTabletId> base_tablet_ids
     // Snapshots from this write transaction, keyed by each entry's source index.
     5: optional list<Descriptors.TChangelogIndexWriteSnapshot> changelog_column_mappings
+    6: optional TStagedChangelogPublish staged_publish
 }
 
 struct TVisibleVersionReq {

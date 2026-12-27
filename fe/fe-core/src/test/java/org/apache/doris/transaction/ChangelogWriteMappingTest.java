@@ -38,6 +38,8 @@ import org.apache.doris.thrift.TChangelogWriteColumnMapping;
 import org.apache.doris.thrift.TChangelogWriteColumnMappings;
 import org.apache.doris.thrift.TPartitionVersionInfo;
 import org.apache.doris.thrift.TPublishVersionRequest;
+import org.apache.doris.thrift.TStagedChangelogPublish;
+import org.apache.doris.thrift.TStagedChangelogWrite;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TTaskType;
 
@@ -151,6 +153,18 @@ class ChangelogWriteMappingTest {
         Deencapsulation.invoke(index, "publishPartition", state, 102L, tablet, 30L, reports);
         Deencapsulation.invoke(index, "publishPartition", state, 102L, tablet, 30L, reports);
         Mockito.verify(state).getChangelogWriteMappings(102L);
+        Mockito.verify(state, Mockito.never()).getStagedChangelogPublish(Mockito.anyLong());
+        TPublishVersionRequest request = queuedRepublish(reports, 102);
+        Assertions.assertFalse(request.isSetStagedPublish());
+        Assertions.assertEquals(1, request.getPartitionVersionInfosSize());
+        Assertions.assertEquals(40, request.getPartitionVersionInfos().get(0).getVersion());
+        Assertions.assertEquals(21, request.getChangelogColumnMappings().get(0).getMappings()
+                .getEntries().get(0).getCurrentColumnUniqueId());
+        Assertions.assertFalse(request.getChangelogColumnMappings().get(0).getMappings().isNeedHistoricalValue());
+    }
+
+    private TPublishVersionRequest queuedRepublish(Map<Long, Map<Long, PublishVersionTask.RepublishInfo>> reports,
+            long txnId) {
         InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
         SystemInfoService systemInfo = Mockito.mock(SystemInfoService.class);
         Mockito.when(catalog.getDbNullable(1L)).thenReturn(new Database(1L, "report_db"));
@@ -160,16 +174,100 @@ class ChangelogWriteMappingTest {
             env.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
             env.when(Env::getCurrentSystemInfo).thenReturn(systemInfo);
             Deencapsulation.invoke(ReportHandler.class, "handleRepublishVersionInfo", reports, 9001L);
-            PublishVersionTask task = (PublishVersionTask) AgentTaskQueue.getTask(9001, TTaskType.PUBLISH_VERSION, 102);
-            TPublishVersionRequest request = task.toThrift();
-            Assertions.assertEquals(1, request.getPartitionVersionInfosSize());
-            Assertions.assertEquals(40, request.getPartitionVersionInfos().get(0).getVersion());
-            Assertions.assertEquals(21, request.getChangelogColumnMappings().get(0).getMappings()
-                    .getEntries().get(0).getCurrentColumnUniqueId());
-            Assertions.assertFalse(request.getChangelogColumnMappings().get(0).getMappings().isNeedHistoricalValue());
+            PublishVersionTask task = (PublishVersionTask) AgentTaskQueue.getTask(
+                    9001, TTaskType.PUBLISH_VERSION, txnId);
+            return task.toThrift();
         } finally {
-            AgentTaskQueue.removeTask(9001, TTaskType.PUBLISH_VERSION, 102);
+            AgentTaskQueue.removeTask(9001, TTaskType.PUBLISH_VERSION, txnId);
         }
+    }
+
+    private TransactionState replayedRoot(boolean active) {
+        TransactionState state = new TransactionState(1, Collections.singletonList(20L), 101,
+                "root", null, TransactionState.LoadJobSourceType.BACKEND_STREAMING, null, -1, 1000);
+        TableCommitInfo commit = new TableCommitInfo(20);
+        if (active) {
+            state.registerWriteSchema(101, snapshot(Map.of(5L, mapping(true, entry(1, 11)))));
+            state.setCommitTSO(810);
+            commit.setCommitTSO(810);
+        }
+        commit.addPartitionCommitInfo(new PartitionCommitInfo(30, "", 40, 0, false, commit.getCommitTSO()));
+        commit.addPartitionCommitInfo(new PartitionCommitInfo(31, "", 41, 0, false, commit.getCommitTSO()));
+        state.putIdToTableCommitInfo(20, commit);
+        state.setTransactionStatus(TransactionStatus.COMMITTED);
+        state.setTransactionStatus(TransactionStatus.VISIBLE);
+        return Mockito.spy(GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class));
+    }
+
+    private TStagedChangelogPublish stagedPublish() {
+        TStagedChangelogWrite plan = new TStagedChangelogWrite().setDbId(1).setTableId(20).setSchemaVersion(1)
+                .setWriteTxnId(101).setJobId(50).setSourcePeriodId(0).setTargetPeriodId(1)
+                .setSourceIndexId(5).setCompanionIndexId(6).setMapping(mapping(false, entry(1, 10)).toThrift());
+        return new TStagedChangelogPublish().setPlan(plan).setEventTso(700)
+                .setVersions(new HashMap<>(Map.of(30L, 40L, 31L, 41L)));
+    }
+
+    @Test
+    void reportQueueRetainsStagedIdentityWithoutChangingOrdinaryPublish() {
+        TransactionState state = replayedRoot(false);
+        TStagedChangelogPublish captured = stagedPublish();
+        Mockito.doReturn(captured).when(state).getStagedChangelogPublish(101L);
+        Map<Long, Map<Long, PublishVersionTask.RepublishInfo>> reports = new HashMap<>();
+        LocalTabletInvertedIndex index = new LocalTabletInvertedIndex();
+        TabletMeta tablet = new TabletMeta(1, 20, 31, 5, 0, TStorageMedium.HDD, false);
+        Deencapsulation.invoke(index, "publishPartition", state, 101L, tablet, 31L, reports);
+        captured.getPlan().getMapping().getEntries().clear();
+        captured.getVersions().clear();
+        captured.setEventTso(800);
+        TPublishVersionRequest request = queuedRepublish(reports, 101);
+        Assertions.assertEquals(101, request.getTransactionId());
+        Assertions.assertEquals(List.of(new TPartitionVersionInfo(31, 41, 0).setCommitTso(-1)),
+                request.getPartitionVersionInfos());
+        Assertions.assertEquals(0, request.getChangelogColumnMappingsSize());
+        Assertions.assertEquals(stagedPublish().setVersions(Map.of(31L, 41L)), request.getStagedPublish());
+        Mockito.verify(state).getStagedChangelogPublish(101L);
+    }
+
+    @Test
+    void activeRootMappingKeepsOrdinaryCommitTimeAndSkipsStaging() {
+        TransactionState state = replayedRoot(true);
+        Map<Long, Map<Long, PublishVersionTask.RepublishInfo>> reports = new HashMap<>();
+        TabletMeta tablet = new TabletMeta(1, 20, 30, 5, 0, TStorageMedium.HDD, false);
+        Deencapsulation.invoke(new LocalTabletInvertedIndex(), "publishPartition", state, 101L, tablet, 30L, reports);
+        TPublishVersionRequest request = queuedRepublish(reports, 101);
+        Mockito.verify(state, Mockito.never()).getStagedChangelogPublish(Mockito.anyLong());
+        Assertions.assertFalse(request.isSetStagedPublish());
+        Assertions.assertEquals(810, request.getPartitionVersionInfos().get(0).getCommitTso());
+        Assertions.assertEquals(1, request.getChangelogColumnMappingsSize());
+        Assertions.assertEquals(ChangelogWriteMapping.toThrift(state.getChangelogWriteMappings(101)),
+                request.getChangelogColumnMappings());
+    }
+
+    @Test
+    void partialOrConflictingVersionsOnlySuppressOptionalPayload() {
+        TransactionState state = replayedRoot(false);
+        TStagedChangelogPublish candidate = stagedPublish();
+        Mockito.doReturn(candidate).when(state).getStagedChangelogPublish(101L);
+        TPartitionVersionInfo first = new TPartitionVersionInfo(30, 40, 0).setCommitTso(-1);
+        PublishVersionTask partial = new PublishVersionTask(1, 101, 1, List.of(first), 0);
+        partial.setChangelogSnapshot(PublishVersionTask.ChangelogSnapshot.capture(state, 101));
+        Assertions.assertFalse(partial.toThrift().isSetStagedPublish());
+        for (TPartitionVersionInfo conflict : List.of(new TPartitionVersionInfo(31, 42, 0),
+                new TPartitionVersionInfo(32, 41, 0), new TPartitionVersionInfo(31, 41, 0).setCommitTso(800))) {
+            PublishVersionTask.RepublishInfo report = new PublishVersionTask.RepublishInfo(state, 101);
+            report.addPartition(first);
+            report.addPartition(conflict);
+            TPublishVersionRequest request = report.createTask(1, 101, 1, 0).toThrift();
+            Assertions.assertFalse(request.isSetStagedPublish());
+            Assertions.assertEquals(List.of(first, conflict), request.getPartitionVersionInfos());
+            Assertions.assertEquals(0, request.getChangelogColumnMappingsSize());
+        }
+        Mockito.doThrow(new IllegalStateException("unavailable")).when(state).getStagedChangelogPublish(101L);
+        PublishVersionTask.RepublishInfo report = new PublishVersionTask.RepublishInfo(state, 101);
+        report.addPartition(first);
+        TPublishVersionRequest base = report.createTask(1, 101, 1, 0).toThrift();
+        Assertions.assertFalse(base.isSetStagedPublish());
+        Assertions.assertEquals(List.of(first), base.getPartitionVersionInfos());
     }
 
     @Test

@@ -29,6 +29,7 @@ import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.task.PublishVersionTask;
+import org.apache.doris.thrift.TStagedChangelogPublish;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.ChangelogWritePlan.Status;
 import org.apache.doris.transaction.TxnWriteSchemaSnapshot.PartialUpdateSchema;
@@ -479,6 +480,31 @@ public class TransactionState implements Writable, GsonPostProcessable {
 
     public synchronized TxnWriteSchemaSnapshot getWriteSchema(long writeTxnId, long tableId) {
         return writeSchemas.getOrDefault(writeTxnId, ImmutableMap.of()).get(tableId);
+    }
+
+    /**
+     * Recreate a private hint from this exact root commit, also after journal replay.
+     * It is never an activation proof. Missing or stale hints must not prevent base publication.
+     */
+    public TStagedChangelogPublish getStagedChangelogPublish(long writeTxnId) {
+        TransactionStatus status = transactionStatus;
+        if ((status != TransactionStatus.COMMITTED && status != TransactionStatus.VISIBLE)
+                || writeTxnId != transactionId || writeTxnId <= 0 || !mayHaveStagedSource()
+                || !subTxnIdToTableCommitInfo.isEmpty() || idToTableCommitInfos == null
+                || idToTableCommitInfos.size() != 1 || errorReplicas == null || !errorReplicas.isEmpty()) {
+            return null;
+        }
+        var root = writeSchemas.get(writeTxnId);
+        if (root.size() != 1) {
+            return null;
+        }
+        var entry = root.entrySet().iterator().next();
+        var info = idToTableCommitInfos.get(entry.getKey());
+        if (info == null || info.getTableId() != entry.getKey() || info.getBaseOnlyJob() <= 0
+                || (commitTSO != -1 && commitTSO != info.getStagedCommitTso())) {
+            return null;
+        }
+        return entry.getValue().stagedPublish(dbId, writeTxnId, info);
     }
 
     public synchronized Map<Long, ChangelogWriteMapping> getChangelogWriteMappings(long writeTxnId) {

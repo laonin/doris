@@ -441,19 +441,18 @@ public class PublishVersionDaemon extends MasterDaemon {
         return tableCommitInfo.generateTPartitionVersionInfos();
     }
 
-    private void addPublishVersionTask(Set<Long> publishBackends, long transactionId, TransactionState transactionState,
-            List<TPartitionVersionInfo> partitionVersionInfos, Map<Long, Set<Long>> beIdToBaseTabletIds,
-            long createPublishVersionTaskTime,
-            AgentBatchTask batchTask) {
-        Map<Long, ChangelogWriteMapping> changelogWriteMappings =
-                transactionState.getChangelogWriteMappings(transactionId);
+    private static void addPublishVersionTask(Set<Long> publishBackends, long transactionId,
+            TransactionState transactionState, List<TPartitionVersionInfo> partitionVersionInfos,
+            Map<Long, Set<Long>> beIdToBaseTabletIds, long createPublishVersionTaskTime, AgentBatchTask batchTask) {
+        PublishVersionTask.ChangelogSnapshot changelog =
+                PublishVersionTask.ChangelogSnapshot.capture(transactionState, transactionId);
         for (Long backendId : publishBackends) {
             PublishVersionTask task = new PublishVersionTask(backendId,
                     transactionId,
                     transactionState.getDbId(),
                     partitionVersionInfos,
                     createPublishVersionTaskTime);
-            task.setChangelogWriteMappings(changelogWriteMappings);
+            task.setChangelogSnapshot(changelog);
             task.setBaseTabletsIds(beIdToBaseTabletIds.getOrDefault(backendId, Collections.emptySet()));
             // Keep rejected tasks in the transaction so a removed backend is not treated as a success.
             AgentTaskQueue.addTask(task);
