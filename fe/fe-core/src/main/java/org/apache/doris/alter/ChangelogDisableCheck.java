@@ -464,17 +464,20 @@ public final class ChangelogDisableCheck {
         if (job == null || table.isWriteLockHeldByCurrentThread() || db.isWriteLockHeldByCurrentThread()) {
             throw new AnalysisException("Expected a disable preparation outside catalog and table write locks");
         }
-        return recheck(env, db, table, externalConsumers(env, db, table), job);
+        return recheck(env, db, table, null, job);
     }
 
-    private Boundary recheck(Env env, Database db, OlapTable table, ExternalConsumers consumers,
+    private Boundary recheck(Env env, Database db, OlapTable table, ExternalConsumers diagnostic,
             ChangelogSwitchInfo job) throws UserException {
         if (catalogCheck == null || catalogCheck.sourceDb != db) {
             throw new AnalysisException("Missing changelog dependency preflight");
         }
         catalogCheck.verify(env);
         long intentEpoch = table.getChangelogPlanEpoch();
+        // A group send can finish during the first external check, before a transaction is registered.
+        // Keep the same activity sample from before that check through journal encoding.
         ActivityCheck activity = new ActivityCheck(env.getGlobalTransactionMgr(), dbId);
+        ExternalConsumers consumers = job == null ? diagnostic : externalConsumers(env, db, table);
         ChangelogDependencies.Registrations registrations =
                 new ChangelogDependencies.Registrations(env.getInternalCatalog().getDbs());
         ChangelogDisableCheck current = check(env, db, table, consumers);

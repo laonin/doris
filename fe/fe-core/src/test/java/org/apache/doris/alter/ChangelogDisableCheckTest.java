@@ -104,6 +104,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 class ChangelogDisableCheckTest {
@@ -417,6 +418,80 @@ class ChangelogDisableCheckTest {
     @Test
     void reattachedConsumerDuringEncodingRejectsDecision() throws Exception {
         rejectDuringEncoding(() -> { }, ExternalConsumers.ACTIVE, "external consumer still depends");
+    }
+
+    @Test
+    void groupDispatchEndingDuringFirstCommitProofVetoesReopenedDisable() throws Exception {
+        ChangelogTabletRegistryTest fixture = new ChangelogTabletRegistryTest();
+        fixture.restorePreparedImage();
+        Deencapsulation.invoke(fixture, "reopenOriginalBuckets", false);
+        table = Deencapsulation.getField(fixture, "restored");
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table);
+        Mockito.when(db.getTables()).thenReturn(List.of(table));
+        var previous = table.getRetiredChangelogPeriod(101);
+        var job = installDisable(104, Map.of(4L, 40L));
+        ChangelogWritePlan.GroupDispatch dispatch;
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentGlobalTransactionMgr).thenReturn(transactions);
+            dispatch = new ChangelogWritePlan.GroupDispatch(1, table.getId());
+        }
+        // The send finishes before the first transaction scan. The BE batch may not have a txn ID yet.
+        ChangelogSwitchInfo retry;
+        try (dispatch) {
+            retry = retryAfterFirstCommitProof(job, dispatch::close);
+        }
+        env.replayChangelogSwitchIntent(previous);
+        Assertions.assertEquals(103, table.getChangelogPeriodId());
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertNotNull(table.getPartition(4).getIndex(21));
+        env.replayChangelogSwitchIntent(retry);
+        long epoch = table.getChangelogPlanEpoch();
+        env.replayChangelogSwitchIntent(retry);
+        Assertions.assertEquals(epoch, table.getChangelogPlanEpoch());
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertSame(previous, table.getRetiredChangelogPeriod(101));
+        Assertions.assertSame(retry, table.getRetiredChangelogPeriod(103));
+    }
+
+    @Test
+    void abortedLoadDuringFirstCommitProofInvalidatesDecision() throws Exception {
+        GlobalTransactionMgr manager = new GlobalTransactionMgr(env);
+        manager.addDatabaseTransactionMgr(1L);
+        Mockito.when(env.getGlobalTransactionMgr()).thenReturn(manager);
+        TransactionState load = Mockito.spy(new TransactionState(1, new ArrayList<>(List.of(2L)), 31L,
+                "short-load", null, LoadJobSourceType.FRONTEND,
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1),
+                -1, 60000));
+        Mockito.doNothing().when(load).replaySetTransactionStatus();
+        retryAfterFirstCommitProof(installDisable(), () -> {
+            manager.replayUpsertTransactionState(load);
+            Assertions.assertEquals(List.of(load), manager.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of()));
+            load.setTransactionStatus(TransactionStatus.ABORTED);
+            manager.replayUpsertTransactionState(load);
+            Assertions.assertTrue(manager.getUnFinishedPreviousLoad(Long.MAX_VALUE, 1, List.of()).isEmpty());
+        });
+    }
+
+    private ChangelogSwitchInfo retryAfterFirstCommitProof(ChangelogSwitchInfo job, Executable change)
+            throws Exception {
+        var ticks = new AtomicLong(Math.max(NOW, table.getChangelogPeriodStartTso()));
+        Mockito.when(clock.getTSO()).thenAnswer(call -> ticks.incrementAndGet());
+        var before = check();
+        try (MockedStatic<ChangelogDisableCheck> proof = Mockito.mockStatic(
+                ChangelogDisableCheck.class, Mockito.CALLS_REAL_METHODS)) {
+            proof.when(() -> ChangelogDisableCheck.externalConsumers(env, db, table)).thenAnswer(call -> {
+                change.execute();
+                return ExternalConsumers.DETACHED;
+            }).thenReturn(ExternalConsumers.DETACHED);
+            var failure = Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogDisableDecision.atCommit(before, env, db, table, job));
+            Assertions.assertTrue(failure.getMessage().contains("transaction activity"), failure.getMessage());
+            Assertions.assertTrue(table.hasChangelog());
+            Assertions.assertSame(job, table.getChangelogSwitchIntent());
+            Assertions.assertNull(table.getRetiredChangelogPeriod(job.getSourcePeriodId()));
+            var fresh = ChangelogDisableCheck.prepareDisable(env, db, table);
+            return ChangelogDisableDecision.atCommit(fresh, env, db, table, job);
+        }
     }
 
     @Test
