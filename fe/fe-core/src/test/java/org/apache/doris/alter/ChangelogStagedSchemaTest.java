@@ -3779,6 +3779,45 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void installedFrontierRejectsACloningCompanion() throws Exception {
+        var pass = new InstalledRecovery();
+        pass.acknowledge = true;
+        var child = pass.table.getPartition(4).getIndex(pass.job.getPlacement().getIndexId());
+        var replica = child.getTablets().get(0).getReplicas().get(0);
+        replica.setState(Replica.ReplicaState.CLONE);
+        pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertTrue(pass.reads.isEmpty(), "cloning replica supplied a frontier");
+        Assertions.assertTrue(pass.deliveries.isEmpty());
+        replica.setState(Replica.ReplicaState.NORMAL);
+        Assertions.assertTrue(pass.visit().contains("event receipts verified"));
+    }
+
+    @Test
+    void installedCallbackRejectsRetiringBase() throws Exception {
+        checkRetiringReplica(true);
+    }
+
+    @Test
+    void installedCallbackRejectsRetiringCompanion() throws Exception {
+        checkRetiringReplica(false);
+    }
+
+    private void checkRetiringReplica(boolean base) throws Exception {
+        var pass = new InstalledRecovery();
+        pass.acknowledge = true;
+        var partition = pass.table.getPartition(4);
+        var index = base ? partition.getBaseIndex() : partition.getIndex(pass.job.getPlacement().getIndexId());
+        var replicas = index.getTablets().get(0).getReplicas();
+        pass.beforeGrant = () -> replicas.forEach(r -> r.setState(Replica.ReplicaState.DECOMMISSION));
+        Assertions.assertTrue(pass.visit().contains("event publication unconfirmed"), "retired grant accepted");
+        Assertions.assertTrue(pass.deliveries.isEmpty());
+        pass.beforeGrant = () -> {};
+        replicas.forEach(r -> r.setState(Replica.ReplicaState.NORMAL));
+        Assertions.assertTrue(pass.visit().contains("event receipts verified"));
+        Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(pass.deliveries));
+    }
+
+    @Test
     void installedGrantRechecksRetainedTransactionAtCallback() throws Exception {
         var pass = new InstalledRecovery();
         pass.acknowledge = true;

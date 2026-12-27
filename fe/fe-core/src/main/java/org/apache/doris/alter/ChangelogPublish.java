@@ -408,7 +408,7 @@ public final class ChangelogPublish {
                     }
                     var bucket = index.getTablet(replica.pair.getCompanionId());
                     var child = bucket == null ? null : bucket.getReplicaByBackendId(replica.backendId);
-                    if (child == null || child.getId() != replica.pair.getReplicaId() || child.isBad()
+                    if (child == null || child.getId() != replica.pair.getReplicaId() || !child.isAlive()
                             || child.getPathHash() != replica.pair.getPathHash()) {
                         return null;
                     }

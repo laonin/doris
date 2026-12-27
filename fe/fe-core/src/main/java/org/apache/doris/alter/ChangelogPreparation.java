@@ -683,7 +683,8 @@ public final class ChangelogPreparation {
             var child = part.getIndex(installed.getCompanionIndexId());
             var tablet = child == null ? null : child.getTablet(read.getCompanionTabletId());
             var replica = tablet == null ? null : tablet.getReplicaByBackendId(read.getBackendId());
-            return replica != null && child.isChangelog() && tablet.hasChangelogBaseTabletId()
+            return replica != null && replica.isAlive() && child.isChangelog()
+                    && tablet.hasChangelogBaseTabletId()
                     && tablet.getChangelogBaseTabletId() == read.getBaseTabletId()
                     && replica.getId() == read.getCompanionReplicaId() && replica.getPathHash() == read.getPathHash();
         }
@@ -706,7 +707,7 @@ public final class ChangelogPreparation {
                 var tablet = part.getBaseIndex().getTablet(read.getBaseTabletId());
                 var replica = tablet == null ? null : tablet.getReplicaByBackendId(read.getBackendId());
                 return replica != null && replica.getId() == read.getBaseReplicaId()
-                        && (installed == null || (tablet.hasChangelogTabletId()
+                        && (installed == null || (replica.isAlive() && tablet.hasChangelogTabletId()
                             && tablet.getChangelogTabletId() == read.getCompanionTabletId() && companionCurrent(part)))
                         && replica.getPathHash() == read.getPathHash() && env.getEpoch() == dispatch.getLeaderEpoch();
             } finally {
