@@ -34,6 +34,16 @@ public class PartitionCommitInfo {
     @SerializedName(value = "tso")
     private long tso;
 
+    // Only a private copy of a retained staged event has this observer. It is
+    // rebuilt from the visible transaction on replay, never written to the journal.
+    private transient Runnable invalidateStagedRange;
+
+    PartitionCommitInfo copyForStagedRange(Runnable invalidation) {
+        var copy = new PartitionCommitInfo(partitionId, range, version, versionTime, isTempPartition, tso);
+        copy.invalidateStagedRange = invalidation;
+        return copy;
+    }
+
     public PartitionCommitInfo() {
 
     }
@@ -71,6 +81,9 @@ public class PartitionCommitInfo {
     }
 
     public void setVersion(long version) {
+        if (invalidateStagedRange != null) {
+            invalidateStagedRange.run();
+        }
         this.version = version;
     }
 
@@ -79,6 +92,9 @@ public class PartitionCommitInfo {
     }
 
     public void setTso(long tso) {
+        if (invalidateStagedRange != null) {
+            invalidateStagedRange.run();
+        }
         this.tso = tso;
     }
 

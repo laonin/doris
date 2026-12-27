@@ -24,6 +24,7 @@ import com.google.gson.annotations.SerializedName;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -72,6 +73,23 @@ public class TableCommitInfo {
         return baseOnlyJob == null || commitTSO != -1 ? 0 : baseOnlyJob;
     }
 
+    private transient Runnable invalidateStagedRange;
+
+    // Detach any mutable aliases from before publication. Retain every serialized
+    // field, including the raw optional markers that the public getters filter.
+    TableCommitInfo copyForStagedRange(Runnable invalidation) {
+        var copy = new TableCommitInfo(tableId);
+        copy.version = version;
+        copy.versionTime = versionTime;
+        copy.commitTSO = commitTSO;
+        copy.baseOnlyJob = baseOnlyJob;
+        copy.stagedCommitTso = stagedCommitTso;
+        idToPartitionCommitInfo.forEach((id, info) ->
+                copy.idToPartitionCommitInfo.put(id, info.copyForStagedRange(invalidation)));
+        copy.invalidateStagedRange = invalidation;
+        return copy;
+    }
+
     public TableCommitInfo() {
 
     }
@@ -86,10 +104,14 @@ public class TableCommitInfo {
     }
 
     public Map<Long, PartitionCommitInfo> getIdToPartitionCommitInfo() {
-        return idToPartitionCommitInfo;
+        return invalidateStagedRange == null ? idToPartitionCommitInfo
+                : Collections.unmodifiableMap(idToPartitionCommitInfo);
     }
 
     public void addPartitionCommitInfo(PartitionCommitInfo info) {
+        if (invalidateStagedRange != null) {
+            invalidateStagedRange.run();
+        }
         this.idToPartitionCommitInfo.put(info.getPartitionId(), info);
     }
 
@@ -118,6 +140,9 @@ public class TableCommitInfo {
     }
 
     public void setCommitTSO(long commitTSO) {
+        if (invalidateStagedRange != null) {
+            invalidateStagedRange.run();
+        }
         this.commitTSO = commitTSO;
     }
 

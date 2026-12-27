@@ -55,6 +55,7 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -313,7 +314,6 @@ public class TransactionState implements Writable, GsonPostProcessable {
     @Getter
     @SerializedName(value = "sti")
     private volatile List<Long> subTxnIds;
-    @Getter
     @SerializedName(value = "stot")
     private Map<Long, TableCommitInfo> subTxnIdToTableCommitInfo = new TreeMap<>();
     @Getter
@@ -352,6 +352,18 @@ public class TransactionState implements Writable, GsonPostProcessable {
     // Pair the volatile publications. A late update can start just before the
     // observer is registered during replay. Neither side needs the other's lock.
     void watchStagedRange(Runnable invalidation) {
+        // Only positive, staged, single-table VISIBLE sources reach this path.
+        // Preserve the mutable commit and quorum collections for ordinary writers.
+        if (transactionStatus != TransactionStatus.VISIBLE || idToTableCommitInfos.size() != 1
+                || errorReplicas == null || !subTxnIdToTableCommitInfo.isEmpty()) {
+            invalidation.run();
+            return;
+        }
+        var committed = new HashMap<Long, TableCommitInfo>();
+        idToTableCommitInfos.forEach((id, info) -> committed.put(id, info.copyForStagedRange(invalidation)));
+        idToTableCommitInfos = committed;
+        subTxnIdToTableCommitInfo = new TreeMap<>(subTxnIdToTableCommitInfo);
+        errorReplicas = Sets.newHashSet(errorReplicas);
         invalidateStagedRange = invalidation;
         if (stagedRangeRevoked) {
             revokeStagedRange();
@@ -1180,7 +1192,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
     }
 
     public Set<Long> getErrorReplicas() {
-        return this.errorReplicas;
+        return invalidateStagedRange == null ? errorReplicas : Collections.unmodifiableSet(errorReplicas);
     }
 
     public long getDbId() {
@@ -1209,7 +1221,12 @@ public class TransactionState implements Writable, GsonPostProcessable {
     }
 
     public Map<Long, TableCommitInfo> getIdToTableCommitInfos() {
-        return idToTableCommitInfos;
+        return invalidateStagedRange == null ? idToTableCommitInfos : Collections.unmodifiableMap(idToTableCommitInfos);
+    }
+
+    public Map<Long, TableCommitInfo> getSubTxnIdToTableCommitInfo() {
+        return invalidateStagedRange == null ? subTxnIdToTableCommitInfo
+                : Collections.unmodifiableMap(subTxnIdToTableCommitInfo);
     }
 
     public void putIdToTableCommitInfo(long tableId, TableCommitInfo tableCommitInfo) {

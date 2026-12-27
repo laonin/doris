@@ -67,6 +67,7 @@ import org.apache.doris.transaction.ChangelogWriteMapping;
 import org.apache.doris.transaction.ChangelogWritePlan;
 import org.apache.doris.transaction.FakeTransactionIDGenerator;
 import org.apache.doris.transaction.GlobalTransactionMgr;
+import org.apache.doris.transaction.PartitionCommitInfo;
 import org.apache.doris.transaction.PublishVersionDaemon;
 import org.apache.doris.transaction.SubTransactionState;
 import org.apache.doris.transaction.TableCommitInfo;
@@ -2537,10 +2538,18 @@ class ChangelogConcurrentCommitTest {
             long middle = ids.get(last);
             // A delayed update to a VISIBLE source must break a previously complete
             // interval, even when the transaction ID and both endpoints are unchanged.
-            for (String field : List.of("tso", "table", "subtransaction")) {
+            for (String field : List.of("partitionTso", "partitionVersion", "tableTso", "replacePartition",
+                    "tso", "table", "subtransaction")) {
                 var changed = manager.getTransactionState(db, middle);
                 Assertions.assertNotNull(changed.getPublishedChangelogSource(job));
+                var info = changed.getTableCommitInfo(job.getTableId());
+                var partition = info.getPartitionCommitInfo(SECOND_PARTITION);
                 switch (field) {
+                    case "partitionTso" -> partition.setTso(partition.getTso() + 1);
+                    case "partitionVersion" -> partition.setVersion(partition.getVersion() + 1);
+                    case "tableTso" -> info.setCommitTSO(info.getCommitTSO() + 1);
+                    case "replacePartition" -> info.addPartitionCommitInfo(new PartitionCommitInfo(
+                            SECOND_PARTITION, "", partition.getVersion(), 0, false, -1));
                     case "tso" -> changed.setCommitTSO(changed.getCommitTSO() + 1);
                     case "table" -> changed.putIdToTableCommitInfo(job.getTableId(),
                             new TableCommitInfo(job.getTableId()));
@@ -2551,7 +2560,13 @@ class ChangelogConcurrentCommitTest {
                     }
                     default -> throw new AssertionError(field);
                 }
-                Assertions.assertNull(changed.getPublishedChangelogSource(job));
+                var modified = changed.getPublishedChangelogSource(job);
+                if ("partitionVersion".equals(field)) {
+                    Assertions.assertNotNull(modified);
+                    Assertions.assertEquals(partition.getVersion(), modified.getVersion(SECOND_PARTITION));
+                } else {
+                    Assertions.assertNull(modified);
+                }
                 Map<Long, Long> moved = new HashMap<>();
                 manager.finishTransaction(db, pending.getTransactionId(), moved, new HashMap<>());
                 Assertions.assertEquals(TransactionStatus.COMMITTED, pending.getTransactionStatus(),
@@ -2561,6 +2576,16 @@ class ChangelogConcurrentCommitTest {
                 manager.replayUpsertTransactionState(restored);
             }
             var stale = manager.getTransactionState(db, middle);
+            Assertions.assertNotNull(stale.getPublishedChangelogSource(job));
+            var table = stale.getTableCommitInfo(job.getTableId());
+            Assertions.assertThrows(UnsupportedOperationException.class,
+                    () -> table.getIdToPartitionCommitInfo().remove(SECOND_PARTITION));
+            Assertions.assertThrows(UnsupportedOperationException.class,
+                    () -> stale.getIdToTableCommitInfos().remove(job.getTableId()));
+            Assertions.assertThrows(UnsupportedOperationException.class,
+                    () -> stale.getSubTxnIdToTableCommitInfo().put(middle + 1, table));
+            Assertions.assertThrows(UnsupportedOperationException.class,
+                    () -> stale.getErrorReplicas().add(middle));
             Assertions.assertNotNull(stale.getPublishedChangelogSource(job));
             stale.registerWriteSchema(middle, schema);
             Assertions.assertNull(stale.getPublishedChangelogSource(job));
