@@ -2276,7 +2276,7 @@ class ChangelogConcurrentCommitTest {
 
     @Test
     void refreshInMiddleOfNativeReceiptsRevokesTheRange() throws Exception {
-        checkStreamAfterReplay(true, 133, true, 0, Recovery.NATIVE_GAP);
+        checkStreamAfterReplay(true, 133, true, 0, Recovery.NATIVE_GAP, 66);
     }
 
     @Test
@@ -2289,6 +2289,13 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 258, true, 0, Recovery.TWO_BEHIND);
     }
 
+    @Test
+    void recheckCoveredReceiptsBeyondOnePageDuringFailover() throws Exception {
+        // Two versions of lag leave both paths longer than 128 receipts. The seventh
+        // receipt belongs to the summarized tail, not the initial exact lookup.
+        checkStreamAfterReplay(true, 278, true, 0, Recovery.TWO_BEHIND, 6);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND
     }
@@ -2299,6 +2306,11 @@ class ChangelogConcurrentCommitTest {
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed,
             Recovery recovery) throws Exception {
+        checkStreamAfterReplay(sealed, followups, restart, delayed, recovery, -1);
+    }
+
+    private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed,
+            Recovery recovery, int probeIndex) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2487,7 +2499,7 @@ class ChangelogConcurrentCommitTest {
                         case NATIVE_GAP, TWO_BEHIND -> new NativeGap(followups - lag,
                                 new GapReplay(id, originalSchema,
                                         visibleRecord, following.get(0).getTransactionId(), record.getPrepared(), null),
-                                followups == 133 ? following.get(followups / 2).getTransactionId() : 0);
+                                probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0);
                         case LOSE_SOURCE -> new GapReplay(id, originalSchema, visibleRecord,
                                 following.get(0).getTransactionId(), record.getPrepared(), null);
                         case PARTIAL -> new GapReplay(oldWriter, originalSchema,
@@ -2738,6 +2750,20 @@ class ChangelogConcurrentCommitTest {
             long tableId = replay.job().getTableId();
             var receipt = manager.getTransactionState(db, middle);
             String saved = GsonUtils.GSON.toJson(receipt);
+            // A backward link can be individually valid while crossing the staged event.
+            long part = CatalogTestUtil.testPartitionId2;
+            var first = manager.getTransactionState(db, replay.first()).getPublishedChangelogSource(replay.job());
+            long original = first.getVersion(part);
+            Assertions.assertTrue(original > 1);
+            var changedLink = GsonUtils.GSON.toJsonTree(receipt).getAsJsonObject();
+            var gaps = changedLink.getAsJsonObject("changelogGapVersions");
+            Assertions.assertTrue(gaps.get(String.valueOf(part)).getAsLong() > original);
+            gaps.addProperty(String.valueOf(part), original - 1);
+            manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(changedLink, TransactionState.class));
+            assertStillPending(manager, db, pending);
+            receipt = GsonUtils.GSON.fromJson(saved, TransactionState.class);
+            manager.replayUpsertTransactionState(receipt);
+
             var changed = Mockito.mock(OlapTable.class);
             Mockito.when(changed.getId()).thenReturn(tableId);
             Mockito.when(changed.getIndexIdToMeta(true)).thenReturn(Map.of());
