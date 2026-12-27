@@ -153,13 +153,17 @@ class ChangelogDisableCheckTest {
     }
 
     private void addPartition(long id) {
+        table.addPartition(emptyPartition(id));
+    }
+
+    private Partition emptyPartition(long id) {
         Partition partition = new Partition(id, "p" + id,
                 new MaterializedIndex(3, MaterializedIndex.IndexState.NORMAL), new RandomDistributionInfo(1));
         MaterializedIndex companion = new MaterializedIndex(16, MaterializedIndex.IndexState.NORMAL);
         companion.setIsChangelog(true);
         partition.createRollupIndex(companion);
         partition.recordEmptyChangelogPeriod(0, Partition.PARTITION_INIT_VERSION);
-        table.addPartition(partition);
+        return partition;
     }
 
     private void commit(long id, long version, long tso) {
@@ -1203,10 +1207,43 @@ class ChangelogDisableCheckTest {
 
     @Test
     void businessVersionAdvanceAfterFinalSourceScanInvalidatesEncodedDecision() throws Exception {
+        long next = table.getNextVersion();
+        rejectAfterFinalSourceScan(() -> table.updateVisibleVersionAndTime(next, 123457),
+                "table version changed during disable");
+        Assertions.assertTrue(table.getNextVersion() > next);
+    }
+
+    @Test
+    void newPartitionWithUnknownHistoryAfterFinalScanInvalidatesEncodedDecision() throws Exception {
+        commit(4, 2, EXPIRED);
+        long next = table.getNextVersion();
+        Partition added = emptyPartition(6);
+        // A non-initial version has no proof that the companion is empty.
+        added.updateVisibleVersion(2);
+        added.setNextVersion(3);
+        rejectAfterFinalSourceScan(() -> table.addPartition(added), "partition set changed during disable");
+        Assertions.assertEquals(next, table.getNextVersion());
+        Assertions.assertSame(added, table.getPartition(6));
+        AnalysisException unknown = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(unknown.getMessage().contains("last changelog commit for partition 6"),
+                unknown.getMessage());
+    }
+
+    @Test
+    void tempPartitionAfterFinalScanInvalidatesEncodedDecisionWithoutTopologyChange() throws Exception {
+        long topology = table.getPartitionTopologyVersion();
+        long next = table.getNextVersion();
+        Partition temporary = emptyPartition(6);
+        rejectAfterFinalSourceScan(() -> table.addTempPartition(temporary), "partition set changed during disable");
+        Assertions.assertEquals(next, table.getNextVersion());
+        Assertions.assertEquals(topology, table.getPartitionTopologyVersion());
+        Assertions.assertTrue(table.existTempPartitions());
+    }
+
+    private void rejectAfterFinalSourceScan(Executable change, String reason) throws Exception {
         table = Mockito.spy(table);
         Mockito.when(db.getTableNullable(2L)).thenReturn(table);
         Mockito.when(db.getTables()).thenReturn(List.of(table));
-        long next = table.getNextVersion();
         rejectDuringEncoding(() -> {
             // Arm the writer on the last registration pass after encoding. Let the
             // final source scan read the old version and release its lock first.
@@ -1215,7 +1252,7 @@ class ChangelogDisableCheckTest {
                     unlock.callRealMethod();
                     Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
                     try {
-                        table.updateVisibleVersionAndTime(next, 123457);
+                        change.execute();
                     } finally {
                         table.writeUnlock();
                     }
@@ -1223,8 +1260,7 @@ class ChangelogDisableCheckTest {
                 }).doCallRealMethod().when(table).readUnlock();
                 return 0L;
             }).thenReturn(0L);
-        }, ExternalConsumers.DETACHED, "table version changed during disable");
-        Assertions.assertTrue(table.getNextVersion() > next);
+        }, ExternalConsumers.DETACHED, reason);
     }
 
     @Test

@@ -523,6 +523,11 @@ public final class ChangelogDisableCheck {
             if (sourceTable.getNextVersion() != nextTableVersion) {
                 throw new AnalysisException("Changelog table version changed during disable for table " + tableId);
             }
+            // ADD PARTITION can publish after the scan without advancing the table version.
+            // Temporary partitions are excluded from the formal topology counter.
+            if (sourceTable.getPartitionTopologyVersion() != topology || sourceTable.existTempPartitions()) {
+                throw new AnalysisException("Changelog partition set changed during disable for table " + tableId);
+            }
             if (job != null && sourceTable.getChangelogPlanEpoch() != intentEpoch) {
                 throw new AnalysisException("Changelog preparation changed during disable");
             }
