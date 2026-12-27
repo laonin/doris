@@ -61,6 +61,7 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
         private final long start;
         private final long baseIndex;
         private final long companionId;
+        private final int companionSchemaHash;
         private final ChangelogConfig retention;
 
         public ScanBinding(OlapTable origin) {
@@ -90,6 +91,7 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
                 throw staleScan();
             }
             companionId = meta.getIndexId();
+            companionSchemaHash = meta.getSchemaHash();
         }
 
         private AnalysisException staleScan() {
@@ -135,8 +137,13 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             for (ScanReplica route : selected) {
                 long id = route.tablet().getId();
                 TabletMeta meta = registry.getTabletMeta(id);
+                // A report can change the same replica in place. As on replay, -1 means the
+                // image has no reported hash yet. The registration must still match the plan.
+                int replicaSchemaHash = route.replica().getSchemaHash();
                 if (meta == null || !meta.isChangelog() || meta.getDbId() != dbId || meta.getTableId() != tableId
                         || meta.getPartitionId() != route.partitionId() || meta.getIndexId() != companionId
+                        || meta.getOldSchemaHash() != companionSchemaHash
+                        || (replicaSchemaHash != -1 && replicaSchemaHash != companionSchemaHash)
                         || route.tablet().getReplicaByBackendId(route.backendId()) != route.replica()
                         || !route.replica().checkVersionCatchUp(route.readVersion(), false)) {
                     throw staleScan();

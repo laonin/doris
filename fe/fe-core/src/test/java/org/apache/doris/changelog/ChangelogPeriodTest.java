@@ -38,6 +38,7 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.View;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
@@ -729,6 +730,56 @@ class ChangelogPeriodTest {
             assertStaleDispatch(resumed);
             live.updateVersion(41);
             Assertions.assertEquals(2, resumed.getScanRangeLocations(0).size());
+        });
+    }
+
+    @Test
+    void reopenedCheckpointRejectsRetiredReplicaSchemaAfterPlanning() throws Exception {
+        var args = resumeRead(103L, REOPEN).getScanParams();
+        withReopenedScan((table, registry, previous, current, node) -> {
+            Replica live = current.getReplicaByBackendId(9);
+            int expected = registry.getTabletMeta(current.getId()).getOldSchemaHash();
+            int retired = registry.getTabletMeta(previous.getId()).getOldSchemaHash();
+            Assertions.assertNotEquals(expected, retired);
+
+            // A restored replica can lack a schema hash until its first backend report.
+            live.setSchemaHash(-1);
+            var resumed = newReopenedScan(table, args);
+            Assertions.assertDoesNotThrow(resumed::init);
+            resumed.finalizeForNereids();
+            var range = resumed.getScanRangeLocations(0).get(1).getScanRange().getPaloScanRange();
+            Assertions.assertEquals(current.getId(), range.getTabletId());
+            Assertions.assertEquals(REOPEN, range.getStartTso());
+
+            // A late report updates the existing replica without changing its read version.
+            live.setSchemaHash(retired);
+            Assertions.assertSame(live, registry.getReplica(current.getId(), 9));
+            Assertions.assertEquals(range.getVersion(), Long.toString(live.getVersion()));
+            assertStaleDispatch(resumed);
+            live.setSchemaHash(expected);
+            Assertions.assertEquals(2, resumed.getScanRangeLocations(0).size());
+        });
+    }
+
+    @Test
+    void reopenedRangeRejectsRetiredSchemaInTabletRegistration() throws Exception {
+        withReopenedScan((table, registry, previous, current, node) -> {
+            long id = current.getId();
+            Replica live = current.getReplicaByBackendId(9);
+            TabletMeta meta = registry.getTabletMeta(id);
+            int retired = registry.getTabletMeta(previous.getId()).getOldSchemaHash();
+            Assertions.assertNotEquals(meta.getOldSchemaHash(), retired);
+            Assertions.assertEquals(meta.getOldSchemaHash(), live.getSchemaHash());
+            registry.deleteTablet(id);
+            registry.addTablet(id, new TabletMeta(meta.getDbId(), meta.getTableId(), meta.getPartitionId(),
+                    meta.getIndexId(), retired, meta.getStorageMedium(), true));
+            registry.addReplica(id, live);
+            Assertions.assertSame(live, registry.getReplica(id, 9));
+            assertStaleDispatch(node);
+
+            // Agreement between the report and registration cannot rewrite the planned schema.
+            live.setSchemaHash(retired);
+            assertStaleDispatch(node);
         });
     }
 
