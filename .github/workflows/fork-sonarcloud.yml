@@ -1,0 +1,123 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+---
+name: Fork SonarCloud
+on:
+  workflow_dispatch:
+    inputs:
+      analyze:
+        description: Run cloud analysis after tool checks (requires a configured fork project)
+        type: boolean
+        default: false
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/fork-sonarcloud.yml
+      - 'fe/**'
+      - 'be/**'
+      - 'gensrc/**'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify scanner and Doris generators
+    if: github.repository == 'laonin/doris' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.analyze && '0' || '1' }}
+      - name: Check fork project settings for an explicit scan
+        if: inputs.analyze
+        env:
+          ORG: ${{ vars.SONAR_ORGANIZATION }}
+          PROJECT: ${{ vars.SONAR_PROJECT_KEY }}
+          HAS_TOKEN: ${{ secrets.SONAR_TOKEN != '' }}
+        run: |
+          [[ "$ORG" =~ ^[a-zA-Z0-9_.-]+$ && "$ORG" != apache &&
+             "$PROJECT" =~ ^[a-zA-Z0-9_.:-]+$ && "$PROJECT" != apache_incubator-doris &&
+             "$HAS_TOKEN" == true ]] || {
+            echo "::error::Set the fork's SONAR_ORGANIZATION, SONAR_PROJECT_KEY and SONAR_TOKEN."
+            exit 1
+          }
+      - name: Install and verify SonarScanner CLI
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        with:
+          args: --version
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Get Apache Thrift matching fe/pom.xml
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: apache/thrift
+          ref: 6d2ec95f450b4ce404afb8929ff479e68770141a # v0.24.0
+          path: .ci-thrift
+          persist-credentials: false
+      - name: Build the matching Thrift compiler and exercise both generators
+        run: |
+          set -eo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bison flex protobuf-compiler
+          cmake -S .ci-thrift -B "$RUNNER_TEMP/thrift" -DBUILD_LIBRARIES=OFF \
+            -DBUILD_TESTING=OFF -DBUILD_TUTORIALS=OFF -DWITH_CPP=OFF
+          cmake --build "$RUNNER_TEMP/thrift" --target thrift-compiler --parallel 3
+          tools=thirdparty/installed/bin
+          mkdir -p "$tools" "$RUNNER_TEMP/generated"
+          install "$RUNNER_TEMP/thrift/compiler/cpp/bin/thrift" "$tools/thrift"
+          ln -s "$(command -v protoc)" "$tools/protoc"
+          version=$(sed -n 's/.*<thrift.version>\([^<]*\)<.*/\1/p' fe/pom.xml)
+          test -n "$version"
+          "$tools/thrift" --version | grep -Fx "Thrift version $version"
+          "$tools/protoc" --version
+          javac -version
+          mvn --version
+          for generator in java cpp; do
+            "$tools/thrift" --gen "$generator" -out "$RUNNER_TEMP/generated" gensrc/thrift/Types.thrift
+          done
+          test -s "$RUNNER_TEMP/generated/org/apache/doris/thrift/TPrimitiveType.java"
+          test -s "$RUNNER_TEMP/generated/Types_types.cpp"
+          if [[ "$RUN_CLOUD" != true ]]; then
+            echo 'Tools verified. Cloud analysis was not requested. No source uploaded.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+        env:
+          RUN_CLOUD: ${{ inputs.analyze }}
+      - name: Compile Java bytecode for analysis
+        if: inputs.analyze
+        run: |
+          bash generated-source.sh
+          mvn -B -f fe/pom.xml -DskipTests compile
+          find fe -path '*/target/classes/*.class' -print -quit | grep -q .
+      - name: Analyze Java and C++ in the fork project
+        if: inputs.analyze
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >-
+            -Dsonar.organization=${{ vars.SONAR_ORGANIZATION }}
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.sources=fe,be/src
+            -Dsonar.inclusions=fe/**/src/main/java/**/*.java,be/src/**/*.cpp,be/src/**/*.h
+            -Dsonar.java.binaries=fe/**/target/classes
+            -Dsonar.java.source=17
