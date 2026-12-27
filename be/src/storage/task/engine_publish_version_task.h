@@ -22,6 +22,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -39,7 +40,11 @@ namespace doris {
 
 class EnginePublishVersionTask;
 class TPublishVersionRequest;
+class PStagedPendingPublish;
+class PStagedChangelogWrite;
 class StorageEngine;
+
+std::unique_ptr<PStagedChangelogWrite> staged_publish_plan(const TPublishVersionRequest& request);
 
 struct TabletPublishStatistics {
     int64_t submit_time_us = 0;
@@ -68,7 +73,8 @@ public:
                          TabletSharedPtr tablet, RowsetSharedPtr rowset,
                          const ChangelogTxnInfo& attach_changelog, int64_t partition_id,
                          int64_t transaction_id, Version version, const TabletInfo& tablet_info,
-                         int64_t commit_tso);
+                         int64_t commit_tso,
+                         std::shared_ptr<const PStagedPendingPublish> staged_publish = nullptr);
     ~TabletPublishTxnTask();
 
     void handle();
@@ -90,6 +96,7 @@ private:
     Status _result;
     std::shared_ptr<MemTrackerLimiter> _mem_tracker;
     int64_t _commit_tso;
+    std::shared_ptr<const PStagedPendingPublish> _staged_publish;
 };
 
 struct DiscontinuousVersionTablet {
@@ -98,6 +105,7 @@ struct DiscontinuousVersionTablet {
     int64_t publish_version;
     int64_t commit_tso;
     std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings;
+    std::shared_ptr<const PStagedPendingPublish> staged_publish;
 };
 
 class EnginePublishVersionTask final : public EngineTask {
@@ -120,7 +128,8 @@ private:
             int64_t partition_id, const TabletInfo& tablet_info, const TabletSharedPtr& tablet,
             const Version& version, const int64_t commit_tso, int64_t max_version,
             bool first_time_update, Status& res,
-            std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings);
+            std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings,
+            std::shared_ptr<const PStagedPendingPublish> staged_publish);
     void _calculate_tbl_num_delta_rows(
             const std::unordered_map<int64_t, int64_t>& tablet_id_to_num_delta_rows);
 
@@ -139,7 +148,8 @@ public:
     AsyncTabletPublishTask(
             StorageEngine& engine, TabletSharedPtr tablet, int64_t partition_id,
             int64_t transaction_id, int64_t version, int64_t commit_tso,
-            std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings = nullptr)
+            std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings = nullptr,
+            std::shared_ptr<const PStagedPendingPublish> staged_publish = nullptr)
             : _engine(engine),
               _tablet(std::move(tablet)),
               _partition_id(partition_id),
@@ -148,12 +158,14 @@ public:
               _mem_tracker(MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER,
                                                             "AsyncTabletPublishTask")),
               _commit_tso(commit_tso),
-              _column_mappings(std::move(column_mappings)) {
+              _column_mappings(std::move(column_mappings)),
+              _staged_publish(std::move(staged_publish)) {
         _stats.submit_time_us = MonotonicMicros();
     }
     ~AsyncTabletPublishTask() = default;
 
-    void handle();
+    // True only after the base rowset has been published and added.
+    bool handle();
 
 private:
     StorageEngine& _engine;
@@ -165,6 +177,7 @@ private:
     std::shared_ptr<MemTrackerLimiter> _mem_tracker;
     int64_t _commit_tso;
     std::shared_ptr<const PChangelogWriteColumnMappings> _column_mappings;
+    std::shared_ptr<const PStagedPendingPublish> _staged_publish;
 };
 
 } // namespace doris

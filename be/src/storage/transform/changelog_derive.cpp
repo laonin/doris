@@ -154,6 +154,32 @@ Status validate_mapping(const PChangelogWriteColumnMappings& mapping) {
     return Status::OK();
 }
 
+// The sink and the publisher must interpret optional fields identically.
+// A missing source period is not the same as a recorded first period of zero.
+bool staged_plan_from_thrift(const TStagedChangelogWrite& wire, PStagedChangelogWrite* output) {
+    const auto& fields = wire.__isset;
+    if (!fields.db_id || !fields.table_id || !fields.schema_version || !fields.write_txn_id ||
+        !fields.job_id || !fields.source_period_id || !fields.target_period_id ||
+        !fields.source_index_id || !fields.companion_index_id || !fields.mapping) {
+        return false;
+    }
+    PStagedChangelogWrite staged;
+    staged.set_db_id(wire.db_id);
+    staged.set_table_id(wire.table_id);
+    staged.set_schema_version(wire.schema_version);
+    staged.set_write_txn_id(wire.write_txn_id);
+    staged.set_job_id(wire.job_id);
+    staged.set_source_period_id(wire.source_period_id);
+    staged.set_target_period_id(wire.target_period_id);
+    staged.set_source_index_id(wire.source_index_id);
+    staged.set_companion_index_id(wire.companion_index_id);
+    if (!mapping_from_thrift(wire.mapping, staged.mutable_mapping()).ok()) {
+        return false;
+    }
+    output->Swap(&staged);
+    return true;
+}
+
 Status mapping_from_thrift(const TChangelogWriteColumnMappings& input,
                            PChangelogWriteColumnMappings* output) {
     if (!input.__isset.entries || !input.__isset.need_historical_value) {

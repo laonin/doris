@@ -481,24 +481,9 @@ Status OlapTableSchemaParam::init(const TOlapTableSchemaParam& tschema) {
     }
 
     if (tschema.__isset.staged_changelog_write) {
-        const auto& wire = tschema.staged_changelog_write;
-        const auto& fields = wire.__isset;
-        if (fields.db_id && fields.table_id && fields.schema_version && fields.write_txn_id &&
-            fields.job_id && fields.source_period_id && fields.target_period_id &&
-            fields.source_index_id && fields.companion_index_id && fields.mapping) {
-            PStagedChangelogWrite staged;
-            staged.set_db_id(wire.db_id);
-            staged.set_table_id(wire.table_id);
-            staged.set_schema_version(wire.schema_version);
-            staged.set_write_txn_id(wire.write_txn_id);
-            staged.set_job_id(wire.job_id);
-            staged.set_source_period_id(wire.source_period_id);
-            staged.set_target_period_id(wire.target_period_id);
-            staged.set_source_index_id(wire.source_index_id);
-            staged.set_companion_index_id(wire.companion_index_id);
-            if (changelog::mapping_from_thrift(wire.mapping, staged.mutable_mapping()).ok()) {
-                _capture_staged_write(staged);
-            }
+        PStagedChangelogWrite staged;
+        if (changelog::staged_plan_from_thrift(tschema.staged_changelog_write, &staged)) {
+            _capture_staged_write(staged);
         }
     }
     std::sort(_indexes.begin(), _indexes.end(),

@@ -261,14 +261,17 @@ Status TxnManager::commit_txn(TPartitionId partition_id, const Tablet& tablet,
                       std::move(guard), is_recovery, partial_update_info, attach_changelog);
 }
 
-Status TxnManager::publish_txn(
-        TPartitionId partition_id, const TabletSharedPtr& tablet, TTransactionId transaction_id,
-        const Version& version, TabletPublishStatistics* stats,
-        std::shared_ptr<TabletTxnInfo>& extend_tablet_txn_info, const int64_t commit_tso,
-        std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings) {
+Status TxnManager::publish_txn(TPartitionId partition_id, const TabletSharedPtr& tablet,
+                               TTransactionId transaction_id, const Version& version,
+                               TabletPublishStatistics* stats,
+                               std::shared_ptr<TabletTxnInfo>& extend_tablet_txn_info,
+                               const int64_t commit_tso,
+                               std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings,
+                               const PStagedPendingPublish* staged_publish) {
     return publish_txn(tablet->data_dir()->get_meta(), partition_id, transaction_id,
                        tablet->tablet_id(), tablet->tablet_uid(), version, stats,
-                       extend_tablet_txn_info, commit_tso, std::move(column_mappings));
+                       extend_tablet_txn_info, commit_tso, std::move(column_mappings),
+                       staged_publish);
 }
 
 void TxnManager::abort_txn(TPartitionId partition_id, TTransactionId transaction_id,
@@ -1345,12 +1348,14 @@ Status TxnManager::_inspect_staged_write(
 }
 
 // remove a txn from txn manager
-Status TxnManager::publish_txn(
-        OlapMeta* meta, TPartitionId partition_id, TTransactionId transaction_id,
-        TTabletId tablet_id, TabletUid tablet_uid, const Version& version,
-        TabletPublishStatistics* stats, std::shared_ptr<TabletTxnInfo>& extend_tablet_txn_info,
-        const int64_t commit_tso,
-        std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings) {
+Status TxnManager::publish_txn(OlapMeta* meta, TPartitionId partition_id,
+                               TTransactionId transaction_id, TTabletId tablet_id,
+                               TabletUid tablet_uid, const Version& version,
+                               TabletPublishStatistics* stats,
+                               std::shared_ptr<TabletTxnInfo>& extend_tablet_txn_info,
+                               const int64_t commit_tso,
+                               std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings,
+                               const PStagedPendingPublish* staged_publish) {
     auto tablet = _engine.tablet_manager()->get_tablet(tablet_id);
     if (tablet == nullptr) {
         return Status::OK();
@@ -1486,6 +1491,20 @@ Status TxnManager::publish_txn(
         staged->publishing.store(true);
     }
     rowset->make_visible(version, commit_tso);
+    // Only the original full base write may carry a private timestamp. A
+    // stale report must not delay the base publish or change its public TSO.
+    if (staged_publish && commit_tso == -1 && !attached_changelog && !column_mappings &&
+        !tablet_txn_info->attach_changelog.tablet && !tablet_txn_info->ingest &&
+        tablet_txn_info->state == TxnState::COMMITTED &&
+        (!tablet_txn_info->partial_update_info ||
+         !tablet_txn_info->partial_update_info->is_partial_update()) &&
+        staged_publish->partition_id() == partition_id &&
+        staged_publish->plan().write_txn_id() == transaction_id &&
+        rowset->rowset_meta()->tablet_id() == tablet_id &&
+        rowset->rowset_meta()->tablet_uid() == tablet_uid &&
+        changelog_pair::same_id(rowset->rowset_meta()->load_id(), tablet_txn_info->load_id)) {
+        rowset->rowset_meta()->stamp_staged_publish(*staged_publish);
+    }
 
     // Make the attached changelog rowset visible together.
     if (attached_changelog != nullptr) {

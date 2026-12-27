@@ -40,6 +40,8 @@
 namespace doris {
 
 class AutoIncIDBuffer;
+class PStagedChangelogWrite;
+class TStagedChangelogWrite;
 class PChangelogWriteColumnMappings;
 class TChangelogWriteColumnMappings;
 struct PartialUpdateInfo;
@@ -64,6 +66,7 @@ struct ResolvedChangelogLayout {
 };
 
 Status validate_mapping(const PChangelogWriteColumnMappings& mapping);
+bool staged_plan_from_thrift(const TStagedChangelogWrite& input, PStagedChangelogWrite* output);
 Status mapping_from_thrift(const TChangelogWriteColumnMappings& input,
                            PChangelogWriteColumnMappings* output);
 Status resolve_layout(const TabletSchemaSPtr& source, const TabletSchemaSPtr& target,

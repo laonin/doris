@@ -192,6 +192,38 @@ TEST_F(StorageEngineTest, TestAsyncPublish) {
     _storage_engine->_process_async_publish();
     EXPECT_EQ(_storage_engine->_async_publish_tasks.size(), 0);
 
+    // Version 11 has no committed rowset. A queued task that returns early must
+    // not destroy the only copy of the original private order needed on restart.
+    _storage_engine->_tablet_publish_txn_thread_pool->wait();
+    auto order = std::make_shared<PStagedPendingPublish>();
+    order->set_partition_id(partition_id);
+    order->mutable_plan()->set_write_txn_id(71);
+    order->mutable_stamp()->set_version(11);
+    order->mutable_stamp()->set_event_tso(800);
+    _storage_engine->add_async_publish_task(partition_id, tablet_id, 11, 71, false, -1, nullptr,
+                                            order);
+    _storage_engine->_process_async_publish();
+    _storage_engine->_tablet_publish_txn_thread_pool->wait();
+    int recovered = 0;
+    st = TabletMetaManager::traverse_pending_publish(
+            _data_dir->get_meta(), [&](int64_t id, int64_t version, std::string_view info) {
+                if (id == tablet_id && version == 11) {
+                    PendingPublishInfoPB pb;
+                    EXPECT_TRUE(pb.ParseFromArray(info.data(), static_cast<int>(info.size())));
+                    EXPECT_EQ(71, pb.transaction_id());
+                    EXPECT_EQ(-1, pb.commit_tso());
+                    EXPECT_EQ(order->SerializeAsString(), pb.staged_publish().SerializeAsString());
+                    ++recovered;
+                }
+                return true;
+            });
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(1, recovered);
+    ASSERT_TRUE(
+            TabletMetaManager::remove_pending_publish_info(_data_dir.get(), tablet_id, 11).ok());
+    _storage_engine->_process_async_publish();
+    EXPECT_TRUE(_storage_engine->_async_publish_tasks.empty());
+
     for (int64_t i = 100; i < config::max_tablet_version_num + 120; ++i) {
         _storage_engine->add_async_publish_task(partition_id, tablet_id, i, i, false, -1 /*tso*/);
     }

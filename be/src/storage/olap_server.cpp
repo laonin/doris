@@ -1715,7 +1715,16 @@ void StorageEngine::_follow_cooldown_meta(TabletSharedPtr t) {
 void StorageEngine::add_async_publish_task(
         int64_t partition_id, int64_t tablet_id, int64_t publish_version, int64_t transaction_id,
         bool is_recovery, int64_t commit_tso,
-        std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings) {
+        std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings,
+        std::shared_ptr<const PStagedPendingPublish> staged_publish) {
+    // Recovered metadata is advisory. Check its identity against the
+    // queue key before retaining it, and against the rowset at publication.
+    if (staged_publish &&
+        (column_mappings || commit_tso != -1 || staged_publish->partition_id() != partition_id ||
+         staged_publish->plan().write_txn_id() != transaction_id ||
+         staged_publish->stamp().version() != publish_version)) {
+        staged_publish.reset();
+    }
     if (!is_recovery) {
         bool exists = false;
         {
@@ -1743,6 +1752,8 @@ void StorageEngine::add_async_publish_task(
         pending_publish_info_pb.set_commit_tso(commit_tso);
         if (column_mappings != nullptr) {
             *pending_publish_info_pb.mutable_changelog_column_mappings() = *column_mappings;
+        } else if (staged_publish) {
+            *pending_publish_info_pb.mutable_staged_publish() = *staged_publish;
         }
         static_cast<void>(TabletMetaManager::save_pending_publish_info(
                 tablet->data_dir(), tablet->tablet_id(), publish_version,
@@ -1753,7 +1764,8 @@ void StorageEngine::add_async_publish_task(
               << " is_recovery: " << is_recovery;
     std::unique_lock<std::shared_mutex> wlock(_async_publish_lock);
     _async_publish_tasks[tablet_id][publish_version] = {transaction_id, partition_id, commit_tso,
-                                                        std::move(column_mappings)};
+                                                        std::move(column_mappings),
+                                                        std::move(staged_publish)};
 }
 
 int64_t StorageEngine::get_pending_publish_min_version(int64_t tablet_id) {
@@ -1815,11 +1827,25 @@ void StorageEngine::_process_async_publish() {
 
             auto async_publish_task = std::make_shared<AsyncTabletPublishTask>(
                     *this, tablet, partition_id, transaction_id, version, commit_tso,
-                    std::get<3>(task_iter->second));
-            static_cast<void>(_tablet_publish_txn_thread_pool->submit_func(
-                    [=]() { async_publish_task->handle(); }));
+                    std::get<3>(task_iter->second), std::get<4>(task_iter->second));
+            // A private order cannot be reconstructed from the native commit marker.
+            // Keep its recovery record across queueing and failed worker attempts.
+            const bool staged = std::get<4>(task_iter->second) != nullptr;
+            auto submitted = _tablet_publish_txn_thread_pool->submit_func(
+                    [async_publish_task, staged, tablet, version]() {
+                        if (async_publish_task->handle() && staged) {
+                            static_cast<void>(TabletMetaManager::remove_pending_publish_info(
+                                    tablet->data_dir(), tablet->tablet_id(), version));
+                        }
+                    });
+            if (staged && !submitted.ok()) {
+                ++tablet_iter;
+                continue;
+            }
             tablet_iter->second.erase(task_iter);
-            need_removed_tasks.emplace_back(tablet, version);
+            if (!staged) {
+                need_removed_tasks.emplace_back(tablet, version);
+            }
             tablet_iter++;
         }
     }

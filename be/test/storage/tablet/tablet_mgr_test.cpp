@@ -2903,9 +2903,51 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     EXPECT_FALSE(inspect(500).ok());
     TabletPublishStatistics stats;
     std::shared_ptr<TabletTxnInfo> lifetime;
+    PStagedPendingPublish publish_order;
+    if (history && derive) {
+        TPartitionVersionInfo partition;
+        partition.__set_partition_id(456);
+        partition.__set_version(6);
+        partition.__set_version_hash(0);
+        partition.__set_commit_tso(-1);
+        TStagedChangelogPublish hint;
+        hint.__set_plan(plan);
+        hint.__set_event_tso(500);
+        hint.__set_versions({{456, 6}});
+        TPublishVersionRequest wire;
+        wire.__set_transaction_id(73);
+        wire.__set_partition_version_infos({partition});
+        EXPECT_FALSE(staged_publish_plan(wire));
+        wire.__set_staged_publish(hint);
+        auto parsed = staged_publish_plan(wire);
+        ASSERT_TRUE(parsed);
+        ASSERT_EQ(received.SerializeAsString(), parsed->SerializeAsString());
+
+        auto reject = [&](auto change) {
+            auto other = wire;
+            change(other);
+            EXPECT_FALSE(staged_publish_plan(other));
+        };
+        reject([](auto& r) { r.transaction_id = 74; });
+        reject([](auto& r) { r.staged_publish.plan.__isset.source_period_id = false; });
+        reject([](auto& r) { r.staged_publish.__isset.event_tso = false; });
+        reject([](auto& r) { r.staged_publish.event_tso = INT64_MAX; });
+        reject([](auto& r) { r.staged_publish.versions[456] = 7; });
+        reject([](auto& r) { r.partition_version_infos.front().commit_tso = 500; });
+        reject([](auto& r) { r.changelog_column_mappings.emplace_back(); });
+        reject([&](auto& r) {
+            r.partition_version_infos.push_back(partition);
+            r.staged_publish.versions[457] = 6;
+        });
+        *publish_order.mutable_plan() = *parsed;
+        publish_order.set_partition_id(partition.partition_id);
+        publish_order.mutable_stamp()->set_version(partition.version);
+        publish_order.mutable_stamp()->set_event_tso(hint.event_tso);
+    }
     auto publish = [&] {
-        return txns->publish_txn(dir->get_meta(), 456, 73, 101, base->tablet_uid(),
-                                 Version(6, 6), &stats, lifetime, history ? -1 : 500);
+        return txns->publish_txn(dir->get_meta(), 456, 73, 101, base->tablet_uid(), Version(6, 6),
+                                 &stats, lifetime, history ? -1 : 500, nullptr,
+                                 history && derive ? &publish_order : nullptr);
     };
     if (!history && !incomplete && !overlap && (!derive || empty_bucket)) {
         // Publish after segment I/O, then fail before saving. The transaction and
@@ -2936,6 +2978,20 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     }
     auto published = publish();
     ASSERT_TRUE(published.ok()) << published;
+    if (history && derive) {
+        auto reloaded = std::make_shared<RowsetMeta>();
+        ASSERT_TRUE(RowsetMetaManager::get_rowset_meta(dir->get_meta(), base->tablet_uid(),
+                                                       rows->rowset_id(), reloaded)
+                            .ok());
+        const auto saved = reloaded->get_rowset_pb();
+        ASSERT_TRUE(saved.has_staged_publish());
+        EXPECT_EQ(6, saved.staged_publish().version());
+        EXPECT_EQ(500, saved.staged_publish().event_tso());
+        EXPECT_EQ(-1, saved.commit_tso().start_tso());
+        EXPECT_EQ(-1, saved.commit_tso().end_tso());
+    } else {
+        EXPECT_FALSE(rows->rowset_meta()->get_rowset_pb().has_staged_publish());
+    }
     ASSERT_TRUE(base->add_inc_rowset(rows).ok());
     EXPECT_FALSE(round_trip(request).__isset.observed);
     auto visible = request;

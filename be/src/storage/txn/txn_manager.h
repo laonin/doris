@@ -51,6 +51,7 @@ namespace doris {
 class OlapMeta;
 class PChangelogWriteColumnMappings;
 class PStagedChangelogWrite;
+class PStagedPendingPublish;
 class ChangelogPairPB;
 class PChangelogGroupBinding;
 namespace changelog_pair {
@@ -201,7 +202,8 @@ public:
             TPartitionId partition_id, const TabletSharedPtr& tablet, TTransactionId transaction_id,
             const Version& version, TabletPublishStatistics* stats,
             std::shared_ptr<TabletTxnInfo>& extend_tablet_txn_info, const int64_t commit_tso = -1,
-            std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings = nullptr);
+            std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings = nullptr,
+            const PStagedPendingPublish* staged_publish = nullptr);
 
     // delete the txn from manager if it is not committed(not have a valid rowset)
     Status rollback_txn(TPartitionId partition_id, const Tablet& tablet,
@@ -223,7 +225,8 @@ public:
             TTabletId tablet_id, TabletUid tablet_uid, const Version& version,
             TabletPublishStatistics* stats, std::shared_ptr<TabletTxnInfo>& extend_tablet_txn_info,
             const int64_t commit_tso = -1,
-            std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings = nullptr);
+            std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings = nullptr,
+            const PStagedPendingPublish* staged_publish = nullptr);
 
     // only abort not committed txn
     void abort_txn(TPartitionId partition_id, TTransactionId transaction_id, TTabletId tablet_id,

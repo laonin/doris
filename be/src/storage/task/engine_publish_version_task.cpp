@@ -23,6 +23,7 @@
 #include "util/defer_op.h"
 // IWYU pragma: no_include <bits/chrono.h>
 #include <chrono> // IWYU pragma: keep
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -64,6 +65,41 @@ static bvar::LatencyRecorder g_tablet_publish_partial_update_latency(
         "doris_pk", "tablet_publish_partial_update");
 static bvar::LatencyRecorder g_tablet_publish_add_inc_latency("doris_pk",
                                                               "tablet_publish_add_inc_rowset");
+
+// Validate the whole vector before scheduling the first tablet. A report
+// may carry only a subset, but the optional map must name that exact subset.
+// Conflicting order evidence must not fail the ordinary base publish.
+std::unique_ptr<PStagedChangelogWrite> staged_publish_plan(const TPublishVersionRequest& request) {
+    if (!request.__isset.staged_publish || !request.changelog_column_mappings.empty()) {
+        return nullptr;
+    }
+    const auto& hint = request.staged_publish;
+    if (!hint.__isset.plan || !hint.__isset.event_tso || !hint.__isset.versions ||
+        hint.event_tso <= 0 || hint.event_tso == std::numeric_limits<int64_t>::max() ||
+        hint.versions.empty() || hint.versions.size() != request.partition_version_infos.size() ||
+        request.transaction_id <= 0 || hint.plan.write_txn_id != request.transaction_id) {
+        return nullptr;
+    }
+    std::set<int64_t> seen;
+    for (const auto& part : request.partition_version_infos) {
+        const auto it = hint.versions.find(part.partition_id);
+        if (part.partition_id <= 0 || part.version <= 0 || part.commit_tso != -1 ||
+            it == hint.versions.end() || it->second != part.version ||
+            !seen.insert(part.partition_id).second) {
+            return nullptr;
+        }
+    }
+    auto plan = std::make_unique<PStagedChangelogWrite>();
+    if (!changelog::staged_plan_from_thrift(hint.plan, plan.get()) || plan->db_id() <= 0 ||
+        plan->table_id() <= 0 || plan->schema_version() < 0 || plan->job_id() <= 0 ||
+        plan->job_id() != plan->target_period_id() || plan->source_period_id() < 0 ||
+        plan->source_period_id() == plan->target_period_id() || plan->source_index_id() <= 0 ||
+        plan->companion_index_id() <= 0 || plan->source_index_id() == plan->companion_index_id() ||
+        plan->mapping().entries_size() == 0) {
+        return nullptr;
+    }
+    return plan;
+}
 
 void TabletPublishStatistics::record_in_bvar() {
     g_tablet_publish_schedule_latency << schedule_time_us;
@@ -158,9 +194,19 @@ Status EnginePublishVersionTask::execute() {
 #endif
 
     std::vector<std::shared_ptr<TabletPublishTxnTask>> tablet_tasks;
+    const auto staged_plan = staged_publish_plan(_publish_version_req);
     // each partition
     for (auto& par_ver_info : _publish_version_req.partition_version_infos) {
         int64_t partition_id = par_ver_info.partition_id;
+        std::shared_ptr<const PStagedPendingPublish> staged;
+        if (staged_plan) {
+            auto order = std::make_shared<PStagedPendingPublish>();
+            *order->mutable_plan() = *staged_plan;
+            order->set_partition_id(partition_id);
+            order->mutable_stamp()->set_version(par_ver_info.version);
+            order->mutable_stamp()->set_event_tso(_publish_version_req.staged_publish.event_tso);
+            staged = std::move(order);
+        }
         // get all partition related tablets and check whether the tablet have the related version
         std::set<TabletInfo> partition_related_tablet_infos;
         _engine.tablet_manager()->get_partition_related_tablets(partition_id,
@@ -213,6 +259,11 @@ Status EnginePublishVersionTask::execute() {
                 continue;
             }
             auto attach_changelog = txn_info_it->second->attach_changelog;
+            const auto private_order = staged && !attach_changelog.rowset &&
+                                                       rowset->rowset_meta()->index_id() ==
+                                                               staged->plan().source_index_id()
+                                               ? staged
+                                               : nullptr;
             auto mapping_it = mappings.find(rowset->rowset_meta()->index_id());
             attach_changelog.column_mappings =
                     mapping_it == mappings.end() ? nullptr : mapping_it->second;
@@ -258,14 +309,14 @@ Status EnginePublishVersionTask::execute() {
                             _handle_publish_version_not_continuous(
                                     partition_id, tablet_info, tablet, version,
                                     par_ver_info.commit_tso, max_version, first_time_update, res,
-                                    attach_changelog.column_mappings);
+                                    attach_changelog.column_mappings, private_order);
                             continue;
                         }
                     } else {
-                        _handle_publish_version_not_continuous(partition_id, tablet_info, tablet,
-                                                               version, par_ver_info.commit_tso,
-                                                               max_version, first_time_update, res,
-                                                               attach_changelog.column_mappings);
+                        _handle_publish_version_not_continuous(
+                                partition_id, tablet_info, tablet, version, par_ver_info.commit_tso,
+                                max_version, first_time_update, res,
+                                attach_changelog.column_mappings, private_order);
                         continue;
                     }
                 }
@@ -292,7 +343,7 @@ Status EnginePublishVersionTask::execute() {
 
             auto tablet_publish_txn_ptr = std::make_shared<TabletPublishTxnTask>(
                     _engine, this, tablet, rowset, attach_changelog, partition_id, transaction_id,
-                    version, tablet_info, par_ver_info.commit_tso);
+                    version, tablet_info, par_ver_info.commit_tso, private_order);
             tablet_tasks.push_back(tablet_publish_txn_ptr);
             auto submit_st = token->submit_func([=]() { tablet_publish_txn_ptr->handle(); });
 #ifndef NDEBUG
@@ -389,7 +440,8 @@ void EnginePublishVersionTask::_handle_publish_version_not_continuous(
         int64_t partition_id, const TabletInfo& tablet_info, const TabletSharedPtr& tablet,
         const Version& version, const int64_t commit_tso, int64_t max_version,
         bool first_time_update, Status& res,
-        std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings) {
+        std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings,
+        std::shared_ptr<const PStagedPendingPublish> staged_publish) {
     if (config::enable_auto_clone_on_mow_publish_missing_version) {
         LOG_INFO("mow publish submit missing rowset clone task.")
                 .tag("tablet_id", tablet->tablet_id())
@@ -416,14 +468,15 @@ void EnginePublishVersionTask::_handle_publish_version_not_continuous(
     if (max_version + config::mow_publish_max_discontinuous_version_num < version.first) {
         _engine.add_async_publish_task(partition_id, tablet_info.tablet_id, version.first,
                                        _publish_version_req.transaction_id, false, commit_tso,
-                                       column_mappings);
+                                       column_mappings, staged_publish);
     } else {
         _discontinuous_version_tablets->emplace_back(
                 DiscontinuousVersionTablet {.partition_id = partition_id,
                                             .tablet_id = tablet_info.tablet_id,
                                             .publish_version = version.first,
                                             .commit_tso = commit_tso,
-                                            .column_mappings = column_mappings});
+                                            .column_mappings = column_mappings,
+                                            .staged_publish = std::move(staged_publish)});
     }
     res = Status::Error<PUBLISH_VERSION_NOT_CONTINUOUS>(
             "version not continuous for mow, tablet_id={}, "
@@ -469,7 +522,8 @@ void EnginePublishVersionTask::_calculate_tbl_num_delta_rows(
 TabletPublishTxnTask::TabletPublishTxnTask(
         StorageEngine& engine, EnginePublishVersionTask* engine_task, TabletSharedPtr tablet,
         RowsetSharedPtr rowset, const ChangelogTxnInfo& attach_changelog, int64_t partition_id,
-        int64_t transaction_id, Version version, const TabletInfo& tablet_info, int64_t commit_tso)
+        int64_t transaction_id, Version version, const TabletInfo& tablet_info, int64_t commit_tso,
+        std::shared_ptr<const PStagedPendingPublish> staged_publish)
         : _engine(engine),
           _engine_publish_version_task(engine_task),
           _tablet(std::move(tablet)),
@@ -484,7 +538,8 @@ TabletPublishTxnTask::TabletPublishTxnTask(
                   fmt::format("TabletPublishTxnTask-partitionID_{}-transactionID_{}-version_{}",
                               std::to_string(partition_id), std::to_string(transaction_id),
                               version.to_string()))),
-          _commit_tso(commit_tso) {
+          _commit_tso(commit_tso),
+          _staged_publish(std::move(staged_publish)) {
     _stats.submit_time_us = MonotonicMicros();
 }
 
@@ -494,15 +549,16 @@ Status publish_version_and_add_rowset(
         StorageEngine& engine, int64_t partition_id, const TabletSharedPtr& tablet,
         const RowsetSharedPtr& rowset, int64_t transaction_id, const Version& version,
         EnginePublishVersionTask* engine_publish_version_task, TabletPublishStatistics& stats,
-        int64_t commit_tso, std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings) {
+        int64_t commit_tso, std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings,
+        const PStagedPendingPublish* staged_publish) {
     // ATTN: Here, the life cycle needs to be extended to prevent tablet_txn_info.pending_rs_guard in txn
     // from being released prematurely, causing path gc to mistakenly delete the dat file
     std::shared_ptr<TabletTxnInfo> extend_tablet_txn_info_lifetime = nullptr;
 
     // Publish the transaction
-    auto result = engine.txn_manager()->publish_txn(partition_id, tablet, transaction_id, version,
-                                                    &stats, extend_tablet_txn_info_lifetime,
-                                                    commit_tso, std::move(column_mappings));
+    auto result = engine.txn_manager()->publish_txn(
+            partition_id, tablet, transaction_id, version, &stats, extend_tablet_txn_info_lifetime,
+            commit_tso, std::move(column_mappings), staged_publish);
     if (!result.ok()) {
         LOG(WARNING) << "failed to publish version. rowset_id=" << rowset->rowset_id()
                      << ", tablet_id=" << tablet->tablet_id() << ", txn_id=" << transaction_id
@@ -599,7 +655,8 @@ void TabletPublishTxnTask::handle() {
     _stats.schedule_time_us = MonotonicMicros() - _stats.submit_time_us;
     _result = publish_version_and_add_rowset(
             _engine, _partition_id, _tablet, _rowset, _transaction_id, _version,
-            _engine_publish_version_task, _stats, _commit_tso, _attach_changelog.column_mappings);
+            _engine_publish_version_task, _stats, _commit_tso, _attach_changelog.column_mappings,
+            _staged_publish.get());
 
     if (!_result.ok()) {
         return;
@@ -618,7 +675,7 @@ void TabletPublishTxnTask::handle() {
     _result = Status::OK();
 }
 
-void AsyncTabletPublishTask::handle() {
+bool AsyncTabletPublishTask::handle() {
     SCOPED_ATTACH_TASK(_mem_tracker);
     std::map<TabletInfo, RowsetSharedPtr> tablet_related_rs;
     std::map<TabletInfo, std::shared_ptr<TabletTxnInfo>> tablet_related_txn_infos;
@@ -626,7 +683,7 @@ void AsyncTabletPublishTask::handle() {
                                                    &tablet_related_rs, &tablet_related_txn_infos);
     auto iter = tablet_related_rs.find(TabletInfo(_tablet->tablet_id(), _tablet->tablet_uid()));
     if (iter == tablet_related_rs.end()) {
-        return;
+        return false;
     }
     auto txn_info_it =
             tablet_related_txn_infos.find(TabletInfo(_tablet->tablet_id(), _tablet->tablet_uid()));
@@ -643,11 +700,11 @@ void AsyncTabletPublishTask::handle() {
     if (changelog_tablet != nullptr) {
         if (!try_lock_migration(changelog_tablet, _transaction_id, changelog_migration_rlock)
                      .ok()) {
-            return;
+            return false;
         }
     }
     if (!try_lock_migration(_tablet, _transaction_id, migration_rlock).ok()) {
-        return;
+        return false;
     }
     std::unique_lock<std::mutex> changelog_rowset_update_lock;
     if (changelog_tablet != nullptr) {
@@ -657,12 +714,12 @@ void AsyncTabletPublishTask::handle() {
     std::lock_guard<std::mutex> wrlock(_tablet->get_rowset_update_lock());
     _stats.schedule_time_us = MonotonicMicros() - _stats.submit_time_us;
 
-    auto publish_status =
-            publish_version_and_add_rowset(_engine, _partition_id, _tablet, rowset, _transaction_id,
-                                           version, nullptr, _stats, _commit_tso, _column_mappings);
+    auto publish_status = publish_version_and_add_rowset(
+            _engine, _partition_id, _tablet, rowset, _transaction_id, version, nullptr, _stats,
+            _commit_tso, _column_mappings, _staged_publish.get());
 
     if (!publish_status.ok()) {
-        return;
+        return false;
     }
 
     int64_t cost_us = MonotonicMicros() - _stats.submit_time_us;
@@ -674,6 +731,7 @@ void AsyncTabletPublishTask::handle() {
               << ", version=" << _version << ", num_rows=" << rowset->num_rows()
               << ", res=" << publish_status << ", cost: " << cost_us << "(us) "
               << (cost_us > 500 * 1000 ? _stats.to_string() : "");
+    return true;
 }
 
 } // namespace doris

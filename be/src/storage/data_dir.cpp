@@ -512,6 +512,10 @@ Status DataDir::load() {
                         pending_publish_info_pb.has_changelog_column_mappings()
                                 ? std::make_shared<const PChangelogWriteColumnMappings>(
                                           pending_publish_info_pb.changelog_column_mappings())
+                                : nullptr,
+                        parsed && pending_publish_info_pb.has_staged_publish()
+                                ? std::make_shared<const PStagedPendingPublish>(
+                                          pending_publish_info_pb.staged_publish())
                                 : nullptr);
                 return true;
             };

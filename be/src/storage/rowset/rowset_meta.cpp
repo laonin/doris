@@ -232,6 +232,15 @@ bool RowsetMeta::bind_staged_changelog(const PStagedChangelogWrite& plan) {
                                                          &_rowset_meta_pb);
 }
 
+void RowsetMeta::stamp_staged_publish(const PStagedPendingPublish& pending) {
+    if (_schema) {
+        // The existing metadata save persists the stamp and rowset together.
+        // A mismatch suppresses only the private observation.
+        static_cast<void>(changelog_pair::stamp_staged_publish(pending, _schema->schema_version(),
+                                                               &_rowset_meta_pb));
+    }
+}
+
 void RowsetMeta::to_rowset_pb(RowsetMetaPB* rs_meta_pb, bool skip_schema) const {
     *rs_meta_pb = _rowset_meta_pb;
     if (_schema) [[likely]] {

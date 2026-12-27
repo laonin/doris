@@ -348,6 +348,8 @@ public:
 
     bool bind_staged_changelog(const PStagedChangelogWrite& plan);
 
+    void stamp_staged_publish(const PStagedPendingPublish& pending);
+
     void set_changelog_group(const PChangelogGroupBinding& binding) {
         _rowset_meta_pb.mutable_changelog_group()->CopyFrom(binding);
     }
