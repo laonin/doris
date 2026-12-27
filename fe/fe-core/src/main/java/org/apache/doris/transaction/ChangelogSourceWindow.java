@@ -219,7 +219,8 @@ public final class ChangelogSourceWindow {
             Map<Key, Slot> pending = null;
             for (var entry : tables.entrySet()) {
                 Long tableId = entry.getKey();
-                if (tableId == null || !state.hasStagedSource(tableId)) {
+                boolean deferred = state.hasDeferredChangelog();
+                if (tableId == null || (!state.hasStagedSource(tableId) && !deferred)) {
                     continue;
                 }
                 TableCommitInfo table = entry.getValue();
@@ -240,10 +241,12 @@ public final class ChangelogSourceWindow {
                     if (part == null || leg.getKey() == null || part.getPartitionId() != leg.getKey()) {
                         return;
                     }
-                    pending.put(new Key(tableId, leg.getKey(), part.getVersion()), slot);
+                    if (!deferred || state.changelogGap(part.getPartitionId()) > 0) {
+                        pending.put(new Key(tableId, leg.getKey(), part.getVersion()), slot);
+                    }
                 }
             }
-            if (pending == null || retained.get(txn) != state || byTransaction.containsKey(txn)) {
+            if (pending == null || pending.isEmpty() || retained.get(txn) != state || byTransaction.containsKey(txn)) {
                 return;
             }
             Registration registration = new Registration(pending.size());
@@ -262,6 +265,33 @@ public final class ChangelogSourceWindow {
             if (installed && retained.get(txn) != state && byTransaction.remove(txn, registration)) {
                 discard(registration.keys);
             }
+        }
+
+        // Only the immediately preceding native write can carry a gap forward. Check
+        // its final record and the original staged source separately, without scanning
+        // intervening transactions or confusing a native receipt with a staged event.
+        TransactionState priorReceipt(ChangelogSwitchInfo job, long partition, long version, long tso,
+                Map<Long, TransactionState> retained) {
+            Key key = new Key(job.getTableId(), partition, version);
+            Slot slot = slots.get(key);
+            if (slot == null || slot.owners != 1 || slot.txn <= 0 || slot.tso != tso) {
+                return null;
+            }
+            Registration registration = byTransaction.get(slot.txn);
+            TransactionState state = retained.get(slot.txn);
+            if (registration == null || state == null || !state.hasDeferredChangelog()
+                    || !state.matchesHandoffSink(job, TransactionStatus.VISIBLE) || state.getCommitTSO() != tso
+                    || state.changelogGap(partition) <= 0 || state.changelogGap(partition) >= version) {
+                return null;
+            }
+            var info = state.getIdToTableCommitInfos().get(job.getTableId());
+            if (info == null || info.getTableId() != job.getTableId() || info.getCommitTSO() != tso) {
+                return null;
+            }
+            var commit = info.getPartitionCommitInfo(partition);
+            return commit != null && !commit.isTempPartition() && commit.getPartitionId() == partition
+                    && commit.getVersion() == version && commit.getTso() == tso && retained.get(slot.txn) == state
+                    && slots.get(key) == slot && byTransaction.get(slot.txn) == registration ? state : null;
         }
 
         // A missing historical event may explain a lagging companion. This lookup

@@ -240,6 +240,8 @@ public class TransactionState implements Writable, GsonPostProcessable {
     // Replay must not turn that acknowledgement into a continuous replica watermark.
     @SerializedName("deferredChangelogReplicas")
     private Set<Long> deferredChangelogReplicas;
+    @SerializedName("changelogGapVersions")
+    private Map<Long, Long> changelogGapVersions;
     // this latch will be counted down when txn status change to VISIBLE
     private CountDownLatch visibleLatch;
 
@@ -428,20 +430,30 @@ public class TransactionState implements Writable, GsonPostProcessable {
         return snapshot != null && snapshot.hasStagedReports();
     }
 
-    void deferChangelogReplicas(Set<Long> replicas) {
+    void deferChangelogReplicas(Set<Long> replicas, Map<Long, Long> gaps) {
         deferredChangelogReplicas = replicas.isEmpty() ? null : Set.copyOf(replicas);
+        changelogGapVersions = gaps.isEmpty() ? null : Map.copyOf(gaps);
+    }
+
+    long changelogGap(long partition) {
+        return changelogGapVersions == null ? 0 : changelogGapVersions.getOrDefault(partition, 0L);
+    }
+
+    boolean hasDeferredChangelog() {
+        return deferredChangelogReplicas != null && !deferredChangelogReplicas.isEmpty()
+                && changelogGapVersions != null && !changelogGapVersions.isEmpty();
     }
 
     boolean defersChangelogReplica(long replica) {
         return deferredChangelogReplicas != null && deferredChangelogReplicas.contains(replica);
     }
 
-    boolean matchesHandoffSink(ChangelogSwitchInfo job) {
+    boolean matchesHandoffSink(ChangelogSwitchInfo job, TransactionStatus expected) {
         var schemas = writeSchemas;
         var tables = schemas.get(transactionId);
         if (schemas.size() != 1 || tables == null || tables.size() != 1 || subTxnIds != null
                 || !subTxnIdToTableCommitInfo.isEmpty() || dbId != job.getDbId() || idToTableCommitInfos.size() != 1
-                || transactionStatus != TransactionStatus.COMMITTED || commitTSO <= 0) {
+                || transactionStatus != expected || commitTSO <= 0) {
             return false;
         }
         var snapshot = tables.get(job.getTableId());

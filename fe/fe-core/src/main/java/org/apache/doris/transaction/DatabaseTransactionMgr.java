@@ -1398,13 +1398,14 @@ public class DatabaseTransactionMgr {
             // add all commit errors and publish errors to a single set
             Set<Long> errorReplicaIds = transactionState.getErrorReplicas();
             Set<Long> deferred = new HashSet<>();
+            Map<Long, Long> gaps = new HashMap<>();
             if (transactionState.getSubTxnIds() == null) {
                 List<Pair<OlapTable, Partition>> relatedTblPartitions = Lists.newArrayList();
                 if (!finishCheckPartitionVersion(transactionState, db, relatedTblPartitions)) {
                     return;
                 }
                 publishResult = finishCheckQuorumReplicas(transactionState, relatedTblPartitions, errorReplicaIds,
-                        deferred);
+                        deferred, gaps);
                 if (publishResult == PublishResult.FAILED) {
                     return;
                 }
@@ -1421,7 +1422,7 @@ public class DatabaseTransactionMgr {
             EditLog.EditLogItem logItem = null;
             synchronized (transactionState) {
                 transactionState.setErrorReplicas(errorReplicaIds);
-                transactionState.deferChangelogReplicas(deferred);
+                transactionState.deferChangelogReplicas(deferred, gaps);
                 transactionState.setFinishTime(System.currentTimeMillis());
                 transactionState.clearErrorMsg();
                 transactionState.setTransactionStatus(TransactionStatus.VISIBLE);
@@ -1647,7 +1648,7 @@ public class DatabaseTransactionMgr {
 
     private PublishResult finishCheckQuorumReplicas(TransactionState transactionState,
             List<Pair<OlapTable, Partition>> relatedTblPartitions,
-            Set<Long> errorReplicaIds, Set<Long> deferred) {
+            Set<Long> errorReplicaIds, Set<Long> deferred, Map<Long, Long> gaps) {
         long now = System.currentTimeMillis();
         long firstPublishVersionTime = transactionState.getFirstPublishVersionTime();
         boolean allowPublishOneSucc = false;
@@ -1724,6 +1725,7 @@ public class DatabaseTransactionMgr {
                         if (receipts.beyondHole(transactionState, table, partition, index, tablet)) {
                             for (Replica lagging : tabletVersionFailedReplicas) {
                                 deferred.add(lagging.getId());
+                                gaps.put(partitionId, lagging.getVersion() + 1);
                             }
                             continue;
                         }
@@ -1760,7 +1762,8 @@ public class DatabaseTransactionMgr {
             ChangelogSwitchInfo job = table.getChangelogHandoffSource();
             if (job == null || job.getPlacement() == null || job.getPlacement().getIndexId() != index.getId()
                     || job.getPlacement().getSourceIndexId() != table.getBaseIndexId()
-                    || !state.matchesHandoffSink(job) || !child.hasChangelogBaseTabletId()) {
+                    || !state.matchesHandoffSink(job, TransactionStatus.COMMITTED)
+                    || !child.hasChangelogBaseTabletId() || child.getReplicas().isEmpty()) {
                 return false;
             }
             Tablet base = part.getBaseIndex().getTablet(child.getChangelogBaseTabletId());
@@ -1769,9 +1772,21 @@ public class DatabaseTransactionMgr {
                 return false;
             }
             long visible = part.getVisibleVersion();
-            var previous = changelogSources.predecessor(job, part.getId(), visible, state.getCommitTSO(),
-                    idToFinalStatusTransactionState, sources);
-            if (previous == null || previous.getEventTso() != part.getTso()) {
+            long gap = child.getReplicas().get(0).getVersion() + 1;
+            if (gap <= 0 || gap > visible || part.getTso() >= state.getCommitTSO()) {
+                return false;
+            }
+            TransactionState last = null;
+            if (gap < visible) {
+                last = changelogSources.priorReceipt(job, part.getId(), visible, part.getTso(),
+                        idToFinalStatusTransactionState);
+                if (last == null || last.changelogGap(part.getId()) != gap) {
+                    return false;
+                }
+            }
+            var previous = changelogSources.predecessor(job, part.getId(), gap,
+                    last == null ? state.getCommitTSO() : part.getTso(), idToFinalStatusTransactionState, sources);
+            if (previous == null || (last == null && previous.getEventTso() != part.getTso())) {
                 return false;
             }
             Set<Long> seen = new HashSet<>();
@@ -1779,7 +1794,8 @@ public class DatabaseTransactionMgr {
                 long backend = replica.getBackendIdWithoutException();
                 Replica parent = base.getReplicaByBackendId(backend);
                 if (!seen.add(backend) || !healthy(parent) || !healthy(replica)
-                        || parent.getVersion() < visible || replica.getVersion() != visible - 1) {
+                        || parent.getVersion() < visible || replica.getVersion() != gap - 1
+                        || (last != null && !last.defersChangelogReplica(replica.getId()))) {
                     return false;
                 }
                 var pair = job.getPlacement().getPairs().get(parent.getId());
