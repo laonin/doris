@@ -298,6 +298,8 @@ class ChangelogSwitchInfoTest {
             if (partition == null) {
                 partition = new Partition(id, "p" + id, new MaterializedIndex(3, MaterializedIndex.IndexState.NORMAL),
                         new RandomDistributionInfo(1));
+                // The restored index must still cover exactly the base buckets.
+                partition.getBaseIndex().addTablet(new LocalTablet(10000L + id), null, true);
                 active.addPartition(partition);
             }
             MaterializedIndex companion = new MaterializedIndex(indexId, MaterializedIndex.IndexState.NORMAL);
