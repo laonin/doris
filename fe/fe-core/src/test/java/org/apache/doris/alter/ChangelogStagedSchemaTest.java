@@ -2958,8 +2958,47 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void lastCancellationCheckCannotHideEarlierReplacedDisk() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal, Mockito.mock(Runnable.class));
+        ChangelogSwitchInfo cancelled = startCleanupJob(env, table).cancelled();
+        env.recordChangelogSwitchIntent(cancelled);
+        List<Long> calls = new ArrayList<>();
+        AtomicLong generation = new AtomicLong();
+        var sender = new ChangelogStagedSchema.PairSender() {
+            @Override
+            public TStatus send(long backendId, TChangelogPairRequest request) {
+                throw new AssertionError("Expected cancellation only");
+            }
+
+            @Override
+            public BooleanSupplier cancel(long backendId, TChangelogPairRequest request) {
+                Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                calls.add(request.getBaseReplicaId());
+                int position = calls.size();
+                long pinned = generation.get();
+                return () -> {
+                    if (table.isWriteLockHeldByCurrentThread() && position == 4) {
+                        generation.incrementAndGet();
+                    }
+                    return position != 1 || generation.get() == pinned;
+                };
+            }
+        };
+        Assertions.assertFalse(ChangelogStagedSchema.cleanup(env, table, cancelled, sender));
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+        Assertions.assertSame(cancelled, table.getChangelogSwitchIntent());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertTrue(ChangelogStagedSchema.cleanup(env, table, cancelled, sender));
+        Assertions.assertEquals(8, calls.size());
+        Assertions.assertEquals(calls.subList(0, 4), calls.subList(4, 8));
+        Assertions.assertEquals(3, journal.size());
+    }
+
+    @Test
     void cleanupYieldsOnFirstOrLastReceiptAndRechecksEveryReplica() throws Exception {
-        for (int at : List.of(1, 4)) {
+        for (int at : List.of(1, 4, 5, 7)) {
             OlapTable table = existingTable();
             List<ChangelogSwitchInfo> journal = new ArrayList<>();
             Env env = journalLeader(table, journal, Mockito.mock(Runnable.class));
@@ -2997,7 +3036,7 @@ class ChangelogStagedSchemaTest {
             Assertions.assertTrue(ChangelogStagedSchema.cleanup(env, table, cancelled, sender));
             Assertions.assertEquals(8, calls.size());
             Assertions.assertEquals(calls.subList(0, 4), calls.subList(4, 8));
-            Assertions.assertEquals(at + 4, checked.get());
+            Assertions.assertEquals(at + 7, checked.get());
             Assertions.assertEquals(3, journal.size());
         }
     }

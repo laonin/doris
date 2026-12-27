@@ -931,6 +931,14 @@ public final class ChangelogStagedSchema {
                     return false;
                 }
             }
+            // The table lock does not serialize process or disk replacement.
+            // Check earlier pins again around the final observation. Never
+            // acquire a new pin, perform an RPC or wait behind a writer here.
+            for (int i = receipts.size() - 2; i >= 0; i--) {
+                if (table.hasChangelogLockWaiters() || !receipts.get(i).getAsBoolean()) {
+                    return false;
+                }
+            }
             return !table.hasChangelogLockWaiters() && env.isMaster() && env.isReady() && env.getEpoch() == epoch;
         }
     }
