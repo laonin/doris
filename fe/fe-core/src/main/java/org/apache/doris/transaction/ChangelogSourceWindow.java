@@ -471,12 +471,34 @@ public final class ChangelogSourceWindow {
             if (prior != origin && prior != gap) {
                 return null;
             }
-            Published source = predecessor(job, partition, origin, slot.tso, retained, sources);
-            if (source == null) {
-                return null;
+            List<TransactionState> receipts = new ArrayList<>();
+            receipts.add(latest);
+            if (head != latest) {
+                receipts.add(head);
             }
-            staged.add(source);
-            return new Pending(staged, head == latest ? List.of(head) : List.of(head, latest), groups, this);
+            // Each independently advanced prefix can expose another deferred native
+            // version. Recheck every earlier receipt on the way back to an actual event.
+            // Never scan an unbounded history on the transaction finishing thread.
+            long before = slot.tso;
+            while (receipts.size() <= PAGE_SIZE) {
+                Published source = predecessor(job, partition, origin, before, retained, sources);
+                if (source != null) {
+                    staged.add(source);
+                    return new Pending(staged, receipts, groups, this);
+                }
+                Slot earlier = slots.get(new Key(job.getTableId(), partition, origin));
+                if (earlier == null || !earlier.deferred || earlier.tso <= 0 || earlier.tso >= before) {
+                    return null;
+                }
+                TransactionState previous = priorReceipt(job, partition, origin, earlier.tso, retained);
+                if (previous == null) {
+                    return null;
+                }
+                receipts.add(previous);
+                before = earlier.tso;
+                origin = previous.changelogGap(partition);
+            }
+            return null;
         }
 
         private TransactionState priorReceipt(ChangelogSwitchInfo job, long partition, long version, long tso,
