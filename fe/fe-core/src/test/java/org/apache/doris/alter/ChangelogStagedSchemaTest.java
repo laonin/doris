@@ -77,9 +77,9 @@ import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.thrift.TTabletRole;
 import org.apache.doris.thrift.TUniqueId;
-import org.apache.doris.transaction.ChangelogWriteMapping;
 import org.apache.doris.transaction.ChangelogSourceFixture;
 import org.apache.doris.transaction.ChangelogSourceWindow;
+import org.apache.doris.transaction.ChangelogWriteMapping;
 import org.apache.doris.transaction.ChangelogWritePlan;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
 import org.apache.doris.transaction.TransactionState;
@@ -4898,7 +4898,7 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
-    void aLostLaterReceiptCannotUseAnEarlierCompleteRange() throws Exception {
+    void lostLaterReceiptCannotUseAnEarlierCompleteRange() throws Exception {
         EventPass pass = movingHead(3);
         pass.loseReplyAt = 266;
         pass.run(0);

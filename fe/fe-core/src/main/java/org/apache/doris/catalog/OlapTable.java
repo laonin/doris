@@ -273,6 +273,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     // Inclusive lower bound of the current recording period. Legacy images lack both fields.
     @SerializedName("changelogPeriodStartTso")
     private long changelogPeriodStartTso;
+
     // Not part of the active index namespace. A later PREPARING or CANCELLED intent
     // must not erase the closed interval or transfer its tablets to another period.
     private static final class RetiredChangelog {

@@ -104,6 +104,7 @@ public final class ChangelogPreparation {
         // Only the single recovery worker accesses this map. A rejection can outlive a
         // failed attempt to journal CANCELLED. It never authorizes a cancellation RPC.
         private final Map<Long, ChangelogSwitchInfo> rejected = new HashMap<>();
+
         // A committed activation replaces the preparation intent. Keep only a local
         // retry ledger, rebuilt on leadership changes from the installed catalog.
         private static final class Publication {
@@ -2302,7 +2303,8 @@ public final class ChangelogPreparation {
         private Verification extend(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
                 CommitCheck original, CommitCheck fresh, Map<Long, Long> previous,
                 Map<Long, CatchUpTarget> targets, Map<Long, Long> confirmed, ChangelogInspection.Evidence evidence,
-                Map<Long, BooleanSupplier> endpoints, ChangelogStagedSchema.PairSender sender) throws AnalysisException {
+                Map<Long, BooleanSupplier> endpoints, ChangelogStagedSchema.PairSender sender)
+                throws AnalysisException {
             // New writers may already be collecting while the previous tail becomes
             // visible. Derive that tail privately, never treating it as a stable cut.
             if (fresh == null || fresh == original || !currentSample(env, table, job, epoch, fresh)) {
