@@ -354,6 +354,96 @@ TEST_F(StagedWriteSourceTest, BaselineRequiresExplicitNativeMarkerAndCannotSuppl
     EXPECT_FALSE(baseline());
 }
 
+TEST_F(StagedWriteSourceTest, PrivateOrderSurvivesReopenAndCannotBeRetimed) {
+    PendingPublishInfoPB record;
+    record.set_partition_id(5);
+    record.set_transaction_id(20);
+    record.set_commit_tso(-1);
+    auto* pending = record.mutable_staged_publish();
+    *pending->mutable_plan() = plan;
+    pending->set_partition_id(5);
+    pending->mutable_stamp()->set_version(11);
+    pending->mutable_stamp()->set_event_tso(500);
+    PendingPublishInfoPB recovered;
+    ASSERT_TRUE(recovered.ParseFromString(record.SerializeAsString()));
+    auto retry = recovered.staged_publish();
+    auto ordered = [&](int64_t event) {
+        return StagedWriteSource::capture_ordered(plan, pair, 5, -70, base, companion, rows, 11, 10,
+                                                  490, event);
+    };
+    const auto identity = rows.staged_changelog().SerializeAsString();
+    rows.set_start_version(11);
+    rows.set_end_version(11);
+    rows.mutable_commit_tso()->set_start_tso(-1);
+    rows.mutable_commit_tso()->set_end_tso(-1);
+    EXPECT_FALSE(stamp_staged_publish(retry, 4, &rows));
+    rows.set_rowset_state(VISIBLE);
+    EXPECT_TRUE(ordered(500));
+    ASSERT_TRUE(stamp_staged_publish(retry, 4, &rows));
+    std::string serialized = rows.SerializeAsString();
+    rows.Clear();
+    ASSERT_TRUE(rows.ParseFromString(serialized));
+    ASSERT_TRUE(rows.has_staged_publish());
+    EXPECT_EQ(identity, rows.staged_changelog().SerializeAsString());
+    EXPECT_EQ(-1, rows.commit_tso().start_tso());
+    EXPECT_EQ(-1, rows.commit_tso().end_tso());
+    EXPECT_TRUE(stamp_staged_publish(retry, 4, &rows));
+    EXPECT_TRUE(ordered(500));
+    EXPECT_FALSE(ordered(501));
+    retry.mutable_stamp()->set_event_tso(501);
+    EXPECT_FALSE(stamp_staged_publish(retry, 4, &rows));
+    EXPECT_EQ(serialized, rows.SerializeAsString());
+    rows.mutable_staged_publish()->set_version(12);
+    EXPECT_FALSE(ordered(500));
+    rows.mutable_staged_publish()->clear_version();
+    EXPECT_FALSE(ordered(500));
+    rows.mutable_staged_publish()->set_version(11);
+    rows.mutable_staged_publish()->clear_event_tso();
+    EXPECT_FALSE(ordered(500));
+}
+
+TEST_F(StagedWriteSourceTest, RejectForeignPublishEvidenceWithoutChangingBaseRows) {
+    rows.set_start_version(11);
+    rows.set_end_version(11);
+    rows.set_rowset_state(VISIBLE);
+    rows.mutable_commit_tso()->set_start_tso(-1);
+    rows.mutable_commit_tso()->set_end_tso(-1);
+    PStagedPendingPublish pending;
+    *pending.mutable_plan() = plan;
+    pending.set_partition_id(5);
+    pending.mutable_stamp()->set_version(11);
+    pending.mutable_stamp()->set_event_tso(500);
+    auto reject = [&](auto change) {
+        auto request = pending;
+        auto candidate = rows;
+        change(request, candidate);
+        auto before = candidate.SerializeAsString();
+        EXPECT_FALSE(stamp_staged_publish(request, 4, &candidate));
+        EXPECT_EQ(before, candidate.SerializeAsString());
+    };
+    reject([](auto& p, auto&) { p.set_partition_id(6); });
+    reject([](auto& p, auto&) { p.mutable_stamp()->set_version(12); });
+    reject([](auto& p, auto&) { p.mutable_stamp()->clear_event_tso(); });
+    reject([](auto& p, auto&) { p.mutable_stamp()->set_event_tso(INT64_MAX); });
+    reject([](auto& p, auto&) { p.mutable_plan()->set_job_id(41); });
+    reject([](auto& p, auto&) { p.mutable_plan()->set_source_period_id(8); });
+    reject([](auto& p, auto&) { p.mutable_plan()->set_companion_index_id(9); });
+    reject([](auto& p, auto&) { p.mutable_plan()->clear_mapping(); });
+    reject([](auto&, auto& r) { r.set_rowset_id_v2("other"); });
+    reject([](auto&, auto& r) { r.set_tablet_id(13); });
+    reject([](auto&, auto& r) { r.mutable_tablet_uid()->set_lo(81); });
+    reject([](auto&, auto& r) { r.mutable_load_id()->set_hi(44); });
+    reject([](auto&, auto& r) { r.set_table_id(9); });
+    reject([](auto&, auto& r) { r.set_txn_id(21); });
+    reject([](auto&, auto& r) { r.set_start_version(10); });
+    reject([](auto&, auto& r) { r.set_schema_version(5); });
+    reject([](auto&, auto& r) { r.clear_staged_changelog(); });
+    reject([](auto&, auto& r) { r.mutable_commit_tso()->set_start_tso(500); });
+    reject([](auto&, auto& r) { r.mutable_commit_tso()->clear_end_tso(); });
+    EXPECT_FALSE(stamp_staged_publish(pending, 5, &rows));
+    EXPECT_TRUE(stamp_staged_publish(pending, 4, &rows));
+}
+
 TEST_F(StagedWriteSourceTest, CheckpointRequiresUniqueActiveVersionAndConsistentStandaloneCopy) {
     rows.set_rowset_state(VISIBLE);
     rows.set_start_version(11);

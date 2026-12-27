@@ -148,6 +148,12 @@ public:
             int64_t partition_id, int64_t path_hash, const TabletMetaPB& base,
             const TabletMetaPB& companion, const RowsetMetaPB& rows, int64_t version,
             int64_t prefix, int64_t lower_bound, int64_t event_tso) {
+        // Older base rowsets may only have the independent journal observation.
+        // If the publish also persisted an order, the two sources must agree.
+        if (rows.has_staged_publish() && (rows.staged_publish().version() != version ||
+                                          rows.staged_publish().event_tso() != event_tso)) {
+            return std::nullopt;
+        }
         if (!pair.has_start_version() || prefix < pair.start_version() || version <= prefix ||
             lower_bound <= 0 || event_tso < lower_bound ||
             event_tso == std::numeric_limits<int64_t>::max() || rows.rowset_state() != VISIBLE ||
