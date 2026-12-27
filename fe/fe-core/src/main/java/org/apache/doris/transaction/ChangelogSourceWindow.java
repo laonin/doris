@@ -470,17 +470,20 @@ public final class ChangelogSourceWindow {
                                 retained, sources, staged, groups);
                     }
                     long prior = receipt.changelogGap(partition);
+                    List<TransactionState> receipts = new ArrayList<>();
+                    receipts.add(receipt);
                     if (prior < gap) {
-                        // The replica has advanced since the previous writer finished. Confirm the
-                        // old anchor and the newly exposed event in order, on the same placement.
-                        Published anchor = predecessor(job, partition, prior, first.getEventTso(), retained, sources);
+                        // An old prepared writer can finish after a mapped writer. The preceding
+                        // hole may be a receipt, so trace it back to its earlier staged event.
+                        Published anchor = nativeOrigin(job, partition, prior, first.getEventTso(),
+                                retained, sources, receipts, groups);
                         if (anchor == null) {
                             return null;
                         }
                         staged.add(anchor);
                     }
                     staged.add(first);
-                    return new Pending(staged, List.of(receipt), groups, this);
+                    return new Pending(staged, receipts, groups, this);
                 }
                 Published source = predecessor(job, partition, version, before, retained, sources);
                 if (source == null || source.getEventTso() != slot.tso) {
