@@ -2194,6 +2194,10 @@ public class DatabaseTransactionMgr {
                 runningTxnNums.decrementAndGet();
             }
             long txnId = transactionState.getTransactionId();
+            // Revoke interval membership before replacing a retained transaction.
+            if (idToFinalStatusTransactionState.containsKey(txnId)) {
+                changelogSources.remove(txnId);
+            }
             TransactionState previous = idToFinalStatusTransactionState.put(txnId, transactionState);
             // Replaying a final state replaces its contents, never its position in the expiry queue.
             if (previous == null) {
@@ -2204,12 +2208,10 @@ public class DatabaseTransactionMgr {
                 }
             }
             try {
-                if (previous != null) {
-                    changelogSources.remove(txnId);
-                }
                 if (transactionState.getTransactionStatus() == TransactionStatus.VISIBLE
                         && transactionState.mayHaveStagedSource()) {
                     changelogSources.add(transactionState, idToFinalStatusTransactionState);
+                    indexStagedRange(transactionState, isReplay);
                 }
             } catch (RuntimeException e) {
                 // Optional source discovery must never interrupt normal publication or image replay.
@@ -2617,8 +2619,33 @@ public class DatabaseTransactionMgr {
         return Pair.of(latestTxnId, numOfClearedTransaction);
     }
 
+    // The regular visible path already owns the table write lock. During image loading
+    // there may be no writer lock or active decision. Only use an immediate local sample.
+    private void indexStagedRange(TransactionState state, boolean replay) {
+        var infos = state.getIdToTableCommitInfos();
+        if (infos.size() != 1) {
+            return;
+        }
+        var info = infos.values().iterator().next();
+        if (info == null || info.getCommitTSO() <= 0 || !state.hasStagedSource(info.getTableId())) {
+            return;
+        }
+        var db = env.getInternalCatalog().getDbNullable(dbId);
+        if (db == null || !(db.getTableNullable(info.getTableId()) instanceof OlapTable table)) {
+            return;
+        }
+        ChangelogSwitchInfo job = table.getChangelogHandoffSource();
+        if (job == null && replay && !table.isWriteLockHeldByCurrentThread()) {
+            var decision = table.captureChangelogActivation(table.getChangelogPeriodId());
+            job = decision == null ? null : decision.getPrepared();
+        }
+        if (job != null && job.getFrozenCut() != null) {
+            changelogSources.cover(state, job, idToFinalStatusTransactionState);
+        }
+    }
+
     private TransactionState removeFinalTransaction(long txnId) {
-        TransactionState removed = idToFinalStatusTransactionState.remove(txnId);
+        TransactionState removed = idToFinalStatusTransactionState.get(txnId);
         if (removed != null) {
             try {
                 changelogSources.remove(txnId);
@@ -2626,7 +2653,7 @@ public class DatabaseTransactionMgr {
                 LOG.warn("Failed to retire staged changelog source for transaction {}", txnId, e);
             }
         }
-        return removed;
+        return idToFinalStatusTransactionState.remove(txnId);
     }
 
     private void clearTransactionState(long txnId) {

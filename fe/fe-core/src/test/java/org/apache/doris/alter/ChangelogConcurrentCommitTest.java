@@ -2237,8 +2237,18 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 3, true, 1, Recovery.MIXED);
     }
 
+    @Test
+    void mappedWriterAfterAnEntirePageOfDelayedStreams() throws Exception {
+        checkStreamAfterReplay(true, 128, true, 1, Recovery.BURST);
+    }
+
+    @Test
+    void mappedWriterAfterMoreThanOnePageOfDelayedStreams() throws Exception {
+        checkStreamAfterReplay(true, 129, true, 1, Recovery.BURST);
+    }
+
     private enum Recovery {
-        STANDARD, LOSE_SOURCE, PARTIAL, MIXED
+        STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
@@ -2295,12 +2305,15 @@ class ChangelogConcurrentCommitTest {
                 global.preCommitTransaction2PC(db, List.of(table), id, commits, 1000, null);
                 Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
             }
-            long oldWriter = -1;
-            if (delayed > 0) {
-                oldWriter = beginStream(global, db, table, "second_sealed_stream");
-                registerBase(global, db, table, oldWriter);
-                global.preCommitTransaction2PC(db, List.of(table), oldWriter, commits, 1000, null);
+            List<Long> sealedWriters = new ArrayList<>();
+            int count = recovery == Recovery.BURST ? followups - 1 : (delayed > 0 ? 1 : 0);
+            for (int i = 0; i < count; i++) {
+                long participant = beginStream(global, db, table, "delayed_stream_" + i);
+                registerBase(global, db, table, participant);
+                global.preCommitTransaction2PC(db, List.of(table), participant, commits, 1000, null);
+                sealedWriters.add(participant);
             }
+            long oldWriter = sealedWriters.isEmpty() ? -1 : sealedWriters.get(0);
             Assertions.assertFalse(global.inspectChangelogCommits(record.getPrepared())
                     .stillClearFor(record.getPrepared()));
             Config.enable_feature_changelog = true;
@@ -2331,10 +2344,11 @@ class ChangelogConcurrentCommitTest {
                 Mockito.when(clock.getTSO()).thenReturn(1000L + step);
                 Deencapsulation.setField(env, "tsoService", clock);
                 try {
-                    if (step == delayed) {
-                        global.commitTransaction2PC(db, List.of(table), oldWriter, 1000);
-                        finishBase(global, db, table, oldWriter);
-                        var visible = global.getTransactionState(db.getId(), oldWriter);
+                    if (step >= delayed && step - delayed < sealedWriters.size()) {
+                        long participant = sealedWriters.get(step - delayed);
+                        global.commitTransaction2PC(db, List.of(table), participant, 1000);
+                        finishBase(global, db, table, participant);
+                        var visible = global.getTransactionState(db.getId(), participant);
                         Assertions.assertEquals(TransactionStatus.VISIBLE, visible.getTransactionStatus());
                         Assertions.assertEquals(1000L + step, visible.getCommitTSO());
                         following.add(visible);
@@ -2380,7 +2394,7 @@ class ChangelogConcurrentCommitTest {
                     Assertions.assertEquals(later.getChangelogWriteMappings(writer),
                             recovered.getChangelogWriteMappings(writer));
                     GapReplay loss = switch (recovery) {
-                        case STANDARD, MIXED -> null;
+                        case STANDARD, MIXED, BURST -> null;
                         case LOSE_SOURCE -> new GapReplay(id, originalSchema, visibleRecord,
                                 following.get(0).getTransactionId(), record.getPrepared(), null);
                         case PARTIAL -> new GapReplay(oldWriter, originalSchema,
@@ -2416,7 +2430,18 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(upper, batch.getOrdered().get(id).getVersions());
                 Assertions.assertEquals(1000L, batch.getOrdered().get(id).getEventTso());
                 Assertions.assertTrue(batch.getNext().isComplete());
-                if (delayed > 0) {
+                if (recovery == Recovery.BURST) {
+                    for (int i = 1; i <= sealedWriters.size(); i++) {
+                        var start = Map.of(first.getId(), a + i, second.getId(), b + i);
+                        var end = Map.of(first.getId(), a + i + 1, second.getId(), b + i + 1);
+                        var next = ChangelogSourceWindow.forHandoff(record.getDecision(), start, end);
+                        var item = owner.readChangelogWindow(record.getPrepared(), next);
+                        long writer = sealedWriters.get(i - 1);
+                        Assertions.assertEquals(Set.of(writer), item.getOrdered().keySet());
+                        Assertions.assertEquals(1000L + i, item.getOrdered().get(writer).getEventTso());
+                        Assertions.assertEquals(end, item.getOrdered().get(writer).getVersions());
+                    }
+                } else if (delayed > 0) {
                     var start = Map.of(first.getId(), a + delayed, second.getId(), b + delayed);
                     var end = Map.of(first.getId(), a + delayed + 1, second.getId(), b + delayed + 1);
                     var next = ChangelogSourceWindow.forHandoff(record.getDecision(), start, end);

@@ -346,6 +346,20 @@ public class TransactionState implements Writable, GsonPostProcessable {
 
     // Installed before the transaction enters its manager's running index. Reattached on replay.
     private transient volatile ChangelogWritePlan.Activity changelogActivity;
+    // A VISIBLE state can lose its optional staged binding on a mixed retry. No journal field.
+    private transient volatile Runnable invalidateStagedRange;
+
+    void watchStagedRange(Runnable invalidation) {
+        invalidateStagedRange = invalidation;
+    }
+
+    private void revokeStagedRange() {
+        Runnable invalidate = invalidateStagedRange;
+        if (invalidate != null) {
+            invalidate.run();
+            invalidateStagedRange = null;
+        }
+    }
 
     // Used only at the writer's own index/registration/commit boundaries. Do not derive a
     // scope for INSERT or Stream Load from their initial table lists. Child and list mutations
@@ -397,6 +411,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
     }
 
     private void changeTrackedWrite(long target, Runnable update) {
+        revokeStagedRange();
         ChangelogWritePlan.Activity activity = changelogActivity;
         if (activity == null) {
             update.run();
@@ -912,6 +927,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
     }
 
     public void setErrorReplicas(Set<Long> newErrorReplicas) {
+        revokeStagedRange();
         this.errorReplicas = newErrorReplicas;
     }
 
@@ -1033,6 +1049,7 @@ public class TransactionState implements Writable, GsonPostProcessable {
     }
 
     public synchronized void setTransactionStatus(TransactionStatus transactionStatus) {
+        revokeStagedRange();
         // status changed
         this.preStatus = this.transactionStatus;
         this.transactionStatus = transactionStatus;

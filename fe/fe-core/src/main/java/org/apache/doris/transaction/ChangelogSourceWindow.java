@@ -183,6 +183,7 @@ public final class ChangelogSourceWindow {
         // exactly the same transaction ID and partition versions after replay.
         private static final class Registration {
             private final List<Key> keys;
+            private volatile boolean revoked;
 
             private Registration(int size) {
                 keys = new ArrayList<>(size);
@@ -194,12 +195,14 @@ public final class ChangelogSourceWindow {
         void remove(long txn) {
             Registration removed = byTransaction.remove(txn);
             if (removed != null) {
+                removed.revoked = true;
                 discard(removed.keys);
             }
         }
 
         private void discard(List<Key> keys) {
             for (Key key : keys) {
+                invalidate(key);
                 slots.computeIfPresent(key, (ignored, old) ->
                         old.owners == 1 ? null : new Slot(0, 0, old.owners - 1, false));
             }
@@ -253,8 +256,10 @@ public final class ChangelogSourceWindow {
             boolean installed = false;
             try {
                 for (var entry : pending.entrySet()) {
-                    slots.merge(entry.getKey(), entry.getValue(),
-                            (old, ignored) -> new Slot(0, 0, old.owners + 1, false));
+                    slots.merge(entry.getKey(), entry.getValue(), (old, ignored) -> {
+                        invalidate(entry.getKey());
+                        return new Slot(0, 0, old.owners + 1, false);
+                    });
                     registration.keys.add(entry.getKey());
                 }
                 installed = byTransaction.putIfAbsent(txn, registration) == null;
@@ -268,10 +273,100 @@ public final class ChangelogSourceWindow {
             }
         }
 
-        record Pending(List<Published> staged, TransactionState receipt) {
+        // Aligned groups of consecutive staged versions. The only shared objects are
+        // immutable physical pairs from the installed placement. No transaction, job,
+        // probe or row data is kept here. Replay can insert the leaves in any order.
+        private record Block(long table, long partition, long start, long width) {
+            static Block at(Key key, long width) {
+                return new Block(key.table, key.partition, key.version & -width, width);
+            }
+        }
+
+        private record Span(long job, long low, long high, Map<Long, ChangelogSwitchInfo.ReplicaPair> pairs) {
+            static Span merge(Span left, Span right) {
+                if (left == null || right == null || left.job != right.job || left.high >= right.low) {
+                    return null;
+                }
+                // Only parents present in both halves with the same installed pair
+                // can use the summary. Never splice a different placement into it.
+                var common = new HashMap<>(left.pairs);
+                common.entrySet().removeIf(e -> right.pairs.get(e.getKey()) != e.getValue());
+                return common.isEmpty() ? null : new Span(left.job, left.low, right.high, Map.copyOf(common));
+            }
+        }
+
+        private final ConcurrentHashMap<Block, Span> spans = new ConcurrentHashMap<>();
+
+        private void invalidate(Key key) {
+            // A parent can only exist if both children exist. Removal runs bottom up.
+            for (long width = 1; width > 0; width <<= 1) {
+                if (spans.remove(Block.at(key, width)) == null) {
+                    break;
+                }
+            }
+        }
+
+        void cover(TransactionState state, ChangelogSwitchInfo job, Map<Long, TransactionState> retained) {
+            long txn = state.getTransactionId();
+            Registration owner = byTransaction.get(txn);
+            if (owner == null || owner.revoked || retained.get(txn) != state) {
+                return;
+            }
+            state.watchStagedRange(() -> {
+                owner.revoked = true;
+                if (byTransaction.get(txn) == owner) {
+                    owner.keys.forEach(this::invalidate);
+                }
+            });
+            Published source = state.getPublishedChangelogSource(job);
+            if (source == null || source.isBaseOnly() || source.getEventTso() < job.getFrozenCut().getLowerBound()) {
+                return;
+            }
+            Map<Long, Map<Long, ChangelogSwitchInfo.ReplicaPair>> targets = new HashMap<>();
+            var installed = job.getPlacement().getPairs();
+            source.getProbe().getTargets().forEach((parent, pair) ->
+                    targets.computeIfAbsent(pair.getPartitionId(), ignored -> new HashMap<>())
+                            .put(parent, installed.get(parent)));
+            for (Key key : owner.keys) {
+                if (key.table != job.getTableId() || source.getVersion(key.partition) != key.version) {
+                    continue;
+                }
+                long tso = source.getEventTso();
+                var leaf = new Span(job.getJobId(), tso, tso, Map.copyOf(targets.get(key.partition)));
+                var ready = spans.compute(Block.at(key, 1), (block, ignored) -> {
+                    Slot slot = slots.get(key);
+                    return !owner.revoked && byTransaction.get(txn) == owner && retained.get(txn) == state
+                            && slot != null && !slot.deferred && slot.owners == 1 && slot.txn == txn && slot.tso == tso
+                            ? leaf : null;
+                });
+                if (ready != null) {
+                    join(key);
+                }
+            }
+        }
+
+        private void join(Key key) {
+            for (long width = 2; width > 0; width <<= 1) {
+                Block block = Block.at(key, width);
+                long half = width / 2;
+                var left = new Block(key.table, key.partition, block.start, half);
+                var right = new Block(key.table, key.partition, block.start + half, half);
+                if (spans.compute(block, (k, old) -> Span.merge(spans.get(left), spans.get(right))) == null) {
+                    break;
+                }
+            }
+        }
+
+        record Pending(List<Published> staged, TransactionState receipt, Map<Block, Span> groups, Index owner) {
             boolean covers(long parent, ChangelogSwitchInfo.ReplicaPair pair) {
                 if (receipt != null && !receipt.defersChangelogReplica(pair.getReplicaId())) {
                     return false;
+                }
+                for (var entry : groups.entrySet()) {
+                    Span span = entry.getValue();
+                    if (span.pairs.get(parent) != pair || owner.spans.get(entry.getKey()) != span) {
+                        return false;
+                    }
                 }
                 for (Published source : staged) {
                     if (!pair.equals(source.getProbe().getTargets().get(parent))) {
@@ -288,8 +383,29 @@ public final class ChangelogSourceWindow {
         Pending pending(ChangelogSwitchInfo job, long partition, long gap, long visible, long visibleTso,
                 long currentTso, Map<Long, TransactionState> retained, Map<TransactionState, Published> sources) {
             List<Published> staged = new ArrayList<>();
+            Map<Block, Span> groups = new HashMap<>();
             long before = currentTso;
-            for (long version = visible; version >= gap && staged.size() < PAGE_SIZE; version--) {
+            int budget = PAGE_SIZE;
+            for (long version = visible; version >= gap && budget-- > 0; version--) {
+                // The two ends always go through the exact retained source checks.
+                // A contiguous run needs at most two aligned groups per bit of a long.
+                if (visible - gap >= PAGE_SIZE && version < visible && version > gap) {
+                    long width = Math.min(Long.lowestOneBit(version + 1), Long.highestOneBit(version - gap));
+                    for (; width > 1; width >>= 1) {
+                        var block = new Block(job.getTableId(), partition, version - width + 1, width);
+                        Span span = spans.get(block);
+                        if (span != null && span.job == job.getJobId() && span.high < before
+                                && span.low >= job.getFrozenCut().getLowerBound()) {
+                            groups.put(block, span);
+                            before = span.low;
+                            version -= width - 1;
+                            break;
+                        }
+                    }
+                    if (width > 1) {
+                        continue;
+                    }
+                }
                 Slot slot = slots.get(new Key(job.getTableId(), partition, version));
                 if (slot == null || slot.owners != 1 || slot.txn <= 0 || slot.tso <= 0 || slot.tso >= before
                         || (version == visible && slot.tso != visibleTso)) {
@@ -315,7 +431,7 @@ public final class ChangelogSourceWindow {
                         staged.add(anchor);
                     }
                     staged.add(first);
-                    return new Pending(staged, receipt);
+                    return new Pending(staged, receipt, groups, this);
                 }
                 Published source = predecessor(job, partition, version, before, retained, sources);
                 if (source == null || source.getEventTso() != slot.tso) {
@@ -323,7 +439,7 @@ public final class ChangelogSourceWindow {
                 }
                 staged.add(source);
                 if (version == gap) {
-                    return new Pending(staged, null);
+                    return new Pending(staged, null, groups, this);
                 }
                 before = slot.tso;
             }
