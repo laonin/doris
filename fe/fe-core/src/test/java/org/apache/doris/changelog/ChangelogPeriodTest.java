@@ -963,6 +963,50 @@ class ChangelogPeriodTest {
         rejected(restored, old, TAIL_REQUEST, "conflicts with installed activation");
     }
 
+    private static UnboundRelation resumeRead(Long period, long start) {
+        String id = period == null ? "" : "'periodId'='" + period + "', ";
+        return parseRelation("SELECT k,v FROM t@incr('incrementType'='DETAIL', " + id
+                + "'startTso'='" + start + "') ORDER BY k");
+    }
+
+    @Test
+    void openEndedFlinkQueryCannotResumeAcrossARecordingGap() throws Exception {
+        OlapTable table = closed();
+        reopen(table);
+        OlapTable restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+        // Flink #1 stored REQUEST without a period. Exercise the open-ended JDBC SQL on the
+        // restored table. Period IDs and the gap after the checkpoint are replay fixtures.
+        var missing = resumeRead(null, REQUEST);
+        AnalysisException incomplete = Assertions.assertThrows(AnalysisException.class,
+                () -> bindScan(restored, missing, FOLLOWING));
+        Assertions.assertTrue(incomplete.getMessage().contains("Exact INCR requires periodId and startTso"),
+                incomplete.getMessage());
+
+        // Even a TSO inside the new period cannot make the retired period current.
+        for (long start : List.of(REQUEST, TAIL_REQUEST)) {
+            var retired = resumeRead(101L, start);
+            AnalysisException mismatch = Assertions.assertThrows(AnalysisException.class,
+                    () -> bindScan(restored, retired, Math.max(start, FOLLOWING)));
+            Assertions.assertTrue(mismatch.getMessage().contains("Changelog period mismatch. Re-snapshot the table:"
+                    + " period_id=103, period_start_tso=" + REOPEN + ", requested_period_id=101, start_tso="
+                    + start + ", end_tso=null"), mismatch.getMessage());
+        }
+
+        // Relabelling the saved TSO must expose the gap, including the original bounds used by JDBC.
+        var cursor = resumeRead(103L, REQUEST);
+        AnalysisException gap = Assertions.assertThrows(AnalysisException.class,
+                () -> bindScan(restored, cursor, FOLLOWING));
+        Assertions.assertTrue(gap.getMessage().contains("Changelog range is outside the current recording period."
+                + " Re-snapshot the table before resuming incremental reads: period_id=103, period_start_tso="
+                + REOPEN + ", start_tso=" + REQUEST + ", end_tso=null"), gap.getMessage());
+
+        for (long start : List.of(REOPEN, FOLLOWING)) {
+            var fresh = resumeRead(103L, start);
+            var wrapper = (OlapChangelogTableWrapper) bindScan(restored, fresh, FOLLOWING).getTable();
+            Assertions.assertEquals(Pair.of(start, null), wrapper.getPartitionOffset(5));
+        }
+    }
+
     @Test
     void restoredCheckpointAfterReopen() throws Exception {
         OlapTable table = closed();
