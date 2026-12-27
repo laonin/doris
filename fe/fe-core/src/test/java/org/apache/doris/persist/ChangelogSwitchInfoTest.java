@@ -128,6 +128,37 @@ class ChangelogSwitchInfoTest {
     }
 
     @Test
+    void cleanupReplayRequiresFrozenCountOnBothRecords() {
+        ChangelogSwitchInfo cancelled = mapped(12).cancelled();
+        ChangelogSwitchInfo cleaned = cancelled.cleaned();
+        Assertions.assertTrue(cleaned.follows(cancelled));
+        JsonObject image = GsonUtils.GSON.toJsonTree(cancelled).getAsJsonObject();
+        Assertions.assertEquals(1, image.getAsJsonObject("placement").remove("expectedReplicaCount").getAsInt());
+        ChangelogSwitchInfo legacy = GsonUtils.GSON.fromJson(image, ChangelogSwitchInfo.class);
+        Assertions.assertEquals(cancelled.getPlacement(), legacy.getPlacement());
+        Assertions.assertFalse(legacy.hasCompleteCleanupPlacement());
+        Assertions.assertThrows(IllegalStateException.class, legacy::cleaned);
+        Assertions.assertFalse(cleaned.follows(legacy));
+
+        JsonObject released = GsonUtils.GSON.toJsonTree(cleaned).getAsJsonObject();
+        released.getAsJsonObject("placement").remove("expectedReplicaCount");
+        ChangelogSwitchInfo uncounted = GsonUtils.GSON.fromJson(released, ChangelogSwitchInfo.class);
+        Assertions.assertFalse(uncounted.follows(cancelled));
+        Assertions.assertFalse(uncounted.follows(legacy));
+    }
+
+    @Test
+    void matchingCountCannotReplaceCoverageOfEachFrozenPartition() {
+        ChangelogSwitchInfo.Placement placement = new ChangelogSwitchInfo.Placement(6,
+                Map.of(4L, "first", 5L, "second"),
+                Map.of(11L, new ChangelogSwitchInfo.ReplicaPair(4, 12, 13, 14, 15, 16)));
+        ChangelogSwitchInfo cancelled = prepare(20).withPlacement(placement).cancelled();
+        Assertions.assertTrue(placement.matchesReplicaCount());
+        Assertions.assertFalse(cancelled.hasCompleteCleanupPlacement());
+        Assertions.assertThrows(IllegalStateException.class, cancelled::cleaned);
+    }
+
+    @Test
     void stagedRangeSurvivesCancelRestartAndDuplicateReplay() throws Exception {
         Mockito.when(env.getEditLog()).thenReturn(log);
         Mockito.when(env.getInternalCatalog().getDbNullable(1L)).thenReturn(db);

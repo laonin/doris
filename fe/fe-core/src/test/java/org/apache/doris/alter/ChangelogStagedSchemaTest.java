@@ -7728,33 +7728,83 @@ class ChangelogStagedSchemaTest {
         } finally {
             table.readUnlock();
         }
+        assertLegacyCleanupFenced(legacy);
+
+        // With an independently recorded count the same four destinations can release the job.
         OlapTable restored = existingTable();
         List<ChangelogSwitchInfo> writes = new ArrayList<>();
         Env successor = journalLeader(restored, writes);
-        successor.replayChangelogSwitchIntent(legacy);
-        successor.replayChangelogSwitchIntent(reload(legacy.cancelled()));
+        successor.replayChangelogSwitchIntent(job);
+        successor.replayChangelogSwitchIntent(reload(job.cancelled()));
         List<Long> sent = new ArrayList<>();
         ChangelogPreparation.resume(successor, restored, (be, op) -> {
+            Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
             sent.add(op.getBaseReplicaId());
             return new TStatus(TStatusCode.OK);
         });
         Assertions.assertEquals(legacy.getPlacement().getPairs().keySet(), Set.copyOf(sent));
         Assertions.assertEquals(1, writes.size());
         Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, writes.get(0).getState());
-        Assertions.assertNull(writes.get(0).getPlacement().getExpectedReplicaCount());
+        Assertions.assertEquals(4, writes.get(0).getPlacement().getExpectedReplicaCount().intValue());
 
         // Removing an interior ID in the old contiguous reservation is independently detectable.
         long first = legacy.getPlacement().getPairs().entrySet().stream()
                 .min(java.util.Comparator.comparingLong(e -> e.getValue().getReplicaId())).orElseThrow().getKey();
         Assertions.assertNotNull(placement.getAsJsonObject("pairs").remove(Long.toString(first)));
         ChangelogSwitchInfo damaged = GsonUtils.GSON.fromJson(image, ChangelogSwitchInfo.class);
-        OlapTable incomplete = existingTable();
-        Env retry = journalLeader(incomplete, new ArrayList<>());
-        retry.replayChangelogSwitchIntent(damaged);
-        retry.replayChangelogSwitchIntent(reload(damaged.cancelled()));
-        Assertions.assertThrows(AnalysisException.class, () -> ChangelogPreparation.resume(retry, incomplete,
-                (be, op) -> new TStatus(TStatusCode.OK)));
-        Mockito.verify(retry, Mockito.never()).recordChangelogCleanup(Mockito.any());
+        assertLegacyCleanupFenced(damaged);
+    }
+
+    @Test
+    void legacyCleanupCannotReleaseWithMissingTailOrEmptyPartition() throws Exception {
+        OlapTable table = existingTable();
+        ChangelogSwitchInfo job = startCleanupJob(journalLeader(table, new ArrayList<>()), table);
+        JsonObject image = GsonUtils.GSON.toJsonTree(job).getAsJsonObject();
+        JsonObject placement = image.getAsJsonObject("placement");
+        Assertions.assertEquals(4, placement.remove("expectedReplicaCount").getAsInt());
+        var last = job.getPlacement().getPairs().entrySet().stream()
+                .max(java.util.Comparator.comparingLong(e -> e.getValue().getReplicaId())).orElseThrow();
+        JsonObject pairs = placement.getAsJsonObject("pairs");
+        Assertions.assertNotNull(pairs.remove(Long.toString(last.getKey())));
+        ChangelogSwitchInfo prefix = GsonUtils.GSON.fromJson(image.deepCopy(), ChangelogSwitchInfo.class);
+        Assertions.assertEquals(3, prefix.getPlacement().getPairs().size());
+        Assertions.assertEquals(prefix.getPartitionVersions().keySet(), prefix.getPlacement().getPairs().values()
+                .stream().map(pair -> pair.getPartitionId()).collect(Collectors.toSet()));
+        assertLegacyCleanupFenced(prefix);
+
+        // Leave the version and template in place, but lose the last partition's other replica too.
+        long partition = last.getValue().getPartitionId();
+        pairs.entrySet().removeIf(e -> e.getValue().getAsJsonObject().get("partition").getAsLong() == partition);
+        ChangelogSwitchInfo empty = GsonUtils.GSON.fromJson(image, ChangelogSwitchInfo.class);
+        Assertions.assertEquals(2, empty.getPlacement().getPairs().size());
+        Assertions.assertNotNull(empty.getPlacement().getTemplate(partition));
+        Assertions.assertTrue(empty.getPartitionVersions().containsKey(partition));
+        assertLegacyCleanupFenced(empty);
+    }
+
+    private void assertLegacyCleanupFenced(ChangelogSwitchInfo legacy) throws Exception {
+        OlapTable restored = existingTable();
+        List<ChangelogSwitchInfo> writes = new ArrayList<>();
+        Env successor = journalLeader(restored, writes);
+        successor.replayChangelogSwitchIntent(legacy);
+        ChangelogSwitchInfo cancelled = reload(legacy.cancelled());
+        successor.replayChangelogSwitchIntent(cancelled);
+        List<Long> sent = new ArrayList<>();
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogPreparation.resume(successor, restored,
+                (be, op) -> {
+                    Assertions.assertEquals(TChangelogPairAction.CANCEL, op.getAction());
+                    sent.add(op.getBaseReplicaId());
+                    return new TStatus(TStatusCode.OK);
+                }));
+        Assertions.assertEquals(legacy.getPlacement().getPairs().size(), sent.size());
+        Assertions.assertEquals(legacy.getPlacement().getPairs().keySet(), Set.copyOf(sent));
+        Assertions.assertSame(cancelled, restored.getChangelogSwitchIntent());
+        Assertions.assertNull(cancelled.getPlacement().getExpectedReplicaCount());
+        Assertions.assertFalse(cancelled.isReleased());
+        Assertions.assertFalse(cancelled.hasCompleteCleanupPlacement());
+        Assertions.assertThrows(IllegalStateException.class, cancelled::cleaned);
+        Assertions.assertTrue(writes.isEmpty());
+        Mockito.verify(successor, Mockito.never()).recordChangelogCleanup(Mockito.any());
     }
 
     @Test

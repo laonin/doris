@@ -567,8 +567,14 @@ public final class ChangelogSwitchInfo implements Writable {
                 timeoutSeconds, cancelReason);
     }
 
+    // Equality accepts a legacy placement for revalidation. Cleanup needs independent
+    // evidence of the original size: a truncated prefix can still have contiguous IDs.
+    private boolean hasFrozenReplicaCount() {
+        return placement != null && placement.expectedReplicaCount != null;
+    }
+
     public boolean hasCompleteCleanupPlacement() {
-        return placement != null && placement.matchesReplicaCount() && placement.templates != null
+        return hasFrozenReplicaCount() && placement.matchesReplicaCount() && placement.templates != null
                 && partitionVersions != null && placement.templates.keySet().equals(partitionVersions.keySet())
                 && placement.coversPartitions(partitionVersions, null);
     }
@@ -727,7 +733,8 @@ public final class ChangelogSwitchInfo implements Writable {
                 && createTimeMs == previous.createTimeMs)
                 || (previous.isPreparing() && state == State.CANCELLED)
                 || (previous.state == State.PREPARING && state == State.PREPARED && placement != null)
-                || (previous.state == State.CANCELLED && state == State.CLEANED && hasCompleteCleanupPlacement());
+                || (previous.state == State.CANCELLED && state == State.CLEANED
+                        && previous.hasFrozenReplicaCount() && hasCompleteCleanupPlacement());
         return advancing && timeoutSeconds == previous.timeoutSeconds
                 && (state != State.CLEANED || cancelReason == previous.cancelReason)
                 && dbId == previous.dbId && tableId == previous.tableId
