@@ -496,7 +496,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     // SHOW only, under the table read lock. Expose the last durable preparation,
     // never the unconfirmed activation boundary or a projection usable by PUBLISH.
     public ChangelogSwitchInfo getChangelogPreparationAwaitingConfirmation() {
-        return activationReceipt != null && !activationReceipt.isDurable() && installedChangelogActivation != null
+        return hasUnconfirmedChangelogActivation() && installedChangelogActivation != null
                 && pendingChangelogIntent == null && changelogSwitchIntent == null
                 ? installedChangelogActivation.getPrepared() : null;
     }
@@ -586,7 +586,11 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public boolean hasPendingChangelogIntent() {
-        return pendingChangelogIntent != null || (activationReceipt != null && !activationReceipt.isDurable());
+        return pendingChangelogIntent != null || hasUnconfirmedChangelogActivation();
+    }
+
+    public boolean hasUnconfirmedChangelogActivation() {
+        return activationReceipt != null && !activationReceipt.isDurable();
     }
 
     // Under the same table lock as version assignment. A queued intent precedes new

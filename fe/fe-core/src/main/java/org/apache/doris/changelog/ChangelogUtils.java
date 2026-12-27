@@ -72,6 +72,12 @@ public class ChangelogUtils {
 
     /** A matching checkpoint alone cannot make a retired period readable again. */
     public static void validateReadPeriod(OlapTable table) {
+        // Writers already follow the ordered mapping. An external reader must
+        // not persist an offset into a period that may disappear on failover.
+        if (table.hasUnconfirmedChangelogActivation()) {
+            throw new AnalysisException("Changelog activation awaits journal confirmation for table "
+                    + table.getId() + ". Retry the read after confirmation.");
+        }
         if (table.conflictsWithRetiredChangelog()) {
             throw new AnalysisException("Changelog period conflicts with a retired recording. Re-snapshot the table"
                     + " after a new recording starts: period_id=" + table.getChangelogPeriodId()

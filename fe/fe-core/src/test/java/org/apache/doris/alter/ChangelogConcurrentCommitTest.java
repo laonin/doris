@@ -34,10 +34,12 @@ import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.TabletMeta;
+import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.journal.JournalEntity;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.persist.ChangelogActivationDecisionTest;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
@@ -1699,6 +1701,9 @@ class ChangelogConcurrentCommitTest {
                     Assertions.assertEquals("Awaiting changelog activation journal confirmation", pending.get(10));
                     Assertions.assertNotEquals("100%", pending.get(11));
                     Assertions.assertNull(table.captureChangelogActivation(job.getJobId()));
+                    var error = Assertions.assertThrows(AnalysisException.class,
+                            () -> ChangelogUtils.validateReadPeriod(table));
+                    Assertions.assertTrue(error.getMessage().contains("journal confirmation"));
                 }
                 if ("confirmed".equals(mode)) {
                     ChangelogActivationDecisionTest.confirm(accepted);
@@ -1739,6 +1744,7 @@ class ChangelogConcurrentCommitTest {
                 }
                 Assertions.assertFalse(table.hasPendingChangelogIntent());
                 if ("delayed".equals(mode) || "confirmed".equals(mode)) {
+                    ChangelogUtils.validateReadPeriod(table);
                     var rows = env.getSchemaChangeHandler().getAlterJobInfosByDb(db);
                     Assertions.assertEquals(1, rows.size());
                     var finished = rows.get(0);
