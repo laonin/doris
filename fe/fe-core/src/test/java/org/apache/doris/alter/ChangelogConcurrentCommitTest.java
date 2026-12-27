@@ -2306,6 +2306,7 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertEquals(org.apache.doris.persist.OperationType.OP_CHANGELOG_ACTIVATION, input.readShort());
             var record = ChangelogSwitchInfo.ActivationRecord.read(input);
             var originalSchema = TxnWriteSchemaSnapshot.capture(table, false);
+            int previousWidth = table.getBaseSchema(true).size();
             long id = beginStream(global, db, table, "handoff_replay");
             registerBase(global, db, table, id);
             var commits = new ArrayList<TabletCommitInfo>();
@@ -2333,6 +2334,9 @@ class ChangelogConcurrentCommitTest {
             Config.enable_feature_changelog = true;
             env.replayChangelogActivation(record);
             Assertions.assertTrue(table.hasChangelog());
+            if (recovery == Recovery.IMAGE) {
+                verifyGroupSuccessor(db, table, previousWidth);
+            }
             var original = env.getTSOService();
             var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
             Mockito.when(clock.getTSO()).thenReturn(1000L);
@@ -2513,6 +2517,36 @@ class ChangelogConcurrentCommitTest {
             }
         } finally {
             Config.enable_feature_changelog = enabled;
+        }
+    }
+
+    private void verifyGroupSuccessor(Database db, OlapTable table, int width) throws Exception {
+        var descriptors = new org.apache.doris.analysis.DescriptorTable();
+        var tuple = descriptors.createTupleDescriptor();
+        for (Column column : table.getBaseSchema(true)) {
+            descriptors.addSlotDescriptor(tuple).setColumn(column);
+        }
+        var group = new org.apache.doris.planner.GroupCommitBlockSink(table, tuple, List.of(), "async_mode", 0);
+        group.init(new TUniqueId(1, 2), -1, db.getId(), 60, 1, false, false, 60);
+        TOlapTableSchemaParam planned = Deencapsulation.invoke(group, "createSchema", db.getId(), table);
+        var schema = new TOlapTableSchemaParam();
+        byte[] bytes = new org.apache.thrift.TSerializer().serialize(planned);
+        new org.apache.thrift.TDeserializer().deserialize(schema, bytes);
+        Assertions.assertEquals(db.getId(), schema.getDbId());
+        Assertions.assertEquals(table.getId(), schema.getTableId());
+        Assertions.assertEquals(table.getBaseSchemaVersion(), schema.getVersion());
+        Assertions.assertTrue(schema.isSetChangelogPreviousSlotCount());
+        Assertions.assertEquals(width, schema.getChangelogPreviousSlotCount());
+        Assertions.assertFalse(schema.isSetStagedChangelogWrite());
+        Assertions.assertEquals(1, schema.getIndexesSize());
+        Assertions.assertEquals(1, schema.getChangelogIndexSchemasSize());
+        var index = schema.getIndexes().get(0);
+        Assertions.assertTrue(index.isSetChangelogColumnMappings());
+        Assertions.assertTrue(index.getChangelogIndexId() > 0);
+        Assertions.assertEquals(index.getChangelogIndexId(), schema.getChangelogIndexSchemas().get(0).getId());
+        Assertions.assertEquals(index.getColumnsSize(), schema.getSlotDescsSize());
+        for (int i = 0; i < index.getColumnsSize(); i++) {
+            Assertions.assertEquals(index.getColumns().get(i), schema.getSlotDescs().get(i).getColName());
         }
     }
 
