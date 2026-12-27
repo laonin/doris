@@ -185,6 +185,52 @@ auto set_diff = [](auto a, auto b) {
 
 // ensure that PBs need to be converted have identical fields, so that they can
 // be inter-converted
+TEST(PbConvert, StagedPublishSurvivesConversionWithoutChangingBaseTime) {
+    RowsetMetaPB source;
+    source.set_rowset_id(0);
+    source.set_rowset_id_v2("base");
+    source.mutable_commit_tso()->set_start_tso(-1);
+    source.mutable_commit_tso()->set_end_tso(-1);
+    source.mutable_staged_changelog()->set_rowset_id("base");
+    source.mutable_staged_publish()->set_version(19);
+    source.mutable_staged_publish()->set_event_tso(9001);
+    RowsetMetaPB unstamped = source;
+    unstamped.clear_staged_publish();
+    const auto legacy = doris_rowset_meta_to_cloud(unstamped);
+    ASSERT_FALSE(legacy.has_staged_publish());
+
+    RowsetMetaCloudPB cloud_rows;
+    RowsetMetaPB restored;
+    for (bool move : {false, true}) {
+        if (move) {
+            doris_rowset_meta_to_cloud(&cloud_rows, RowsetMetaPB(source));
+            cloud_rowset_meta_to_doris(&restored, RowsetMetaCloudPB(cloud_rows));
+        } else {
+            doris_rowset_meta_to_cloud(&cloud_rows, source);
+            cloud_rowset_meta_to_doris(&restored, cloud_rows);
+        }
+        ASSERT_TRUE(cloud_rows.has_staged_publish());
+        ASSERT_TRUE(restored.has_staged_publish());
+        EXPECT_EQ(19, restored.staged_publish().version());
+        EXPECT_EQ(9001, restored.staged_publish().event_tso());
+        EXPECT_EQ(-1, restored.commit_tso().start_tso());
+        EXPECT_EQ(-1, restored.commit_tso().end_tso());
+        EXPECT_EQ(source.staged_changelog().SerializeAsString(),
+                  restored.staged_changelog().SerializeAsString());
+
+        // Reusing the destination for an old rowset must erase the previous evidence.
+        if (move) {
+            doris_rowset_meta_to_cloud(&cloud_rows, RowsetMetaPB(unstamped));
+            cloud_rowset_meta_to_doris(&restored, RowsetMetaCloudPB(legacy));
+        } else {
+            doris_rowset_meta_to_cloud(&cloud_rows, unstamped);
+            cloud_rowset_meta_to_doris(&restored, legacy);
+        }
+        EXPECT_FALSE(cloud_rows.has_staged_publish());
+        EXPECT_FALSE(restored.has_staged_publish());
+    }
+}
+
 TEST(PbConvert, TabletPairAndMigrationFollowTheSourceOnReuse) {
     TabletMetaPB source;
     source.set_changelog_tablet_id(73);

@@ -118,6 +118,22 @@ message PStagedRowsetBinding {
     optional int32 schema_hash = 7;
 }
 
+// Private ordering evidence for the original staged base rowset. Keep the
+// sink binding immutable: it also identifies the source in event receipts.
+// Neither field changes the public commit_tso or grants permission to record.
+message PStagedPublishStamp {
+    optional int64 version = 1;
+    optional int64 event_tso = 2;
+}
+
+// A version gap can outlive the publish RPC. Retain the original plan until
+// the local base rowset is available for comparison on an asynchronous retry.
+message PStagedPendingPublish {
+    optional PStagedChangelogWrite plan = 1;
+    optional int64 partition_id = 2;
+    optional PStagedPublishStamp stamp = 3;
+}
+
 // Present only on a private event rowset installed during online preparation.
 // Persist the exact source, frozen boundary and destination in the same tablet
 // header update as the rowset itself. Never infer a receipt from a version alone.
@@ -266,6 +282,7 @@ message RowsetMetaPB {
     optional PStagedRowsetBinding staged_changelog = 1019;
     optional PStagedEventReceipt staged_event = 1020;
     optional PChangelogGroupBinding changelog_group = 1021;
+    optional PStagedPublishStamp staged_publish = 1022;
 
     // For cloud segment-list rowset layout.
     // Real segment ids in rowset position order. Empty means legacy continuous ids [0, num_segments).
@@ -402,6 +419,7 @@ message RowsetMetaCloudPB {
     optional PStagedRowsetBinding staged_changelog = 118;
     optional PStagedEventReceipt staged_event = 119;
     optional PChangelogGroupBinding changelog_group = 120;
+    optional PStagedPublishStamp staged_publish = 121;
     // For cloud segment-list rowset layout.
     // Real segment ids in rowset position order. Empty means legacy continuous ids [0, num_segments).
     repeated int64 segment_ids = 200;
@@ -1047,6 +1065,7 @@ message PendingPublishInfoPB {
     optional int64 transaction_id = 2;
     optional int64 commit_tso = 3;
     optional PChangelogWriteColumnMappings changelog_column_mappings = 4;
+    optional PStagedPendingPublish staged_publish = 5;
 }
 
 message RowsetBinlogMetasPB {
