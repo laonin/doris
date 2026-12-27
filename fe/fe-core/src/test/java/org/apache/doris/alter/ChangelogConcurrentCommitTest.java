@@ -2328,8 +2328,14 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 262, true, 2, Recovery.TWO_BEHIND);
     }
 
+    @Test
+    void replayAndRevokeDelayedEventInsideLongNativeHistory() throws Exception {
+        // Both native paths cross the old writer after the direct receipt budget runs out.
+        checkStreamAfterReplay(true, 278, true, 6, Recovery.INTERLEAVED_REBUILD);
+    }
+
     private enum Recovery {
-        STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND
+        STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND, INTERLEAVED_REBUILD
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
@@ -2353,8 +2359,9 @@ class ChangelogConcurrentCommitTest {
             OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
             setupTable(db, table);
             boolean mixed = recovery == Recovery.MIXED;
-            boolean nativeGap = recovery == Recovery.NATIVE_GAP || recovery == Recovery.TWO_BEHIND;
-            int lag = recovery == Recovery.TWO_BEHIND ? 2 : 1;
+            boolean twoBehind = recovery == Recovery.TWO_BEHIND || recovery == Recovery.INTERLEAVED_REBUILD;
+            boolean nativeGap = recovery == Recovery.NATIVE_GAP || twoBehind;
+            int lag = twoBehind ? 2 : 1;
             if (mixed) {
                 addSecondPartitionReplicas(table);
             }
@@ -2532,7 +2539,11 @@ class ChangelogConcurrentCommitTest {
                     Assertions.assertEquals(later.getChangelogWriteMappings(writer),
                             recovered.getChangelogWriteMappings(writer));
                     ReplayCheck loss = switch (recovery) {
-                        case REBUILD -> new LostMiddle(id, sealedWriters, originalSchema, record.getPrepared());
+                        case REBUILD -> new LostMiddle(id, sealedWriters, sealedWriters.size() / 2,
+                                originalSchema, record.getPrepared(), 0);
+                        case INTERLEAVED_REBUILD -> new LostMiddle(id,
+                                following.stream().map(TransactionState::getTransactionId).toList(),
+                                delayed, originalSchema, record.getPrepared(), followups - lag);
                         case STANDARD, MIXED, BURST, IMAGE -> null;
                         case NATIVE_GAP, TWO_BEHIND -> new NativeGap(followups - lag,
                                 new GapReplay(id, originalSchema,
@@ -2682,14 +2693,14 @@ class ChangelogConcurrentCommitTest {
         }
     }
 
-    private record LostMiddle(long first, List<Long> following, TxnWriteSchemaSnapshot schema,
-            ChangelogSwitchInfo job) implements ReplayCheck {
+    private record LostMiddle(long first, List<Long> following, int prefix, TxnWriteSchemaSnapshot schema,
+            ChangelogSwitchInfo job, int advance) implements ReplayCheck {
         @Override
         public void check(GlobalTransactionMgr manager, long db, TransactionState pending) throws Exception {
             // Expire a prefix through an interior leaf, then rebuild it out of order.
             List<Long> ids = new ArrayList<>();
             ids.add(first);
-            ids.addAll(following.subList(0, following.size() / 2));
+            ids.addAll(following.subList(0, prefix));
             List<String> records = ids.stream().map(id ->
                     GsonUtils.GSON.toJson(manager.getTransactionState(db, id))).toList();
             int last = ids.size() - 1;
