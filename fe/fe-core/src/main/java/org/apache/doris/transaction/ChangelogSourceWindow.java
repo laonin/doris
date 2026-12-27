@@ -282,16 +282,19 @@ public final class ChangelogSourceWindow {
             }
         }
 
-        private record Span(long job, long low, long high, Map<Long, ChangelogSwitchInfo.ReplicaPair> pairs) {
+        private record Span(long job, long low, long high, boolean nativeRun,
+                Map<Long, ChangelogSwitchInfo.ReplicaPair> pairs) {
             static Span merge(Span left, Span right) {
-                if (left == null || right == null || left.job != right.job || left.high >= right.low) {
+                if (left == null || right == null || left.job != right.job || left.high >= right.low
+                        || left.nativeRun != right.nativeRun) {
                     return null;
                 }
                 // Only parents present in both halves with the same installed pair
                 // can use the summary. Never splice a different placement into it.
                 var common = new HashMap<>(left.pairs);
                 common.entrySet().removeIf(e -> right.pairs.get(e.getKey()) != e.getValue());
-                return common.isEmpty() ? null : new Span(left.job, left.low, right.high, Map.copyOf(common));
+                return common.isEmpty() ? null
+                        : new Span(left.job, left.low, right.high, left.nativeRun, Map.copyOf(common));
             }
         }
 
@@ -318,6 +321,10 @@ public final class ChangelogSourceWindow {
                     owner.keys.forEach(this::invalidate);
                 }
             });
+            if (state.hasDeferredChangelog()) {
+                coverAdjacentReceipts(state, job, retained, owner);
+                return;
+            }
             Published source = state.getPublishedChangelogSource(job);
             if (source == null || source.isBaseOnly() || source.getEventTso() < job.getFrozenCut().getLowerBound()) {
                 return;
@@ -332,11 +339,46 @@ public final class ChangelogSourceWindow {
                     continue;
                 }
                 long tso = source.getEventTso();
-                var leaf = new Span(job.getJobId(), tso, tso, Map.copyOf(targets.get(key.partition)));
+                var leaf = new Span(job.getJobId(), tso, tso, false,
+                        Map.copyOf(targets.get(key.partition)));
                 var ready = spans.compute(Block.at(key, 1), (block, ignored) -> {
                     Slot slot = slots.get(key);
                     return !owner.revoked && byTransaction.get(txn) == owner && retained.get(txn) == state
                             && slot != null && !slot.deferred && slot.owners == 1 && slot.txn == txn && slot.tso == tso
+                            ? leaf : null;
+                });
+                if (ready != null) {
+                    join(key);
+                }
+            }
+        }
+
+        // A receipt can summarize only an edge to the immediately preceding version.
+        // The summary cannot certify a staged event or a continuous report.
+        private void coverAdjacentReceipts(TransactionState state, ChangelogSwitchInfo job,
+                Map<Long, TransactionState> retained, Registration owner) {
+            long txn = state.getTransactionId();
+            long tso = state.getCommitTSO();
+            for (Key key : owner.keys) {
+                if (key.table != job.getTableId() || key.version <= 1
+                        || state.changelogGap(key.partition) != key.version - 1
+                        || priorReceipt(job, key.partition, key.version, tso, retained) != state) {
+                    continue;
+                }
+                Map<Long, ChangelogSwitchInfo.ReplicaPair> pairs = new HashMap<>();
+                job.getPlacement().getPairs().forEach((parent, pair) -> {
+                    if (pair.getPartitionId() == key.partition && state.defersChangelogReplica(pair.getReplicaId())) {
+                        pairs.put(parent, pair);
+                    }
+                });
+                if (pairs.isEmpty()) {
+                    continue;
+                }
+                var leaf = new Span(job.getJobId(), tso, tso, true, Map.copyOf(pairs));
+                var ready = spans.compute(Block.at(key, 1), (block, ignored) -> {
+                    Slot slot = slots.get(key);
+                    return !owner.revoked && byTransaction.get(txn) == owner && retained.get(txn) == state
+                            && slot != null && slot.deferred && slot.owners == 1 && slot.txn == txn && slot.tso == tso
                             ? leaf : null;
                 });
                 if (ready != null) {
@@ -396,7 +438,7 @@ public final class ChangelogSourceWindow {
                     for (; width > 1; width >>= 1) {
                         var block = new Block(job.getTableId(), partition, version - width + 1, width);
                         Span span = spans.get(block);
-                        if (span != null && span.job == job.getJobId() && span.high < before
+                        if (span != null && !span.nativeRun && span.job == job.getJobId() && span.high < before
                                 && span.low >= job.getFrozenCut().getLowerBound()) {
                             groups.put(block, span);
                             before = span.low;
@@ -480,11 +522,28 @@ public final class ChangelogSourceWindow {
             // version. Recheck every earlier receipt on the way back to an actual event.
             // Never scan an unbounded history on the transaction finishing thread.
             long before = slot.tso;
-            while (receipts.size() <= PAGE_SIZE) {
+            for (int remaining = PAGE_SIZE; remaining > 0; remaining--) {
                 Published source = predecessor(job, partition, origin, before, retained, sources);
                 if (source != null) {
                     staged.add(source);
                     return new Pending(staged, receipts, groups, this);
+                }
+                // Skip only consecutive edges. The final origin still needs its retained
+                // staged event, and covers() rechecks each span and the exact replica.
+                long width = Math.min(Long.lowestOneBit(origin + 1), Long.highestOneBit(origin));
+                for (; width > 1; width >>= 1) {
+                    var block = new Block(job.getTableId(), partition, origin - width + 1, width);
+                    Span span = spans.get(block);
+                    if (span != null && span.nativeRun && span.job == job.getJobId() && span.high < before
+                            && span.low >= job.getFrozenCut().getLowerBound()) {
+                        groups.put(block, span);
+                        before = span.low;
+                        origin -= width;
+                        break;
+                    }
+                }
+                if (width > 1) {
+                    continue;
                 }
                 Slot earlier = slots.get(new Key(job.getTableId(), partition, origin));
                 if (earlier == null || !earlier.deferred || earlier.tso <= 0 || earlier.tso >= before) {

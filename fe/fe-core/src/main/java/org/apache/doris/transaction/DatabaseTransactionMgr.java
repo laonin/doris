@@ -2627,7 +2627,8 @@ public class DatabaseTransactionMgr {
             return;
         }
         var info = infos.values().iterator().next();
-        if (info == null || info.getCommitTSO() <= 0 || !state.hasStagedSource(info.getTableId())) {
+        if (info == null || info.getCommitTSO() <= 0
+                || (!state.hasStagedSource(info.getTableId()) && !state.hasDeferredChangelog())) {
             return;
         }
         var db = env.getInternalCatalog().getDbNullable(dbId);

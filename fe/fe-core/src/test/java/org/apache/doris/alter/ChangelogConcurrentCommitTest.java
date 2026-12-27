@@ -2269,6 +2269,11 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 3, true, 0, Recovery.NATIVE_GAP);
     }
 
+    @Test
+    void successiveReportedPrefixesAfterOneHundredAndThirtyMappedWrites() throws Exception {
+        checkStreamAfterReplay(true, 130, true, 0, Recovery.NATIVE_GAP);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP
     }
@@ -2389,8 +2394,8 @@ class ChangelogConcurrentCommitTest {
                     var current = global.getTransactionState(db.getId(), writer);
                     Assertions.assertEquals(TransactionStatus.COMMITTED, current.getTransactionStatus());
                     if (!restart || step != followups) {
-                        ReplayCheck advance = recovery == Recovery.NATIVE_GAP && step == 2
-                                ? new NativeGap(1, null) : null;
+                        ReplayCheck advance = recovery == Recovery.NATIVE_GAP && step >= 2
+                                ? new NativeGap(step - 1, null) : null;
                         publishNextWriter(global, db, table, a, b, step, writer, advance);
                     }
                     following.add(current);
@@ -2792,8 +2797,12 @@ class ChangelogConcurrentCommitTest {
             var parent = part.getBaseIndex().getTablets().get(0);
             long childId = table.getBaseIndexMeta().getChangelogIndexId();
             var child = part.getIndex(childId).getTablet(parent.getChangelogTabletId());
-            Assertions.assertEquals(prior.get(part.getId()).longValue(), child.getReplicaByBackendId(backend)
-                    .getVersion());
+            long previous = prior.get(part.getId());
+            if (loss instanceof NativeGap progress && progress.replay() == null
+                    && part.getId() == CatalogTestUtil.testPartitionId2) {
+                previous += progress.advance() - 1;
+            }
+            Assertions.assertEquals(previous, child.getReplicaByBackendId(backend).getVersion());
             Assertions.assertEquals(prior.get(part.getId()) + step, part.getVisibleVersion());
             successes.put(parent.getId(), 0L);
             successes.put(child.getId(), 0L);
