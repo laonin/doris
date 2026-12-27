@@ -85,3 +85,5 @@ message PBlock {
     optional segment_v2.CompressionTypePB compression_type = 5 [default = SNAPPY];
     optional int32 be_exec_version = 6 [default = 0];
 }
+
+// Temporary scope label check for this draft PR.
