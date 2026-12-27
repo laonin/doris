@@ -109,10 +109,14 @@ public final class ChangelogPreparation {
 
         // A committed activation replaces the preparation intent. Keep only a local
         // retry ledger, rebuilt on leadership changes from the installed catalog.
+        private record SourceObservation(ChangelogSwitchInfo job, long txn, int replicas) {
+        }
+
         private static final class Publication {
             final long dbId;
             final long jobId;
             ChangelogPublish.Retry retry;
+            volatile SourceObservation latest;
 
             Publication(long dbId, long jobId) {
                 this.dbId = dbId;
@@ -142,6 +146,15 @@ public final class ChangelogPreparation {
         }
 
         String lastPass(ChangelogSwitchInfo job) {
+            Publication hint = publications.get(job.getTableId());
+            SourceObservation source = hint == null ? null : hint.latest;
+            if (hint != null && hint.jobId == job.getJobId() && (source == null || source.job() != job)) {
+                return "";
+            }
+            if (source != null && source.job() == job) {
+                return ", last staged source inspection for transaction " + source.txn() + " on "
+                        + source.replicas() + " replicas, event publication unconfirmed";
+            }
             CatchUpPass pass = lastObservation(job);
             if (pass == null
                     || (pass.requested == 0 && pass.unverifiedTransactions == 0 && pass.cut == null)) {
@@ -264,6 +277,7 @@ public final class ChangelogPreparation {
         }
 
         private void publishInstalled(Env env, long epoch, long tableId, Publication hint) {
+            hint.latest = null;
             try {
                 Database db = env.getInternalCatalog().getDbNullable(hint.dbId);
                 if (db == null || db.isDropped() || !(db.getTableNullable(tableId) instanceof OlapTable table)) {
@@ -297,8 +311,17 @@ public final class ChangelogPreparation {
                 }
                 // Recheck prior acknowledgements on each visit. A new BE process or disk
                 // makes only its own replicas pending again. Never await on a writer thread.
-                if (hint.retry.attemptBackend(backendPool.get()) == ChangelogPublish.Progress.STALE) {
+                var pool = backendPool.get();
+                var progress = hint.retry.attemptBackend(pool);
+                if (progress == ChangelogPublish.Progress.STALE) {
                     hint.retry = null;
+                } else if (progress == ChangelogPublish.Progress.COMPLETE) {
+                    var source = hint.retry.inspectHandoff(pool);
+                    if (source != null) {
+                        // Keep only a description. Repeat every source read on the next visit.
+                        hint.latest = new SourceObservation(source.owner(), source.transaction(),
+                                source.reads().size());
+                    }
                 }
             } catch (AnalysisException | RuntimeException e) {
                 hint.retry = null;

@@ -368,10 +368,49 @@ public final class ChangelogInspection {
                 && first.getProbe().toThrift().equals(second.getProbe().toThrift());
     }
 
+    static boolean sameHandoff(Published first, Published second) {
+        return first != null && second != null && !first.isBaseOnly() && !second.isBaseOnly()
+                && first.getCommitTso() > 0 && first.getCommitTso() == second.getCommitTso()
+                && first.getProbe() != null && second.getProbe() != null
+                && first.getVersions().equals(second.getVersions())
+                && first.getProbe().getTargets().equals(second.getProbe().getTargets())
+                && first.getProbe().toThrift().equals(second.getProbe().toThrift());
+    }
+
+    static Map<Long, TChangelogInspectResult> inspectHandoff(ChangelogSwitchInfo job, long txn, Published source,
+            ChangelogStagedSchema.PairSender sender, BooleanSupplier current) throws AnalysisException, TException {
+        Map<Long, Integer> counts = new HashMap<>();
+        job.getPlacement().getPairs().values().forEach(pair -> counts.merge(pair.getPartitionId(), 1, Integer::sum));
+        if (source.isBaseOnly() || source.getCommitTso() <= 0 || !coversReplicas(job, source, counts)) {
+            return null;
+        }
+        var plan = source.getProbe().toThrift();
+        Map<Long, TChangelogInspectResult> reads = new HashMap<>();
+        Set<TUniqueId> tablets = new HashSet<>();
+        Set<String> rows = new HashSet<>();
+        for (var entry : source.getProbe().getTargets().entrySet()) {
+            long id = entry.getKey();
+            var pair = entry.getValue();
+            var read = request(job, txn, plan, id, pair);
+            if (read == null || !current.getAsBoolean()) {
+                return null;
+            }
+            read.setVisibleVersion(source.getVersion(pair.getPartitionId())).setCommitTso(source.getCommitTso());
+            var result = sender.inspect(read.deepCopy());
+            var copy = result == null ? null : result.deepCopy();
+            if (!matches(read, copy) || !tablets.add(copy.getBaseUid()) || !tablets.add(copy.getCompanionUid())
+                    || !rows.add(copy.getRowsetId())) {
+                return null;
+            }
+            reads.put(id, copy);
+        }
+        return current.getAsBoolean() ? Map.copyOf(reads) : null;
+    }
+
     // Collect all actual replicas of each touched partition. A quorum is enough to commit
     // the base transaction, but cannot stand in for its missing changelog destinations.
     private static boolean coversReplicas(ChangelogSwitchInfo job, Published source, Map<Long, Integer> counts) {
-        if (!source.isBaseOnly() || source.getProbe() == null || source.getVersions().isEmpty()) {
+        if (source.getProbe() == null || source.getVersions().isEmpty()) {
             return false;
         }
         Map<Long, ReplicaPair> targets = source.getProbe().getTargets();
@@ -398,7 +437,8 @@ public final class ChangelogInspection {
         job.getPlacement().getPairs().values().forEach(pair -> counts.merge(pair.getPartitionId(), 1, Integer::sum));
         if (!endpoints.keySet().equals(job.getPlacement().getPairs().keySet())
                 || !endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
-                || !ordered.values().stream().allMatch(source -> coversReplicas(job, source, counts))) {
+                || !ordered.values().stream().allMatch(source -> source.isBaseOnly()
+                        && coversReplicas(job, source, counts))) {
             return false;
         }
         for (Map.Entry<Long, Published> entry : ordered.entrySet()) {

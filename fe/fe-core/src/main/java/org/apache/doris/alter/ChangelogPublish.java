@@ -21,6 +21,7 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.GenericPool;
@@ -31,6 +32,7 @@ import org.apache.doris.persist.ChangelogSwitchInfo.ActivationRecord;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.BackendService;
+import org.apache.doris.thrift.TChangelogInspectResult;
 import org.apache.doris.thrift.TChangelogPairAction;
 import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TChangelogReplicaActivation;
@@ -41,6 +43,7 @@ import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.ChangelogSourceWindow;
 import org.apache.doris.transaction.ChangelogWriteMapping;
 
 import com.google.common.net.InetAddresses;
@@ -57,6 +60,7 @@ import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Local projection of an applied v2 journal record for TabletManager::ChangelogActivation. */
@@ -311,6 +315,9 @@ public final class ChangelogPublish {
         PENDING, COMPLETE, STALE
     }
 
+    record Handoff(ChangelogSwitchInfo owner, long transaction, Map<Long, TChangelogInspectResult> reads) {
+    }
+
     // One owner, one installed object and one leader term. Receipts are local
     // hints for this retry only. A new leader must replay all original pairs.
     static final class Retry {
@@ -373,6 +380,113 @@ public final class ChangelogPublish {
                 }
             }
             return root == null ? null : new Endpoint(replica.backendId, host, port, process, path, root);
+        }
+
+        // Sample only the next missing version on each partition. Replica versions
+        // bound the search. They cannot certify that a staged rowset was materialized.
+        private ChangelogSourceWindow nextHandoff() throws AnalysisException {
+            Map<Long, Long> after = new HashMap<>();
+            Map<Long, Long> visible = new HashMap<>();
+            for (Replica replica : projection.baseReplicas.values()) {
+                if (table.hasChangelogLockWaiters() || !table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                    return null;
+                }
+                try {
+                    long id = replica.partitionId;
+                    var part = table.getPartition(id);
+                    if (part == null || part.getState() != Partition.PartitionState.NORMAL
+                            || table.captureChangelogActivation(projection.jobId) != installed) {
+                        return null;
+                    }
+                    var index = part.getIndex(projection.companionIndexId);
+                    if (index == null || !index.isChangelog()) {
+                        return null;
+                    }
+                    var bucket = index.getTablet(replica.pair.getCompanionId());
+                    var child = bucket == null ? null : bucket.getReplicaByBackendId(replica.backendId);
+                    if (child == null || child.getId() != replica.pair.getReplicaId() || child.isBad()
+                            || child.getPathHash() != replica.pair.getPathHash()) {
+                        return null;
+                    }
+                    long version = child.getVersion();
+                    long high = part.getVisibleVersion();
+                    if (version < replica.continuousThrough || version > high
+                            || visible.getOrDefault(id, high) != high) {
+                        return null;
+                    }
+                    visible.put(id, high);
+                    after.merge(id, version, Math::min);
+                } finally {
+                    table.readUnlock();
+                }
+            }
+            if (after.equals(visible)) {
+                return null;
+            }
+            // A later native dual write is not in the staged-source index. Do not
+            // scan across it or mistake its success for a receipt for the gap.
+            visible.replaceAll((id, high) -> high.equals(after.get(id)) ? high : after.get(id) + 1);
+            long lower = projection.startTso;
+            for (long last : installed.getLastCommits().values()) {
+                lower = Math.max(lower, Math.addExact(last, 1L));
+            }
+            return ChangelogSourceWindow.freeze(installed.getPrepared(), after, visible, lower);
+        }
+
+        private boolean stillPublished() {
+            if (!current() || confirmed.size() != projection.baseReplicas.size()) {
+                return false;
+            }
+            return confirmed.entrySet().stream().allMatch(entry ->
+                    entry.getValue().equals(endpoint(projection.baseReplicas.get(entry.getKey()))));
+        }
+
+        // A complete set of inspections is local to this visit. Never cache a source
+        // across a lost reply or use it to advance either the catalog or a reader.
+        Handoff inspectHandoff(GenericPool<BackendService.Client> pool) {
+            if (pool == null || !stillPublished()) {
+                return null;
+            }
+            try {
+                ChangelogSwitchInfo job = installed.getPrepared();
+                ChangelogSourceWindow window = nextHandoff();
+                if (window == null || !current()) {
+                    return null;
+                }
+                var txns = env.getGlobalTransactionMgr();
+                var batch = txns.readChangelogWindow(job, window);
+                if (batch == null || batch.getOrdered().isEmpty()) {
+                    return null;
+                }
+                var first = batch.getOrdered().entrySet().iterator().next();
+                long txn = first.getKey();
+                var state = txns.getTransactionState(projection.dbId, txn);
+                var source = first.getValue();
+                if (state == null || source.isBaseOnly() || source.getProbe() == null
+                        || !ChangelogInspection.sameHandoff(source, state.getPublishedChangelogSource(job))) {
+                    return null;
+                }
+                var sender = ChangelogPreparation.client(env, pool).bind(table, job);
+                var reads = ChangelogInspection.inspectHandoff(job, txn, source, sender,
+                        () -> current() && txns.getTransactionState(projection.dbId, txn) == state);
+                if (reads == null || !stillPublished() || txns.getTransactionState(projection.dbId, txn) != state
+                        || !ChangelogInspection.sameHandoff(source, state.getPublishedChangelogSource(job))) {
+                    return null;
+                }
+                // Revisit the frontier after the RPCs. A later base commit alone
+                // is fine, but do not reuse these reads after a repair or rewind.
+                var latest = nextHandoff();
+                if (latest == null || !window.getAfter().equals(latest.getAfter())) {
+                    return null;
+                }
+                var replay = txns.readChangelogWindow(job, window);
+                return replay != null && ChangelogInspection.sameHandoff(source, replay.getOrdered().get(txn))
+                        && txns.getTransactionState(projection.dbId, txn) == state && stillPublished()
+                        ? new Handoff(job, txn, reads) : null;
+            } catch (AnalysisException | TException unavailable) {
+                // A hole, an expired manifest or an unconfirmed RPC requires another visit.
+                return null;
+            }
         }
 
         // Invoked by a background retry owner, never a commit or journal replay thread.

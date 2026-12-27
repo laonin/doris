@@ -2418,7 +2418,8 @@ public class SchemaChangeHandler extends AlterHandler {
                 info.add("Awaiting changelog activation journal confirmation");
             } else if (installed != null) {
                 info.add("FINISHED");
-                info.add("ACTIVE period " + installed.getPeriodId() + " start TSO " + installed.getStartTso());
+                info.add("ACTIVE period " + installed.getPeriodId() + " start TSO " + installed.getStartTso()
+                        + changelogRecovery.lastPass(job));
             } else if (closed != null) {
                 info.add("FINISHED");
                 info.add("DISABLED period " + job.getSourcePeriodId() + " end TSO " + closed.getEndTso());

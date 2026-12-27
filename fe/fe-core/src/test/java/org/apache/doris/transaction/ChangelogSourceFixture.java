@@ -38,6 +38,14 @@ public final class ChangelogSourceFixture {
         return indexed(job, sources).read(cursor);
     }
 
+    public static ChangelogSourceWindow.Batch readRetained(ChangelogSwitchInfo job, ChangelogSourceWindow cursor,
+            TransactionState source) throws AnalysisException {
+        var index = new ChangelogSourceWindow.Index();
+        Map<Long, TransactionState> retained = Map.of(source.getTransactionId(), source);
+        index.add(source, retained);
+        return cursor.read(job, index, retained);
+    }
+
     // Use the real report filter and transaction journal fields. Simulate only
     // the successful backend replies and the subsequent visibility notification.
     public static boolean reportAfterSwitch(TransactionState txn, OlapTable table, long partition) {

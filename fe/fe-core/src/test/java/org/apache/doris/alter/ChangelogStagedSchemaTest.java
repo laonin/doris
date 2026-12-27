@@ -3488,6 +3488,146 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(3, calls.size());
     }
 
+    private final class InstalledRecovery {
+        final EventPass events;
+        final OlapTable table;
+        final Env env;
+        final ChangelogSwitchInfo job;
+        final TransactionState retained;
+        final ChangelogPreparation.Recovery recovery;
+        final List<Long> reads = new ArrayList<>();
+        final List<Long> publishes = new ArrayList<>();
+        final Map<Long, Backend> nodes = new HashMap<>();
+        int loseAt;
+        boolean alias;
+        Runnable afterRead = () -> {};
+
+        @SuppressWarnings("unchecked")
+        InstalledRecovery() throws Exception {
+            events = new EventPass();
+            env = events.env;
+            table = events.table;
+            var state = beforeSwitch(events, 98);
+            var decision = events.observe().activation;
+            Assertions.assertTrue(replayActivation(table, decision));
+            Assertions.assertTrue(ChangelogSourceFixture.reportAfterSwitch(state, table, 4));
+            ChangelogSourceFixture.publish(state, 2, 4, 44, 502);
+            retained = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class);
+            job = table.captureChangelogActivation(decision.getPeriodId()).getPrepared();
+            var part = table.getPartition(4);
+            part.setNextVersion(45);
+            part.setVisibleVersionAndTime(44, 123462, 502);
+            var txns = env.getGlobalTransactionMgr();
+            Mockito.when(txns.getTransactionState(1L, 98L)).thenReturn(retained);
+            Mockito.doAnswer(call -> {
+                Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                table.writeUnlock();
+                ChangelogSourceWindow cursor = call.getArgument(1);
+                Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), cursor.getAfter());
+                Assertions.assertEquals(Map.of(4L, 44L, 5L, 51L), cursor.getUpper());
+                return ChangelogSourceFixture.readRetained(job, cursor, retained);
+            }).when(txns).readChangelogWindow(Mockito.same(job), Mockito.any());
+            var cluster = Mockito.mock(SystemInfoService.class);
+            nodes.put(9L, cleanupBackend(9L, 11L));
+            nodes.put(10L, cleanupBackend(10L, 12L));
+            Mockito.when(cluster.getBackend(Mockito.anyLong())).thenAnswer(call -> nodes.get(call.getArgument(0)));
+            Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+            GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+            var client = Mockito.mock(BackendService.Client.class);
+            Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+            Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
+                TChangelogPairRequest op = call.getArgument(0);
+                Assertions.assertEquals(TChangelogPairAction.PUBLISH, op.getAction());
+                long id = op.getBaseReplicaId();
+                var node = nodes.get(job.getPlacement().getPairs().get(id).getBackendId());
+                var ask = new TChangelogReplicaLookup().setDispatchId(op.getDispatchId())
+                        .setBaseReplicaId(id).setProcessEpoch(node.getProcessEpoch())
+                        .setLeaderEpoch(op.getLeaderEpoch()).setBackendId(node.getId()).setPathHash(op.getPathHash());
+                var peer = new TNetworkAddress(node.getHost(), 50303);
+                Assertions.assertTrue(ChangelogPublish.lookupDispatched(peer, ask).isSetActivationVersion());
+                publishes.add(id);
+                return new TStatus(TStatusCode.OK);
+            });
+            Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
+                Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                table.writeUnlock();
+                TChangelogInspectRequest wire = call.getArgument(0);
+                var node = nodes.get(wire.getBackendId());
+                var peer = new TNetworkAddress(node.getHost(), 50304);
+                var grant = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
+                Assertions.assertEquals(wire, grant.getInspection());
+                Assertions.assertEquals(44, wire.getVisibleVersion());
+                Assertions.assertEquals(502, wire.getCommitTso());
+                Assertions.assertFalse(wire.isSetBaseOnly());
+                long id = wire.getBaseReplicaId();
+                reads.add(id);
+                if (reads.size() == loseAt) {
+                    throw new TException("lost installed source reply");
+                }
+                var clean = wire.deepCopy();
+                clean.unsetDispatch();
+                var result = sourceReply(clean).setBaseUid(new TUniqueId(1, id))
+                        .setCompanionUid(new TUniqueId(2, id)).setRowsetId("visible-" + (alias ? 0 : id));
+                afterRead.run();
+                return result;
+            });
+            recovery = new ChangelogPreparation.Recovery(() -> pool);
+        }
+
+        String visit() {
+            recovery.schedule(env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+            Assertions.assertEquals(4, publishes.stream().distinct().count());
+            Assertions.assertEquals(2, reads.size(), "installed recovery skipped staged replicas");
+            Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(reads));
+            reads.clear();
+            var index = table.getPartition(4).getIndex(job.getPlacement().getIndexId());
+            for (var replica : index.getTablets().get(0).getReplicas()) {
+                Assertions.assertEquals(43, replica.getVersion());
+            }
+            return recovery.lastPass(job);
+        }
+    }
+
+    @Test
+    void installedRecoveryRereadsEveryLegAfterLostReplyOrDuplicateSource() throws Exception {
+        var pass = new InstalledRecovery();
+        pass.loseAt = 2;
+        Assertions.assertEquals("", pass.visit());
+        pass.loseAt = 0;
+        pass.alias = true;
+        Assertions.assertEquals("", pass.visit());
+        pass.alias = false;
+        Assertions.assertTrue(pass.visit().contains("transaction 98 on 2 replicas, event publication unconfirmed"));
+        Assertions.assertEquals(4, pass.publishes.size());
+        pass.loseAt = 2;
+        Assertions.assertEquals("", pass.visit());
+    }
+
+    @Test
+    void installedRecoveryRechecksEarlierNodeAndSurvivesANativeWriteDuringInspection() throws Exception {
+        var pass = new InstalledRecovery();
+        pass.afterRead = () -> {
+            if (pass.reads.size() == 2) {
+                long first = pass.job.getPlacement().getPairs().get(pass.reads.get(0)).getBackendId();
+                pass.nodes.put(first, cleanupBackend(first, 16L));
+            }
+        };
+        Assertions.assertEquals("", pass.visit());
+        pass.afterRead = () -> {
+            if (pass.reads.size() == 2) {
+                var part = pass.table.getPartition(4);
+                part.setNextVersion(46);
+                part.setVisibleVersionAndTime(45, 123467, 503);
+            }
+        };
+        Assertions.assertTrue(pass.visit().contains("transaction 98 on 2 replicas"));
+        Assertions.assertEquals(6, pass.publishes.size());
+        pass.afterRead = () -> {};
+        Mockito.when(pass.env.getEpoch()).thenReturn(8L);
+        Assertions.assertTrue(pass.visit().contains("transaction 98 on 2 replicas"));
+        Assertions.assertEquals(10, pass.publishes.size());
+    }
+
     private TransactionState beforeSwitch(EventPass events, long id) {
         var table = events.table;
         var wire = new TOlapTableSchemaParam().setDbId(1).setTableId(2).setVersion(table.getBaseSchemaVersion());
