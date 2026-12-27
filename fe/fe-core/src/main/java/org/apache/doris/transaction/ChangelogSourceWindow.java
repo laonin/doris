@@ -510,7 +510,7 @@ public final class ChangelogSourceWindow {
             // subsequent receipt may point at this same gap, but not at an unrelated one.
             long origin = head.changelogGap(partition);
             long prior = latest.changelogGap(partition);
-            if (prior != origin && prior != gap) {
+            if (prior < origin || prior > gap) {
                 return null;
             }
             List<TransactionState> receipts = new ArrayList<>();
@@ -518,15 +518,30 @@ public final class ChangelogSourceWindow {
             if (head != latest) {
                 receipts.add(head);
             }
+            Published source = nativeOrigin(job, partition, origin, slot.tso, retained, sources, receipts, groups);
+            if (source == null) {
+                return null;
+            }
+            // With a lag of two or more, successive reports can expose different receipts.
+            // Both paths must reach the identical source cached by predecessor in this check.
+            if (prior != gap && prior != origin
+                    && nativeOrigin(job, partition, prior, slot.tso, retained, sources, receipts, groups) != source) {
+                return null;
+            }
+            staged.add(source);
+            return new Pending(staged, receipts, groups, this);
+        }
+
+        private Published nativeOrigin(ChangelogSwitchInfo job, long partition, long origin, long before,
+                Map<Long, TransactionState> retained, Map<TransactionState, Published> sources,
+                List<TransactionState> receipts, Map<Block, Span> groups) {
             // Each independently advanced prefix can expose another deferred native
             // version. Recheck every earlier receipt on the way back to an actual event.
             // Never scan an unbounded history on the transaction finishing thread.
-            long before = slot.tso;
             for (int remaining = PAGE_SIZE; remaining > 0; remaining--) {
                 Published source = predecessor(job, partition, origin, before, retained, sources);
                 if (source != null) {
-                    staged.add(source);
-                    return new Pending(staged, receipts, groups, this);
+                    return source;
                 }
                 // Skip only consecutive edges. The final origin still needs its retained
                 // staged event, and covers() rechecks each span and the exact replica.

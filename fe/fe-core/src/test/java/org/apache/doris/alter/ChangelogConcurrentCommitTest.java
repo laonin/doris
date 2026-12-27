@@ -2279,8 +2279,13 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 133, true, 0, Recovery.NATIVE_GAP);
     }
 
+    @Test
+    void nativeReceiptsWithTwoVersionsOfLagAtLeadershipChange() throws Exception {
+        checkStreamAfterReplay(true, 4, true, 0, Recovery.TWO_BEHIND);
+    }
+
     private enum Recovery {
-        STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP
+        STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
@@ -2299,6 +2304,8 @@ class ChangelogConcurrentCommitTest {
             OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
             setupTable(db, table);
             boolean mixed = recovery == Recovery.MIXED;
+            boolean nativeGap = recovery == Recovery.NATIVE_GAP || recovery == Recovery.TWO_BEHIND;
+            int lag = recovery == Recovery.TWO_BEHIND ? 2 : 1;
             if (mixed) {
                 addSecondPartitionReplicas(table);
             }
@@ -2399,8 +2406,8 @@ class ChangelogConcurrentCommitTest {
                     var current = global.getTransactionState(db.getId(), writer);
                     Assertions.assertEquals(TransactionStatus.COMMITTED, current.getTransactionStatus());
                     if (!restart || step != followups) {
-                        ReplayCheck advance = recovery == Recovery.NATIVE_GAP && step >= 2
-                                ? new NativeGap(step - 1, null, 0) : null;
+                        ReplayCheck advance = nativeGap && step > lag
+                                ? new NativeGap(step - lag, null, 0) : null;
                         publishNextWriter(global, db, table, a, b, step, writer, advance);
                     }
                     following.add(current);
@@ -2472,8 +2479,9 @@ class ChangelogConcurrentCommitTest {
                     ReplayCheck loss = switch (recovery) {
                         case REBUILD -> new LostMiddle(id, sealedWriters, originalSchema, record.getPrepared());
                         case STANDARD, MIXED, BURST, IMAGE -> null;
-                        case NATIVE_GAP -> new NativeGap(followups - 1, new GapReplay(id, originalSchema,
-                                visibleRecord, following.get(0).getTransactionId(), record.getPrepared(), null),
+                        case NATIVE_GAP, TWO_BEHIND -> new NativeGap(followups - lag,
+                                new GapReplay(id, originalSchema,
+                                        visibleRecord, following.get(0).getTransactionId(), record.getPrepared(), null),
                                 followups == 133 ? following.get(followups / 2).getTransactionId() : 0);
                         case LOSE_SOURCE -> new GapReplay(id, originalSchema, visibleRecord,
                                 following.get(0).getTransactionId(), record.getPrepared(), null);
@@ -2482,10 +2490,10 @@ class ChangelogConcurrentCommitTest {
                                 record.getPrepared(), visibleRecord);
                     };
                     publishNextWriter(manager, db2, restored, a, b, followups, writer, loss);
-                    if (recovery == Recovery.PARTIAL || recovery == Recovery.NATIVE_GAP || mixed) {
+                    if (recovery == Recovery.PARTIAL || nativeGap || mixed) {
                         var gaps = GsonUtils.GSON.toJsonTree(recovered).getAsJsonObject()
                                 .getAsJsonObject("changelogGapVersions");
-                        long gap = recovery == Recovery.NATIVE_GAP ? a + followups : mixed ? a + 1 : a + 2;
+                        long gap = nativeGap ? a + followups - lag + 1 : mixed ? a + 1 : a + 2;
                         Assertions.assertEquals(gap, gaps.get(String.valueOf(first.getId())).getAsLong());
                         Assertions.assertEquals(b + 1, gaps.get(String.valueOf(second.getId())).getAsLong());
                     }
@@ -2510,7 +2518,7 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(upper, batch.getOrdered().get(id).getVersions());
                 Assertions.assertEquals(1000L, batch.getOrdered().get(id).getEventTso());
                 Assertions.assertTrue(batch.getNext().isComplete());
-                if (recovery == Recovery.NATIVE_GAP) {
+                if (nativeGap) {
                     // A publish receipt can explain lag. It must never be returned as a staged event.
                     var next = ChangelogSourceWindow.forHandoff(record.getDecision(), upper,
                             Map.of(first.getId(), a + 2, second.getId(), b + 2));
@@ -2553,7 +2561,7 @@ class ChangelogConcurrentCommitTest {
                 }
                 long version = upper.get(partition.getId());
                 Assertions.assertEquals(version + followups, partition.getVisibleVersion());
-                int progress = recovery == Recovery.NATIVE_GAP ? followups - 1 : recovery == Recovery.PARTIAL ? 1 : 0;
+                int progress = nativeGap ? followups - lag : recovery == Recovery.PARTIAL ? 1 : 0;
                 long caught = partition.getId() == first.getId() ? progress : 0;
                 Assertions.assertEquals(after.get(partition.getId()) + caught, child.getVersion());
                 Assertions.assertTrue(child.getLastSuccessVersion() < version + caught);
