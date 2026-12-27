@@ -49,6 +49,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.DebugUtil;
+import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.journal.Journal;
 import org.apache.doris.journal.JournalBatch;
@@ -1585,6 +1586,31 @@ class ChangelogDisableCheckTest {
         Assertions.assertFalse(partition.hasEmptyChangelogPeriod(0));
         Assertions.assertThrows(AnalysisException.class, this::check);
         Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void missingStoredTtlCannotShortenRetentionOnRestore() throws Exception {
+        table.setChangelogConfig(new ChangelogConfig(true, 172800, false));
+        commit(4, 8, EXPIRED);
+        commit(5, 5, EXPIRED);
+        JsonObject image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        image.addProperty("changelogPeriodId", 27);
+        image.addProperty("changelogPeriodStartTso", EXPIRED - 1);
+        long now = TSOTimestamp.composeTimestamp(80000L + 36 * 3600000L, 15);
+        OlapTable original = GsonUtils.GSON.fromJson(image.deepCopy(), OlapTable.class);
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogDisableCheck.inspect(1, original, now));
+
+        var properties = image.getAsJsonObject("tp").getAsJsonObject("properties");
+        String key = PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS;
+        Assertions.assertEquals("172800", properties.remove(key).getAsString());
+        OlapTable restored = GsonUtils.GSON.fromJson(image.deepCopy(), OlapTable.class);
+        Assertions.assertEquals(ChangelogConfig.TTL_SECONDS, restored.getChangelogConfig().getTtlSeconds());
+        properties.addProperty(key, Long.toString(ChangelogConfig.TTL_SECONDS));
+        OlapTable explicit = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        ChangelogDisableCheck.inspect(1, explicit, now);
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogDisableCheck.inspect(1, restored, now));
+        explicit.getTableProperty().getProperties().put(key, "172800");
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogDisableCheck.inspect(1, explicit, now));
     }
 
     @Test

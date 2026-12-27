@@ -30,6 +30,7 @@ import org.apache.doris.cloud.catalog.CloudPartition;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.planner.OlapScanNode;
@@ -142,6 +143,7 @@ public final class ChangelogDisableCheck {
             throw new AnalysisException("Cannot verify the changelog index for table " + tableId);
         }
         companionId = meta.getIndexId();
+        verifyRetention(table);
         long cutoff = TSOTimestamp.calculateCutoff(referenceTso, config.getTtlSeconds());
         for (Partition partition : table.getPartitions()) {
             // A partial scan cannot prove expiry. Journal replay must depend only on persisted state.
@@ -636,6 +638,19 @@ public final class ChangelogDisableCheck {
     private void verifyRetention(OlapTable table) throws AnalysisException {
         if (!config.equals(table.getChangelogConfig())) {
             throw new AnalysisException("Changelog retention changed during disable for table " + tableId);
+        }
+        if (periodId > 0) {
+            // A restored default cannot prove that an explicitly longer policy expired.
+            var property = table.getTableProperty();
+            String stored = property == null ? null
+                    : property.getProperties().get(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS);
+            try {
+                if (stored == null || Long.parseLong(stored) != config.getTtlSeconds()) {
+                    throw new AnalysisException("Cannot verify stored changelog retention for table " + tableId);
+                }
+            } catch (NumberFormatException invalid) {
+                throw new AnalysisException("Invalid stored changelog retention for table " + tableId);
+            }
         }
     }
 
