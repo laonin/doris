@@ -887,16 +887,26 @@ public final class ChangelogStagedSchema {
             return PrepareResult.DEFERRED;
         }
         sender = sender.bind(table, job);
+        List<BooleanSupplier> receipts = new ArrayList<>();
         for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
             if (!isCurrent(env, table, job)) {
                 return PrepareResult.DEFERRED;
             }
-            TStatus status = sender.send(entry.getValue().getBackendId(), requestFor(job, entry.getKey()));
+            ReplicaPair pair = entry.getValue();
+            BooleanSupplier endpoint = sender.pin(pair.getBackendId(), pair.getPathHash());
+            if (endpoint == null) {
+                return PrepareResult.DEFERRED;
+            }
+            TStatus status = sender.send(pair.getBackendId(), requestFor(job, entry.getKey()));
             if (status == null || status.getStatusCode() != TStatusCode.OK) {
                 return PrepareResult.REJECTED;
             }
+            receipts.add(endpoint);
         }
-        if (!isCurrent(env, table, job) || !checkRollingPlacement(table, job) || !isCurrent(env, table, job)) {
+        // A restart or disk cycle during another reply or client return can leave placement unchanged.
+        // Retry the original intent on stale success. An explicit rejection still requires cancellation.
+        if (!isCurrent(env, table, job) || !checkRollingPlacement(table, job)
+                || !receipts.stream().allMatch(BooleanSupplier::getAsBoolean) || !isCurrent(env, table, job)) {
             return PrepareResult.DEFERRED;
         }
         return PrepareResult.READY;

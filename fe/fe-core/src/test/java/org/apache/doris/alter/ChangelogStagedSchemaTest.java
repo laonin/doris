@@ -8249,6 +8249,95 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void earlierBackendRestartOnLastReplyDefersPreparation() throws Exception {
+        checkEndpointOnPrepareReturn((other, last) -> other.setLastStartTime(99L), false, true);
+    }
+
+    @Test
+    void lastDiskCycleOnClientReturnDefersPreparation() throws Exception {
+        checkEndpointOnPrepareReturn((other, last) -> {
+            DiskInfo disk = last.getDisks().get("/data");
+            Assertions.assertTrue(disk.setState(DiskInfo.DiskState.OFFLINE));
+            Assertions.assertTrue(disk.setState(DiskInfo.DiskState.ONLINE));
+        }, false, true);
+    }
+
+    @Test
+    void unchangedDiskOnClientReturnKeepsPreparation() throws Exception {
+        checkEndpointOnPrepareReturn((other, last) -> Assertions.assertFalse(
+                last.getDisks().get("/data").setState(DiskInfo.DiskState.ONLINE)), false, false);
+    }
+
+    @Test
+    void rejectionStillCancelsWhenEarlierBackendRestarts() throws Exception {
+        checkEndpointOnPrepareReturn((other, last) -> other.setLastStartTime(99L), true, false);
+    }
+
+    private void checkEndpointOnPrepareReturn(BiConsumer<Backend, Backend> change, boolean reject, boolean retry)
+            throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        ChangelogSwitchInfo job = startCleanupJob(env, table);
+        var pairs = job.getPlacement().getPairs();
+        List<Long> prepares = new ArrayList<>();
+        Set<Long> cancels = new HashSet<>();
+        var pool = pairPool(env, (be, op) -> {
+            long id = op.getBaseReplicaId();
+            Assertions.assertEquals(job.getJobId(), op.getJobId());
+            Assertions.assertEquals(pairs.get(id).getBackendId(), be);
+            if (op.getAction() == TChangelogPairAction.CANCEL) {
+                Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, journal.get(1).getState());
+                Assertions.assertTrue(cancels.add(id));
+                return new TStatus(TStatusCode.OK);
+            }
+            Assertions.assertEquals(TChangelogPairAction.PREPARE, op.getAction());
+            prepares.add(id);
+            return new TStatus(reject && prepares.size() == pairs.size() ? TStatusCode.IO_ERROR : TStatusCode.OK);
+        });
+        // Both RPC checks have passed. Change the last or an earlier destination in the same FE term.
+        AtomicLong returns = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if (returns.incrementAndGet() == pairs.size()) {
+                long last = pairs.get(prepares.get(prepares.size() - 1)).getBackendId();
+                long other = last == 9 ? 10 : 9;
+                Assertions.assertTrue(prepares.stream().anyMatch(id -> pairs.get(id).getBackendId() == other));
+                change.accept(env.getClusterInfo().getBackend(other), env.getClusterInfo().getBackend(last));
+            }
+            return null;
+        }).when(pool).returnObject(Mockito.any(TNetworkAddress.class), Mockito.any(BackendService.Client.class));
+
+        var recovery = new ChangelogPreparation.Recovery();
+        var sender = ChangelogPreparation.client(env, pool);
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertEquals(pairs.size(), prepares.size());
+        Assertions.assertEquals(pairs.keySet(), Set.copyOf(prepares));
+        Assertions.assertFalse(table.hasChangelog());
+        if (reject) {
+            Assertions.assertEquals(3, journal.size());
+            Assertions.assertEquals(ChangelogSwitchInfo.CancelReason.PREPARATION_FAILED,
+                    journal.get(1).getCancelReason());
+            Assertions.assertEquals(pairs.keySet(), cancels);
+            Assertions.assertEquals(ChangelogSwitchInfo.State.CLEANED, journal.get(2).getState());
+            return;
+        }
+        Assertions.assertEquals(pairs.size(), returns.get());
+        if (retry) {
+            Assertions.assertEquals(1, journal.size(), "stale endpoint advanced preparation");
+            Assertions.assertSame(job, table.getChangelogSwitchIntent());
+            prepares.clear();
+            recovery.schedule(env, Runnable::run, sender);
+            Assertions.assertEquals(2L * pairs.size(), returns.get());
+            Assertions.assertEquals(pairs.size(), prepares.size());
+            Assertions.assertEquals(pairs.keySet(), Set.copyOf(prepares));
+        }
+        Assertions.assertTrue(cancels.isEmpty());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertEquals(ChangelogSwitchInfo.State.PREPARED, journal.get(1).getState());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
     void oldPrepareRejectionCannotCancelInNewTerm() throws Exception {
         checkTermChangeOnPrepareReturn(true);
     }
