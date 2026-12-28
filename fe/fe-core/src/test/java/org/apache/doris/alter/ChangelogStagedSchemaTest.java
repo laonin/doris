@@ -815,7 +815,7 @@ class ChangelogStagedSchemaTest {
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
         Env env = journalLeader(table, journal);
         var job = startCleanupJob(env, table);
-        env.recordChangelogSwitchIntent(job.prepared());
+        confirmPreparation(env, table, job);
         var prepared = table.getChangelogSwitchIntent();
         Assertions.assertTrue(env.recordChangelogCut(prepared.withFrozenCut(500L, job.getPartitionVersions()),
                 env.getGlobalTransactionMgr().inspectChangelogCommits(prepared)));
@@ -1362,8 +1362,7 @@ class ChangelogStagedSchemaTest {
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
         Env env = journalLeader(table, journal);
         Mockito.doCallRealMethod().when(env).recordChangelogCut(Mockito.any(), Mockito.any(), Mockito.any());
-        var job = startCleanupJob(env, table).prepared();
-        env.recordChangelogSwitchIntent(job);
+        var job = confirmPreparation(env, table, startCleanupJob(env, table));
         var manager = env.getGlobalTransactionMgr();
         var check = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
         Mockito.when(manager.inspectChangelogCommits(Mockito.same(job))).thenReturn(check);
@@ -1474,8 +1473,7 @@ class ChangelogStagedSchemaTest {
     private void verifySealedDispatch(boolean before, boolean after) throws Exception {
         OlapTable table = existingTable();
         Env env = journalLeader(table, new ArrayList<>());
-        var prepared = startCleanupJob(env, table).prepared();
-        env.recordChangelogSwitchIntent(prepared);
+        var prepared = confirmPreparation(env, table, startCleanupJob(env, table));
         var manager = env.getGlobalTransactionMgr();
         Assertions.assertTrue(env.recordChangelogCut(prepared.withFrozenCut(500L, prepared.getPartitionVersions()),
                 manager.inspectChangelogCommits(prepared)));
@@ -1539,8 +1537,7 @@ class ChangelogStagedSchemaTest {
     void pendingLsnCheckCannotAuthorizeVisibleReadsOrDerivation() throws Exception {
         OlapTable table = existingTable();
         Env env = journalLeader(table, new ArrayList<>());
-        var job = startCleanupJob(env, table).prepared();
-        env.recordChangelogSwitchIntent(job);
+        var job = confirmPreparation(env, table, startCleanupJob(env, table));
         var probe = pendingProbe(job, 73, 4);
         var read = ChangelogInspection.request(job, 73L, probe.toThrift(), 409L, probe.getTargets().get(409L));
         var pending = read.deepCopy().setVerifyPendingLsns(true);
@@ -1567,8 +1564,7 @@ class ChangelogStagedSchemaTest {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
         Env env = journalLeader(table, journal);
-        var ready = startCleanupJob(env, table).prepared();
-        env.recordChangelogSwitchIntent(ready);
+        var ready = confirmPreparation(env, table, startCleanupJob(env, table));
         var manager = env.getGlobalTransactionMgr();
         var inspection = manager.inspectChangelogCommits(ready);
         Mockito.when(inspection.canFreeze(ready, manager)).thenReturn(false, true, false, true);
@@ -1641,8 +1637,7 @@ class ChangelogStagedSchemaTest {
         Mockito.when(env.getEditLog()).thenCallRealMethod();
         try (var current = Mockito.mockStatic(Env.class)) {
             current.when(Env::getCurrentEnv).thenReturn(env);
-            var ready = startCleanupJob(env, table).prepared();
-            env.recordChangelogSwitchIntent(ready);
+            var ready = confirmPreparation(env, table, startCleanupJob(env, table));
             var frozen = ready.withFrozenCut(500, ready.getPartitionVersions());
             Assertions.assertTrue(env.recordChangelogCut(frozen, env.getGlobalTransactionMgr()
                     .inspectChangelogCommits(ready)));
@@ -1695,8 +1690,7 @@ class ChangelogStagedSchemaTest {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
         Env env = journalLeader(table, journal);
-        ChangelogSwitchInfo ready = startCleanupJob(env, table).prepared();
-        env.recordChangelogSwitchIntent(ready);
+        ChangelogSwitchInfo ready = confirmPreparation(env, table, startCleanupJob(env, table));
         var frozen = Mockito.spy(reload(ready.withFrozenCut(500, ready.getPartitionVersions())));
         AtomicLong comparisons = new AtomicLong();
         Mockito.doAnswer(call -> {
@@ -1726,6 +1720,74 @@ class ChangelogStagedSchemaTest {
         Assertions.assertFalse(table.hasPendingChangelogIntent());
     }
 
+    private ChangelogSwitchInfo confirmPreparation(Env env, OlapTable table, ChangelogSwitchInfo first)
+            throws Exception {
+        Set<Long> sent = new HashSet<>();
+        ChangelogPreparation.resume(env, table, (be, request) -> {
+            Assertions.assertEquals(TChangelogPairAction.PREPARE, request.getAction());
+            Assertions.assertEquals(first.getJobId(), request.getJobId());
+            Assertions.assertTrue(sent.add(request.getBaseReplicaId()));
+            return new TStatus(TStatusCode.OK);
+        });
+        Assertions.assertEquals(first.getPlacement().getPairs().keySet(), sent);
+        var ready = table.getChangelogSwitchIntent();
+        Assertions.assertTrue(ready.isAwaitingCut());
+        return ready;
+    }
+
+    @Test
+    void barePreparedRecordDoesNotReplaceReplicaReceipts() throws Exception {
+        rejectBarePreparation(false);
+    }
+
+    @Test
+    void reloadedPreparationCannotCertifyANewPass() throws Exception {
+        rejectBarePreparation(true);
+    }
+
+    private void rejectBarePreparation(boolean reloadRecord) throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        var first = startCleanupJob(env, table);
+        var record = reloadRecord ? reload(first.prepared()) : first.prepared();
+        var error = Assertions.assertThrows(DdlException.class, () -> env.recordChangelogSwitchIntent(record));
+        Assertions.assertTrue(error.getMessage().contains("original replica receipts"));
+        Assertions.assertSame(first, table.getChangelogSwitchIntent());
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+        Assertions.assertEquals(1, journal.size());
+        confirmPreparation(env, table, first);
+        Assertions.assertEquals(2, journal.size());
+    }
+
+    @Test
+    void newVisitCanPrepareAfterStaleReceiptAndReplayCanInstallItsResult() throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        var first = startCleanupJob(env, table);
+        var staged = ChangelogStagedSchema.resumeDescriptor(table, first);
+        var pass = staged.prepareAll(env, table, first, (be, op) -> new TStatus(TStatusCode.OK));
+        long nextEpoch = env.getEpoch() + 1;
+        Mockito.when(env.getEpoch()).thenReturn(nextEpoch);
+        Assertions.assertFalse(env.recordChangelogReplicaResult(pass.receipts()));
+        Assertions.assertSame(first, table.getChangelogSwitchIntent());
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+        confirmPreparation(env, table, first);
+        Assertions.assertEquals(2, journal.size());
+
+        OlapTable recovered = existingTable();
+        var next = leader(recovered);
+        for (var entry : journal) {
+            next.replayChangelogSwitchIntent(reload(entry));
+        }
+        var restored = recovered.getChangelogSwitchIntent();
+        Assertions.assertEquals(first.getJobId(), restored.getJobId());
+        Assertions.assertTrue(restored.isAwaitingCut());
+        Assertions.assertEquals(first.getPlacement(), restored.getPlacement());
+        Assertions.assertFalse(recovered.hasChangelog());
+    }
+
     @Test
     void cancelledPredecessorCannotAcceptAlreadyComparedPreparation() throws Exception {
         OlapTable table = existingTable();
@@ -1740,7 +1802,12 @@ class ChangelogStagedSchemaTest {
             env.replayChangelogSwitchIntent(cancelled);
             return true;
         }).when(prepared).follows(first);
-        Assertions.assertThrows(DdlException.class, () -> env.recordChangelogSwitchIntent(prepared));
+        var staged = ChangelogStagedSchema.resumeDescriptor(table, first);
+        var pass = staged.prepareAll(env, table, first, (be, op) -> new TStatus(TStatusCode.OK));
+        var receipts = Mockito.spy(pass.receipts());
+        Mockito.doReturn(prepared).when(receipts).next();
+        Assertions.assertFalse(env.recordChangelogReplicaResult(receipts));
+        Mockito.verify(prepared).follows(first);
         Assertions.assertSame(cancelled, table.getChangelogSwitchIntent());
         Assertions.assertEquals(1, journal.size());
         Assertions.assertFalse(table.hasPendingChangelogIntent());
@@ -8556,7 +8623,7 @@ class ChangelogStagedSchemaTest {
         var sender = ChangelogPreparation.client(env, pool);
         var prepare = sender.bind(table, job);
         var request = ChangelogStagedSchema.requestFor(job, 409L);
-        env.recordChangelogSwitchIntent(job.prepared());
+        confirmPreparation(env, table, job);
         var beforeCut = table.getChangelogSwitchIntent();
         Assertions.assertTrue(env.recordChangelogCut(beforeCut.withFrozenCut(500L, job.getPartitionVersions()),
                 env.getGlobalTransactionMgr().inspectChangelogCommits(beforeCut)));

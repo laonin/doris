@@ -2868,8 +2868,10 @@ public class Env {
         if (info.getState() == ChangelogSwitchInfo.State.CLEANED) {
             throw new DdlException("Changelog cleanup requires the original cancellation receipts");
         }
-        if (info.getState() == ChangelogSwitchInfo.State.PREPARED && info.getFrozenCut() != null) {
-            throw new DdlException("Changelog cut requires an in-flight write inspection");
+        if (info.getState() == ChangelogSwitchInfo.State.PREPARED) {
+            throw new DdlException(info.getFrozenCut() == null
+                    ? "Changelog preparation requires the original replica receipts"
+                    : "Changelog cut requires an in-flight write inspection");
         }
         recordChangelogSwitchIntent(info, null, null, null);
     }
