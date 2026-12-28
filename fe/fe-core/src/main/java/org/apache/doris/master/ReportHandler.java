@@ -826,6 +826,32 @@ public class ReportHandler extends Daemon {
                 backendId, (System.currentTimeMillis() - start));
     }
 
+    // LocalTabletInvertedIndex refreshes Replica.pathHash from this same report before sync.
+    // Compare the original placement as well. A stale path must not advance the delivery cursor.
+    private static boolean matchesInstalledCompanion(OlapTable table, Partition partition, Tablet tablet,
+            Replica replica, long backendId, TTabletInfo report) {
+        var decision = table.captureChangelogActivation(table.getChangelogPeriodId());
+        if (decision == null || decision.getPrepared() == null || decision.getPrepared().getPlacement() == null) {
+            return false;
+        }
+        if (!decision.getCommitted().containsKey(partition.getId())) {
+            // Partitions created after this cut did not join the staged handoff.
+            return true;
+        }
+        if (!tablet.hasChangelogBaseTabletId()) {
+            return false;
+        }
+        var base = partition.getBaseIndex().getTablet(tablet.getChangelogBaseTabletId());
+        var parent = base == null ? null : base.getReplicaByBackendId(backendId);
+        if (parent == null) {
+            return false;
+        }
+        var pair = decision.getPrepared().getPlacement().getPairs().get(parent.getId());
+        return pair != null && pair.getPartitionId() == partition.getId() && pair.getBackendId() == backendId
+                && pair.getBaseTabletId() == base.getId() && pair.getCompanionId() == tablet.getId()
+                && pair.getReplicaId() == replica.getId() && pair.getPathHash() == report.getPathHash();
+    }
+
     private static void sync(Map<Long, TTablet> backendTablets, ListMultimap<Long, Long> tabletSyncMap,
                              long backendId, long backendReportVersion) {
         TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
@@ -905,7 +931,9 @@ public class ReportHandler extends Daemon {
                                 || !tabletInfo.isSetReplicaId() || tabletInfo.getReplicaId() != replica.getId()
                                 || !tabletInfo.isSetPartitionId() || tabletInfo.getPartitionId() != partitionId
                                 || !tabletInfo.isSetPathHash() || tabletInfo.getPathHash() != replica.getPathHash()
-                                || (tabletInfo.isSetUsed() && !tabletInfo.isUsed()))) {
+                                || (tabletInfo.isSetUsed() && !tabletInfo.isUsed())
+                                || !matchesInstalledCompanion(olapTable, partition, tablet, replica,
+                                        backendId, tabletInfo))) {
                             continue;
                         }
 

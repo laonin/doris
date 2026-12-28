@@ -2449,11 +2449,17 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_REPORT);
     }
 
+    @Test
+    void refreshingThePathBeforeSyncCannotCertifyAStagedEventOnAnotherDisk() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_PATH);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
         RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO, RETRY_RESOLUTION,
-        RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE, RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT;
+        RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE, RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT,
+        RETRY_PATH;
 
         boolean restoresImage() {
             return this == RETRY_RESOLUTION_IMAGE || this == RETRY_PRECOMMIT_IMAGE;
@@ -2501,7 +2507,8 @@ class ChangelogConcurrentCommitTest {
             boolean delivery = recovery == Recovery.RETRY_DELIVERY || recovery == Recovery.RETRY_LEADER
                     || recovery == Recovery.RETRY_BACKEND || recovery == Recovery.RETRY_MOVED
                     || recovery == Recovery.RETRY_REVOKED || recovery == Recovery.RETRY_BETWEEN
-                    || recovery == Recovery.RETRY_REPORT || recovery.writesDuringDelivery();
+                    || recovery == Recovery.RETRY_REPORT || recovery == Recovery.RETRY_PATH
+                    || recovery.writesDuringDelivery();
             boolean nativeGap = recovery == Recovery.NATIVE_GAP || recovery == Recovery.ASYMMETRIC
                     || recovery == Recovery.RETRY_CATALOG || delivery || twoBehind;
             int lag = twoBehind ? 2 : 1;
@@ -2687,7 +2694,7 @@ class ChangelogConcurrentCommitTest {
                         case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
                                 RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT,
                                 RETRY_TSO, RETRY_RESOLUTION, RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE,
-                                RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT ->
+                                RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT, RETRY_PATH ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -2827,8 +2834,9 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(sampled.getUpper(), fresh.getUpper());
                 Assertions.assertEquals(Set.of(id), manager.readChangelogWindow(record.getPrepared(), fresh)
                         .getOrdered().keySet());
-                if (recovery == Recovery.RETRY_REPORT) {
-                    checkCompanionReport(db2, restored, record.getDecision().getCompanionIndexId(), retry, fresh);
+                if (recovery == Recovery.RETRY_REPORT || recovery == Recovery.RETRY_PATH) {
+                    checkCompanionReport(db2, restored, record.getDecision().getCompanionIndexId(), retry, fresh,
+                            recovery == Recovery.RETRY_PATH);
                 }
             }
         } finally {
@@ -3097,7 +3105,8 @@ class ChangelogConcurrentCommitTest {
             org.junit.jupiter.api.function.Executable write)
             throws Exception {
         boolean concurrent = recovery.writesDuringDelivery();
-        boolean lostReply = recovery == Recovery.RETRY_DELIVERY || recovery == Recovery.RETRY_REPORT || concurrent;
+        boolean lostReply = recovery == Recovery.RETRY_DELIVERY || recovery == Recovery.RETRY_REPORT
+                || recovery == Recovery.RETRY_PATH || concurrent;
         boolean relocate = recovery == Recovery.RETRY_MOVED;
         boolean between = recovery == Recovery.RETRY_BETWEEN;
         boolean revoke = recovery == Recovery.RETRY_REVOKED || between;
@@ -3297,7 +3306,7 @@ class ChangelogConcurrentCommitTest {
     }
 
     private void checkCompanionReport(Database db, OlapTable table, long indexId, ChangelogPublish.Retry retry,
-            ChangelogSourceWindow before) throws Exception {
+            ChangelogSourceWindow before, boolean refreshPath) throws Exception {
         long be = CatalogTestUtil.testBackendId1;
         var tablet = table.getPartition(SECOND_PARTITION).getIndex(indexId).getTablets().get(0);
         var replica = tablet.getReplicaByBackendId(be);
@@ -3317,8 +3326,18 @@ class ChangelogConcurrentCommitTest {
                 info.deepCopy().setTabletId(SECOND_TABLET), info.deepCopy().setUsed(false),
                 info.deepCopy().setPathHash(replica.getPathHash() + 1), info)) {
             var report = new org.apache.doris.thrift.TTablet().setTabletInfos(List.of(old));
+            // Tablet report processing refreshes the path *before* entering sync. The live path
+            // can therefore already match a stale report. Only the installed placement is stable.
+            if (refreshPath) {
+                Deencapsulation.invoke(Env.getCurrentInvertedIndex(), "updateReplicaBasicInfo", replica, old);
+                Assertions.assertEquals(old.getPathHash(), replica.getPathHash());
+            }
             Deencapsulation.invoke(org.apache.doris.master.ReportHandler.class, "sync",
                     Map.of(tablet.getId(), report), pending, be, stamp);
+            if (refreshPath && old.getPathHash() != info.getPathHash()) {
+                Assertions.assertEquals(expected, replica.getVersion(), "refreshed path acknowledged foreign event");
+                Deencapsulation.invoke(Env.getCurrentInvertedIndex(), "updateReplicaBasicInfo", replica, info);
+            }
             ChangelogSourceWindow next = Deencapsulation.invoke(retry, "nextHandoff");
             Assertions.assertNotNull(next);
             if (old != info) {
