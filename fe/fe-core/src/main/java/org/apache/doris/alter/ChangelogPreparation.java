@@ -416,7 +416,9 @@ public final class ChangelogPreparation {
             return pages < MAX_PAGES_PER_VISIT && previous != null && previous.job == pass.job
                     && previous.cursor != null && !previous.cursor.isComplete() && pass.derivedTransactions > 0
                     && pass.cursor.isComplete() && pass.cursor.getUpper().equals(previous.cursor.getUpper())
-                    && pass.commitStatus == CommitStatus.BE_UNVERIFIED;
+                    // If the writer overtook the FE inspection itself, CHANGED already
+                    // describes this private page. Only schedule a new observation here.
+                    && (pass.commitStatus == CommitStatus.BE_UNVERIFIED || pass.commitStatus == CommitStatus.CHANGED);
         }
 
         // Charge the exact upper bound that catchUp will use, including unchanged
@@ -3118,7 +3120,8 @@ public final class ChangelogPreparation {
                     return Recovery.deferredPage(env, epoch, job, previous);
                 }
                 if (pages > 0 && previous.cursor.isComplete()
-                        && !Recovery.overtakenRange(previous, pages, targets)) {
+                        && (!Verification.canVerifyPrefix(check)
+                                || !Recovery.overtakenRange(previous, pages, targets))) {
                     return previous;
                 }
                 return catchUp(env, table, job, staged, targets, previous, epoch, check, sender);

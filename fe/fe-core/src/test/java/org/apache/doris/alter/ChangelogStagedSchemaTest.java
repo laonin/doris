@@ -5206,6 +5206,97 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void firstPartitionMovesAsLastPageSamplesTransactions() throws Exception {
+        movingSample(false, 0, true, true);
+    }
+
+    @Test
+    void bothPartitionsMoveAsLastPageSamplesTransactions() throws Exception {
+        movingSample(true, 0, true, true);
+    }
+
+    @Test
+    void samplingRaceCannotRetryAMissingRecheck() throws Exception {
+        movingSample(true, 263, true, true);
+    }
+
+    @Test
+    void samplingRaceCannotUseAnInvisibleCommit() throws Exception {
+        movingSample(true, 0, false, true);
+    }
+
+    @Test
+    void samplingRaceCannotAdvancePastAnUnknownWriter() throws Exception {
+        movingSample(false, 0, true, false);
+    }
+
+    @Test
+    void samplingRaceCannotRetryAMissingPrivateReply() throws Exception {
+        movingSample(false, 259, true, true);
+    }
+
+    private void movingSample(boolean both, int lost, boolean visible, boolean compatible) throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        var manager = pass.env.getGlobalTransactionMgr();
+        var fresh = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        if (!compatible) {
+            Mockito.when(fresh.getPendingWrites()).thenReturn(Map.of(1173L, ChangelogWritePlan.Status.UNKNOWN));
+        }
+        Mockito.when(manager.recheckChangelogCommits(pass.table, fresh))
+                .thenReturn(compatible ? ChangelogWritePlan.CommitStatus.BE_UNVERIFIED
+                        : ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenAnswer(call -> pass.manifests.containsKey(1172L)
+                        ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        AtomicLong scans = new AtomicLong();
+        Mockito.when(manager.inspectChangelogCommits(pass.job)).thenAnswer(invocation -> {
+            long scan = scans.incrementAndGet();
+            if (scan == 2) {
+                // The inspection captured the previous generation. Commit before the
+                // table sample, so this page will observe CHANGED on its first recheck.
+                Assertions.assertEquals(258, pass.calls.size());
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    var versions = both ? Map.of(4L, 172L, 5L, 52L) : Map.of(4L, 172L);
+                    pass.manifests.put(1172L, pass.published(1172, versions, 630));
+                    versions.forEach((id, version) -> {
+                        commitBase(pass.table, id, version);
+                        if (visible || id == 4L) {
+                            pass.table.getPartition(id).setVisibleVersionAndTime(version, 123471);
+                        }
+                    });
+                } finally {
+                    pass.table.writeUnlock();
+                }
+            }
+            return scan > 2 ? fresh : pass.check;
+        });
+        pass.starts.clear();
+        pass.loseReplyAt = lost;
+        pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertFalse(pass.table.hasChangelog());
+        Assertions.assertEquals(3, pass.journal.size());
+        Assertions.assertEquals(172, pass.table.getPartition(4).getVisibleVersion());
+        if (!visible || !compatible || lost != 0) {
+            Assertions.assertNull(result.prepareActivation());
+            Assertions.assertEquals(lost == 0 ? 262 : lost, pass.calls.size());
+            Assertions.assertEquals(lost == 259 ? 169L : 171L, result.cursor.getAfter().get(4L));
+            Assertions.assertEquals(lost == 259 ? 2 : 3, scans.get());
+            return;
+        }
+        Assertions.assertNotNull(result.activation, "stale final sample deferred a full scheduler tick");
+        Assertions.assertEquals(3, scans.get());
+        var first = Map.of(4L, 41L, 5L, 50L);
+        var second = Map.of(4L, 169L, 5L, 51L);
+        Assertions.assertEquals(List.of(first, second, first, second, second, first), pass.starts);
+        Assertions.assertEquals(262 + (both ? 266 : 264), pass.calls.size());
+        Assertions.assertEquals(Map.of(4L, 172L, 5L, both ? 52L : 51L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 630L, 5L, both ? 630L : 500L), result.activation.getLastCommits());
+    }
+
+    @Test
     void backgroundVisitDrainsFrozenPagesButStillNeedsFreshVerification() throws Exception {
         EventPass pass = new EventPass();
         populateTwoPages(pass);
