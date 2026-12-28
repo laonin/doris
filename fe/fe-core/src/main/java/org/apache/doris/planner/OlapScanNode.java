@@ -195,6 +195,7 @@ public class OlapScanNode extends ScanNode {
     private ScanSchema plannedChangelogSchema;
     private final OlapChangelogTableWrapper.ScanBinding changelogBinding;
     private final List<OlapChangelogTableWrapper.ScanReplica> changelogReplicas = new ArrayList<>();
+    private final Map<Long, TNetworkAddress> changelogAddresses = Maps.newHashMap();
     private Collection<Long> selectedPartitionIds = Lists.newArrayList();
 
     private final Map<Long, Long> sqlCachePartitionVersions = Maps.newHashMap();
@@ -812,6 +813,12 @@ public class OlapScanNode extends ScanNode {
                 String ip = backend.getHost();
                 int port = backend.getBePort();
                 TNetworkAddress networkAddress = new TNetworkAddress(ip, port);
+                // The ID alone does not pin the address embedded in previously planned ranges.
+                if (recordedChangelog && !networkAddress.equals(
+                        changelogAddresses.computeIfAbsent(backendId, unused -> networkAddress.deepCopy()))) {
+                    throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                            "Stale changelog scan. Backend changed during planning. Retry the query.");
+                }
                 TScanRangeLocation scanRangeLocation = new TScanRangeLocation(networkAddress);
                 scanRangeLocation.setBackendId(backendId);
                 locations.addToLocations(scanRangeLocation);
@@ -927,6 +934,7 @@ public class OlapScanNode extends ScanNode {
     protected void createScanRangeLocations() throws UserException {
         scanRangeLocations = Lists.newArrayList();
         changelogReplicas.clear();
+        changelogAddresses.clear();
         querySelectionPreferredHitTablets = 0;
         querySelectionFallbackTablets = 0;
         if (selectedPartitionIds.isEmpty()) {
@@ -1198,6 +1206,12 @@ public class OlapScanNode extends ScanNode {
                 Map<Long, Boolean> unique = Maps.newHashMap();
                 for (DiskInfo disk : backend.getDisks().values()) {
                     unique.merge(disk.getPathHash(), disk.isAlive(), (first, second) -> false);
+                }
+                TNetworkAddress address = changelogAddresses.get(id);
+                if (address == null || backend.getId() != id || !backend.isMixNode()
+                        || address.getHostname() == null || !address.getHostname().equals(backend.getHost())
+                        || address.getPort() != backend.getBePort()) {
+                    return null;
                 }
                 return unique;
             });

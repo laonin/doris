@@ -829,6 +829,56 @@ class ChangelogPeriodTest {
     }
 
     @Test
+    void reopenedFlinkRejectsChangedBackendHost() throws Exception {
+        withReopenedScan((table, registry, previous, current, node) -> {
+            Backend backend = Env.getCurrentSystemInfo().getBackend(9L);
+            backend.setHost("127.0.0.2");
+            Assertions.assertTrue(backend.isQueryAvailable());
+            assertStaleDispatch(node);
+            backend.setHost("127.0.0.1");
+            Assertions.assertEquals(2, node.getScanRangeLocations(0).size());
+        });
+    }
+
+    @Test
+    void reopenedTableStreamRejectsChangedBackendPort() throws Exception {
+        withReopenedScan((table, registry, previous, current, node) -> {
+            var stream = newReopenedStreamScan(table);
+            Assertions.assertDoesNotThrow(stream::init);
+            stream.finalizeForNereids();
+            Backend backend = Env.getCurrentSystemInfo().getBackend(9L);
+            backend.setBePort(9061);
+            Assertions.assertTrue(backend.isQueryAvailable());
+            assertStaleDispatch(stream);
+            backend.setBePort(9060);
+            Assertions.assertEquals(2, stream.getScanRangeLocations(0).size());
+        });
+    }
+
+    @Test
+    void replannedFlinkUsesTheCurrentBackendAddress() throws Exception {
+        var args = resumeRead(103L, REOPEN).getScanParams();
+        withReopenedScan((table, registry, previous, current, node) -> {
+            Backend backend = Env.getCurrentSystemInfo().getBackend(9L);
+            backend.setHost("127.0.0.2");
+            backend.setBePort(9061);
+            var fresh = newReopenedScan(table, args);
+            Assertions.assertDoesNotThrow(fresh::init);
+            fresh.finalizeForNereids();
+            var ranges = fresh.getScanRangeLocations(0);
+            Assertions.assertEquals(2, ranges.size());
+            for (var range : ranges) {
+                var server = range.getLocations().get(0).getServer();
+                Assertions.assertEquals("127.0.0.2", server.getHostname());
+                Assertions.assertEquals(9061, server.getPort());
+                Assertions.assertEquals(REOPEN, range.getScanRange().getPaloScanRange().getStartTso());
+            }
+            Deencapsulation.invoke(fresh, "toThrift", new TPlanNode());
+            assertStaleDispatch(node);
+        });
+    }
+
+    @Test
     void reopenedScanRejectsUnavailableBackendAfterPlanning() throws Exception {
         withReopenedScan((table, registry, previous, current, node) -> {
             var stream = newReopenedStreamScan(table);
