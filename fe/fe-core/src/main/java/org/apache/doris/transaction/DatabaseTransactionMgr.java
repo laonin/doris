@@ -109,6 +109,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongUnaryOperator;
 import java.util.stream.Collectors;
 
 /**
@@ -2567,7 +2568,74 @@ public class DatabaseTransactionMgr {
         return partitionInfos;
     }
 
+    // A lost delivery reply can outlive a streaming label. The next leader still needs
+    // the original source and deferred native receipts until every companion catches up.
+    // Do not take the transaction lock while sampling the catalog or wait for a table lock.
+    private LongUnaryOperator changelogExpiryFrontier(long tableId) {
+        var db = env.getInternalCatalog().getDbNullable(dbId);
+        if (db == null || !(db.getTableNullable(tableId) instanceof OlapTable table)) {
+            return ignored -> Long.MAX_VALUE;
+        }
+        if (table.hasChangelogLockWaiters() || !table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            return ignored -> -1L;
+        }
+        ChangelogSwitchInfo.ActivationDecision decision;
+        try {
+            long period = table.getChangelogPeriodId();
+            if (period <= 0) {
+                return ignored -> Long.MAX_VALUE;
+            }
+            decision = table.captureChangelogActivation(period);
+            if (decision == null || decision.getPrepared() == null || decision.getPrepared().getPlacement() == null) {
+                return ignored -> -1L;
+            }
+        } finally {
+            table.readUnlock();
+        }
+
+        Map<Long, Long> complete = new HashMap<>();
+        for (var entry : decision.getPrepared().getPlacement().getPairs().entrySet()) {
+            if (table.hasChangelogLockWaiters() || !table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                return ignored -> -1L;
+            }
+            try {
+                if (table.captureChangelogActivation(decision.getPeriodId()) != decision) {
+                    return ignored -> -1L;
+                }
+                var pair = entry.getValue();
+                long id = pair.getPartitionId();
+                var part = table.getPartition(id);
+                if (part == null || !decision.getCommitted().containsKey(id)) {
+                    return ignored -> -1L;
+                }
+                var base = part.getBaseIndex().getTablet(pair.getBaseTabletId());
+                var parent = base == null ? null : base.getReplicaByBackendId(pair.getBackendId());
+                var index = part.getIndex(decision.getCompanionIndexId());
+                var child = index == null ? null : index.getTablet(pair.getCompanionId());
+                var replica = child == null ? null : child.getReplicaByBackendId(pair.getBackendId());
+                long through = part.getVisibleVersion();
+                if (parent == null || parent.getId() != entry.getKey() || !parent.isAlive()
+                        || parent.getPathHash() != pair.getPathHash() || !base.hasChangelogTabletId()
+                        || base.getChangelogTabletId() != pair.getCompanionId() || replica == null
+                        || replica.getId() != pair.getReplicaId() || !replica.isAlive()
+                        || !index.isChangelog() || !child.hasChangelogBaseTabletId()
+                        || child.getChangelogBaseTabletId() != pair.getBaseTabletId()
+                        || replica.getPathHash() != pair.getPathHash() || replica.getVersion() < through
+                        || replica.getVersion() > part.getCommittedVersion()) {
+                    through = decision.getCommitted().get(id);
+                }
+                complete.merge(id, through, Math::min);
+            } finally {
+                table.readUnlock();
+            }
+        }
+        return partition -> complete.getOrDefault(partition, -1L);
+    }
+
     public void removeUselessTxns(long currentMillis) {
+        var expiry = changelogSources.new Expiry();
+        expiry.inspect(finalStatusTransactionStateDequeShort, MAX_REMOVE_TXN_PER_ROUND, this::changelogExpiryFrontier);
+        expiry.inspect(finalStatusTransactionStateDequeLong, MAX_REMOVE_TXN_PER_ROUND, this::changelogExpiryFrontier);
         // delete expired txns
         BatchRemoveTransactionsOperationV2 op = null;
         EditLog.EditLogItem logItem = null;
@@ -2575,10 +2643,10 @@ public class DatabaseTransactionMgr {
         writeLock();
         try {
             Pair<Long, Integer> expiredTxnsInfoForShort = unprotectedRemoveUselessTxns(currentMillis,
-                    finalStatusTransactionStateDequeShort, MAX_REMOVE_TXN_PER_ROUND);
+                    finalStatusTransactionStateDequeShort, MAX_REMOVE_TXN_PER_ROUND, expiry);
             Pair<Long, Integer> expiredTxnsInfoForLong = unprotectedRemoveUselessTxns(currentMillis,
                     finalStatusTransactionStateDequeLong,
-                    MAX_REMOVE_TXN_PER_ROUND - expiredTxnsInfoForShort.second);
+                    MAX_REMOVE_TXN_PER_ROUND - expiredTxnsInfoForShort.second, expiry);
             numOfClearedTransaction = expiredTxnsInfoForShort.second + expiredTxnsInfoForLong.second;
             if (numOfClearedTransaction > 0) {
                 op = new BatchRemoveTransactionsOperationV2(dbId,
@@ -2607,13 +2675,15 @@ public class DatabaseTransactionMgr {
     }
 
     private Pair<Long, Integer> unprotectedRemoveUselessTxns(long currentMillis,
-            ConcurrentLinkedDeque<TransactionState> finalStatusTransactionStateDeque, int left) {
+            ConcurrentLinkedDeque<TransactionState> finalStatusTransactionStateDeque, int left,
+            ChangelogSourceWindow.Index.Expiry expiry) {
         long latestTxnId = -1;
         int numOfClearedTransaction = 0;
         TransactionState transactionState;
         while ((transactionState = finalStatusTransactionStateDeque.peekFirst()) != null
                 && numOfClearedTransaction < left) {
-            if (latestFinalState(transactionState).isExpired(currentMillis)) {
+            if (latestFinalState(transactionState).isExpired(currentMillis)
+                    && expiry.allows(transactionState.getTransactionId())) {
                 finalStatusTransactionStateDeque.pollFirst();
                 clearTransactionState(transactionState.getTransactionId());
                 latestTxnId = transactionState.getTransactionId();
@@ -2625,7 +2695,8 @@ public class DatabaseTransactionMgr {
         while ((Config.label_num_threshold > 0 && finalStatusTransactionStateDeque.size() > Config.label_num_threshold)
                 && numOfClearedTransaction < left) {
             transactionState = finalStatusTransactionStateDeque.peekFirst();
-            if (transactionState != null && latestFinalState(transactionState).getFinishTime() != -1) {
+            if (transactionState != null && latestFinalState(transactionState).getFinishTime() != -1
+                    && expiry.allows(transactionState.getTransactionId())) {
                 finalStatusTransactionStateDeque.pollFirst();
                 clearTransactionState(transactionState.getTransactionId());
                 latestTxnId = transactionState.getTransactionId();

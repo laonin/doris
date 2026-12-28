@@ -2459,12 +2459,26 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_FUTURE);
     }
 
+    @Test
+    void retainUnconfirmedStreamWhileAutomaticExpiryRuns() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_EXPIRY);
+    }
+
+    @Test
+    void keepImplicitNativeOrderDuringLabelCountCleanup() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_COUNT);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
         RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO, RETRY_RESOLUTION,
         RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE, RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT,
-        RETRY_PATH, RETRY_FUTURE;
+        RETRY_PATH, RETRY_FUTURE, RETRY_EXPIRY, RETRY_COUNT;
+
+        boolean expiresLabels() {
+            return this == RETRY_EXPIRY || this == RETRY_COUNT;
+        }
 
         boolean restoresImage() {
             return this == RETRY_RESOLUTION_IMAGE || this == RETRY_PRECOMMIT_IMAGE;
@@ -2513,7 +2527,7 @@ class ChangelogConcurrentCommitTest {
                     || recovery == Recovery.RETRY_BACKEND || recovery == Recovery.RETRY_MOVED
                     || recovery == Recovery.RETRY_REVOKED || recovery == Recovery.RETRY_BETWEEN
                     || recovery == Recovery.RETRY_REPORT || recovery == Recovery.RETRY_PATH
-                    || recovery == Recovery.RETRY_FUTURE
+                    || recovery == Recovery.RETRY_FUTURE || recovery.expiresLabels()
                     || recovery.writesDuringDelivery();
             boolean nativeGap = recovery == Recovery.NATIVE_GAP || recovery == Recovery.ASYMMETRIC
                     || recovery == Recovery.RETRY_CATALOG || delivery || twoBehind;
@@ -2701,7 +2715,7 @@ class ChangelogConcurrentCommitTest {
                                 RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT,
                                 RETRY_TSO, RETRY_RESOLUTION, RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE,
                                 RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT, RETRY_PATH,
-                                RETRY_FUTURE ->
+                                RETRY_FUTURE, RETRY_EXPIRY, RETRY_COUNT ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -2845,6 +2859,9 @@ class ChangelogConcurrentCommitTest {
                         || recovery == Recovery.RETRY_FUTURE) {
                     checkCompanionReport(db2, restored, record.getDecision().getCompanionIndexId(), retry, fresh,
                             recovery);
+                } else if (recovery.expiresLabels()) {
+                    checkHandoffExpiry(successor, db2, restored, manager, record.getPrepared(), fresh, id,
+                            following.get(0).getTransactionId(), record.getDecision().getCompanionIndexId(), recovery);
                 }
             }
         } finally {
@@ -3114,7 +3131,8 @@ class ChangelogConcurrentCommitTest {
             throws Exception {
         boolean concurrent = recovery.writesDuringDelivery();
         boolean lostReply = recovery == Recovery.RETRY_DELIVERY || recovery == Recovery.RETRY_REPORT
-                || recovery == Recovery.RETRY_PATH || recovery == Recovery.RETRY_FUTURE || concurrent;
+                || recovery == Recovery.RETRY_PATH || recovery == Recovery.RETRY_FUTURE || recovery.expiresLabels()
+                || concurrent;
         boolean relocate = recovery == Recovery.RETRY_MOVED;
         boolean between = recovery == Recovery.RETRY_BETWEEN;
         boolean revoke = recovery == Recovery.RETRY_REVOKED || between;
@@ -3311,6 +3329,41 @@ class ChangelogConcurrentCommitTest {
         Assertions.assertEquals(published.keySet(), Set.copyOf(deliveries.subList(sent, sent + 2)));
         Assertions.assertEquals(published.keySet(), durable.keySet());
         Assertions.assertEquals(2, durable.size());
+    }
+
+    private void checkHandoffExpiry(Env env, Database db, OlapTable table, GlobalTransactionMgr manager,
+            ChangelogSwitchInfo job, ChangelogSourceWindow window, long source, long receipt, long childIndex,
+            Recovery recovery) throws Exception {
+        org.apache.doris.transaction.DatabaseTransactionMgr local = Deencapsulation.invoke(manager,
+                "getDatabaseTransactionMgr", db.getId());
+        var threshold = Config.label_num_threshold;
+        long expired = Long.MAX_VALUE / 2;
+        try {
+            Config.label_num_threshold = recovery == Recovery.RETRY_COUNT ? 1 : 0;
+            // A response was lost after the first partition advanced. The other partition
+            // still needs the exact original source and the subsequent native receipt.
+            local.removeUselessTxns(recovery == Recovery.RETRY_COUNT ? 0 : expired);
+            Assertions.assertNotNull(manager.getTransactionState(db.getId(), source), "cleanup retired active source");
+            Assertions.assertNotNull(manager.getTransactionState(db.getId(), receipt), "cleanup retired native bound");
+            var restored = loadTransactionImage(env, db, table, manager);
+            Assertions.assertEquals(Set.of(source), restored.readChangelogWindow(job, window).getOrdered().keySet());
+
+            // Simulate continuous reports for every companion. Retention must then end.
+            for (var part : table.getPartitions()) {
+                for (var bucket : part.getIndex(childIndex).getTablets()) {
+                    for (var replica : bucket.getReplicas()) {
+                        replica.updateVersion(part.getVisibleVersion());
+                    }
+                }
+            }
+            org.apache.doris.transaction.DatabaseTransactionMgr loaded = Deencapsulation.invoke(restored,
+                    "getDatabaseTransactionMgr", db.getId());
+            loaded.removeUselessTxns(expired);
+            Assertions.assertNull(restored.getTransactionState(db.getId(), source));
+            Assertions.assertNull(restored.getTransactionState(db.getId(), receipt));
+        } finally {
+            Config.label_num_threshold = threshold;
+        }
     }
 
     private void checkCompanionReport(Database db, OlapTable table, long indexId, ChangelogPublish.Retry retry,
