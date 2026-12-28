@@ -61,6 +61,7 @@ import org.apache.doris.transaction.ChangelogWritePlan.CommitStatus;
 import org.apache.doris.transaction.ChangelogWritePlan.Published;
 import org.apache.doris.transaction.ChangelogWritePlan.Status;
 import org.apache.doris.transaction.TransactionState;
+import org.apache.doris.transaction.TransactionStatus;
 import org.apache.doris.tso.TSOService;
 import org.apache.doris.tso.TSOTimestamp;
 
@@ -2605,6 +2606,29 @@ public final class ChangelogPreparation {
             return delayed == check.getProbes().keySet().stream().anyMatch(id -> !check.isPrecommitted(id));
         }
 
+        private static boolean sameWritersAfterRollback(Env env, ChangelogSwitchInfo job,
+                CommitCheck original, CommitCheck fresh) {
+            var previous = original.getPendingWrites().keySet();
+            var remaining = fresh.getPrecommitted();
+            if (!previous.containsAll(remaining)) {
+                return false;
+            }
+            // A transaction disappearing from the pending set is not proof of rollback.
+            // Look it up outside the table lock. An expired record or a child alias must
+            // defer this visit, even if the visible versions did not advance.
+            for (long id : previous) {
+                if (remaining.contains(id)) {
+                    continue;
+                }
+                TransactionState state = env.getGlobalTransactionMgr().getTransactionState(job.getDbId(), id);
+                if (state == null || state.getDbId() != job.getDbId() || state.getTransactionId() != id
+                        || state.getTransactionStatus() != TransactionStatus.ABORTED) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         private static CommitStatus expectedStatus(CommitCheck check) {
             return check.getPendingWrites().isEmpty() ? CommitStatus.BE_UNVERIFIED : CommitStatus.PENDING_WRITES;
         }
@@ -2657,8 +2681,8 @@ public final class ChangelogPreparation {
                 }
             }
             // A rollback or a stream precommit may change the generation without a new version.
-            // Keep a nonempty prefix only for the same pending IDs. A joining or collecting
-            // stream must now be fully sealed. The forward scan, all pending replica checks
+            // Keep a nonempty prefix only for the same writers minus proven rollbacks.
+            // Survivors must be fully sealed. The forward scan, all pending replica checks
             // and the final reverse read belong to the new generation.
             // Empty ranges still require a new round of prefix acknowledgements.
             boolean unchanged = end.getUpper().equals(upper);
@@ -2668,8 +2692,7 @@ public final class ChangelogPreparation {
             }
             if (pendingRefresh && (delayed || !(sender instanceof HandoffInspector)
                     || !fresh.getPrecommitted().equals(fresh.getPendingWrites().keySet())
-                    || !fresh.getPrecommitted().equals(original.getPendingWrites().keySet())
-                    || !canVerifyPrefix(original)
+                    || !canVerifyPrefix(original) || !sameWritersAfterRollback(env, job, original, fresh)
                     || !fresh.canInspectSealed(job, env.getGlobalTransactionMgr()))) {
                 return null;
             }

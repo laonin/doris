@@ -2222,9 +2222,44 @@ class ChangelogConcurrentCommitTest {
                 new TabletCommitInfo(SECOND_TABLET, be)), 1000, null);
     }
 
-    @SuppressWarnings("unchecked")
+    private enum PeerRollback {
+        NONE, RETAINED, EXPIRED
+    }
+
+    @Test
+    void sealWhileCollectingPeerRollsBack() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 0, 0,
+                ChangelogWritePlan.Status.COLLECTING, PeerRollback.RETAINED);
+    }
+
+    @Test
+    void lateBindingAndPeerRollbackAtEndOfHistory() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 0, 0,
+                ChangelogWritePlan.Status.MAY_JOIN, PeerRollback.RETAINED);
+    }
+
+    @Test
+    void peerRollbackCannotHideChangedRowset() throws Exception {
+        checkStreamHandoff(true, false, null, Set.of(), 0, 0, 0,
+                ChangelogWritePlan.Status.COLLECTING, PeerRollback.RETAINED);
+    }
+
+    @Test
+    void missingRollbackDoesNotAuthorizeTheSurvivor() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 0, 0,
+                ChangelogWritePlan.Status.COLLECTING, PeerRollback.EXPIRED);
+    }
+
     private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount, Set<Long> reusedPartitions,
             int overlapAt, int rollbackAt, int publishAtRead, ChangelogWritePlan.Status sealFrom) throws Exception {
+        checkStreamHandoff(changed, join, durableCount, reusedPartitions, overlapAt, rollbackAt,
+                publishAtRead, sealFrom, PeerRollback.NONE);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount, Set<Long> reusedPartitions,
+            int overlapAt, int rollbackAt, int publishAtRead, ChangelogWritePlan.Status sealFrom,
+            PeerRollback rollback) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2253,6 +2288,12 @@ class ChangelogConcurrentCommitTest {
             var earlier = new AtomicLong(-1);
             if (reusedPartitions != null && overlapAt == 0 && publishAtRead == 0) {
                 earlier.set(publishWhileSealed(env, global, db, table, job));
+            }
+            long abortId = rollback == PeerRollback.NONE ? -1 : beginStream(global, db, table, "other_writer");
+            if (abortId > 0) {
+                registerBase(global, db, table, abortId);
+                Assertions.assertEquals(Set.of(id, abortId), global.inspectChangelogCommits(job)
+                        .getPendingWrites().keySet());
             }
             int expectedReads = overlapAt == 0 && rollbackAt == 0 ? publishAtRead + 4 : 6;
             var history = new ArrayList<Long>();
@@ -2333,6 +2374,17 @@ class ChangelogConcurrentCommitTest {
                         registerBase(global, db, table, id);
                     }
                     sealForHandoff(global, db, table, id, be);
+                    if (abortId > 0) {
+                        Assertions.assertFalse(global.inspectChangelogCommits(job).canInspectSealed(job, global));
+                        global.abortTransaction(db.getId(), abortId, "other writer aborted");
+                        var aborted = global.getTransactionState(db.getId(), abortId);
+                        Assertions.assertEquals(TransactionStatus.ABORTED, aborted.getTransactionStatus());
+                        Assertions.assertNull(aborted.getPublishedChangelogSource(job));
+                        if (rollback == PeerRollback.EXPIRED) {
+                            global.cleanLabel(db.getId(), "other_writer", false);
+                            Assertions.assertNull(global.getTransactionState(db.getId(), abortId));
+                        }
+                    }
                     Assertions.assertTrue(global.inspectChangelogCommits(job).canInspectSealed(job, global));
                 }
                 if (history.size() == rollbackAt) {
@@ -2353,6 +2405,15 @@ class ChangelogConcurrentCommitTest {
             var replicas = job.getPlacement().getPairs().keySet();
             if (sealFrom != null) {
                 Assertions.assertEquals(2, history.size(), "duplicate historical event during stream precommit");
+                if (rollback == PeerRollback.EXPIRED) {
+                    Assertions.assertTrue(reads.isEmpty());
+                    Assertions.assertNull(pass.prepareActivation());
+                    Assertions.assertFalse(table.hasChangelog());
+                    commitSealed(env, global, db, table, id);
+                    finishBase(global, db, table, id);
+                    verifySealedSource(job, global.getTransactionState(db.getId(), id), table, false, 2);
+                    return;
+                }
                 Assertions.assertEquals(4, reads.size(), "sealed writer was not resampled during catch-up");
             }
             if (publishAtRead > 0) {
