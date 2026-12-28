@@ -2195,9 +2195,36 @@ class ChangelogConcurrentCommitTest {
         checkStreamHandoff(true, false, null, Set.of(), 0, 0, 4);
     }
 
-    @SuppressWarnings("unchecked")
     private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount,
             Set<Long> reusedPartitions, int overlapAt, int rollbackAt, int publishAtRead) throws Exception {
+        checkStreamHandoff(changed, join, durableCount, reusedPartitions, overlapAt, rollbackAt, publishAtRead, null);
+    }
+
+    @Test
+    void collectingStreamSealsDuringFirstHistoricalEvent() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 0, 0, ChangelogWritePlan.Status.COLLECTING);
+    }
+
+    @Test
+    void joiningStreamSealsDuringLastHistoricalEvent() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 0, 0, ChangelogWritePlan.Status.MAY_JOIN);
+    }
+
+    @Test
+    void newlySealedStreamStillNeedsTheSameRowset() throws Exception {
+        checkStreamHandoff(true, false, null, Set.of(), 0, 0, 0, ChangelogWritePlan.Status.COLLECTING);
+    }
+
+    private void sealForHandoff(GlobalTransactionMgr global, Database db, OlapTable table, long id, long be)
+            throws Exception {
+        global.preCommitTransaction2PC(db, List.of(table), id, List.of(
+                new TabletCommitInfo(CatalogTestUtil.testTabletId2, be),
+                new TabletCommitInfo(SECOND_TABLET, be)), 1000, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount, Set<Long> reusedPartitions,
+            int overlapAt, int rollbackAt, int publishAtRead, ChangelogWritePlan.Status sealFrom) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2212,11 +2239,14 @@ class ChangelogConcurrentCommitTest {
             env.replayChangelogSwitchIntent(initial.prepared());
             var prepared = table.getChangelogSwitchIntent();
             long id = beginStream(global, db, table, "cross_cut");
-            registerBase(global, db, table, id);
+            boolean lateJoin = sealFrom == ChangelogWritePlan.Status.MAY_JOIN;
+            if (!lateJoin) {
+                registerBase(global, db, table, id);
+            }
             long be = CatalogTestUtil.testBackendId1;
-            global.preCommitTransaction2PC(db, List.of(table), id, List.of(
-                    new TabletCommitInfo(CatalogTestUtil.testTabletId2, be),
-                    new TabletCommitInfo(SECOND_TABLET, be)), 1000, null);
+            if (sealFrom == null) {
+                sealForHandoff(global, db, table, id, be);
+            }
             env.replayChangelogSwitchIntent(prepared.withFrozenCut(500, prepared.getPartitionVersions()));
             var job = table.getChangelogSwitchIntent();
             boolean collision = reusedPartitions != null && !reusedPartitions.isEmpty();
@@ -2295,6 +2325,16 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(earlier.get(), read.getPlan().getWriteTxnId());
                 long replica = read.getBaseReplicaId();
                 history.add(replica);
+                if (sealFrom != null && history.size() == (lateJoin ? 2 : 1)) {
+                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                    Assertions.assertTrue(reads.isEmpty(), "open stream must not grant replica inspection");
+                    Assertions.assertEquals(sealFrom, global.inspectChangelogCommits(job).getPendingWrites().get(id));
+                    if (lateJoin) {
+                        registerBase(global, db, table, id);
+                    }
+                    sealForHandoff(global, db, table, id, be);
+                    Assertions.assertTrue(global.inspectChangelogCommits(job).canInspectSealed(job, global));
+                }
                 if (history.size() == rollbackAt) {
                     Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
                     abortDuringPrefix(env, env, job, rollbackAt);
@@ -2311,6 +2351,10 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertEquals(ChangelogWritePlan.CommitStatus.PENDING_WRITES, pass.commitStatus);
             Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
             var replicas = job.getPlacement().getPairs().keySet();
+            if (sealFrom != null) {
+                Assertions.assertEquals(2, history.size(), "duplicate historical event during stream precommit");
+                Assertions.assertEquals(4, reads.size(), "sealed writer was not resampled during catch-up");
+            }
             if (publishAtRead > 0) {
                 Assertions.assertTrue(earlier.get() > 0);
                 Assertions.assertEquals(expectedReads, reads.size(), "lost refresh during sealed confirmation");
@@ -2373,7 +2417,7 @@ class ChangelogConcurrentCommitTest {
                 return;
             }
             finishBase(global, db, table, id);
-            if (active || collision || overlapAt > 0 || rollbackAt > 0 || publishAtRead > 0) {
+            if (active || collision || overlapAt > 0 || rollbackAt > 0 || publishAtRead > 0 || sealFrom != null) {
                 verifySealedSource(job, txn, table, active, earlier.get() == -1 ? 1 : 2);
             }
         } finally {

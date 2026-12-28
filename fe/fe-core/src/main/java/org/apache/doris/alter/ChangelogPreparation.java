@@ -2655,10 +2655,10 @@ public final class ChangelogPreparation {
                     return null;
                 }
             }
-            // A rollback changes the writer generation without advancing any version.
-            // A nonempty verified range can survive that change only within this pass,
-            // with a matching forward scan and a fresh reverse read. Only the same fully
-            // sealed writers may remain pending, and all their replicas need fresh evidence.
+            // A rollback or a stream precommit may change the generation without a new version.
+            // Keep a nonempty prefix only for the same pending IDs. A joining or collecting
+            // stream must now be fully sealed. The forward scan, all pending replica checks
+            // and the final reverse read belong to the new generation.
             // Empty ranges still require a new round of prefix acknowledgements.
             boolean unchanged = end.getUpper().equals(upper);
             boolean pendingRefresh = unchanged && !fresh.getPendingWrites().isEmpty();
@@ -2667,8 +2667,8 @@ public final class ChangelogPreparation {
             }
             if (pendingRefresh && (delayed || !(sender instanceof HandoffInspector)
                     || !fresh.getPrecommitted().equals(fresh.getPendingWrites().keySet())
-                    || !fresh.getPrecommitted().equals(original.getPrecommitted())
-                    || !fresh.getPendingWrites().equals(original.getPendingWrites())
+                    || !fresh.getPrecommitted().equals(original.getPendingWrites().keySet())
+                    || !canVerifyPrefix(original)
                     || !fresh.canInspectSealed(job, env.getGlobalTransactionMgr()))) {
                 return null;
             }
