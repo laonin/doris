@@ -97,6 +97,7 @@ import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -2256,10 +2257,37 @@ class ChangelogConcurrentCommitTest {
                 publishAtRead, sealFrom, PeerRollback.NONE);
     }
 
-    @SuppressWarnings("unchecked")
+    @Test
+    void secondStreamSealsOnFirstHistoricalLeg() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 0, 0, null, PeerRollback.NONE, 1);
+    }
+
+    @Test
+    void secondStreamSealsOnLastHistoricalLeg() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 0, 0, null, PeerRollback.NONE, 2);
+    }
+
+    @Test
+    void arrivalDoesNotMaskChangedSealedRowset() throws Exception {
+        checkStreamHandoff(true, false, null, Set.of(), 0, 0, 0, null, PeerRollback.NONE, 1);
+    }
+
+    @Test
+    void writerAfterArrivalStillInvalidatesAdmission() throws Exception {
+        checkStreamHandoff(false, true, null, Set.of(), 0, 0, 0, null, PeerRollback.NONE, 2);
+    }
+
     private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount, Set<Long> reusedPartitions,
             int overlapAt, int rollbackAt, int publishAtRead, ChangelogWritePlan.Status sealFrom,
             PeerRollback rollback) throws Exception {
+        checkStreamHandoff(changed, join, durableCount, reusedPartitions, overlapAt, rollbackAt,
+                publishAtRead, sealFrom, rollback, 0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount, Set<Long> reusedPartitions,
+            int overlapAt, int rollbackAt, int publishAtRead, ChangelogWritePlan.Status sealFrom,
+            PeerRollback rollback, int newcomerAt) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2295,7 +2323,10 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(Set.of(id, abortId), global.inspectChangelogCommits(job)
                         .getPendingWrites().keySet());
             }
-            int expectedReads = overlapAt == 0 && rollbackAt == 0 ? publishAtRead + 4 : 6;
+            var newcomer = new AtomicLong(-1);
+            var inspected = new ArrayList<Long>();
+            int normalReads = overlapAt == 0 && rollbackAt == 0 ? publishAtRead + 4 : 6;
+            int expectedReads = newcomerAt == 0 ? normalReads : 10;
             var history = new ArrayList<Long>();
             Env leader = Mockito.mock(Env.class);
             Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
@@ -2341,7 +2372,9 @@ class ChangelogConcurrentCommitTest {
                             .setLoadId(new TUniqueId(3, earlier.get())).setRowsetId(label + leg);
                 }
                 Assertions.assertTrue(read.isVerifyPendingLsns());
-                Assertions.assertEquals(id, read.getPlan().getWriteTxnId());
+                long writer = read.getPlan().getWriteTxnId();
+                Assertions.assertTrue(writer == id || (newcomer.get() > 0 && writer == newcomer.get()));
+                inspected.add(writer);
                 Assertions.assertFalse(read.isSetCommitTso() || read.isSetVisibleVersion());
                 long replica = read.getBaseReplicaId();
                 reads.add(replica);
@@ -2353,10 +2386,11 @@ class ChangelogConcurrentCommitTest {
                 }
                 var observed = read.deepCopy();
                 observed.unsetDispatch();
-                String rowset = (changed && reads.size() == expectedReads ? "changed-" : "pending-") + replica;
+                String prefix = writer == id ? "pending-" : "newcomer-";
+                String rowset = (changed && reads.size() == expectedReads ? "changed-" : prefix) + replica;
                 return new TChangelogInspectResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(observed)
                         .setBaseUid(new TUniqueId(1, replica)).setCompanionUid(new TUniqueId(2, replica))
-                        .setLoadId(new TUniqueId(3, id)).setRowsetId(rowset);
+                        .setLoadId(new TUniqueId(3, writer)).setRowsetId(rowset);
             });
             Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> {
                 TChangelogDeriveRequest derive = call.getArgument(0);
@@ -2366,6 +2400,16 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(earlier.get(), read.getPlan().getWriteTxnId());
                 long replica = read.getBaseReplicaId();
                 history.add(replica);
+                if (history.size() == newcomerAt) {
+                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                    Assertions.assertEquals(List.of(id, id), inspected);
+                    long next = beginStream(global, db, table, "newly_registered");
+                    newcomer.set(next);
+                    registerBase(global, db, table, next);
+                    Assertions.assertFalse(global.inspectChangelogCommits(job).canInspectSealed(job, global));
+                    sealForHandoff(global, db, table, next, be);
+                    Assertions.assertEquals(Set.of(id, next), global.inspectChangelogCommits(job).getPrecommitted());
+                }
                 if (sealFrom != null && history.size() == (lateJoin ? 2 : 1)) {
                     Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
                     Assertions.assertTrue(reads.isEmpty(), "open stream must not grant replica inspection");
@@ -2400,6 +2444,21 @@ class ChangelogConcurrentCommitTest {
             });
             var pass = ChangelogPreparation.resume(leader, table, ChangelogPreparation.client(leader, pool));
             Assertions.assertNotNull(pass);
+            if (newcomerAt > 0) {
+                Assertions.assertEquals(2, history.size(), "a new writer must not duplicate the visible prefix");
+                Assertions.assertEquals(10, inspected.size(), "new stream deferred both sealed writes");
+                for (int offset : List.of(2, 6)) {
+                    for (long stream : List.of(id, newcomer.get())) {
+                        var targets = new HashSet<Long>();
+                        for (int leg = offset; leg < offset + 4; leg++) {
+                            if (inspected.get(leg) == stream) {
+                                targets.add(reads.get(leg));
+                            }
+                        }
+                        Assertions.assertEquals(job.getPlacement().getPairs().keySet(), targets);
+                    }
+                }
+            }
             Assertions.assertEquals(ChangelogWritePlan.CommitStatus.PENDING_WRITES, pass.commitStatus);
             Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
             var replicas = job.getPlacement().getPairs().keySet();
@@ -2481,6 +2540,12 @@ class ChangelogConcurrentCommitTest {
             if (active || collision || overlapAt > 0 || rollbackAt > 0 || publishAtRead > 0 || sealFrom != null) {
                 verifySealedSource(job, txn, table, active, earlier.get() == -1 ? 1 : 2);
             }
+            if (newcomerAt > 0) {
+                commitSealed(env, global, db, table, newcomer.get(), 1001L);
+                finishBase(global, db, table, newcomer.get());
+                var successor = global.getTransactionState(db.getId(), newcomer.get());
+                verifySealedSource(job, successor, table, active, 3, 1001L);
+            }
         } finally {
             Config.enable_feature_changelog = enabled;
         }
@@ -2488,8 +2553,13 @@ class ChangelogConcurrentCommitTest {
 
     private void commitSealed(Env env, GlobalTransactionMgr global, Database db, OlapTable table, long id)
             throws Exception {
+        commitSealed(env, global, db, table, id, 1000L);
+    }
+
+    private void commitSealed(Env env, GlobalTransactionMgr global, Database db, OlapTable table, long id,
+            long tso) throws Exception {
         var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
-        Mockito.when(clock.getTSO()).thenReturn(1000L);
+        Mockito.when(clock.getTSO()).thenReturn(tso);
         var oldClock = env.getTSOService();
         Deencapsulation.setField(env, "tsoService", clock);
         try {
@@ -2556,9 +2626,14 @@ class ChangelogConcurrentCommitTest {
 
     private void verifySealedSource(ChangelogSwitchInfo job, TransactionState txn, OlapTable table, boolean active,
             int advances) {
+        verifySealedSource(job, txn, table, active, advances, 1000L);
+    }
+
+    private void verifySealedSource(ChangelogSwitchInfo job, TransactionState txn, OlapTable table, boolean active,
+            int advances, long tso) {
         var source = txn.getPublishedChangelogSource(job);
         Assertions.assertNotNull(source);
-        Assertions.assertEquals(active ? 1000L : -1L, source.getCommitTso());
+        Assertions.assertEquals(active ? tso : -1L, source.getCommitTso());
         Assertions.assertEquals(job.getPartitionVersions().keySet(), source.getVersions().keySet());
         for (var part : source.getVersions().entrySet()) {
             Assertions.assertEquals(job.getPartitionVersions().get(part.getKey()) + advances, part.getValue());

@@ -2606,12 +2606,23 @@ public final class ChangelogPreparation {
             return delayed == check.getProbes().keySet().stream().anyMatch(id -> !check.isPrecommitted(id));
         }
 
-        private static boolean sameWritersAfterRollback(Env env, ChangelogSwitchInfo job,
+        private static boolean reconcileSealedWriters(Env env, ChangelogSwitchInfo job,
                 CommitCheck original, CommitCheck fresh) {
             var previous = original.getPendingWrites().keySet();
             var remaining = fresh.getPrecommitted();
-            if (!previous.containsAll(remaining)) {
-                return false;
+            // An arrival has no earlier observation. Require a retained, unversioned root
+            // matching the fresh plan. The whole new set is inspected twice below.
+            for (long id : remaining) {
+                if (previous.contains(id)) {
+                    continue;
+                }
+                var state = env.getGlobalTransactionMgr().getTransactionState(job.getDbId(), id);
+                var probe = fresh.getProbes().get(id);
+                if (state == null || state.getDbId() != job.getDbId() || state.getTransactionId() != id
+                        || state.getTransactionStatus() != TransactionStatus.PRECOMMITTED
+                        || probe == null || probe.toThrift().getWriteTxnId() != id) {
+                    return false;
+                }
             }
             // A transaction disappearing from the pending set is not proof of rollback.
             // Look it up outside the table lock. An expired record or a child alias must
@@ -2681,8 +2692,8 @@ public final class ChangelogPreparation {
                 }
             }
             // A rollback or a stream precommit may change the generation without a new version.
-            // Keep a nonempty prefix only for the same writers minus proven rollbacks.
-            // Survivors must be fully sealed. The forward scan, all pending replica checks
+            // Keep a nonempty prefix only after reconciling all arrivals and rollbacks.
+            // Every writer must be sealed. The forward scan, all pending replica checks
             // and the final reverse read belong to the new generation.
             // Empty ranges still require a new round of prefix acknowledgements.
             boolean unchanged = end.getUpper().equals(upper);
@@ -2692,8 +2703,8 @@ public final class ChangelogPreparation {
             }
             if (pendingRefresh && (delayed || !(sender instanceof HandoffInspector)
                     || !fresh.getPrecommitted().equals(fresh.getPendingWrites().keySet())
-                    || !canVerifyPrefix(original) || !sameWritersAfterRollback(env, job, original, fresh)
-                    || !fresh.canInspectSealed(job, env.getGlobalTransactionMgr()))) {
+                    || !canVerifyPrefix(original) || !fresh.canInspectSealed(job, env.getGlobalTransactionMgr())
+                    || !reconcileSealedWriters(env, job, original, fresh))) {
                 return null;
             }
             Verification next = collect(env, table, job, epoch, fresh, previous, upper);
