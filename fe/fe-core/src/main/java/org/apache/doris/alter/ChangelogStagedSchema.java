@@ -878,28 +878,34 @@ public final class ChangelogStagedSchema {
         READY, DEFERRED, REJECTED
     }
 
+    record PreparePass(PrepareResult result, ReplicaReceipts receipts) {
+        private static final PreparePass DEFERRED = new PreparePass(PrepareResult.DEFERRED, null);
+        private static final PreparePass REJECTED = new PreparePass(PrepareResult.REJECTED, null);
+    }
+
     // A busy partition before or after dispatch defers only the preparation.
     // Keep the original intent so that even lost replies reuse the same IDs.
-    PrepareResult prepareAll(Env env, OlapTable table, ChangelogSwitchInfo job, PairSender sender)
+    PreparePass prepareAll(Env env, OlapTable table, ChangelogSwitchInfo job, PairSender sender)
             throws AnalysisException, TException {
+        long epoch = env.getEpoch();
         if (job.getState() != ChangelogSwitchInfo.State.PREPARING || !isCurrent(env, table, job)
                 || !checkRollingPlacement(table, job)) {
-            return PrepareResult.DEFERRED;
+            return PreparePass.DEFERRED;
         }
         sender = sender.bind(table, job);
         List<BooleanSupplier> receipts = new ArrayList<>();
         for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
             if (!isCurrent(env, table, job)) {
-                return PrepareResult.DEFERRED;
+                return PreparePass.DEFERRED;
             }
             ReplicaPair pair = entry.getValue();
             BooleanSupplier endpoint = sender.pin(pair.getBackendId(), pair.getPathHash());
             if (endpoint == null) {
-                return PrepareResult.DEFERRED;
+                return PreparePass.DEFERRED;
             }
             TStatus status = sender.send(pair.getBackendId(), requestFor(job, entry.getKey()));
             if (status == null || status.getStatusCode() != TStatusCode.OK) {
-                return PrepareResult.REJECTED;
+                return PreparePass.REJECTED;
             }
             receipts.add(endpoint);
         }
@@ -907,35 +913,41 @@ public final class ChangelogStagedSchema {
         // Retry the original intent on stale success. An explicit rejection still requires cancellation.
         if (!isCurrent(env, table, job) || !checkRollingPlacement(table, job)
                 || !receipts.stream().allMatch(BooleanSupplier::getAsBoolean) || !isCurrent(env, table, job)) {
-            return PrepareResult.DEFERRED;
+            return PreparePass.DEFERRED;
         }
-        return PrepareResult.READY;
+        return new PreparePass(PrepareResult.READY, new ReplicaReceipts(table, job, epoch, receipts));
     }
 
-    // Only a complete cancellation pass can construct this evidence. Keep the original
-    // local endpoint checks across journal serialization, never re-pin the latest backend.
-    public static final class CleanupReceipts {
+    // Only a complete PREPARE or CANCEL pass may supply the original destinations.
+    // Never re-pin the latest backend after encoding a journal record.
+    public static final class ReplicaReceipts {
         private final OlapTable table;
-        private final ChangelogSwitchInfo cancelled;
+        private final ChangelogSwitchInfo previous;
         private final long epoch;
         private final List<BooleanSupplier> receipts;
 
-        private CleanupReceipts(OlapTable table, ChangelogSwitchInfo cancelled, long epoch,
+        private ReplicaReceipts(OlapTable table, ChangelogSwitchInfo previous, long epoch,
                 List<BooleanSupplier> receipts) {
             this.table = table;
-            this.cancelled = cancelled;
+            this.previous = previous;
             this.epoch = epoch;
             this.receipts = List.copyOf(receipts);
         }
 
-        public ChangelogSwitchInfo cleaned() {
-            return cancelled.cleaned();
+        public ChangelogSwitchInfo next() {
+            if (previous.getState() == ChangelogSwitchInfo.State.PREPARING) {
+                return previous.prepared();
+            }
+            if (previous.getState() == ChangelogSwitchInfo.State.CANCELLED) {
+                return previous.cleaned();
+            }
+            throw new IllegalStateException("Unexpected changelog replica transition");
         }
 
         // A reservation hides the installed intent, so check identity just before reserving.
         public boolean matches(OlapTable current) {
-            return current == table && table.getChangelogSwitchIntent() == cancelled
-                    && table.getChangelogPeriodId() == cancelled.getSourcePeriodId();
+            return current == table && table.getChangelogSwitchIntent() == previous
+                    && table.getChangelogPeriodId() == previous.getSourcePeriodId();
         }
 
         // Called under the table write lock. Receipt checks only read local FE metadata.
@@ -1022,7 +1034,7 @@ public final class ChangelogStagedSchema {
                 || env.getEpoch() != epoch) {
             return false;
         }
-        return env.recordChangelogCleanup(new CleanupReceipts(table, job, epoch, receipts));
+        return env.recordChangelogReplicaResult(new ReplicaReceipts(table, job, epoch, receipts));
     }
 
     public List<Column> getBaseSchema() {

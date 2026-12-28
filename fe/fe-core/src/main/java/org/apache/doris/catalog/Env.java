@@ -21,7 +21,7 @@ import org.apache.doris.alter.Alter;
 import org.apache.doris.alter.AlterJobV2;
 import org.apache.doris.alter.AlterJobV2.JobType;
 import org.apache.doris.alter.ChangelogPreparation.PendingLsnCheck;
-import org.apache.doris.alter.ChangelogStagedSchema.CleanupReceipts;
+import org.apache.doris.alter.ChangelogStagedSchema.ReplicaReceipts;
 import org.apache.doris.alter.MaterializedViewHandler;
 import org.apache.doris.alter.QuotaType;
 import org.apache.doris.alter.SchemaChangeHandler;
@@ -2892,11 +2892,11 @@ public class Env {
         return recordChangelogSwitchIntent(info, null, writers, proof);
     }
 
-    public boolean recordChangelogCleanup(CleanupReceipts cleanup) throws UserException {
-        return recordChangelogSwitchIntent(cleanup.cleaned(), cleanup, null, null);
+    public boolean recordChangelogReplicaResult(ReplicaReceipts receipts) throws UserException {
+        return recordChangelogSwitchIntent(receipts.next(), receipts, null, null);
     }
 
-    private boolean recordChangelogSwitchIntent(ChangelogSwitchInfo info, CleanupReceipts cleanup,
+    private boolean recordChangelogSwitchIntent(ChangelogSwitchInfo info, ReplicaReceipts receipts,
             CommitCheck writers, PendingLsnCheck proof) throws UserException {
         if (info.getState() == ChangelogSwitchInfo.State.DISABLED) {
             throw new DdlException("Preparation cannot publish a changelog disable decision");
@@ -2916,9 +2916,9 @@ public class Env {
         OlapTable.ChangelogTransition checked = table.checkChangelogTransition(info);
         EditLog.EditLogItem item;
         // An already committed entry must be installed, but before enqueue a busy
-        // writer can simply win. Retry cleanup with new receipts on the next pass.
+        // writer can simply win. Retry with new receipts on the next pass.
         if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
-            if (cleanup != null || writers != null) {
+            if (receipts != null || writers != null) {
                 return false;
             }
             throw new DdlException("Changelog preparation deferred while the table is busy");
@@ -2933,14 +2933,14 @@ public class Env {
                             table.getChangelogConfig())) {
                 throw new DdlException("Changelog source changed before preparation");
             }
-            if (cleanup != null && !cleanup.matches(table)) {
+            if (receipts != null && !receipts.matches(table)) {
                 return false;
             }
             ChangelogSwitchInfo previous = table.getChangelogSwitchIntent();
             table.reserveChangelogIntent(checked);
             try {
                 // Serialization and lock acquisition may have outlived the original receipts.
-                if (cleanup != null && !cleanup.stillCurrent(this)) {
+                if (receipts != null && !receipts.stillCurrent(this)) {
                     table.releaseChangelogIntent(info);
                     return false;
                 }

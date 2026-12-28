@@ -3000,7 +3000,7 @@ public final class ChangelogPreparation {
             }
             return null;
         }
-        ChangelogStagedSchema.PrepareResult prepared;
+        ChangelogStagedSchema.PreparePass prepared;
         try {
             CommitCheck check = null;
             if (job.getState() == State.PREPARED) {
@@ -3071,17 +3071,19 @@ public final class ChangelogPreparation {
             throw e;
         }
         // DEFERRED and transport exceptions still retry the original preparation.
-        if (prepared == ChangelogStagedSchema.PrepareResult.REJECTED) {
+        if (prepared.result() == ChangelogStagedSchema.PrepareResult.REJECTED) {
             rememberRejection(env, job, epoch, recovery);
         }
         // Returning the last client or rechecking placement may outlive the RPC's term.
         // A new leader must obtain its own result, even for the same installed intent.
-        if (prepared == ChangelogStagedSchema.PrepareResult.DEFERRED
+        if (prepared.result() == ChangelogStagedSchema.PrepareResult.DEFERRED
                 || !ChangelogStagedSchema.isCurrent(env, table, job) || env.getEpoch() != epoch) {
             return null;
         }
-        if (prepared == ChangelogStagedSchema.PrepareResult.READY) {
-            env.recordChangelogSwitchIntent(job.prepared());
+        if (prepared.result() == ChangelogStagedSchema.PrepareResult.READY) {
+            // Serialization can outlive a backend process. Defer stale receipts using
+            // the same reservation and writer priority as cancellation cleanup.
+            env.recordChangelogReplicaResult(prepared.receipts());
         } else {
             cancel(env, table, job, epoch, sender, CancelReason.PREPARATION_FAILED);
         }
