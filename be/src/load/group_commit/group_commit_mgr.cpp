@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <unordered_set>
 
 #include "cloud/config.h"
 #include "common/compiler_util.h"
@@ -509,13 +510,19 @@ std::optional<std::vector<std::string>> LoadBlockQueue::changelog_suffix(
     if (index.changelog_index_id <= 0 ||
         index.changelog_index_id != schema.changelog_index_schemas.front().id ||
         !index.__isset.changelog_column_mappings || index.columns.size() != size || size < width ||
-        size - width > 2) {
+        size - width > 2 || index.columns_desc.size() != size) {
         return std::nullopt;
     }
+    // A padded block is replayed by column UID. The WAL header omits negative IDs,
+    // and a repeated ID cannot identify two different positions on recovery.
+    std::unordered_set<int32_t> ids;
+    ids.reserve(size);
     std::vector<std::string> added;
     for (size_t i = 0; i < size; ++i) {
         const auto& slot = schema.slot_descs[i];
-        if (slot.colName != index.columns[i]) {
+        const auto& column = index.columns_desc[i];
+        if (slot.colName != index.columns[i] || slot.col_unique_id < 0 ||
+            slot.col_unique_id != column.col_unique_id || !ids.insert(slot.col_unique_id).second) {
             return std::nullopt;
         }
         if (i < width) {
