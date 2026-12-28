@@ -2339,9 +2339,16 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 389, true, 2, Recovery.ALTERNATING);
     }
 
+    @Test
+    void restoreAlternatingReceiptsAndRevokeAnInteriorEventFromCheckpoint() throws Exception {
+        // Rebuild both kinds of leaves from a binary checkpoint, then revoke an old
+        // even-numbered event inside the compressed tail on the first partition.
+        checkStreamAfterReplay(true, 401, true, 2, Recovery.ALTERNATING_IMAGE, 5);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
-        INTERLEAVED_REBUILD, ALTERNATING
+        INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
@@ -2365,7 +2372,8 @@ class ChangelogConcurrentCommitTest {
             OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
             setupTable(db, table);
             boolean mixed = recovery == Recovery.MIXED;
-            boolean alternating = recovery == Recovery.ALTERNATING;
+            boolean alternating = recovery == Recovery.ALTERNATING || recovery == Recovery.ALTERNATING_IMAGE;
+            boolean checkpointReplay = recovery == Recovery.IMAGE || recovery == Recovery.ALTERNATING_IMAGE;
             boolean twoBehind = alternating || recovery == Recovery.TWO_BEHIND
                     || recovery == Recovery.INTERLEAVED_REBUILD;
             boolean nativeGap = recovery == Recovery.NATIVE_GAP || twoBehind;
@@ -2425,11 +2433,11 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertFalse(global.inspectChangelogCommits(record.getPrepared())
                     .stillClearFor(record.getPrepared()));
             Config.enable_feature_changelog = true;
-            var priorGroup = recovery == Recovery.IMAGE ? groupSchema(db, table) : null;
+            var priorGroup = checkpointReplay ? groupSchema(db, table) : null;
             env.replayChangelogActivation(record);
             Assertions.assertTrue(table.hasChangelog());
-            var activeGroup = recovery == Recovery.IMAGE ? groupSchema(db, table) : null;
-            if (recovery == Recovery.IMAGE) {
+            var activeGroup = checkpointReplay ? groupSchema(db, table) : null;
+            if (checkpointReplay) {
                 verifyGroupSuccessor(priorGroup, activeGroup);
             }
             var original = env.getTSOService();
@@ -2508,7 +2516,7 @@ class ChangelogConcurrentCommitTest {
                         GsonUtils.GSON.toJson(intent), ChangelogSwitchInfo.class));
             }
             successor.replayChangelogActivation(record);
-            if (recovery == Recovery.IMAGE) {
+            if (checkpointReplay) {
                 // A delayed pre-activation group must remain a valid input after failover.
                 // A second delivery of the decision must not advertise a new generation.
                 var replayed = groupSchema(db2, restored);
@@ -2525,7 +2533,7 @@ class ChangelogConcurrentCommitTest {
                 manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(latest, TransactionState.class));
                 if (restart && later == following.get(followups - 1)) {
                     long writer = later.getTransactionId();
-                    if (recovery == Recovery.IMAGE) {
+                    if (checkpointReplay) {
                         // Retain the installed catalog, but rebuild the transaction manager from its
                         // binary checkpoint. No visible transaction is replayed into the new manager.
                         var bytes = new java.io.ByteArrayOutputStream();
@@ -2556,9 +2564,10 @@ class ChangelogConcurrentCommitTest {
                     ReplayCheck loss = switch (recovery) {
                         case REBUILD -> new LostMiddle(id, sealedWriters, sealedWriters.size() / 2,
                                 originalSchema, record.getPrepared(), 0);
-                        case INTERLEAVED_REBUILD -> new LostMiddle(id,
+                        case INTERLEAVED_REBUILD, ALTERNATING_IMAGE -> new LostMiddle(id,
                                 following.stream().map(TransactionState::getTransactionId).toList(),
-                                delayed, originalSchema, record.getPrepared(), followups - lag);
+                                alternating ? probeIndex + 1 : delayed, originalSchema,
+                                record.getPrepared(), followups - lag);
                         case STANDARD, MIXED, BURST, IMAGE -> null;
                         case NATIVE_GAP, TWO_BEHIND, ALTERNATING -> new NativeGap(followups - lag,
                                 new GapReplay(id, originalSchema,
