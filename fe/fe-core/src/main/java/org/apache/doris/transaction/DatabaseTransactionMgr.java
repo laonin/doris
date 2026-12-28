@@ -517,6 +517,7 @@ public class DatabaseTransactionMgr {
 
         EditLog.EditLogItem logItem = null;
         synchronized (transactionState) {
+            retainStreamCommitTables(transactionState, tableList, tableToPartition.keySet());
             transactionState.installChangelogReports(reports);
             unprotectedPreCommitTransaction2PC(transactionState, errorReplicaIds, tableToPartition,
                     totalInvolvedBackends, db);
@@ -528,6 +529,22 @@ public class DatabaseTransactionMgr {
         }
         awaitTransactionState(logItem, transactionState);
         LOG.info("transaction:[{}] successfully pre-committed", transactionState);
+    }
+
+    // A second request can resolve its tables during quorum checks or TSO allocation.
+    // Under the existing transaction monitor, keep the validated request's lock set
+    // if a provisional binding has lost one of its actual destinations.
+    private void retainStreamCommitTables(TransactionState state, List<Table> tables, Set<Long> written) {
+        if (written.isEmpty() || state.getSourceType() != TransactionState.LoadJobSourceType.BACKEND_STREAMING
+                || state.getTransactionStatus() != TransactionStatus.PREPARE || state.getSubTxnIds() != null) {
+            return;
+        }
+        List<Long> bound = state.getTableIdList();
+        if (bound != null && (written.size() == 1 ? bound.contains(written.iterator().next())
+                : new HashSet<>(bound).containsAll(written))) {
+            return;
+        }
+        state.setTableIdList(tables.stream().map(Table::getId).collect(Collectors.toList()));
     }
 
     private List<Reports> checkCommitStatus(List<Table> tableList, TransactionState transactionState,
@@ -1013,6 +1030,7 @@ public class DatabaseTransactionMgr {
                 if (is2PC) {
                     unprotectedCommitTransaction2PC(transactionState, db, commitTSO);
                 } else {
+                    retainStreamCommitTables(transactionState, tableList, tableToPartition.keySet());
                     transactionState.installChangelogReports(reports);
                     unprotectedCommitTransaction(transactionState, errorReplicaIds,
                             tableToPartition, totalInvolvedBackends, db, commitTSO);

@@ -2406,13 +2406,18 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_PRECOMMIT);
     }
 
+    @Test
+    void staleTableListDuringTimestampAllocationCannotRedirectPublication() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_TSO);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
-        RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT;
+        RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO;
 
         boolean lateBinding() {
-            return this == RETRY_LATE_TABLE || this == RETRY_PRECOMMIT;
+            return this == RETRY_LATE_TABLE || this == RETRY_PRECOMMIT || this == RETRY_TSO;
         }
 
         boolean writesDuringDelivery() {
@@ -2642,7 +2647,8 @@ class ChangelogConcurrentCommitTest {
                                 record.getPrepared(), followups - lag);
                         case STANDARD, MIXED, BURST, IMAGE -> null;
                         case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
-                                RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT ->
+                                RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT,
+                                RETRY_TSO ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -2793,7 +2799,7 @@ class ChangelogConcurrentCommitTest {
             Deencapsulation.setField(env, "tsoService", clock);
             for (int i = 0; i < 2; i++) {
                 long time = 1003L + i;
-                Mockito.when(clock.getTSO()).thenReturn(time);
+                Mockito.doReturn(time).when(clock).getTSO();
                 long id;
                 if (lateBinding) {
                     var coordinator = new TransactionState.TxnCoordinator(
@@ -2809,6 +2815,18 @@ class ChangelogConcurrentCommitTest {
                     manager.updateMultiTableRunningTransactionTableIds(db.getId(), id, List.of(table.getId()));
                     Assertions.assertEquals(List.of(table.getId()),
                             manager.getTransactionState(db.getId(), id).getTableIdList());
+                }
+                if (recovery == Recovery.RETRY_TSO) {
+                    // A second request resolves its tables before acquiring the commit locks.
+                    // Deliver just that update after report checks but before the state transition.
+                    Mockito.doAnswer(call -> {
+                        var state = manager.getTransactionState(db.getId(), id);
+                        Assertions.assertEquals(TransactionStatus.PREPARE, state.getTransactionStatus());
+                        manager.updateMultiTableRunningTransactionTableIds(db.getId(), id,
+                                List.of(CatalogTestUtil.testTableId1));
+                        Assertions.assertEquals(List.of(CatalogTestUtil.testTableId1), state.getTableIdList());
+                        return time;
+                    }).when(clock).getTSO();
                 }
                 Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS),
                         "handoff retained a table lock across delivery");
@@ -2831,6 +2849,12 @@ class ChangelogConcurrentCommitTest {
                 }
                 Assertions.assertEquals(TransactionStatus.COMMITTED,
                         manager.getTransactionState(db.getId(), id).getTransactionStatus());
+                if (recovery == Recovery.RETRY_TSO) {
+                    var committed = manager.getTransactionState(db.getId(), id);
+                    Assertions.assertEquals(Set.of(table.getId()), committed.getIdToTableCommitInfos().keySet());
+                    Assertions.assertEquals(List.of(table.getId()), committed.getTableIdList(),
+                            "stale table overtook validated commit");
+                }
                 if (lateBinding) {
                     // A delayed request must not replace the table set used by finishTransaction.
                     manager.updateMultiTableRunningTransactionTableIds(db.getId(), id,
