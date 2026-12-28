@@ -2454,12 +2454,17 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_PATH);
     }
 
+    @Test
+    void futureCompanionReportCannotSkipUncommittedVersionsAfterReplay() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_FUTURE);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
         RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO, RETRY_RESOLUTION,
         RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE, RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT,
-        RETRY_PATH;
+        RETRY_PATH, RETRY_FUTURE;
 
         boolean restoresImage() {
             return this == RETRY_RESOLUTION_IMAGE || this == RETRY_PRECOMMIT_IMAGE;
@@ -2508,6 +2513,7 @@ class ChangelogConcurrentCommitTest {
                     || recovery == Recovery.RETRY_BACKEND || recovery == Recovery.RETRY_MOVED
                     || recovery == Recovery.RETRY_REVOKED || recovery == Recovery.RETRY_BETWEEN
                     || recovery == Recovery.RETRY_REPORT || recovery == Recovery.RETRY_PATH
+                    || recovery == Recovery.RETRY_FUTURE
                     || recovery.writesDuringDelivery();
             boolean nativeGap = recovery == Recovery.NATIVE_GAP || recovery == Recovery.ASYMMETRIC
                     || recovery == Recovery.RETRY_CATALOG || delivery || twoBehind;
@@ -2694,7 +2700,8 @@ class ChangelogConcurrentCommitTest {
                         case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
                                 RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT,
                                 RETRY_TSO, RETRY_RESOLUTION, RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE,
-                                RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT, RETRY_PATH ->
+                                RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT, RETRY_PATH,
+                                RETRY_FUTURE ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -2834,9 +2841,10 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(sampled.getUpper(), fresh.getUpper());
                 Assertions.assertEquals(Set.of(id), manager.readChangelogWindow(record.getPrepared(), fresh)
                         .getOrdered().keySet());
-                if (recovery == Recovery.RETRY_REPORT || recovery == Recovery.RETRY_PATH) {
+                if (recovery == Recovery.RETRY_REPORT || recovery == Recovery.RETRY_PATH
+                        || recovery == Recovery.RETRY_FUTURE) {
                     checkCompanionReport(db2, restored, record.getDecision().getCompanionIndexId(), retry, fresh,
-                            recovery == Recovery.RETRY_PATH);
+                            recovery);
                 }
             }
         } finally {
@@ -3106,7 +3114,7 @@ class ChangelogConcurrentCommitTest {
             throws Exception {
         boolean concurrent = recovery.writesDuringDelivery();
         boolean lostReply = recovery == Recovery.RETRY_DELIVERY || recovery == Recovery.RETRY_REPORT
-                || recovery == Recovery.RETRY_PATH || concurrent;
+                || recovery == Recovery.RETRY_PATH || recovery == Recovery.RETRY_FUTURE || concurrent;
         boolean relocate = recovery == Recovery.RETRY_MOVED;
         boolean between = recovery == Recovery.RETRY_BETWEEN;
         boolean revoke = recovery == Recovery.RETRY_REVOKED || between;
@@ -3306,7 +3314,8 @@ class ChangelogConcurrentCommitTest {
     }
 
     private void checkCompanionReport(Database db, OlapTable table, long indexId, ChangelogPublish.Retry retry,
-            ChangelogSourceWindow before, boolean refreshPath) throws Exception {
+            ChangelogSourceWindow before, Recovery recovery) throws Exception {
+        boolean refreshPath = recovery == Recovery.RETRY_PATH;
         long be = CatalogTestUtil.testBackendId1;
         var tablet = table.getPartition(SECOND_PARTITION).getIndex(indexId).getTablets().get(0);
         var replica = tablet.getReplicaByBackendId(be);
@@ -3321,6 +3330,20 @@ class ChangelogConcurrentCommitTest {
         var pending = com.google.common.collect.LinkedListMultimap.<Long, Long>create();
         pending.put(db.getId(), tablet.getId());
         long stamp = Env.getCurrentSystemInfo().getBackendReportVersion(be);
+        if (recovery == Recovery.RETRY_FUTURE) {
+            // A stale image can have the right tablet, disk and replica but contain a version
+            // beyond this leader's committed range. A valid lower report must still be accepted.
+            long committed = table.getPartition(SECOND_PARTITION).getCommittedVersion();
+            Assertions.assertTrue(committed >= info.getVersion());
+            var future = info.deepCopy().setVersion(committed + 1);
+            var invalid = new org.apache.doris.thrift.TTablet().setTabletInfos(List.of(future));
+            Deencapsulation.invoke(org.apache.doris.master.ReportHandler.class, "sync",
+                    Map.of(tablet.getId(), invalid), pending, be, stamp);
+            Assertions.assertEquals(expected, replica.getVersion(), "uncommitted version advanced companion");
+            ChangelogSourceWindow unchanged = Deencapsulation.invoke(retry, "nextHandoff");
+            Assertions.assertNotNull(unchanged);
+            Assertions.assertEquals(before.getAfter(), unchanged.getAfter());
+        }
         for (var old : List.of(info.deepCopy().setReplicaId(replica.getId() + 1),
                 info.deepCopy().setPartitionId(CatalogTestUtil.testPartitionId2),
                 info.deepCopy().setTabletId(SECOND_TABLET), info.deepCopy().setUsed(false),

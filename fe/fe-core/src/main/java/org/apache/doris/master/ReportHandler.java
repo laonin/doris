@@ -838,7 +838,9 @@ public class ReportHandler extends Daemon {
             // Partitions created after this cut did not join the staged handoff.
             return true;
         }
-        if (!tablet.hasChangelogBaseTabletId()) {
+        // A matching replica cannot certify an event outside the committed range. Advancing
+        // this monotonic cursor too far would also discard the next legitimate lower report.
+        if (report.getVersion() > partition.getCommittedVersion() || !tablet.hasChangelogBaseTabletId()) {
             return false;
         }
         var base = partition.getBaseIndex().getTablet(tablet.getChangelogBaseTabletId());
