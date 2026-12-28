@@ -1094,6 +1094,41 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void recycledCleanupRechecksDiskAfterOfflineRoundTrip() throws Exception {
+        checkRecycledCleanupRetry((env, backend) -> {
+            DiskInfo disk = backend.getDisks().get("/data");
+            disk.setState(DiskInfo.DiskState.OFFLINE);
+            disk.setState(DiskInfo.DiskState.ONLINE);
+        }, true);
+    }
+
+    @Test
+    void recycledCleanupRechecksDiskAfterPathRoundTrip() throws Exception {
+        checkRecycledCleanupRetry((env, backend) -> {
+            DiskInfo disk = backend.getDisks().get("/data");
+            disk.setPathHash(409L);
+            disk.setPathHash(309L);
+        }, true);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void repeatedOnlineReportKeepsTheSameEndpoint() throws Exception {
+        Env env = journalLeader(existingTable(), new ArrayList<>());
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        Backend node = cleanupBackend(9L, 11L);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(node);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        var pin = ChangelogPreparation.client(env, pool).pin(9, 309);
+        DiskInfo disk = node.getDisks().get("/data");
+        disk.setState(DiskInfo.DiskState.ONLINE);
+        disk.setPathHash(309L);
+        Assertions.assertTrue(pin.getAsBoolean());
+        Mockito.verifyNoInteractions(pool);
+    }
+
+    @Test
     void cleanupRejectsDiskChangeDuringJournalPreparation() throws Exception {
         checkRecycledCleanupRetry((env, backend) -> {
             DiskInfo replacement = new DiskInfo("/data");
@@ -1196,8 +1231,8 @@ class ChangelogStagedSchemaTest {
         recovery.schedule(env, Runnable::run, sender);
         Assertions.assertEquals(1, changes.get());
         Assertions.assertFalse(table.hasPendingChangelogIntent());
+        Assertions.assertEquals(2, journal.size(), "journal accepted a stale disk receipt");
         Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, table.getChangelogSwitchIntent().getState());
-        Assertions.assertEquals(2, journal.size());
         Assertions.assertThrows(DdlException.class,
                 () -> env.getInternalCatalog().beforeEraseTable(1L, table, false));
 

@@ -47,9 +47,12 @@ public class DiskInfo {
     @SerializedName("diskAvailableCapacityB")
     private long diskAvailableCapacityB;
     @SerializedName("state")
-    private DiskState state;
+    private volatile DiskState state;
     // path hash and storage medium are reported from Backend and no need to persist
-    private long pathHash = 0;
+    private volatile long pathHash = 0;
+    // Local pins on the same DiskInfo must expire even if a later report restores
+    // the original state or hash. Replayed objects start with no outstanding pins.
+    private transient volatile long pathGeneration;
     private TStorageMedium storageMedium;
 
     private DiskInfo() {
@@ -124,9 +127,10 @@ public class DiskInfo {
     }
 
     // return true if changed
-    public boolean setState(DiskState state) {
+    public synchronized boolean setState(DiskState state) {
         if (this.state != state) {
             this.state = state;
+            pathGeneration++;
             return true;
         }
         return false;
@@ -136,8 +140,15 @@ public class DiskInfo {
         return pathHash;
     }
 
-    public void setPathHash(long pathHash) {
-        this.pathHash = pathHash;
+    public synchronized void setPathHash(long pathHash) {
+        if (this.pathHash != pathHash) {
+            this.pathHash = pathHash;
+            pathGeneration++;
+        }
+    }
+
+    public long getPathGeneration() {
+        return pathGeneration;
     }
 
     public boolean hasPathHash() {

@@ -1074,6 +1074,7 @@ public final class ChangelogPreparation {
         address.setPort(backend.getBePort());
         long process = backend.getProcessEpoch();
         DiskInfo disk = pathHash == null ? null : onlineDisk(backend, pathHash);
+        long generation = disk == null ? 0 : disk.getPathGeneration();
         if (pathHash != null && (backend.getId() != backendId || process <= 0
                 || pathHash == -1 || disk == null)) {
             throw new TException("Unverified changelog destination " + backendId);
@@ -1082,7 +1083,8 @@ public final class ChangelogPreparation {
                 && env.getClusterInfo().getBackend(backendId) == backend && backend.supportsOnlineChangelog()
                 && address.getHostname().equals(backend.getHost()) && address.getPort() == backend.getBePort()
                 && backend.getProcessEpoch() == process
-                && (pathHash == null || onlineDisk(backend, pathHash) == disk);
+                && (pathHash == null || (onlineDisk(backend, pathHash) == disk
+                        && disk.getPathGeneration() == generation));
     }
 
     private static <T> T withClient(Env env, GenericPool<BackendService.Client> pool, long backendId,
