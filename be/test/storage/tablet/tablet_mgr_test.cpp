@@ -5546,6 +5546,13 @@ TEST_F(ChangelogPairManagerTest, LostCancelReplyAfterMigrationNeedsBothDurableOw
         ASSERT_TRUE(TabletMetaManager::remove(store, 102, 5555).ok());
     }
     ASSERT_TRUE(advance(101, 6).ok());
+    {
+        // advance() only changes the in-memory version map. PREPARE now syncs
+        // a separate receipt and is not a checkpoint for unrelated base rows.
+        auto live = mgr->get_tablet(101);
+        std::unique_lock lock(live->get_header_lock());
+        live->save_meta();
+    }
     ASSERT_TRUE(cancel(op).ok());
     EXPECT_EQ(migrated, mgr->get_tablet(101)->tablet_uid());
     EXPECT_EQ(Version(6, 6), mgr->get_tablet(101)->max_version());
@@ -5565,7 +5572,10 @@ TEST_F(ChangelogPairManagerTest, LostCancelReplyAfterMigrationNeedsBothDurableOw
     ASSERT_TRUE(open_second_dir().ok());
     ASSERT_TRUE(dir->load().ok());
     ASSERT_TRUE(second_dir->load().ok());
-    ASSERT_TRUE(mgr->switch_changelog_pair(next).ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(101));
+    ASSERT_EQ(Version(6, 6), mgr->get_tablet(101)->max_version());
+    auto successor = mgr->switch_changelog_pair(next);
+    ASSERT_TRUE(successor.ok()) << successor;
     EXPECT_FALSE(cancel(op).ok());
     ASSERT_TRUE(cancel(next).ok());
     EXPECT_EQ(migrated, mgr->get_tablet(101)->tablet_uid());
@@ -5851,12 +5861,26 @@ TEST_F(ChangelogPairManagerTest, RetiredBaseWithDifferentJobCannotAuthorizeGener
     ASSERT_TRUE(mgr->switch_changelog_pair(op).ok());
     auto staged = mgr->get_tablet(102);
     ASSERT_NE(nullptr, staged);
-    auto other = *mgr->get_tablet(101)->tablet_meta()->changelog_pair();
+    const auto original = *mgr->get_tablet(101)->tablet_meta()->changelog_pair();
+    auto other = original;
     other.set_job_id(op.job_id + 1);
     ASSERT_TRUE(save_intent(other).ok());
     EXPECT_FALSE(mgr->drop_tablet(102, 202, false).ok());
-    ASSERT_TRUE(mgr->drop_tablet(101, 201, true).ok());
-    ASSERT_NE(nullptr, mgr->get_tablet(101, true));
+    // A live owner with a conflicting header and preparation receipt cannot
+    // retire. Restore its identity before exercising the shutdown-owner path.
+    EXPECT_FALSE(mgr->drop_tablet(101, 201, true).ok());
+    ASSERT_NE(nullptr, mgr->get_tablet(101));
+    ASSERT_TRUE(save_intent(original).ok());
+    auto dropped = mgr->drop_tablet(101, 201, true);
+    ASSERT_TRUE(dropped.ok()) << dropped;
+    ASSERT_EQ(nullptr, mgr->get_tablet(101));
+    auto retired = mgr->get_tablet(101, true);
+    ASSERT_NE(nullptr, retired);
+    ASSERT_EQ(TabletState::TABLET_SHUTDOWN, retired->tablet_state());
+    {
+        std::unique_lock lock(retired->get_header_lock());
+        ASSERT_TRUE(retired->tablet_meta()->save_changelog_pair(dir.get(), other).ok());
+    }
     EXPECT_FALSE(mgr->drop_tablet(102, 202, false).ok());
     EXPECT_FALSE(mgr->drop_tablet(102, 0, true).ok());
     EXPECT_EQ(staged, mgr->get_tablet(102));
