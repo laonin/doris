@@ -45,6 +45,7 @@ import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.thrift.TPipelineWorkloadGroup;
 import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.GlobalTransactionMgr;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
@@ -710,6 +711,21 @@ public class LoadManager implements Writable {
 
     public void cleanLabel(String dbName, String label) throws DdlException {
         Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(dbName);
+        var transactions = Env.getCurrentGlobalTransactionMgr();
+        if (transactions instanceof GlobalTransactionMgr) {
+            // Transaction cleanup may reject a label that still proves a pending changelog
+            // event. Keep completed jobs intact on rejection. No load lock spans the journal.
+            Set<LoadJob> eligible = completedJobs(db.getId(), label);
+            try {
+                transactions.cleanLabel(db.getId(), label, false);
+            } catch (DdlException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new DdlException("Failed to clean transaction labels", e);
+            }
+            removeCompletedJobs(db.getId(), label, eligible);
+            return;
+        }
         cleanLabelInternal(db.getId(), label, false);
     }
 
@@ -717,18 +733,31 @@ public class LoadManager implements Writable {
         cleanLabelInternal(log.getDbId(), log.getLabel(), true);
     }
 
-    /**
-     * Clean the label with given database and label
-     * It will only remove the load jobs which are already done.
-     * 1. Remove from LoadManager
-     * 2. Remove from DatabaseTransactionMgr
-     *
-     * @param dbId
-     * @param label
-     * @param isReplay
-     */
-    private void cleanLabelInternal(long dbId, String label, boolean isReplay) {
-        // 1. Remove from LoadManager
+    // A later request can reuse the same label. A cleanup may only remove the jobs
+    // that were already complete when this request started.
+    private Set<LoadJob> completedJobs(long dbId, String label) {
+        Set<LoadJob> eligible = Sets.newIdentityHashSet();
+        readLock();
+        try {
+            var table = dbIdToLabelToLoadJobs.get(dbId);
+            if (table != null) {
+                Collection<List<LoadJob>> groups = Strings.isNullOrEmpty(label)
+                        ? table.values() : List.of(table.getOrDefault(label, List.of()));
+                for (var jobs : groups) {
+                    for (var job : jobs) {
+                        if (job.isCompleted()) {
+                            eligible.add(job);
+                        }
+                    }
+                }
+            }
+        } finally {
+            readUnlock();
+        }
+        return eligible;
+    }
+
+    private void removeCompletedJobs(long dbId, String label, Set<LoadJob> eligible) {
         int counter = 0;
         writeLock();
         try {
@@ -742,7 +771,7 @@ public class LoadManager implements Writable {
                         Iterator<LoadJob> innerIter = jobs.iterator();
                         while (innerIter.hasNext()) {
                             LoadJob job = innerIter.next();
-                            if (!job.isCompleted()) {
+                            if (!job.isCompleted() || (eligible != null && !eligible.contains(job))) {
                                 continue;
                             }
                             if (job instanceof BulkLoadJob) {
@@ -763,7 +792,7 @@ public class LoadManager implements Writable {
                         Iterator<LoadJob> iter = jobs.iterator();
                         while (iter.hasNext()) {
                             LoadJob job = iter.next();
-                            if (!job.isCompleted()) {
+                            if (!job.isCompleted() || (eligible != null && !eligible.contains(job))) {
                                 continue;
                             }
                             if (job instanceof BulkLoadJob) {
@@ -782,16 +811,19 @@ public class LoadManager implements Writable {
         } finally {
             writeUnlock();
         }
-        // 2. Remove from DatabaseTransactionMgr
+        LOG.info("finished to clean {} labels on db {} with label '{}' in load mgr", counter, dbId, label);
+    }
+
+    // Cloud cleanup and replay retain the original ordering. A replayed decision must
+    // never be re-evaluated against the follower's current delivery progress.
+    private void cleanLabelInternal(long dbId, String label, boolean isReplay) {
+        removeCompletedJobs(dbId, label, null);
         try {
             Env.getCurrentGlobalTransactionMgr().cleanLabel(dbId, label, isReplay);
         } catch (Exception e) {
             // just ignore, because we don't want to throw any exception here.
             LOG.warn("Exception:", e);
         }
-
-        LOG.info("finished to clean {} labels on db {} with label '{}' in load mgr. is replay: {}",
-                counter, dbId, label, isReplay);
     }
 
     protected void readLock() {
