@@ -164,6 +164,15 @@ public final class ChangelogPublish {
     record Endpoint(long backendId, String host, int port, long processEpoch, long pathHash, String root) {
     }
 
+    // The wire address can stay identical across an outage or a replacement. Only the
+    // original, continuously available local path can carry a publication receipt forward.
+    private record Location(Endpoint endpoint, Backend backend, DiskInfo disk, long generation) {
+        boolean matches(Location other) {
+            return other != null && disk == other.disk && backend == other.backend
+                    && generation == other.generation && endpoint.equals(other.endpoint);
+        }
+    }
+
     record Authorization(Endpoint endpoint, long epoch, ActivationRecord record) {
     }
 
@@ -178,7 +187,8 @@ public final class ChangelogPublish {
         Replica replica = snapshot.projection.baseReplicas.values().stream()
                 .filter(r -> r.backendId == requester.backendId() && r.pair.getPathHash() == requester.pathHash())
                 .findFirst().orElse(null);
-        if (snapshot.epoch != epoch || replica == null || !requester.equals(snapshot.endpoint(replica))) {
+        Location pin = replica == null ? null : snapshot.location(replica);
+        if (snapshot.epoch != epoch || pin == null || !requester.equals(pin.endpoint())) {
             throw new AnalysisException("Unrelated changelog activation requester");
         }
 
@@ -191,13 +201,12 @@ public final class ChangelogPublish {
         } catch (IOException e) {
             throw new AnalysisException("Cannot decode installed changelog activation", e);
         }
-        Endpoint current = snapshot.endpoint(replica);
         if (!(entity.getData() instanceof ActivationRecord record)
                 || !snapshot.installed.sameActivation(record.getDecision())
-                || !requester.equals(current) || !snapshot.current()) {
+                || !pin.matches(snapshot.location(replica)) || !snapshot.current()) {
             throw new AnalysisException("Changelog activation changed during verification");
         }
-        return new Authorization(current, snapshot.epoch, record);
+        return new Authorization(pin.endpoint(), snapshot.epoch, record);
     }
 
     // Project only the requested replica from the installed catalog. Never use the
@@ -210,11 +219,12 @@ public final class ChangelogPublish {
         Retry snapshot = retryFromCatalog(env, dbId, tableId, jobId);
         ChangelogPublish applied = snapshot.projection;
         Replica replica = applied.baseReplicas.get(baseReplicaId);
-        if (replica == null || epoch != snapshot.epoch || !requester.equals(snapshot.endpoint(replica))) {
+        Location pin = replica == null ? null : snapshot.location(replica);
+        if (snapshot.epoch != epoch || pin == null || !requester.equals(pin.endpoint())) {
             throw new AnalysisException("Changelog replica does not belong to this requester");
         }
         TChangelogReplicaActivation result = projectReplica(applied, replica, requester, epoch, baseReplicaId);
-        if (!requester.equals(snapshot.endpoint(replica)) || !snapshot.current()) {
+        if (!pin.matches(snapshot.location(replica)) || !snapshot.current()) {
             throw new AnalysisException("Changelog activation changed during replica lookup");
         }
         return result;
@@ -245,7 +255,7 @@ public final class ChangelogPublish {
         TStatus publish(Endpoint target, TChangelogPairRequest request) throws TException;
     }
 
-    private record Dispatch(Retry owner, Endpoint target, long replicaId, AtomicBoolean answered) {
+    private record Dispatch(Retry owner, Location pin, long replicaId, AtomicBoolean answered) {
     }
 
     // The callback is valid only for the lifetime of one outbound RPC. Never restore a
@@ -284,7 +294,7 @@ public final class ChangelogPublish {
             return unavailable;
         }
         Retry owner = pending.owner();
-        Endpoint target = pending.target();
+        Endpoint target = pending.pin().endpoint();
         if (request.getLeaderEpoch() != owner.epoch || request.getBackendId() != target.backendId()
                 || request.getProcessEpoch() != target.processEpoch() || request.getPathHash() != target.pathHash()
                 || request.getBaseReplicaId() != pending.replicaId() || !samePeer(target.host(), peer.getHostname())) {
@@ -292,12 +302,12 @@ public final class ChangelogPublish {
         }
         // The callback may run on another thread. Do not touch the sender's retry ledger.
         Replica replica = owner.projection.baseReplicas.get(pending.replicaId());
-        if (!owner.sameCatalog() || !target.equals(owner.endpoint(replica))) {
+        if (!owner.sameCatalog() || !pending.pin().matches(owner.location(replica))) {
             return unavailable;
         }
         TChangelogReplicaActivation reply = projectReplica(owner.projection, replica, target,
                 owner.epoch, pending.replicaId());
-        if (!target.equals(owner.endpoint(replica)) || !owner.sameCatalog()
+        if (!pending.pin().matches(owner.location(replica)) || !owner.sameCatalog()
                 || DISPATCHES.get(id) != pending || !pending.answered().compareAndSet(false, true)) {
             return unavailable;
         }
@@ -332,7 +342,7 @@ public final class ChangelogPublish {
         private final OlapTable table;
         private final ActivationDecision installed;
         private final ChangelogPublish projection;
-        private final Map<Long, Endpoint> confirmed = new HashMap<>();
+        private final Map<Long, Location> confirmed = new HashMap<>();
         private boolean stale;
 
         private Retry(Env env, long epoch, Database db, OlapTable table, ActivationDecision installed,
@@ -361,7 +371,7 @@ public final class ChangelogPublish {
             return false;
         }
 
-        private Endpoint endpoint(Replica replica) {
+        private Location location(Replica replica) {
             Backend be = env.getClusterInfo().getBackend(replica.backendId);
             if (be == null || be.getId() != replica.backendId || !be.isScheduleAvailable()
                     || !be.supportsOnlineChangelog() || be.isDecommissioning()) {
@@ -374,17 +384,22 @@ public final class ChangelogPublish {
                 return null;
             }
             long path = replica.pair.getPathHash();
-            String root = null;
+            Location found = null;
             for (DiskInfo disk : be.getDisks().values()) {
+                long generation = disk.getPathGeneration();
                 if (disk.getPathHash() == path) {
-                    if (root != null || !disk.hasPathHash() || !disk.isAlive()
+                    if (found != null || !disk.hasPathHash() || !disk.isAlive()
                             || disk.getRootPath() == null || disk.getRootPath().isBlank()) {
                         return null;
                     }
-                    root = disk.getRootPath();
+                    var endpoint = new Endpoint(replica.backendId, host, port, process, path, disk.getRootPath());
+                    if (generation != disk.getPathGeneration()) {
+                        return null;
+                    }
+                    found = new Location(endpoint, be, disk, generation);
                 }
             }
-            return root == null ? null : new Endpoint(replica.backendId, host, port, process, path, root);
+            return found;
         }
 
         // Sample only the next missing version on each partition. Replica versions
@@ -455,7 +470,7 @@ public final class ChangelogPublish {
                 return false;
             }
             return confirmed.entrySet().stream().allMatch(entry ->
-                    entry.getValue().equals(endpoint(projection.baseReplicas.get(entry.getKey()))));
+                    entry.getValue().matches(location(projection.baseReplicas.get(entry.getKey()))));
         }
 
         // Never advance a replica from the RPC result. Reports must independently show the
@@ -484,7 +499,7 @@ public final class ChangelogPublish {
                     }
                     long id = entry.getKey();
                     Replica replica = projection.baseReplicas.get(id);
-                    var local = projectReplica(projection, replica, confirmed.get(id), epoch, id);
+                    var local = projectReplica(projection, replica, confirmed.get(id).endpoint(), epoch, id);
                     var expected = new TChangelogDeriveRequest().setSource(entry.getValue())
                             .setPrefixVersion(local.getCommitted()).setLowerBound(local.getStartTso())
                             .setEventTso(entry.getValue().getObserved().getCommitTso());
@@ -580,8 +595,13 @@ public final class ChangelogPublish {
             }
             return attemptRpc((target, wire) -> {
                 Replica replica = projection.baseReplicas.get(wire.getBaseReplicaId());
+                TUniqueId key = wire.getDispatchId();
+                Dispatch pending = DISPATCHES.get(new UUID(key.getHi(), key.getLo()));
+                if (pending == null || pending.owner() != this) {
+                    return null;
+                }
                 return ChangelogPreparation.publish(env, pool, target, wire,
-                        () -> sameCatalog() && target.equals(endpoint(replica)));
+                        () -> sameCatalog() && pending.pin().matches(location(replica)));
             });
         }
 
@@ -594,10 +614,11 @@ public final class ChangelogPublish {
             return attempt(null, sender);
         }
 
-        private Reply dispatch(RpcPublisher sender, Endpoint target, TChangelogPairRequest request)
+        private Reply dispatch(RpcPublisher sender, Location pin, TChangelogPairRequest request)
                 throws TException {
             UUID id = UUID.randomUUID();
-            Dispatch pending = new Dispatch(this, target, request.getBaseReplicaId(), new AtomicBoolean());
+            Endpoint target = pin.endpoint();
+            Dispatch pending = new Dispatch(this, pin, request.getBaseReplicaId(), new AtomicBoolean());
             TChangelogPairRequest wire = request.deepCopy().setLeaderEpoch(epoch)
                     .setDispatchDbId(projection.dbId)
                     .setDispatchId(new TUniqueId(id.getMostSignificantBits(), id.getLeastSignificantBits()));
@@ -630,17 +651,18 @@ public final class ChangelogPublish {
             for (var entry : projection.baseReplicas.entrySet()) {
                 long id = entry.getKey();
                 Replica replica = entry.getValue();
-                Endpoint target = endpoint(replica);
-                if (target != null && target.equals(confirmed.get(id))) {
+                Location pin = location(replica);
+                if (pin != null && pin.matches(confirmed.get(id))) {
                     continue;
                 }
                 confirmed.remove(id);
                 if (!current()) {
                     return Progress.STALE;
                 }
-                if (target == null) {
+                if (pin == null) {
                     continue;
                 }
+                Endpoint target = pin.endpoint();
                 try {
                     if (transport != null) {
                         Authorization proof = transport.lookup(target, epoch, projection.dbId,
@@ -652,19 +674,19 @@ public final class ChangelogPublish {
                     }
                     TChangelogPairRequest expected = replica.prepared().setAction(TChangelogPairAction.PUBLISH);
                     TChangelogPairRequest outgoing = expected.deepCopy();
-                    if (!target.equals(endpoint(replica))) {
+                    if (!pin.matches(location(replica))) {
                         continue;
                     }
                     if (!current()) {
                         return Progress.STALE;
                     }
                     Reply reply = sender == null ? transport.publish(target, epoch, outgoing)
-                            : dispatch(sender, target, outgoing);
+                            : dispatch(sender, pin, outgoing);
                     if (reply != null && reply.epoch() == epoch && target.equals(reply.endpoint())
                             && expected.equals(reply.pair()) && reply.status() != null
                             && reply.status().getStatusCode() == TStatusCode.OK
-                            && target.equals(endpoint(replica)) && current()) {
-                        confirmed.put(id, target);
+                            && pin.matches(location(replica)) && current()) {
+                        confirmed.put(id, pin);
                     }
                 } catch (TException lost) {
                     // A timed out request may already be durable. Retry this same pair.
@@ -672,7 +694,7 @@ public final class ChangelogPublish {
             }
             // A later call may have outlived an earlier acknowledged BE process.
             confirmed.entrySet().removeIf(entry ->
-                    !entry.getValue().equals(endpoint(projection.baseReplicas.get(entry.getKey()))));
+                    !entry.getValue().matches(location(projection.baseReplicas.get(entry.getKey()))));
             if (!current()) {
                 return Progress.STALE;
             }

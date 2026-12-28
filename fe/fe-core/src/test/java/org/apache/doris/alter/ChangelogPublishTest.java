@@ -218,7 +218,7 @@ class ChangelogPublishTest {
     }
 
     @Test
-    void aBadQuietPartitionBlocksTheWholeProjection() throws Exception {
+    void badQuietPartitionBlocksTheWholeProjection() throws Exception {
         for (String quiet : List.of("not-base64", encode(template(456, 9)), encode(template(457, 10)),
                 encode(template(457, 9).setInRestoreMode(true)), encode(template(457, 9).setIsEcoMode(true)),
                 encode(template(457, 9).setBaseTabletId(103)))) {
@@ -510,6 +510,52 @@ class ChangelogPublishTest {
         Assertions.assertEquals(4, f.calls);
         Assertions.assertEquals(Progress.COMPLETE, f.begin().attempt(f));
         Assertions.assertEquals(Map.of(201L, 2, 203L, 2, 205L, 3), f.sends);
+    }
+
+    @Test
+    void diskOutageRevokesPublishedPairs() throws Exception {
+        Fixture f = new Fixture();
+        var disk = f.first.getDisks().get("/store");
+        checkDiskTransition(f, () -> {
+            disk.setState(DiskInfo.DiskState.OFFLINE);
+            disk.setState(DiskInfo.DiskState.ONLINE);
+        });
+    }
+
+    @Test
+    void restoredPathHashRevokesPublishedPairs() throws Exception {
+        Fixture f = new Fixture();
+        var disk = f.first.getDisks().get("/store");
+        checkDiskTransition(f, () -> {
+            disk.setPathHash(999);
+            disk.setPathHash(987);
+        });
+    }
+
+    @Test
+    void replacementDiskRevokesPublishedPairs() throws Exception {
+        Fixture f = new Fixture();
+        var replacement = new DiskInfo("/store");
+        replacement.setPathHash(987);
+        checkDiskTransition(f, () -> Mockito.when(f.first.getDisks()).thenReturn(
+                ImmutableMap.of("/store", replacement)));
+    }
+
+    private void checkDiskTransition(Fixture f, Runnable transition) throws Exception {
+        var retry = f.begin();
+        f.duringPublish = () -> {
+            if (f.calls == 3) {
+                transition.run();
+            }
+        };
+        Assertions.assertEquals(Progress.PENDING, retry.attempt(f));
+        Assertions.assertEquals(Progress.COMPLETE, retry.attempt(f));
+        // Repeated reports of the same state do not invalidate the refreshed receipts.
+        var disk = f.first.getDisks().get("/store");
+        disk.setPathHash(987);
+        disk.setState(DiskInfo.DiskState.ONLINE);
+        Assertions.assertEquals(Progress.COMPLETE, retry.attempt(f));
+        Assertions.assertEquals(Map.of(201L, 2, 203L, 1, 205L, 2), f.sends);
     }
 
     @Test
