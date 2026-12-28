@@ -17,12 +17,22 @@
 
 #pragma once
 
+#include <fmt/format.h>
+
 #include <map>
+#include <string>
 #include <utility>
 
 #include "storage/tablet/changelog_pair.h"
 
 namespace doris::changelog_pair {
+
+// Both native and late staged writers contend for the same physical version.
+// A distinct key per writer would allow conflicting histories after a retry.
+inline std::string visible_slot(const RowsetMetaPB& a, const ChangelogPairPB& p) {
+    return fmt::format("clv1_{}_{}_{}_{}_{}_{}", a.tablet_uid().hi(), a.tablet_uid().lo(),
+                       a.tablet_id(), p.job_id(), p.period_id(), a.start_version());
+}
 
 inline bool same_id(const PUniqueId& a, const PUniqueId& b) {
     return a.IsInitialized() && b.IsInitialized() && a.hi() == b.hi() && a.lo() == b.lo();

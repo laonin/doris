@@ -172,6 +172,25 @@ Status OlapMeta::get_snapshot(ColumnFamilyIndex column_family_index,
     return Status::OK();
 }
 
+Status OlapMeta::append_installed_event(const meta_snapshot::InstalledAppend& entry) {
+    int64_t duration_ns = 0;
+    rocksdb::Status status;
+    {
+        SCOPED_RAW_TIMER(&duration_ns);
+        status = meta_snapshot::sync_installed(
+                *_db, get_handle(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX), entry);
+    }
+    g_meta_put_latency << (duration_ns / 1000);
+    if (status.IsAborted() || status.IsNotFound()) {
+        return Status::Aborted("Installed changelog metadata changed: {}", status.ToString());
+    }
+    if (!status.ok()) {
+        return Status::Error<META_PUT_ERROR>("Installed changelog write failed: {}",
+                                             status.ToString());
+    }
+    return Status::OK();
+}
+
 bool OlapMeta::key_may_exist(ColumnFamilyIndex column_family_index, const std::string& key,
                              std::string* value) {
     auto& handle = _handles[static_cast<size_t>(column_family_index)];

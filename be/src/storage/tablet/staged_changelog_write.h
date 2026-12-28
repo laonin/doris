@@ -22,12 +22,14 @@
 
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "storage/meta_snapshot.h"
 #include "storage/tablet/changelog_pair.h"
 #include "storage/tablet/changelog_suffix.h"
 #include "storage/tablet/staged_rowset.h"
@@ -379,4 +381,172 @@ private:
     std::string _load_id;
     std::string _rowset_id;
 };
+inline bool empty_staged_manifest(const RowsetMetaPB& rows) {
+    return rows.has_empty() && rows.empty() && rows.has_num_rows() && rows.num_rows() == 0 &&
+           rows.has_num_segments() && rows.num_segments() == 0 && rows.has_total_disk_size() &&
+           rows.total_disk_size() == 0 && rows.has_data_disk_size() && rows.data_disk_size() == 0 &&
+           rows.has_index_disk_size() && rows.index_disk_size() == 0 &&
+           rows.segment_ids_size() == 0 && rows.num_segment_rows_size() == 0 &&
+           rows.segments_file_size_size() == 0 && rows.segments_key_bounds_size() == 0 &&
+           rows.segment_group_sizes_size() == 0 && rows.inverted_index_file_info_size() == 0 &&
+           rows.zone_maps_size() == 0 && rows.packed_slice_locations_size() == 0 &&
+           rows.has_rowset_type() && rows.rowset_type() == BETA_ROWSET && !rows.has_resource_id() &&
+           !rows.has_delete_predicate() && !rows.delete_flag() && !rows.is_recycled() &&
+           !rows.has_changelog_group() && !rows.has_source_tablet_id() &&
+           !rows.has_source_rowset_id();
+}
+
+// A full-row writer planned before activation has no native group. Its original
+// visible rowset stays intact. The child must refer to that exact load, the
+// independently installed activation and the same public version and timestamp.
+// The caller pins both placements and verifies the contiguous preceding history.
+inline std::optional<PStagedEventReceipt> installed_receipt(
+        const ChangelogPairPB& pair, const ChangelogPairPB& owner,
+        const StagedWriteSource& observed, int64_t path_hash, int64_t backend_id,
+        const TabletMetaPB& base, const TabletMetaPB& companion, const RowsetMetaPB& source,
+        const RowsetMetaPB& event) {
+    const auto& cut = owner.activation();
+    const auto& plan = source.staged_changelog().plan();
+    const auto version = source.start_version();
+    const auto tso = source.commit_tso().start_tso();
+    if (owner.phase() != ChangelogPairPB::PUBLISHED || !owner.has_activation() ||
+        !owner.IsInitialized() || !base.changelog_pair().IsInitialized() ||
+        owner.SerializeAsString() != base.changelog_pair().SerializeAsString() || backend_id <= 0 ||
+        cut.backend_id() != backend_id || !source.IsInitialized() || !event.IsInitialized() ||
+        !source.has_staged_changelog() || !source.has_num_rows() || source.num_rows() < 0 ||
+        !event.has_empty() || !source.has_empty() || !event.has_rowset_type() ||
+        event.rowset_type() != BETA_ROWSET || !source.has_rowset_type() ||
+        source.rowset_type() != BETA_ROWSET || !event.has_rowset_state() ||
+        event.rowset_state() != VISIBLE || !event.is_changelog() || event.is_recycled() ||
+        event.has_changelog_group() || event.has_staged_changelog() || event.has_staged_publish() ||
+        event.has_source_tablet_id() || event.has_source_rowset_id() ||
+        event.has_delete_predicate() || event.delete_flag() || source.delete_flag() ||
+        event.has_resource_id() || source.has_resource_id() || !event.has_num_rows() ||
+        event.num_rows() != source.num_rows() || !event.has_num_segments() ||
+        !source.has_num_segments() || event.rowset_id_v2().empty() ||
+        event.rowset_id_v2() == source.rowset_id_v2() || event.db_id() != cut.db_id() ||
+        event.table_id() != cut.table_id() || event.index_id() != cut.companion_index_id() ||
+        event.tablet_id() != pair.companion_tablet_id() ||
+        event.partition_id() != cut.partition_id() || event.txn_id() != source.txn_id() ||
+        !event.has_tablet_schema_hash() || event.tablet_schema_hash() != pair.schema_hash() ||
+        !same_id(event.tablet_uid(), cut.companion_uid()) ||
+        !same_id(event.load_id(), source.load_id()) || event.start_version() != version ||
+        event.end_version() != version || event.commit_tso().start_tso() != tso ||
+        event.commit_tso().end_tso() != tso) {
+        return std::nullopt;
+    }
+    if (source.num_rows() == 0 ? !empty_staged_manifest(source) || !empty_staged_manifest(event)
+                               : source.empty() || event.empty() || source.num_segments() <= 0 ||
+                                         event.num_segments() <= 0) {
+        return std::nullopt;
+    }
+    auto physical = StagedWriteSource::capture_visible(plan, pair, cut.partition_id(), path_hash,
+                                                       base, companion, source, version, tso);
+    if (!physical || *physical != observed) {
+        return std::nullopt;
+    }
+    PStagedEventReceipt proof;
+    *proof.mutable_source() = source.staged_changelog();
+    *proof.mutable_pair() = owner;
+    *proof.mutable_companion_uid() = cut.companion_uid();
+    proof.set_prefix_version(cut.committed());
+    proof.set_lower_bound(cut.start_tso());
+    proof.set_event_tso(tso);
+    proof.set_version(version);
+    proof.set_event_rows(source.num_rows());
+    proof.set_event_rowset_id(event.rowset_id_v2());
+    if (event.has_staged_event() &&
+        proof.SerializeAsString() != event.staged_event().SerializeAsString()) {
+        return std::nullopt;
+    }
+    return proof;
+}
+
+// Only build a new append at the exact end of the checked child prefix. Never
+// turn an arbitrary existing child's metadata into an acknowledgement.
+inline std::optional<meta_snapshot::InstalledAppend> prepare_installed_append(
+        const ChangelogPairPB& pair, const ChangelogPairPB& owner,
+        const StagedWriteSource& observed, int64_t path_hash, int64_t backend_id,
+        const TabletMetaPB& base, const std::string& child_key, const std::string& previous,
+        const RowsetMetaPB& source, const RowsetMetaPB& event) {
+    TabletMetaPB child;
+    if (event.has_staged_event() || !child.ParseFromString(previous) ||
+        child_key != fmt::format("tabletmeta_{}_{}", child.tablet_id(), child.schema_hash())) {
+        return std::nullopt;
+    }
+    auto proof = installed_receipt(pair, owner, observed, path_hash, backend_id, base, child,
+                                   source, event);
+    if (!proof) {
+        return std::nullopt;
+    }
+    const auto& cut = owner.activation();
+    std::map<int64_t, const RowsetMetaPB*> history;
+    for (const auto& row : child.rs_metas()) {
+        if (!row.has_start_version() || !row.has_end_version() || row.start_version() < 0 ||
+            row.start_version() > row.end_version() || row.end_version() >= proof->version() ||
+            !row.has_rowset_state() || row.rowset_state() != VISIBLE || row.is_recycled() ||
+            row.has_delete_predicate() || row.rowset_id_v2().empty() ||
+            !history.emplace(row.start_version(), &row).second ||
+            (row.end_version() > cut.frozen() && row.start_version() != row.end_version()) ||
+            row.rowset_id_v2() == event.rowset_id_v2() ||
+            row.rowset_id_v2() == source.rowset_id_v2() ||
+            (row.has_staged_event() &&
+             (row.staged_event().source().rowset_id() == source.rowset_id_v2() ||
+              row.staged_event().source().rowset_id() == event.rowset_id_v2()))) {
+            return std::nullopt;
+        }
+    }
+    int64_t next = 0;
+    int64_t last_tso = cut.start_tso() - 1;
+    for (const auto& [start, row] : history) {
+        if (start != next) {
+            return std::nullopt;
+        }
+        next = row->end_version() + 1;
+        if (start <= cut.frozen()) {
+            if (!row->empty() || row->num_rows() || row->num_segments() ||
+                has_private_evidence(*row) || row->has_changelog_group()) {
+                return std::nullopt;
+            }
+            continue;
+        }
+        const auto tso = row->commit_tso().start_tso();
+        if (tso <= last_tso || tso >= proof->event_tso() || row->commit_tso().end_tso() != tso ||
+            row->txn_id() == source.txn_id() ||
+            (start == cut.committed() && tso != cut.last_event_tso())) {
+            return std::nullopt;
+        }
+        last_tso = tso;
+    }
+    if (next != proof->version()) {
+        return std::nullopt;
+    }
+    auto* stored = child.add_rs_metas();
+    *stored = event;
+    *stored->mutable_staged_event() = *proof;
+    return meta_snapshot::InstalledAppend {activation_key(pair, base.tablet_uid()),
+                                           owner.SerializeAsString(),
+                                           visible_slot(source, pair),
+                                           "installed1:" + proof->SerializeAsString(),
+                                           child_key,
+                                           previous,
+                                           child.SerializeAsString()};
+}
+
+// Restoring a publication always requires both pieces of persisted evidence.
+// In particular, never synthesize an acknowledgement from a matching row count.
+inline bool verify_installed_event(const ChangelogPairPB& pair, const ChangelogPairPB& owner,
+                                   const StagedWriteSource& observed, int64_t path_hash,
+                                   int64_t backend_id, const TabletMetaPB& base,
+                                   const TabletMetaPB& companion, const RowsetMetaPB& source,
+                                   const RowsetMetaPB& event, const std::string& key,
+                                   const std::string& value) {
+    if (!event.has_staged_event() || key != visible_slot(source, pair)) {
+        return false;
+    }
+    auto proof = installed_receipt(pair, owner, observed, path_hash, backend_id, base, companion,
+                                   source, event);
+    return proof && value == "installed1:" + proof->SerializeAsString();
+}
+
 } // namespace doris::changelog_pair

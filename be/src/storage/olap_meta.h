@@ -38,6 +38,7 @@ enum class ColumnFamilyIndex;
 
 namespace meta_snapshot {
 struct OptionalEntry;
+struct InstalledAppend;
 } // namespace meta_snapshot
 
 class OlapMeta final {
@@ -61,6 +62,8 @@ public:
                         const std::string& absent_key, std::vector<std::string>* values,
                         bool allow_checkpointed_rowset = false,
                         meta_snapshot::OptionalEntry* extra = nullptr);
+
+    Status append_installed_event(const meta_snapshot::InstalledAppend& entry);
 
     bool key_may_exist(ColumnFamilyIndex column_family_index, const std::string& key,
                        std::string* value);

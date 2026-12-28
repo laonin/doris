@@ -362,20 +362,7 @@ struct changelog_pair::PendingGroup {
 
 // A direct writer closed without a flush explicitly records an empty bucket.
 // Missing protobuf counters and leftover segment metadata cannot prove emptiness.
-static bool empty_staged_manifest(const RowsetMetaPB& rows) {
-    return rows.has_empty() && rows.empty() && rows.has_num_rows() && rows.num_rows() == 0 &&
-           rows.has_num_segments() && rows.num_segments() == 0 &&
-           rows.has_total_disk_size() && rows.total_disk_size() == 0 &&
-           rows.has_data_disk_size() && rows.data_disk_size() == 0 &&
-           rows.has_index_disk_size() && rows.index_disk_size() == 0 &&
-           rows.segment_ids_size() == 0 && rows.num_segment_rows_size() == 0 &&
-           rows.segments_file_size_size() == 0 && rows.segments_key_bounds_size() == 0 &&
-           rows.segment_group_sizes_size() == 0 && rows.inverted_index_file_info_size() == 0 &&
-           rows.zone_maps_size() == 0 && rows.packed_slice_locations_size() == 0 &&
-           rows.has_rowset_type() && rows.rowset_type() == BETA_ROWSET && !rows.has_resource_id() &&
-           !rows.has_delete_predicate() && !rows.delete_flag() && !rows.is_recycled() &&
-           !rows.has_changelog_group() && !rows.has_source_tablet_id() && !rows.has_source_rowset_id();
-}
+using changelog_pair::empty_staged_manifest;
 
 static bool empty_staged_bucket(const RowsetMetaPB& rows) {
     return empty_staged_manifest(rows) && rows.has_staged_changelog() && !rows.is_changelog() &&

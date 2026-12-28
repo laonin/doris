@@ -78,8 +78,7 @@ inline bool valid_rows(const RowsetMetaPB& a, const RowsetMetaPB& b) {
 // Keep one slot per physical owner, activation and version. Never use ppi_.
 inline std::string key(const RowsetMetaPB& a) {
     const auto& p = a.changelog_group().prepared();
-    return fmt::format("clv1_{}_{}_{}_{}_{}_{}", a.tablet_uid().hi(), a.tablet_uid().lo(),
-                       a.tablet_id(), p.job_id(), p.period_id(), a.start_version());
+    return visible_slot(a, p);
 }
 
 // PendingPublishInfoPB lacks version, rowset identities and index provenance.
