@@ -129,13 +129,8 @@ public:
         return verify(plan, pair, partition_id, path_hash, base, companion, rows);
     }
 
-    // After checkpoint the only copy may be in the tablet header. Never
-    // accept stale/compacted history or fall back from a malformed standalone key.
-    static bool visible_rows(const TabletMetaPB& base, const std::vector<std::string>& values,
-                             int64_t version, const std::string& rowset_id, RowsetMetaPB* rows) {
-        if (version <= 0 || rowset_id.empty() || (values.size() != 2 && values.size() != 3)) {
-            return false;
-        }
+    static bool find_checkpoint(const TabletMetaPB& base, int64_t version,
+                                const std::string& rowset_id, const RowsetMetaPB** result) {
         const RowsetMetaPB* checkpoint = nullptr;
         for (const auto& entry : base.rs_metas()) {
             if (!entry.has_start_version() || !entry.has_end_version() ||
@@ -156,6 +151,21 @@ public:
             if (entry.rowset_id_v2() == rowset_id) {
                 return false;
             }
+        }
+        *result = checkpoint;
+        return true;
+    }
+
+    // After checkpoint the only copy may be in the tablet header. Never
+    // accept stale/compacted history or fall back from a malformed standalone key.
+    static bool visible_rows(const TabletMetaPB& base, const std::vector<std::string>& values,
+                             int64_t version, const std::string& rowset_id, RowsetMetaPB* rows) {
+        if (version <= 0 || rowset_id.empty() || (values.size() != 2 && values.size() != 3)) {
+            return false;
+        }
+        const RowsetMetaPB* checkpoint = nullptr;
+        if (!find_checkpoint(base, version, rowset_id, &checkpoint)) {
+            return false;
         }
         if (values.size() == 2) {
             if (!checkpoint) {
@@ -367,7 +377,11 @@ private:
               _base_uid_lo(base.tablet_uid().lo()),
               _companion_uid(companion.tablet_uid().SerializeAsString()),
               _load_id(rows.load_id().SerializeAsString()),
-              _rowset_id(rows.rowset_id_v2()) {}
+              _rowset_id(rows.rowset_id_v2()),
+              _num_rows(rows.has_num_rows() ? std::optional(rows.num_rows()) : std::nullopt),
+              _segments(rows.has_num_segments() ? std::optional(rows.num_segments())
+                                                : std::nullopt),
+              _empty(rows.has_empty() ? std::optional(rows.empty()) : std::nullopt) {}
 
     // Exact comparison is deliberately conservative. A different encoding may invalidate
     // an observation, but must never make a different mapping or rowset interchangeable.
@@ -380,6 +394,10 @@ private:
     std::string _companion_uid;
     std::string _load_id;
     std::string _rowset_id;
+    // A COMMITTED source may become VISIBLE. Its physical counts cannot change.
+    std::optional<int64_t> _num_rows;
+    std::optional<int64_t> _segments;
+    std::optional<bool> _empty;
 };
 inline bool empty_staged_manifest(const RowsetMetaPB& rows) {
     return rows.has_empty() && rows.empty() && rows.has_num_rows() && rows.num_rows() == 0 &&
@@ -439,6 +457,19 @@ inline std::optional<PStagedEventReceipt> installed_receipt(
                                : source.empty() || event.empty() || source.num_segments() <= 0 ||
                                          event.num_segments() <= 0) {
         return std::nullopt;
+    }
+    const RowsetMetaPB* checkpoint = nullptr;
+    if (base.inc_rs_metas_size() || companion.inc_rs_metas_size() ||
+        !StagedWriteSource::find_checkpoint(base, version, source.rowset_id_v2(), &checkpoint) ||
+        (checkpoint && (!checkpoint->IsInitialized() ||
+                        checkpoint->SerializeAsString() != source.SerializeAsString()))) {
+        return std::nullopt;
+    }
+    for (const auto& stale : companion.stale_rs_metas()) {
+        if (stale.rowset_id_v2() == event.rowset_id_v2() ||
+            stale.rowset_id_v2() == source.rowset_id_v2()) {
+            return std::nullopt;
+        }
     }
     auto physical = StagedWriteSource::capture_visible(plan, pair, cut.partition_id(), path_hash,
                                                        base, companion, source, version, tso);

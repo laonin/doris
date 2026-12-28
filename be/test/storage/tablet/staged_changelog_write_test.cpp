@@ -341,15 +341,15 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     plan.set_source_period_id(0);
     rows.clear_staged_changelog();
     ASSERT_TRUE(bind_staged_rowset(plan, 4, &rows));
-    auto observed = capture();
-    ASSERT_TRUE(observed);
-    rows.set_rowset_state(VISIBLE);
     rows.set_start_version(11);
     rows.set_end_version(11);
     rows.set_num_rows(3);
     rows.set_num_segments(1);
     rows.set_rowset_type(BETA_ROWSET);
     rows.set_empty(false);
+    auto observed = capture();
+    ASSERT_TRUE(observed);
+    rows.set_rowset_state(VISIBLE);
     rows.mutable_commit_tso()->set_start_tso(500);
     rows.mutable_commit_tso()->set_end_tso(500);
     const auto published = installed_owner();
@@ -416,6 +416,15 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
         manifest->set_data_disk_size(0);
         manifest->set_index_disk_size(0);
     }
+    // An old header still reports three rows. Then even with the header
+    // refreshed, the original observation cannot authorize an empty event.
+    auto nonempty = observed;
+    EXPECT_FALSE(append());
+    *base.mutable_rs_metas(0) = rows;
+    EXPECT_FALSE(append());
+    observed =
+            StagedWriteSource::capture_visible(plan, pair, 5, -70, base, companion, rows, 11, 500);
+    ASSERT_TRUE(observed);
     auto empty = append();
     ASSERT_TRUE(empty);
     EXPECT_NE(empty->receipt, valid->receipt);
@@ -423,6 +432,17 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     EXPECT_FALSE(append());
     rows = previous_rows;
     event = previous_event;
+    observed = nonempty;
+    EXPECT_FALSE(append());
+    *base.mutable_rs_metas(0) = rows;
+    EXPECT_TRUE(append());
+    *companion.add_stale_rs_metas() = event;
+    EXPECT_FALSE(append());
+    companion.clear_stale_rs_metas();
+    *base.add_stale_rs_metas() = rows;
+    EXPECT_FALSE(append());
+    base.clear_stale_rs_metas();
+    EXPECT_TRUE(append());
 
     std::string path = testing::TempDir() + "installed-late-XXXXXX";
     ASSERT_NE(nullptr, mkdtemp(path.data()));
