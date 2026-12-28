@@ -27,6 +27,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.LocalTablet;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapChangelogTableWrapper;
@@ -412,6 +413,40 @@ class ChangelogDisableCheckTest {
             table.setChangelogConfig(changed);
         }, ExternalConsumers.DETACHED, "retention changed");
         Assertions.assertEquals(11, table.getChangelogConfig().getTtlSeconds());
+    }
+
+    @Test
+    void disableCannotEncodeAChangedForwardLink() throws Exception {
+        rejectChangedPair(() -> table.getPartition(5).getBaseIndex().getTablet(105).setChangelogTabletId(204));
+    }
+
+    @Test
+    void disableCannotEncodeAChangedReverseLink() throws Exception {
+        rejectChangedPair(() -> table.getPartition(5).getIndex(16).getTablet(205).setChangelogBaseTabletId(104));
+    }
+
+    @Test
+    void disableCannotEncodeAMixedTabletRole() throws Exception {
+        rejectChangedPair(() -> table.getPartition(5).getIndex(16).getTablet(205).setChangelogTabletId(204));
+    }
+
+    private void rejectChangedPair(Runnable change) throws Exception {
+        for (var part : table.getPartitions()) {
+            var base = new LocalTablet(100 + part.getId());
+            var companion = new LocalTablet(200 + part.getId());
+            base.setChangelogTabletId(companion.getId());
+            companion.setChangelogBaseTabletId(base.getId());
+            part.getBaseIndex().addTablet(base, null, true);
+            part.getIndex(16).addTablet(companion, null, true);
+        }
+        rejectDuringEncoding(() -> {
+            table.writeLock();
+            try {
+                change.run();
+            } finally {
+                table.writeUnlock();
+            }
+        }, ExternalConsumers.DETACHED, "tablet pairing");
     }
 
     @Test

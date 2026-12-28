@@ -42,8 +42,10 @@ import org.apache.doris.transaction.TransactionStatus;
 import org.apache.doris.tso.TSOTimestamp;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -568,6 +570,12 @@ public final class ChangelogDisableCheck {
     // unchanged between the last scan and the final read lock. Reuse the captured
     // identities and cutoff. Yield the lock as soon as a writer queues.
     private void verifyFinalPartitionHistory() throws AnalysisException {
+        // A restored bucket can keep its version and index object but lose a link.
+        // Replay requires all buckets to be paired once any link exists. Preserve
+        // images from before pairing only when every tablet lacks both links.
+        Set<Long> tabletIds = new HashSet<>();
+        boolean paired = sourceTable.requiresChangelogTabletLinks();
+        boolean unpaired = false;
         for (var entry : partitions.entrySet()) {
             checkScanAvailable(sourceTable, false);
             long id = entry.getKey();
@@ -583,6 +591,31 @@ public final class ChangelogDisableCheck {
                     || partition.hasEmptyChangelogPeriod(periodId) != (last == null)
                     || (last != null && !last.equals(partition.getTso()))) {
                 throw new AnalysisException("Changelog partition history changed during disable for partition " + id);
+            }
+            var left = bases.get(id).getTablets();
+            var right = companions.get(id).getTablets();
+            for (int i = 0; i < Math.max(left.size(), right.size()); i++) {
+                checkScanAvailable(sourceTable, false);
+                var base = i < left.size() ? left.get(i) : null;
+                var companion = i < right.size() ? right.get(i) : null;
+                if ((base == null || (!base.hasChangelogTabletId() && !base.hasChangelogBaseTabletId()))
+                        && (companion == null || (!companion.hasChangelogBaseTabletId()
+                                && !companion.hasChangelogTabletId()))) {
+                    unpaired = true;
+                } else {
+                    paired = true;
+                    if (base == null || companion == null || base.getId() <= 0 || companion.getId() <= 0
+                            || !tabletIds.add(base.getId()) || !tabletIds.add(companion.getId())
+                            || base.hasChangelogBaseTabletId() || companion.hasChangelogTabletId()
+                            || !base.hasChangelogTabletId() || base.getChangelogTabletId() != companion.getId()
+                            || !companion.hasChangelogBaseTabletId()
+                            || companion.getChangelogBaseTabletId() != base.getId()) {
+                        throw new AnalysisException("Changelog tablet pairing changed in partition " + id);
+                    }
+                }
+                if (paired && unpaired) {
+                    throw new AnalysisException("Incomplete changelog tablet pairing for table " + tableId);
+                }
             }
         }
         checkScanAvailable(sourceTable, false);
