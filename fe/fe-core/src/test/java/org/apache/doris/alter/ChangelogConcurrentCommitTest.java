@@ -2469,15 +2469,29 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_COUNT);
     }
 
+    @Test
+    void manualCleanupCannotForgetAnUnconfirmedStream() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_LABEL);
+    }
+
+    @Test
+    void databaseCleanupCannotForgetUnconfirmedNativeOrder() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_ALL_LABELS);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
         RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO, RETRY_RESOLUTION,
         RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE, RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT,
-        RETRY_PATH, RETRY_FUTURE, RETRY_EXPIRY, RETRY_COUNT;
+        RETRY_PATH, RETRY_FUTURE, RETRY_EXPIRY, RETRY_COUNT, RETRY_LABEL, RETRY_ALL_LABELS;
+
+        boolean explicitCleanup() {
+            return this == RETRY_LABEL || this == RETRY_ALL_LABELS;
+        }
 
         boolean expiresLabels() {
-            return this == RETRY_EXPIRY || this == RETRY_COUNT;
+            return this == RETRY_EXPIRY || this == RETRY_COUNT || explicitCleanup();
         }
 
         boolean restoresImage() {
@@ -2715,7 +2729,7 @@ class ChangelogConcurrentCommitTest {
                                 RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT,
                                 RETRY_TSO, RETRY_RESOLUTION, RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE,
                                 RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT, RETRY_PATH,
-                                RETRY_FUTURE, RETRY_EXPIRY, RETRY_COUNT ->
+                                RETRY_FUTURE, RETRY_EXPIRY, RETRY_COUNT, RETRY_LABEL, RETRY_ALL_LABELS ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -3342,7 +3356,15 @@ class ChangelogConcurrentCommitTest {
             Config.label_num_threshold = recovery == Recovery.RETRY_COUNT ? 1 : 0;
             // A response was lost after the first partition advanced. The other partition
             // still needs the exact original source and the subsequent native receipt.
-            local.removeUselessTxns(recovery == Recovery.RETRY_COUNT ? 0 : expired);
+            if (recovery.explicitCleanup()) {
+                String label = recovery == Recovery.RETRY_LABEL
+                        ? manager.getTransactionState(db.getId(), source).getLabel() : "";
+                var failure = Assertions.assertThrows(DdlException.class,
+                        () -> manager.cleanLabel(db.getId(), label, false), "cleanup admitted unresolved handoff");
+                Assertions.assertTrue(failure.getMessage().contains("changelog"));
+            } else {
+                local.removeUselessTxns(recovery == Recovery.RETRY_COUNT ? 0 : expired);
+            }
             Assertions.assertNotNull(manager.getTransactionState(db.getId(), source), "cleanup retired active source");
             Assertions.assertNotNull(manager.getTransactionState(db.getId(), receipt), "cleanup retired native bound");
             var restored = loadTransactionImage(env, db, table, manager);
@@ -3358,7 +3380,11 @@ class ChangelogConcurrentCommitTest {
             }
             org.apache.doris.transaction.DatabaseTransactionMgr loaded = Deencapsulation.invoke(restored,
                     "getDatabaseTransactionMgr", db.getId());
-            loaded.removeUselessTxns(expired);
+            if (recovery.explicitCleanup()) {
+                restored.cleanLabel(db.getId(), "", false);
+            } else {
+                loaded.removeUselessTxns(expired);
+            }
             Assertions.assertNull(restored.getTransactionState(db.getId(), source));
             Assertions.assertNull(restored.getTransactionState(db.getId(), receipt));
         } finally {

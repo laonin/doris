@@ -33,6 +33,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
 
 /**
@@ -196,7 +197,7 @@ public final class ChangelogSourceWindow {
 
         // Sample the two FIFO prefixes before acquiring the transaction manager write lock.
         // Replay can replace a registration with the same transaction ID while we sample.
-        // Only the exact sampled registration is eligible for automatic retirement.
+        // Only the exact sampled registration is eligible for retirement.
         final class Expiry {
             private final Set<Registration> released = new HashSet<>();
             private final Map<Long, LongUnaryOperator> frontiers = new HashMap<>();
@@ -209,19 +210,38 @@ public final class ChangelogSourceWindow {
                     if (budget-- <= 0) {
                         return;
                     }
-                    Registration current = byTransaction.get(state.getTransactionId());
-                    if (current == null) {
-                        continue;
+                    if (!inspect(state.getTransactionId(), read)) {
+                        // The V2 journal removes a prefix. Never skip over a protected entry.
+                        return;
                     }
-                    for (Key key : current.keys) {
-                        long end = frontiers.computeIfAbsent(key.table, read).applyAsLong(key.partition);
-                        if (key.version > end) {
-                            // The V2 journal removes a prefix. Never skip over a protected entry.
-                            return;
-                        }
-                    }
-                    released.add(current);
                 }
+            }
+
+            private boolean inspect(long id, Function<Long, LongUnaryOperator> read) {
+                Registration current = byTransaction.get(id);
+                if (current == null) {
+                    return true;
+                }
+                for (Key key : current.keys) {
+                    long end = frontiers.computeIfAbsent(key.table, read).applyAsLong(key.partition);
+                    if (key.version > end) {
+                        return false;
+                    }
+                }
+                released.add(current);
+                return true;
+            }
+
+            void inspectLabels(LongPredicate selected, Function<Long, LongUnaryOperator> read) {
+                for (long id : byTransaction.keySet()) {
+                    if (selected.test(id) && !inspect(id, read)) {
+                        return;
+                    }
+                }
+            }
+
+            boolean allowsAll() {
+                return released.containsAll(byTransaction.values());
             }
 
             boolean allows(long txn) {

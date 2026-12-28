@@ -42,6 +42,7 @@ import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
 import org.apache.doris.catalog.stream.TableStreamUpdateInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.DuplicatedRequestException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.FeNameFormat;
@@ -3474,11 +3475,26 @@ public class DatabaseTransactionMgr {
         }
     }
 
-    protected void cleanLabel(String label, boolean isReplay) {
+    protected void cleanLabel(String label, boolean isReplay) throws DdlException {
+        boolean all = Strings.isNullOrEmpty(label);
+        var expiry = changelogSources.new Expiry();
+        if (!isReplay) {
+            expiry.inspectLabels(id -> {
+                var retained = idToFinalStatusTransactionState.get(id);
+                return all || (retained != null && label.equals(retained.getLabel()));
+            }, this::changelogExpiryFrontier);
+        }
         Set<Long> removedTxnIds = Sets.newHashSet();
         writeLock();
         try {
-            if (Strings.isNullOrEmpty(label)) {
+            // CLEAN LABEL journals a name or the entire database, never a subset. Reject
+            // before the first mutation if replay or a new write changed the sampled set.
+            // Followers apply the original decision without consulting their own reports.
+            if (!isReplay && !(all ? expiry.allowsAll()
+                    : labelToTxnIds.getOrDefault(label, Set.of()).stream().allMatch(expiry::allows))) {
+                throw new DdlException("Cannot clean labels needed for pending changelog delivery");
+            }
+            if (all) {
                 Iterator<Map.Entry<String, Set<Long>>> iter = labelToTxnIds.entrySet().iterator();
                 while (iter.hasNext()) {
                     Set<Long> txnIds = iter.next().getValue();
