@@ -2155,9 +2155,29 @@ class ChangelogConcurrentCommitTest {
         checkStreamHandoff(changed, join, durableCount, reusedPartitions, 0);
     }
 
-    @SuppressWarnings("unchecked")
+    @Test
+    void refreshSealedStreamOnRollbackDuringFirstEvent() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 1);
+    }
+
+    @Test
+    void refreshSealedStreamOnRollbackDuringLastEvent() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 2);
+    }
+
+    @Test
+    void rollbackCannotMaskChangedSealedRowset() throws Exception {
+        checkStreamHandoff(true, false, null, Set.of(), 0, 2);
+    }
+
     private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount,
             Set<Long> reusedPartitions, int overlapAt) throws Exception {
+        checkStreamHandoff(changed, join, durableCount, reusedPartitions, overlapAt, 0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount,
+            Set<Long> reusedPartitions, int overlapAt, int rollbackAt) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2184,7 +2204,7 @@ class ChangelogConcurrentCommitTest {
             if (reusedPartitions != null && overlapAt == 0) {
                 earlier.set(publishWhileSealed(env, global, db, table, job));
             }
-            int expectedReads = overlapAt == 0 ? 4 : 6;
+            int expectedReads = overlapAt == 0 && rollbackAt == 0 ? 4 : 6;
             var history = new ArrayList<Long>();
             Env leader = Mockito.mock(Env.class);
             Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
@@ -2249,6 +2269,12 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(earlier.get(), read.getPlan().getWriteTxnId());
                 long replica = read.getBaseReplicaId();
                 history.add(replica);
+                if (history.size() == rollbackAt) {
+                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                    abortDuringPrefix(env, env, job, rollbackAt);
+                    Assertions.assertEquals(TransactionStatus.PRECOMMITTED,
+                            global.getTransactionState(db.getId(), id).getTransactionStatus());
+                }
                 var observed = derive.deepCopy();
                 observed.unsetDispatch();
                 return new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(observed)
@@ -2261,6 +2287,9 @@ class ChangelogConcurrentCommitTest {
             var replicas = job.getPlacement().getPairs().keySet();
             Assertions.assertEquals(earlier.get() == -1 || overlapAt > 0 ? replicas : Set.of(), Set.copyOf(prefixes));
             Assertions.assertEquals(earlier.get() == -1 ? Set.of() : replicas, Set.copyOf(history));
+            if (rollbackAt > 0) {
+                Assertions.assertEquals(2, history.size(), "a rollback must not duplicate visible events");
+            }
             Assertions.assertEquals(replicas, Set.copyOf(reads.subList(0, 2)));
             Config.enable_feature_changelog = true;
             if (!collision) {
@@ -2311,7 +2340,7 @@ class ChangelogConcurrentCommitTest {
                 return;
             }
             finishBase(global, db, table, id);
-            if (active || collision || overlapAt > 0) {
+            if (active || collision || overlapAt > 0 || rollbackAt > 0) {
                 verifySealedSource(job, txn, table, active, earlier.get() == -1 ? 1 : 2);
             }
         } finally {

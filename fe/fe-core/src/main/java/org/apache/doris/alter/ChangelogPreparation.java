@@ -2621,10 +2621,19 @@ public final class ChangelogPreparation {
             }
             // A rollback changes the writer generation without advancing any version.
             // A nonempty verified range can survive that change only within this pass,
-            // with no pending writer, a matching forward scan and a fresh reverse read.
+            // with a matching forward scan and a fresh reverse read. Only the same fully
+            // sealed writers may remain pending, and all their replicas need fresh evidence.
             // Empty ranges still require a new round of prefix acknowledgements.
             boolean unchanged = end.getUpper().equals(upper);
-            if (unchanged && (ordered.isEmpty() || !fresh.getPendingWrites().isEmpty())) {
+            boolean pendingRefresh = unchanged && !fresh.getPendingWrites().isEmpty();
+            if (unchanged && ordered.isEmpty()) {
+                return null;
+            }
+            if (pendingRefresh && (delayed || !(sender instanceof HandoffInspector)
+                    || !fresh.getPrecommitted().equals(fresh.getPendingWrites().keySet())
+                    || !fresh.getPrecommitted().equals(original.getPrecommitted())
+                    || !fresh.getPendingWrites().equals(original.getPendingWrites())
+                    || !fresh.canInspectSealed(job, env.getGlobalTransactionMgr()))) {
                 return null;
             }
             Verification next = collect(env, table, job, epoch, fresh, previous, upper);
@@ -2678,6 +2687,8 @@ public final class ChangelogPreparation {
                     return null;
                 }
                 next.streams = observed;
+            } else if (pendingRefresh) {
+                return null;
             }
             if (!unchanged && !deriveChunks(env, table, job, fresh, latest, sender, evidence, cut, tail,
                     endpoints, () -> currentSample(env, table, job, epoch, fresh))) {
