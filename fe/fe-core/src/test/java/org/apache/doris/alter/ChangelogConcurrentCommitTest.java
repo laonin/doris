@@ -2351,9 +2351,14 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.ASYMMETRIC);
     }
 
+    @Test
+    void resampleInstalledCatalogBeforeRetryingLostPartitionReply() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_CATALOG);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
-        INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC
+        INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
@@ -2382,7 +2387,7 @@ class ChangelogConcurrentCommitTest {
             boolean twoBehind = alternating || recovery == Recovery.TWO_BEHIND
                     || recovery == Recovery.INTERLEAVED_REBUILD;
             boolean nativeGap = recovery == Recovery.NATIVE_GAP || recovery == Recovery.ASYMMETRIC
-                    || twoBehind;
+                    || recovery == Recovery.RETRY_CATALOG || twoBehind;
             int lag = twoBehind ? 2 : 1;
             if (mixed) {
                 addSecondPartitionReplicas(table);
@@ -2575,10 +2580,10 @@ class ChangelogConcurrentCommitTest {
                                 alternating ? probeIndex + 1 : delayed, originalSchema,
                                 record.getPrepared(), followups - lag);
                         case STANDARD, MIXED, BURST, IMAGE -> null;
-                        case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC -> new NativeGap(followups - lag,
-                                new GapReplay(id, originalSchema,
-                                        visibleRecord, following.get(0).getTransactionId(), record.getPrepared(), null),
-                                probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
+                        case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC, RETRY_CATALOG ->
+                                new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
+                                        following.get(0).getTransactionId(), record.getPrepared(), null),
+                                        probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
                         case LOSE_SOURCE -> new GapReplay(id, originalSchema, visibleRecord,
                                 following.get(0).getTransactionId(), record.getPrepared(), null);
                         case PARTIAL -> new GapReplay(oldWriter, originalSchema,
@@ -2681,9 +2686,57 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertTrue(child.getLastSuccessVersion() < version + caught);
                 Assertions.assertTrue(child.getLastFailedVersion() < 0);
             }
+            if (recovery == Recovery.RETRY_CATALOG) {
+                var elected = Mockito.mock(Env.class);
+                Mockito.when(elected.isReady()).thenReturn(true);
+                Mockito.when(elected.isMaster()).thenReturn(true);
+                Mockito.when(elected.getInternalCatalog()).thenReturn(successor.getInternalCatalog());
+                var retry = ChangelogPublish.retryFromCatalog(elected, db2.getId(), restored.getId(), job.getJobId());
+                ChangelogSourceWindow sampled = Deencapsulation.invoke(retry, "nextHandoff");
+                Assertions.assertNotNull(sampled);
+                Assertions.assertEquals(Map.of(first.getId(), a + 1, second.getId(), b), sampled.getAfter());
+                Assertions.assertEquals(Map.of(first.getId(), a + 2, second.getId(), b + 1), sampled.getUpper());
+                checkReceiptBoundary(manager, record.getPrepared(), sampled, id, following.get(0).getTransactionId());
+                ChangelogSourceWindow fresh = Deencapsulation.invoke(retry, "nextHandoff");
+                Assertions.assertNotNull(fresh);
+                Assertions.assertEquals(sampled.getAfter(), fresh.getAfter());
+                Assertions.assertEquals(sampled.getUpper(), fresh.getUpper());
+                Assertions.assertEquals(Set.of(id), manager.readChangelogWindow(record.getPrepared(), fresh)
+                        .getOrdered().keySet());
+            }
         } finally {
             Config.enable_feature_changelog = enabled;
         }
+    }
+
+    private void checkReceiptBoundary(GlobalTransactionMgr manager, ChangelogSwitchInfo job,
+            ChangelogSourceWindow sampled, long source, long receiptId) throws Exception {
+        Assertions.assertEquals(Set.of(source), manager.readChangelogWindow(job, sampled).getOrdered().keySet());
+        var preparing = ChangelogSourceWindow.freeze(job, sampled.getAfter(), sampled.getUpper(), 500);
+        Assertions.assertThrows(org.apache.doris.common.AnalysisException.class,
+                () -> manager.readChangelogWindow(job, preparing));
+        var receipt = manager.getTransactionState(job.getDbId(), receiptId);
+        String saved = GsonUtils.GSON.toJson(receipt);
+        Assertions.assertEquals(1001L, receipt.getCommitTSO());
+        // Reject earlier and tied native heads even when every timestamp in the receipt agrees.
+        for (long time : List.of(999L, 1000L)) {
+            var changed = GsonUtils.GSON.fromJson(saved, TransactionState.class);
+            changed.setCommitTSO(time);
+            var table = changed.getTableCommitInfo(job.getTableId());
+            table.setCommitTSO(time);
+            table.getIdToPartitionCommitInfo().values().forEach(part -> part.setTso(time));
+            manager.replayUpsertTransactionState(changed);
+            var failure = Assertions.assertThrows(org.apache.doris.common.AnalysisException.class,
+                    () -> manager.readChangelogWindow(job, sampled));
+            Assertions.assertTrue(failure.getMessage().contains("Missing earlier event"), failure.getMessage());
+        }
+        var incomplete = GsonUtils.GSON.toJsonTree(receipt).getAsJsonObject();
+        Assertions.assertNotNull(incomplete.remove("changelogGapVersions"));
+        manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(incomplete, TransactionState.class));
+        Assertions.assertThrows(org.apache.doris.common.AnalysisException.class,
+                () -> manager.readChangelogWindow(job, sampled));
+        manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(saved, TransactionState.class));
+        Assertions.assertEquals(Set.of(source), manager.readChangelogWindow(job, sampled).getOrdered().keySet());
     }
 
     private TOlapTableSchemaParam groupSchema(Database db, OlapTable table) throws Exception {
