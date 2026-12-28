@@ -558,6 +558,36 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void rollbackBeforeJournalReservationRefreshesTheCut() throws Exception {
+        handoff("journalScheduleDraftAbort");
+    }
+
+    @Test
+    void rollbackBeforeReservationCannotReuseAnEarlierReceipt() throws Exception {
+        handoff("journalScheduleDraftLost");
+    }
+
+    @Test
+    void repeatedRollbackBeforeReservationDefersActivation() throws Exception {
+        handoff("journalScheduleDraftChurn");
+    }
+
+    @Test
+    void expiredVisitDoesNotRetryBeforeReservation() throws Exception {
+        handoff("journalScheduleDraftBudget");
+    }
+
+    @Test
+    void prefixAndUnreservedJournalShareOneRefresh() throws Exception {
+        handoff("journalScheduleDraftAfterPrefix");
+    }
+
+    @Test
+    void closedJournalBeforeReservationIsNotRetried() throws Exception {
+        handoff("journalScheduleDraftClosed");
+    }
+
+    @Test
     void liveQueueInstallsTheMappingBeforeDurableConfirmation() throws Exception {
         handoff("journalReady");
     }
@@ -756,8 +786,32 @@ class ChangelogConcurrentCommitTest {
                 boolean lost = "journalScheduleLateLost".equals(mode);
                 boolean both = "journalScheduleLateAfterPrefix".equals(mode);
                 boolean prefixBudget = "journalSchedulePrefixBudget".equals(mode);
-                boolean rollback = churn || "journalScheduleAbort".equals(mode) || both || prefixBudget;
-                int expected = rollback || (late && !exhausted) ? 2 * count : count;
+                boolean draft = mode.startsWith("journalScheduleDraft");
+                boolean again = "journalScheduleDraftChurn".equals(mode);
+                boolean shared = "journalScheduleDraftAfterPrefix".equals(mode);
+                boolean timeout = "journalScheduleDraftBudget".equals(mode);
+                boolean closed = "journalScheduleDraftClosed".equals(mode);
+                boolean missing = "journalScheduleDraftLost".equals(mode);
+                boolean rollback = churn || "journalScheduleAbort".equals(mode) || both || prefixBudget || shared;
+                int expected = rollback || (late && !exhausted) || (draft && !timeout && !closed) ? 2 * count : count;
+                if (draft) {
+                    // A writer finishes after serialization while the journal checks its streams.
+                    // There must be no reserved slot, even for the second observation.
+                    AtomicLong attempts = new AtomicLong();
+                    Mockito.doAnswer(call -> {
+                        long attempt = attempts.incrementAndGet();
+                        if (attempt == 1 || (attempt == 2 && again)) {
+                            Assertions.assertTrue(queue.isEmpty());
+                            Assertions.assertEquals(shared || attempt == 2 ? 2 * count : count, calls.get());
+                            abortDuringPrefix(old, leader, pass.job, 10 + Math.toIntExact(attempt));
+                            if (closed) {
+                                journal.close();
+                                journal.open();
+                            }
+                        }
+                        return call.callRealMethod();
+                    }).when(journal).getNumEditStreams();
+                }
                 AtomicLong admissions = new AtomicLong();
                 if (late) {
                     // The previous sample already has all receipts. A writer starts and
@@ -779,7 +833,7 @@ class ChangelogConcurrentCommitTest {
                     if ((rollback && call == 0) || (churn && call == count)) {
                         abortDuringPrefix(old, leader, pass.job, call);
                     }
-                    if (lost && call == count) {
+                    if ((lost || missing) && call == count) {
                         throw new org.apache.thrift.TException("lost fresh prefix reply");
                     }
                     return new TStatus(TStatusCode.OK);
@@ -792,6 +846,8 @@ class ChangelogConcurrentCommitTest {
                     Assertions.assertTrue(queue.isEmpty());
                     Mockito.verify(journal, Mockito.never()).tryChangelogActivation(Mockito.any());
                     recovery.schedule(leader, Runnable::run, sender, 0L);
+                } else if (draft) {
+                    recovery.schedule(leader, Runnable::run, sender, timeout ? 0 : TimeUnit.MINUTES.toNanos(1));
                 } else if (late) {
                     recovery.schedule(leader, Runnable::run, sender, exhausted ? 0 : TimeUnit.MINUTES.toNanos(1));
                     if (repeat || both || exhausted || lost) {
@@ -802,7 +858,12 @@ class ChangelogConcurrentCommitTest {
                 } else {
                     recovery.schedule(leader, Runnable::run, sender);
                 }
-                Assertions.assertEquals(expected, calls.get());
+                Assertions.assertEquals(expected, calls.get(), "missing fresh confirmation before slot reservation");
+                if (again || shared || timeout || missing || closed) {
+                    Assertions.assertTrue(queue.isEmpty());
+                    Mockito.verify(journal, Mockito.times(again ? 2 : 1)).tryChangelogActivation(Mockito.any());
+                    return null;
+                }
                 if (churn || exhausted || repeat || both || lost) {
                     Assertions.assertTrue(queue.isEmpty());
                     Mockito.verify(journal, Mockito.never()).tryChangelogActivation(Mockito.any());
@@ -821,7 +882,7 @@ class ChangelogConcurrentCommitTest {
                 EditLog.EditLogItem entry = queue.peek();
                 // The decision has been installed, but the flusher still owns its confirmation.
                 recovery.schedule(leader, Runnable::run, sender);
-                Mockito.verify(journal, Mockito.times(reopened ? 2 : 1)).tryChangelogActivation(Mockito.any());
+                Mockito.verify(journal, Mockito.times(reopened || draft ? 2 : 1)).tryChangelogActivation(Mockito.any());
                 Assertions.assertSame(entry, queue.peek());
                 Assertions.assertEquals(1, queue.size());
                 Assertions.assertEquals(expected, calls.get());
@@ -1777,7 +1838,7 @@ class ChangelogConcurrentCommitTest {
                     || "confirmed".equals(mode) || "removed".equals(mode) || "replayCommitted".equals(mode)
                     || "journalReady".equals(mode) || "journalSchedule".equals(mode)
                     || "journalScheduleAbort".equals(mode) || "journalScheduleLateAbort".equals(mode)
-                    || "journalSchedulePrefixBudget".equals(mode) || reopen;
+                    || "journalScheduleDraftAbort".equals(mode) || "journalSchedulePrefixBudget".equals(mode) || reopen;
             Assertions.assertEquals("lastWriter".equals(mode), admitted.get() > 0);
             if (!successful) {
                 Assertions.assertNull(accepted);

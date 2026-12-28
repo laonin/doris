@@ -351,8 +351,8 @@ public final class ChangelogPreparation {
             }
         }
 
-        // Distinguish a discarded observation from a journal that declined an offer.
-        // Only the former can be refreshed within this visit.
+        // The writer may also overtake a serialized observation before a journal slot is requested.
+        // Never retry a declined queue offer or a lost confirmation within the same visit.
         private record Admission(EditLog journal, PreparedActivation prepared) {
             EditLog.EditLogItem offer() throws AnalysisException, IOException {
                 return prepared == null ? null : journal.tryChangelogActivation(prepared);
@@ -498,9 +498,11 @@ public final class ChangelogPreparation {
                     if (admission == null) {
                         return;
                     }
-                    if (admission.prepared() == null && !refreshed && System.nanoTime() - start < pageBudgetNanos
+                    EditLog.EditLogItem accepted = admission.offer();
+                    if (accepted == null && !refreshed && System.nanoTime() - start < pageBudgetNanos
+                            && (admission.prepared() == null || admission.prepared().yieldedBeforeSlot)
                             && admission.journal() == env.getEditLog() && pass.writerChangedBeforeOffer()) {
-                        // The writer overtook admission or serialization. Share the prefix
+                        // The writer overtook admission or draft construction. Share the prefix
                         // refresh budget. Use only the cursor to schedule revalidation,
                         // never the old evidence or the prior admission.
                         ChangelogSwitchInfo expectedJob = pass.job;
@@ -512,8 +514,9 @@ public final class ChangelogPreparation {
                         }
                         observations.put(hint.getTableId(), pass);
                         admission = admit(env, pass);
+                        accepted = admission == null ? null : admission.offer();
                     }
-                    if (admission != null && admission.offer() != null) {
+                    if (accepted != null) {
                         observations.remove(hint.getTableId());
                     }
                 } else {
@@ -1830,6 +1833,8 @@ public final class ChangelogPreparation {
         private final CatchUpPass pass;
         private final JournalBatch.Entity entity;
         private final AtomicBoolean taken = new AtomicBoolean();
+        // Read only by the recovery worker after its own synchronous journal call returns.
+        private boolean yieldedBeforeSlot;
         // Allocate outside commit order. Removing an id twice rejects duplicate replicas.
         private final Map<Long, ReplicaPair> unverified;
 
@@ -1862,7 +1867,14 @@ public final class ChangelogPreparation {
             BooleanSupplier live = () -> journal != null && env == Env.getCurrentEnv() && journal == env.getEditLog()
                     && !Config.forbid_running_alter_job && Config.enable_feature_changelog
                     && sameSession.getAsBoolean();
-            return live.getAsBoolean() ? tryHandoff(queue, live) : null;
+            if (!live.getAsBoolean()) {
+                return null;
+            }
+            EditLog.EditLogItem entry = tryHandoff(queue, live);
+            // taken is set before even attempting to reserve a slot. Once set, the journal
+            // owns that attempt, including a full queue or a slot discarded by the flusher.
+            yieldedBeforeSlot = entry == null && !taken.get() && live.getAsBoolean();
+            return entry;
         }
 
         // Registry validation runs after the earlier leadership check. Keep this last
