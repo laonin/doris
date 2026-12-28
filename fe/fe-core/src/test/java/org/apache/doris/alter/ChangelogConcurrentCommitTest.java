@@ -2419,14 +2419,24 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_RESOLUTION);
     }
 
+    @Test
+    void restoreResolvedStreamsBeforePublicationWhilePriorDeliveryIsOutstanding() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_RESOLUTION_IMAGE);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
-        RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO, RETRY_RESOLUTION;
+        RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO, RETRY_RESOLUTION,
+        RETRY_RESOLUTION_IMAGE;
+
+        boolean resolvesStream() {
+            return this == RETRY_RESOLUTION || this == RETRY_RESOLUTION_IMAGE;
+        }
 
         boolean lateBinding() {
             return this == RETRY_LATE_TABLE || this == RETRY_PRECOMMIT || this == RETRY_TSO
-                    || this == RETRY_RESOLUTION;
+                    || resolvesStream();
         }
 
         boolean writesDuringDelivery() {
@@ -2622,19 +2632,7 @@ class ChangelogConcurrentCommitTest {
                     if (checkpointReplay) {
                         // Retain the installed catalog, but rebuild the transaction manager from its
                         // binary checkpoint. No visible transaction is replayed into the new manager.
-                        var bytes = new java.io.ByteArrayOutputStream();
-                        try (var output = new java.io.DataOutputStream(bytes)) {
-                            manager.write(output);
-                        }
-                        var loaded = new GlobalTransactionMgr(successor);
-                        loaded.addDatabaseTransactionMgr(db2.getId());
-                        loaded.setEditLog(successor.getEditLog());
-                        Assertions.assertFalse(restored.isWriteLockHeldByCurrentThread());
-                        var data = new java.io.ByteArrayInputStream(bytes.toByteArray());
-                        try (var checkpoint = new java.io.DataInputStream(data)) {
-                            loaded.readFields(checkpoint);
-                            Assertions.assertEquals(-1, checkpoint.read());
-                        }
+                        var loaded = loadTransactionImage(successor, db2, restored, manager);
                         long middle = sealedWriters.get(sealedWriters.size() / 2);
                         var before = manager.getTransactionState(db2.getId(), middle);
                         var afterLoad = loaded.getTransactionState(db2.getId(), middle);
@@ -2657,7 +2655,7 @@ class ChangelogConcurrentCommitTest {
                         case STANDARD, MIXED, BURST, IMAGE -> null;
                         case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
                                 RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT,
-                                RETRY_TSO, RETRY_RESOLUTION ->
+                                RETRY_TSO, RETRY_RESOLUTION, RETRY_RESOLUTION_IMAGE ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -2782,6 +2780,14 @@ class ChangelogConcurrentCommitTest {
                     checkReceiptBoundary(manager, record.getPrepared(), sampled, id,
                             following.get(0).getTransactionId());
                 }
+                if (recovery == Recovery.RETRY_RESOLUTION_IMAGE) {
+                    var loaded = (GlobalTransactionMgr) successor.getGlobalTransactionMgr();
+                    Assertions.assertNotSame(manager, loaded);
+                    manager = loaded;
+                    Mockito.when(elected.getGlobalTransactionMgr()).thenReturn(manager);
+                    Mockito.when(elected.getEpoch()).thenReturn(32L);
+                    retry = ChangelogPublish.retryFromCatalog(elected, db2.getId(), restored.getId(), job.getJobId());
+                }
                 ChangelogSourceWindow fresh = Deencapsulation.invoke(retry, "nextHandoff");
                 Assertions.assertNotNull(fresh);
                 Assertions.assertEquals(sampled.getAfter(), fresh.getAfter());
@@ -2797,7 +2803,6 @@ class ChangelogConcurrentCommitTest {
     private void publishDuringHandoff(Env env, Database db, OlapTable table, Map<Long, Long> after,
             Recovery recovery) throws Exception {
         boolean lateBinding = recovery.lateBinding();
-        var manager = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
         long first = CatalogTestUtil.testPartitionId2;
         long a = table.getPartition(first).getVisibleVersion();
         long b = table.getPartition(SECOND_PARTITION).getVisibleVersion();
@@ -2807,22 +2812,27 @@ class ChangelogConcurrentCommitTest {
         try {
             Deencapsulation.setField(env, "tsoService", clock);
             for (int i = 0; i < 2; i++) {
+                var manager = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
                 long time = 1003L + i;
                 Mockito.doReturn(time).when(clock).getTSO();
                 long id;
                 if (lateBinding) {
                     var coordinator = new TransactionState.TxnCoordinator(
                             TransactionState.TxnSourceType.FE, 0, "localhost", 1);
-                    id = manager.beginTransaction(db.getId(), new ArrayList<>(), "late_during_delivery_" + i,
+                    String prefix = recovery == Recovery.RETRY_RESOLUTION_IMAGE
+                            ? "restore_late_" : "late_during_delivery_";
+                    id = manager.beginTransaction(db.getId(), new ArrayList<>(), prefix + i,
                             coordinator, LoadJobSourceType.BACKEND_STREAMING, 600);
                     Assertions.assertTrue(manager.getTransactionState(db.getId(), id).getTableIdList().isEmpty());
                 } else {
                     id = beginStream(manager, db, table, "during_handoff_" + i);
                 }
                 manager.registerWriteSchema(db.getId(), id, plan(db, table, id));
-                if (recovery == Recovery.RETRY_RESOLUTION) {
+                if (recovery.resolvesStream()) {
                     commitResolvedStream(manager, db, table, id, clock, time, i == 1);
-                    finishMapped(manager, db, table, id, a + i, b + i, false, time, after);
+                    var publisher = recovery == Recovery.RETRY_RESOLUTION_IMAGE
+                            ? restorePendingStream(env, db, table, manager, id, i == 1) : manager;
+                    finishMapped(publisher, db, table, id, a + i, b + i, false, time, after);
                     continue;
                 }
                 if (lateBinding) {
@@ -2883,6 +2893,47 @@ class ChangelogConcurrentCommitTest {
         } finally {
             Deencapsulation.setField(env, "tsoService", original);
         }
+    }
+
+    private GlobalTransactionMgr loadTransactionImage(Env successor, Database db2, OlapTable restored,
+            GlobalTransactionMgr manager) throws Exception {
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var output = new java.io.DataOutputStream(bytes)) {
+            manager.write(output);
+        }
+        var loaded = new GlobalTransactionMgr(successor);
+        loaded.addDatabaseTransactionMgr(db2.getId());
+        loaded.setEditLog(successor.getEditLog());
+        Assertions.assertFalse(restored.isWriteLockHeldByCurrentThread());
+        var data = new java.io.ByteArrayInputStream(bytes.toByteArray());
+        try (var checkpoint = new java.io.DataInputStream(data)) {
+            loaded.readFields(checkpoint);
+            Assertions.assertEquals(-1, checkpoint.read());
+        }
+        return loaded;
+    }
+
+    private GlobalTransactionMgr restorePendingStream(Env env, Database db, OlapTable table,
+            GlobalTransactionMgr manager, long id, boolean multi) throws Exception {
+        var original = manager.getTransactionState(db.getId(), id);
+        var loaded = loadTransactionImage(env, db, table, manager);
+        var state = loaded.getTransactionState(db.getId(), id);
+        Assertions.assertNotSame(original, state);
+        Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+        Assertions.assertEquals(original.getCommitTSO(), state.getCommitTSO());
+        Assertions.assertEquals(original.getChangelogWriteMappings(id), state.getChangelogWriteMappings(id));
+        List<Long> expected = multi ? List.of(CatalogTestUtil.testTableId1, table.getId()) : List.of(table.getId());
+        Assertions.assertEquals(expected, state.getTableIdList());
+        Deencapsulation.setField(env, "globalTransactionMgr", loaded);
+        Assertions.assertSame(loaded, Env.getCurrentGlobalTransactionMgr());
+        // A delayed request resolves its own table list against the new owner before publication.
+        var late = new TLoadTxnCommitRequest();
+        late.setTxnId(id);
+        late.setTbls(List.of(CatalogTestUtil.testTable1));
+        List<Table> resolved = Deencapsulation.invoke(new FrontendServiceImpl(null), "queryLoadCommitTables", late, db);
+        Assertions.assertEquals(List.of(db.getTableOrMetaException(CatalogTestUtil.testTableId1)), resolved);
+        Assertions.assertEquals(expected, state.getTableIdList());
+        return loaded;
     }
 
     private void commitResolvedStream(GlobalTransactionMgr manager, Database db, OlapTable table, long id,
