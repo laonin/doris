@@ -1457,6 +1457,8 @@ protected:
 };
 
 DORIS_TEST_SUITE_CONFIG(ChangelogPairManagerTest) {
+    // The local store has no FileCacheFactory for rowset eviction during drop.
+    config::enable_file_cache = false;
     config::tablet_map_shard_size = 4;
     config::txn_map_shard_size = 1;
     config::txn_shard_size = 1;
@@ -2543,6 +2545,11 @@ class ChangelogEmptyMowTest : public ChangelogPairManagerTest {
 protected:
     void SetUp() override { set_up_pair(true); }
 };
+
+// Suite configuration is keyed by suite name and is not inherited.
+DORIS_TEST_SUITE_CONFIG(ChangelogEmptyMowTest) {
+    config::enable_file_cache = false;
+}
 
 TEST_F(ChangelogEmptyMowTest, RecoverOrderedEmptyEventAfterLostReply) {
     auto base = mgr->get_tablet(101);
