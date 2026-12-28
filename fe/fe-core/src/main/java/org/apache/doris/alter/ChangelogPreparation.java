@@ -71,10 +71,12 @@ import org.apache.thrift.TException;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.PrimitiveIterator;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
@@ -548,6 +550,14 @@ public final class ChangelogPreparation {
         return request.isSetDispatchId() || request.isSetLeaderEpoch() || request.isSetDispatchDbId();
     }
 
+    // Only the bound RPC client checks both the dispatch lookup and the response.
+    // Ordinary source observers cannot certify a handoff of a live stream.
+    private interface HandoffInspector extends ChangelogStagedSchema.PairSender {
+        @Override
+        TChangelogInspectResult inspectSealed(TChangelogInspectRequest request, CommitCheck writers)
+                throws TException;
+    }
+
     static ChangelogStagedSchema.PairSender client(Env env, GenericPool<BackendService.Client> pool) {
         return client(env, pool, null, null);
     }
@@ -558,7 +568,7 @@ public final class ChangelogPreparation {
         // A client bound before activation must never follow a different owner during an RPC.
         ActivationDecision installed = job == null || table == null || job.getJobId() != table.getChangelogPeriodId()
                 ? null : table.captureChangelogActivation(job.getJobId());
-        return new ChangelogStagedSchema.PairSender() {
+        return new HandoffInspector() {
             @Override
             public ChangelogStagedSchema.PairSender bind(OlapTable subject, ChangelogSwitchInfo intent) {
                 return client(env, pool, subject, intent);
@@ -1364,8 +1374,51 @@ public final class ChangelogPreparation {
 
     // A successful base write can still have lost the first batch of staged LSNs. Check the
     // sealed reports on the activation worker, before sampling the clock or taking the table lock.
+    // Local to one inspection, never saved in a cursor or reconstructed from a count.
+    // Re-read every rowset after prefix verification. A stream which is still sealed
+    // has no version and will receive its normal TSO at final commit after installation.
+    private static final class SealedStreams {
+        private final CommitCheck sample;
+        private final Map<Long, Map<Long, TChangelogInspectResult>> reads = new HashMap<>();
+        private final Map<Long, TUniqueId> bases = new HashMap<>();
+        private final Map<Long, TUniqueId> companions = new HashMap<>();
+        private final Set<TUniqueId> tablets = new HashSet<>();
+        private final Set<String> rowsets = new HashSet<>();
+        private boolean rereading;
+
+        private SealedStreams(CommitCheck sample) {
+            this.sample = sample;
+        }
+
+        private boolean observe(long txn, long replica, TChangelogInspectResult result) {
+            if (rereading) {
+                return result.equals(reads.getOrDefault(txn, Map.of()).get(replica));
+            }
+            var copy = result.deepCopy();
+            if (!bases.containsKey(replica) && (!tablets.add(copy.getBaseUid())
+                    || !tablets.add(copy.getCompanionUid()))) {
+                return false;
+            }
+            return bases.computeIfAbsent(replica, k -> copy.getBaseUid()).equals(copy.getBaseUid())
+                    && companions.computeIfAbsent(replica, k -> copy.getCompanionUid()).equals(copy.getCompanionUid())
+                    && rowsets.add(copy.getRowsetId())
+                    && reads.computeIfAbsent(txn, k -> new HashMap<>()).putIfAbsent(replica, copy) == null;
+        }
+
+        private boolean confirm(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
+                ChangelogStagedSchema.PairSender sender, ChangelogInspection.Evidence evidence) {
+            if (rereading || !reads.keySet().equals(sample.getPendingWrites().keySet())
+                    || !evidence.matchesSealedSources(bases, companions, rowsets)) {
+                return false;
+            }
+            rereading = true;
+            return verifyPendingLsns(env, table, job, epoch, sample, sender, this)
+                    && sample.canInspectSealed(job, env.getGlobalTransactionMgr()) && env.getEpoch() == epoch;
+        }
+    }
+
     private static boolean verifyPendingLsns(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
-            CommitCheck writers, ChangelogStagedSchema.PairSender sender) {
+            CommitCheck writers, ChangelogStagedSchema.PairSender sender, SealedStreams sealed) {
         boolean frozen = job.getFrozenCut() != null;
         if (!frozen) {
             sender = sender.bind(table, job);
@@ -1393,7 +1446,8 @@ public final class ChangelogPreparation {
                     read.setVerifyPendingLsns(true);
                     var result = frozen ? sender.inspectSealed(read.deepCopy(), writers)
                             : sender.inspect(read.deepCopy());
-                    if (!ChangelogInspection.matches(read, result)) {
+                    if (!ChangelogInspection.matches(read, result)
+                            || (sealed != null && !sealed.observe(txn, target.getKey(), result))) {
                         return false;
                     }
                 } catch (AnalysisException | TException e) {
@@ -1417,7 +1471,7 @@ public final class ChangelogPreparation {
             return null;
         }
         boolean pending = !writers.getPrecommitted().isEmpty();
-        if (pending && (!verifyPendingLsns(env, table, job, epoch, writers, sender)
+        if (pending && (!verifyPendingLsns(env, table, job, epoch, writers, sender, null)
                 || !ChangelogStagedSchema.isCurrent(env, table, job))) {
             return null;
         }
@@ -1697,12 +1751,13 @@ public final class ChangelogPreparation {
                     && !job.expiredAt(System.currentTimeMillis())
                     && env.isMaster() && env.isReady()
                     && env.getEpoch() == cut.epoch
-                    && env.getGlobalTransactionMgr().recheckChangelogCommits(table, proof.check)
-                            == CommitStatus.BE_UNVERIFIED;
+                    && mayOrder(env.getGlobalTransactionMgr().recheckChangelogCommits(table, proof.check),
+                            proof.check, proof.sealed);
         }
     }
 
-    private static final class ActivationProof {
+    static final class ActivationProof {
+        private final SealedStreams sealed;
         final Env env;
         final OlapTable table;
         final ChangelogStagedSchema staged;
@@ -1710,12 +1765,20 @@ public final class ChangelogPreparation {
         final long planEpoch;
         final AtomicBoolean claimed = new AtomicBoolean();
 
-        ActivationProof(Env env, OlapTable table, ChangelogStagedSchema staged, CommitCheck check) {
+        private ActivationProof(Env env, OlapTable table, ChangelogStagedSchema staged, CommitCheck check,
+                SealedStreams sealed) {
+            this.sealed = sealed;
             this.env = env;
             this.table = table;
             this.staged = staged;
             this.check = check;
             this.planEpoch = table.getChangelogPlanEpoch();
+        }
+
+        boolean stillOrderedFor(ChangelogSwitchInfo job) {
+            return sealed == null ? check.stillClearFor(job)
+                    : sealed.sample == check && sealed.rereading && check.canInspectSealed(job,
+                            env.getGlobalTransactionMgr());
         }
     }
 
@@ -1815,7 +1878,7 @@ public final class ChangelogPreparation {
                     }
                     return draft == null ? slot.accept()
                             : draft.tryInstall(pass.proof.env.getTabletInvertedIndex(),
-                                    new ChangelogStagedSchema.WriteOrder(pass.activation, pass.proof.check, slot,
+                                    new ChangelogStagedSchema.WriteOrder(pass.activation, pass.proof, slot,
                                             () -> canAccept(live)));
                 } finally {
                     table.writeUnlock();
@@ -1879,7 +1942,9 @@ public final class ChangelogPreparation {
         // A long-running writer can hold the same completed window for many visits.
         // Defer historical RPCs only. A new writer set, version or endpoint requires
         // a fresh pass, and this scheduling hint never contributes activation evidence.
-        boolean awaitingWriter = cursor != null && cursor.isComplete() && cursor.getAfter().equals(upper)
+        boolean inspectSealed = check.canInspectSealed(job, env.getGlobalTransactionMgr());
+        boolean awaitingWriter = !inspectSealed && cursor != null && cursor.isComplete()
+                && cursor.getAfter().equals(upper)
                 && !upper.equals(job.getFrozenCut().getCommitted()) && !prior.pinned.isEmpty()
                 && prior.commitStatus == CommitStatus.PENDING_WRITES && !check.getPendingWrites().isEmpty()
                 && prior.cut.pendingWrites.equals(check.getPendingWrites());
@@ -1937,11 +2002,16 @@ public final class ChangelogPreparation {
         // checks even if the same writer was inspected before freezing the cut.
         // This observation cannot certify a version or release a pending writer.
         int sources;
-        if (check.canInspectSealed(job, env.getGlobalTransactionMgr())) {
-            boolean complete = verifyPendingLsns(env, table, job, epoch, check, sender)
+        SealedStreams sealed = null;
+        if (inspectSealed) {
+            SealedStreams observed = candidate && sender instanceof HandoffInspector ? new SealedStreams(check) : null;
+            boolean complete = verifyPendingLsns(env, table, job, epoch, check, sender, observed)
                     && env.getEpoch() == epoch && ChangelogStagedSchema.isCurrent(env, table, job)
                     && check.canInspectSealed(job, env.getGlobalTransactionMgr());
             sources = complete ? check.getProbes().values().stream().mapToInt(p -> p.getTargets().size()).sum() : 0;
+            if (complete) {
+                sealed = observed;
+            }
         } else {
             sources = ChangelogInspection.inspect(env, table, job, check, sender);
         }
@@ -2050,7 +2120,7 @@ public final class ChangelogPreparation {
         } else if (quiet && candidate && requested == acknowledged
                 && requested == job.getPlacement().getPairs().size()
                 && endpoints.keySet().equals(job.getPlacement().getPairs().keySet())
-                && (status == CommitStatus.CHANGED || (status == CommitStatus.BE_UNVERIFIED && !advanced))) {
+                && (status == CommitStatus.CHANGED || (!advanced && mayOrder(status, check, sealed)))) {
             // A commit can become visible during the first prefix RPC. Acknowledge only
             // the frozen range here. Any later version needs independent event receipts.
             CommitCut head = status == CommitStatus.CHANGED
@@ -2136,17 +2206,20 @@ public final class ChangelogPreparation {
             while (true) {
                 // A collecting writer may finish without committing. Always recheck
                 // the complete range against the latest writer generation before activation.
-                boolean moved = status != CommitStatus.BE_UNVERIFIED || !finalCheck.getPendingWrites().isEmpty()
-                        || !stableSample(env, table, job, epoch, finalCheck);
+                boolean moved = !mayOrder(status, finalCheck, sealed)
+                        || !stableSample(env, table, job, epoch, finalCheck, sealed);
                 if (!moved || ready.ordered.isEmpty()) {
                     // An empty first window must be checked even if a commit just arrived.
                     var retained = ready.reread(env, table, job, epoch, finalCheck);
                     if (retained == null) {
                         break;
                     }
-                    if (!moved && stableSample(env, table, job, epoch, finalCheck)) {
+                    if (!moved && stableSample(env, table, job, epoch, finalCheck, sealed)) {
+                        if (sealed != null && !sealed.confirm(env, table, job, epoch, sender, evidence)) {
+                            break;
+                        }
                         var attempt = finishActivation(env, table, job, staged, epoch, finalCheck, cut,
-                                ready.end.getUpper(), evidence, endpoints, retained);
+                                ready.end.getUpper(), evidence, endpoints, retained, sealed);
                         if (!attempt.changed()) {
                             activation = attempt.decision();
                             break;
@@ -2178,6 +2251,8 @@ public final class ChangelogPreparation {
                 }
                 advanced |= !ready.end.getUpper().equals(extension.end.getUpper());
                 ready = extension;
+                // A new generation cannot inherit pending source observations.
+                sealed = null;
                 finalCheck = fresh;
                 cut = extension.extendedCut;
                 status = Verification.expectedStatus(fresh);
@@ -2211,7 +2286,7 @@ public final class ChangelogPreparation {
                 status == CommitStatus.PENDING_WRITES ? check.getProbes().size() : 0,
                 status == CommitStatus.PENDING_WRITES ? sources : 0, published, derived, cut, cursor,
                 activation == null ? pins : endpoints, activation, activation == null ? null
-                        : new ActivationProof(env, table, staged, verifiedBy),
+                        : new ActivationProof(env, table, staged, verifiedBy, sealed),
                 awaitingHead && advanced && status == CommitStatus.CHANGED && !awaitingPublication(cursor, current));
     }
 
@@ -2651,7 +2726,7 @@ public final class ChangelogPreparation {
     private static ActivationAttempt finishActivation(Env env, OlapTable table, ChangelogSwitchInfo job,
             ChangelogStagedSchema staged, long epoch, CommitCheck check, CommitCut cut,
             Map<Long, Long> committed, ChangelogInspection.Evidence evidence,
-            Map<Long, BooleanSupplier> endpoints, Map<Long, Published> retained) {
+            Map<Long, BooleanSupplier> endpoints, Map<Long, Published> retained, SealedStreams sealed) {
         try {
             var coverage = evidence.verify(job, cut, committed, retained);
             if (coverage == null || !staged.checkRollingPlacement(table, job)
@@ -2671,7 +2746,7 @@ public final class ChangelogPreparation {
                 if (status == CommitStatus.CHANGED) {
                     return ActivationAttempt.CHANGED;
                 }
-                if (status != CommitStatus.BE_UNVERIFIED || !matchesVisibleCut(table, job, committed, () -> true)) {
+                if (!mayOrder(status, check, sealed) || !matchesVisibleCut(table, job, committed, () -> true)) {
                     return ActivationAttempt.REJECTED;
                 }
             } finally {
@@ -2685,7 +2760,7 @@ public final class ChangelogPreparation {
             var decision = ActivationDecision.fromCoverage(coverage);
             // The last endpoint checks run outside the lock. Never hand out a stale
             // candidate. An extension must independently prove CHANGED under the lock.
-            return stableSample(env, table, job, epoch, check)
+            return stableSample(env, table, job, epoch, check, sealed)
                     ? new ActivationAttempt(decision, false) : ActivationAttempt.CHANGED;
         } catch (AnalysisException | IllegalArgumentException unavailable) {
             LOG.debug("No activation evidence for changelog job {}", job.getJobId(), unavailable);
@@ -2709,18 +2784,23 @@ public final class ChangelogPreparation {
                 current.get(entry.getKey()).visible >= entry.getValue());
     }
 
+    private static boolean mayOrder(CommitStatus status, CommitCheck check, SealedStreams sealed) {
+        return status == CommitStatus.BE_UNVERIFIED ? check.getPendingWrites().isEmpty()
+                : status == CommitStatus.PENDING_WRITES && sealed != null && sealed.sample == check;
+    }
+
     private static boolean stableSample(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
-            CommitCheck check) {
-        return currentSample(env, table, job, epoch, check, true);
+            CommitCheck check, SealedStreams sealed) {
+        return currentSample(env, table, job, epoch, check, true, sealed);
     }
 
     private static boolean currentSample(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
             CommitCheck check) {
-        return currentSample(env, table, job, epoch, check, false);
+        return currentSample(env, table, job, epoch, check, false, null);
     }
 
     private static boolean currentSample(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
-            CommitCheck check, boolean verifying) {
+            CommitCheck check, boolean verifying, SealedStreams sealed) {
         if (env.getEpoch() != epoch || job.expiredAt(System.currentTimeMillis())
                 || !ChangelogStagedSchema.isCurrent(env, table, job)) {
             return false;
@@ -2734,7 +2814,7 @@ public final class ChangelogPreparation {
             CommitStatus live = env.getGlobalTransactionMgr().recheckChangelogCommits(table, check);
             return table.getChangelogSwitchIntent() == job && env.getEpoch() == epoch
                     && live != null && live != CommitStatus.STALE_JOB
-                    && (!verifying || live == CommitStatus.BE_UNVERIFIED);
+                    && (!verifying || mayOrder(live, check, sealed));
         } catch (AnalysisException e) {
             LOG.debug("Cannot revalidate private event sources for job {}", job.getJobId(), e);
             return false;

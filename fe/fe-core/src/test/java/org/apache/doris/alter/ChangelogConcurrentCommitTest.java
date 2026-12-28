@@ -2064,6 +2064,136 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void sealedStreamCanCommitAfterLiveHandoff() throws Exception {
+        checkStreamHandoff(false, false);
+    }
+
+    @Test
+    void changedRowsetRejectsTheSealedHandoff() throws Exception {
+        checkStreamHandoff(true, false);
+    }
+
+    @Test
+    void newWriterInvalidatesAPreparedStreamHandoff() throws Exception {
+        checkStreamHandoff(false, true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkStreamHandoff(boolean changed, boolean join) throws Exception {
+        boolean enabled = Config.enable_feature_changelog;
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            var prepared = replayPreparation(env, db, table);
+            long id = beginStream(global, db, table, "cross_cut");
+            registerBase(global, db, table, id);
+            long be = CatalogTestUtil.testBackendId1;
+            global.preCommitTransaction2PC(db, List.of(table), id, List.of(
+                    new TabletCommitInfo(CatalogTestUtil.testTabletId2, be),
+                    new TabletCommitInfo(SECOND_TABLET, be)), 1000, null);
+            env.replayChangelogSwitchIntent(prepared.withFrozenCut(500, prepared.getPartitionVersions()));
+            var job = table.getChangelogSwitchIntent();
+            Env leader = Mockito.mock(Env.class);
+            Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
+            Mockito.when(leader.isReady()).thenReturn(true);
+            Mockito.when(leader.isMaster()).thenReturn(true);
+            Mockito.when(leader.getInternalCatalog()).thenReturn(env.getInternalCatalog());
+            Mockito.when(leader.getTabletInvertedIndex()).thenReturn(env.getTabletInvertedIndex());
+            installHandoffBackend(leader);
+            GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+            var client = Mockito.mock(BackendService.Client.class);
+            Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+            var peer = new TNetworkAddress("127.0.0.1", 50233);
+            var reads = new ArrayList<Long>();
+            var prefixes = new ArrayList<Long>();
+            Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
+                TChangelogPairRequest pair = call.getArgument(0);
+                Assertions.assertEquals(TChangelogPairAction.CATCH_UP, pair.getAction());
+                var ask = new TChangelogReplicaLookup().setDispatchId(pair.getDispatchId().deepCopy())
+                        .setLeaderEpoch(pair.getLeaderEpoch()).setBackendId(be).setProcessEpoch(5001L)
+                        .setBaseReplicaId(pair.getBaseReplicaId()).setPathHash(pair.getPathHash());
+                var receipt = ChangelogPreparation.lookupPreparation(peer, ask);
+                Assertions.assertEquals(ask.getDispatchId(), receipt.getDispatchId());
+                prefixes.add(pair.getBaseReplicaId());
+                return new TStatus(TStatusCode.OK);
+            });
+            Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
+                TChangelogInspectRequest read = call.getArgument(0);
+                Assertions.assertEquals(read, handoffReply(peer, read.getDispatch()).getInspection());
+                Assertions.assertTrue(read.isVerifyPendingLsns());
+                Assertions.assertEquals(id, read.getPlan().getWriteTxnId());
+                Assertions.assertFalse(read.isSetCommitTso() || read.isSetVisibleVersion());
+                long replica = read.getBaseReplicaId();
+                reads.add(replica);
+                var observed = read.deepCopy();
+                observed.unsetDispatch();
+                String rowset = (changed && reads.size() == 4 ? "changed-" : "pending-") + replica;
+                return new TChangelogInspectResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(observed)
+                        .setBaseUid(new TUniqueId(1, replica)).setCompanionUid(new TUniqueId(2, replica))
+                        .setLoadId(new TUniqueId(3, id)).setRowsetId(rowset);
+            });
+            var pass = ChangelogPreparation.resume(leader, table, ChangelogPreparation.client(leader, pool));
+            Assertions.assertNotNull(pass);
+            Assertions.assertEquals(ChangelogWritePlan.CommitStatus.PENDING_WRITES, pass.commitStatus);
+            Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
+            Assertions.assertEquals(job.getPlacement().getPairs().keySet(), Set.copyOf(prefixes));
+            Assertions.assertEquals(4, reads.size(), "missing sealed stream reread");
+            Assertions.assertEquals(Set.copyOf(prefixes), Set.copyOf(reads.subList(0, 2)));
+            Assertions.assertEquals(Set.copyOf(prefixes), Set.copyOf(reads.subList(2, 4)));
+            Config.enable_feature_changelog = true;
+            if (changed) {
+                Assertions.assertNull(pass.prepareActivation());
+            } else {
+                var detached = pass.prepareActivation();
+                Assertions.assertNotNull(detached);
+                var queue = new LinkedBlockingQueue<EditLog.EditLogItem>();
+                if (join) {
+                    beginStream(global, db, table, "arrived_after_verification");
+                    Assertions.assertNull(detached.tryHandoff(queue));
+                    ChangelogActivationDecisionTest.drain(queue, null);
+                } else {
+                    var accepted = detached.tryHandoff(queue);
+                    Assertions.assertNotNull(accepted);
+                    ChangelogActivationDecisionTest.drain(queue, accepted);
+                    Assertions.assertTrue(table.hasPendingChangelogIntent());
+                    ChangelogActivationDecisionTest.confirm(accepted);
+                    Assertions.assertNotNull(table.captureChangelogActivation(job.getJobId()));
+                }
+            }
+            boolean active = !changed && !join;
+            Assertions.assertEquals(active, table.hasChangelog());
+            var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
+            Mockito.when(clock.getTSO()).thenReturn(1000L);
+            var oldClock = env.getTSOService();
+            Deencapsulation.setField(env, "tsoService", clock);
+            try {
+                global.commitTransaction2PC(db, List.of(table), id, 1000);
+            } finally {
+                Deencapsulation.setField(env, "tsoService", oldClock);
+            }
+            var txn = global.getTransactionState(db.getId(), id);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
+            finishBase(global, db, table, id);
+            if (active) {
+                var source = txn.getPublishedChangelogSource(job);
+                Assertions.assertNotNull(source);
+                Assertions.assertEquals(1000L, source.getCommitTso());
+                Assertions.assertEquals(job.getPartitionVersions().keySet(), source.getVersions().keySet());
+                for (var part : source.getVersions().entrySet()) {
+                    Assertions.assertEquals(job.getPartitionVersions().get(part.getKey()) + 1, part.getValue());
+                }
+            }
+        } finally {
+            Config.enable_feature_changelog = enabled;
+        }
+    }
+
+    @Test
     void frozenCutRechecksEverySealedStreamReplica() throws Exception {
         checkSealedStream(true, false);
     }

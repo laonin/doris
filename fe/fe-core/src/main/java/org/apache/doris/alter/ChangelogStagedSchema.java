@@ -117,14 +117,14 @@ public final class ChangelogStagedSchema {
     // with its checked decision. A caller holding just an image cannot install it live.
     public static final class WriteOrder {
         private final ActivationDecision decision;
-        private final CommitCheck check;
+        private final ChangelogPreparation.ActivationProof proof;
         private final EditLog.ActivationSlot slot;
         private final BooleanSupplier canAccept;
 
-        WriteOrder(ActivationDecision decision, CommitCheck check, EditLog.ActivationSlot slot,
-                BooleanSupplier canAccept) {
+        WriteOrder(ActivationDecision decision, ChangelogPreparation.ActivationProof proof,
+                EditLog.ActivationSlot slot, BooleanSupplier canAccept) {
             this.decision = decision;
-            this.check = check;
+            this.proof = proof;
             this.slot = slot;
             this.canAccept = canAccept;
         }
@@ -143,7 +143,7 @@ public final class ChangelogStagedSchema {
         }
 
         public EditLog.EditLogItem tryAccept() {
-            return isPending() && canAccept.getAsBoolean() && check.stillClearFor(decision.getPrepared())
+            return isPending() && canAccept.getAsBoolean() && proof.stillOrderedFor(decision.getPrepared())
                     ? slot.accept() : null;
         }
     }

@@ -131,6 +131,22 @@ public final class ChangelogInspection {
             this.owner = owner;
         }
 
+        // Pending streams cannot reuse a rowset in the prefix or change the identity of a
+        // replica already inspected in this pass. No pending version enters the visible range.
+        boolean matchesSealedSources(Map<Long, TUniqueId> bases, Map<Long, TUniqueId> companions,
+                Set<String> pending) {
+            for (var entry : bases.entrySet()) {
+                long id = entry.getKey();
+                if (!entry.getValue().equals(baseUids.getOrDefault(id, entry.getValue()))
+                        || !companions.get(id).equals(companionUids.getOrDefault(id, companions.get(id)))
+                        || (!baseUids.containsKey(id) && (tablets.contains(entry.getValue())
+                                || tablets.contains(companions.get(id))))) {
+                    return false;
+                }
+            }
+            return pending.stream().noneMatch(rowsetIds::contains);
+        }
+
         boolean confirmPrefix(long replica, long version, ChangelogStagedSchema.PairSender sender)
                 throws AnalysisException, TException {
             ReplicaPair pair = owner.getPlacement().getPairs().get(replica);
