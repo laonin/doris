@@ -2444,11 +2444,16 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_BETWEEN);
     }
 
+    @Test
+    void onlyTheInstalledCompanionReportCanAdvanceTheRecoveredHandoff() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_REPORT);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
         RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO, RETRY_RESOLUTION,
-        RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE, RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN;
+        RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE, RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT;
 
         boolean restoresImage() {
             return this == RETRY_RESOLUTION_IMAGE || this == RETRY_PRECOMMIT_IMAGE;
@@ -2496,7 +2501,7 @@ class ChangelogConcurrentCommitTest {
             boolean delivery = recovery == Recovery.RETRY_DELIVERY || recovery == Recovery.RETRY_LEADER
                     || recovery == Recovery.RETRY_BACKEND || recovery == Recovery.RETRY_MOVED
                     || recovery == Recovery.RETRY_REVOKED || recovery == Recovery.RETRY_BETWEEN
-                    || recovery.writesDuringDelivery();
+                    || recovery == Recovery.RETRY_REPORT || recovery.writesDuringDelivery();
             boolean nativeGap = recovery == Recovery.NATIVE_GAP || recovery == Recovery.ASYMMETRIC
                     || recovery == Recovery.RETRY_CATALOG || delivery || twoBehind;
             int lag = twoBehind ? 2 : 1;
@@ -2682,7 +2687,7 @@ class ChangelogConcurrentCommitTest {
                         case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
                                 RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT,
                                 RETRY_TSO, RETRY_RESOLUTION, RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE,
-                                RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN ->
+                                RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -2822,6 +2827,9 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(sampled.getUpper(), fresh.getUpper());
                 Assertions.assertEquals(Set.of(id), manager.readChangelogWindow(record.getPrepared(), fresh)
                         .getOrdered().keySet());
+                if (recovery == Recovery.RETRY_REPORT) {
+                    checkCompanionReport(db2, restored, record.getDecision().getCompanionIndexId(), retry, fresh);
+                }
             }
         } finally {
             Config.enable_feature_changelog = enabled;
@@ -3089,6 +3097,7 @@ class ChangelogConcurrentCommitTest {
             org.junit.jupiter.api.function.Executable write)
             throws Exception {
         boolean concurrent = recovery.writesDuringDelivery();
+        boolean lostReply = recovery == Recovery.RETRY_DELIVERY || recovery == Recovery.RETRY_REPORT || concurrent;
         boolean relocate = recovery == Recovery.RETRY_MOVED;
         boolean between = recovery == Recovery.RETRY_BETWEEN;
         boolean revoke = recovery == Recovery.RETRY_REVOKED || between;
@@ -3248,7 +3257,7 @@ class ChangelogConcurrentCommitTest {
             } finally {
                 moved.forEach(Replica::setPathHash);
             }
-        } else if (recovery == Recovery.RETRY_DELIVERY || concurrent) {
+        } else if (lostReply) {
             Assertions.assertNotNull(lost);
             Assertions.assertFalse(lost.confirmed());
             Assertions.assertEquals(source, lost.transaction());
@@ -3262,7 +3271,7 @@ class ChangelogConcurrentCommitTest {
             }
             Assertions.assertEquals(ChangelogPublish.Progress.COMPLETE, retry.attemptBackend(pool));
         }
-        boolean sameOwner = recovery == Recovery.RETRY_DELIVERY || concurrent || relocate || revoke;
+        boolean sameOwner = lostReply || relocate || revoke;
         for (int count : published.values()) {
             Assertions.assertEquals(sameOwner ? 1 : 2, count);
         }
@@ -3285,6 +3294,43 @@ class ChangelogConcurrentCommitTest {
         Assertions.assertEquals(published.keySet(), Set.copyOf(deliveries.subList(sent, sent + 2)));
         Assertions.assertEquals(published.keySet(), durable.keySet());
         Assertions.assertEquals(2, durable.size());
+    }
+
+    private void checkCompanionReport(Database db, OlapTable table, long indexId, ChangelogPublish.Retry retry,
+            ChangelogSourceWindow before) throws Exception {
+        long be = CatalogTestUtil.testBackendId1;
+        var tablet = table.getPartition(SECOND_PARTITION).getIndex(indexId).getTablets().get(0);
+        var replica = tablet.getReplicaByBackendId(be);
+        long expected = before.getAfter().get(SECOND_PARTITION);
+        Assertions.assertEquals(expected, replica.getVersion());
+        var info = new org.apache.doris.thrift.TTabletInfo().setTabletId(tablet.getId())
+                .setSchemaHash(table.getSchemaHashByIndexId(indexId)).setVersion(expected + 1)
+                .setVersionHash(0).setDataSize(0).setRowCount(0).setPartitionId(SECOND_PARTITION)
+                .setReplicaId(replica.getId()).setPathHash(replica.getPathHash());
+        // A report from a previous physical replica can arrive after a new leader
+        // has reattached the staged event. Exercise the real tablet sync path.
+        var pending = com.google.common.collect.LinkedListMultimap.<Long, Long>create();
+        pending.put(db.getId(), tablet.getId());
+        long stamp = Env.getCurrentSystemInfo().getBackendReportVersion(be);
+        for (var old : List.of(info.deepCopy().setReplicaId(replica.getId() + 1),
+                info.deepCopy().setPartitionId(CatalogTestUtil.testPartitionId2),
+                info.deepCopy().setTabletId(SECOND_TABLET), info.deepCopy().setUsed(false),
+                info.deepCopy().setPathHash(replica.getPathHash() + 1), info)) {
+            var report = new org.apache.doris.thrift.TTablet().setTabletInfos(List.of(old));
+            Deencapsulation.invoke(org.apache.doris.master.ReportHandler.class, "sync",
+                    Map.of(tablet.getId(), report), pending, be, stamp);
+            ChangelogSourceWindow next = Deencapsulation.invoke(retry, "nextHandoff");
+            Assertions.assertNotNull(next);
+            if (old != info) {
+                Assertions.assertEquals(expected, replica.getVersion(), "foreign companion report moved cursor");
+                Assertions.assertEquals(before.getAfter(), next.getAfter());
+            } else {
+                Assertions.assertEquals(expected + 1, replica.getVersion());
+                Assertions.assertEquals(before.getUpper().get(SECOND_PARTITION), next.getAfter().get(SECOND_PARTITION));
+                long first = CatalogTestUtil.testPartitionId2;
+                Assertions.assertEquals(before.getAfter().get(first), next.getAfter().get(first));
+            }
+        }
     }
 
     private void checkReceiptBoundary(GlobalTransactionMgr manager, ChangelogSwitchInfo job,

@@ -897,6 +897,18 @@ public class ReportHandler extends Daemon {
                             continue;
                         }
 
+                        // A new leader resumes staged delivery from the companion's reported
+                        // continuous version. A delayed report for a different physical replica
+                        // must not acknowledge that event, even when the schema still matches.
+                        if (index.isChangelog() && olapTable.getChangelogPeriodId() > 0
+                                && (tabletInfo.getTabletId() != tabletId
+                                || !tabletInfo.isSetReplicaId() || tabletInfo.getReplicaId() != replica.getId()
+                                || !tabletInfo.isSetPartitionId() || tabletInfo.getPartitionId() != partitionId
+                                || !tabletInfo.isSetPathHash() || tabletInfo.getPathHash() != replica.getPathHash()
+                                || (tabletInfo.isSetUsed() && !tabletInfo.isUsed()))) {
+                            continue;
+                        }
+
                         long metaVersion = replica.getVersion();
                         long backendVersion = tabletInfo.getVersion();
                         boolean needSync = false;
