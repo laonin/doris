@@ -36,6 +36,10 @@ namespace doris {
 
 enum class ColumnFamilyIndex;
 
+namespace meta_snapshot {
+struct OptionalEntry;
+} // namespace meta_snapshot
+
 class OlapMeta final {
 public:
     struct BatchEntry {
@@ -55,7 +59,8 @@ public:
 
     Status get_snapshot(ColumnFamilyIndex column_family_index, const std::vector<std::string>& keys,
                         const std::string& absent_key, std::vector<std::string>* values,
-                        bool allow_checkpointed_rowset = false);
+                        bool allow_checkpointed_rowset = false,
+                        meta_snapshot::OptionalEntry* extra = nullptr);
 
     bool key_may_exist(ColumnFamilyIndex column_family_index, const std::string& key,
                        std::string* value);

@@ -315,12 +315,8 @@ static Status read_cleanup_header(DataDir* dir, const ChangelogPairPB& pair, Tab
 // The synchronous record contains only the verified decision. Never serialize a
 // snapshot of the entire base while another writer can advance it. Only a cold
 // directory load may fold this record into an existing physical header.
-static constexpr std::string_view ACTIVATION_PREFIX = "changelog_activation_v1_";
-
-static std::string activation_key(const ChangelogPairPB& pair, const PUniqueId& uid) {
-    return fmt::format("{}{}_{}_{}_{}_{}", ACTIVATION_PREFIX, pair.base_tablet_id(), uid.hi(),
-                       uid.lo(), pair.job_id(), pair.period_id());
-}
+using changelog_pair::ACTIVATION_PREFIX;
+using changelog_pair::activation_key;
 
 static bool activation_identity(const ChangelogPairPB& p, const TabletMetaPB& a,
                                 const TabletMetaPB& b) {

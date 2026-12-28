@@ -19,22 +19,41 @@
 
 #include <rocksdb/db.h>
 
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace doris::meta_snapshot {
+
+// Read an optional, independently persisted record at the same sequence as the
+// required keys. A stored empty value is distinct from a missing key.
+struct OptionalEntry {
+    std::string key;
+    std::optional<std::string> value;
+};
 
 // One MultiGet sees a single sequence number across keys, including under concurrent writes.
 // Do not expose arbitrary values for missing keys or retain an earlier successful observation.
 inline rocksdb::Status read(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
                             const std::vector<std::string>& keys, const std::string& absent_key,
                             std::vector<std::string>* values,
-                            bool allow_checkpointed_rowset = false) {
+                            bool allow_checkpointed_rowset = false,
+                            OptionalEntry* extra = nullptr) {
     values->clear();
+    if (extra) {
+        extra->value.reset();
+        if (extra->key.empty()) {
+            return rocksdb::Status::InvalidArgument("Empty optional metadata key");
+        }
+    }
     if (!family || keys.empty() || absent_key.empty()) {
         return rocksdb::Status::InvalidArgument("Missing metadata family or keys");
     }
     std::vector<rocksdb::Slice> slices(keys.begin(), keys.end());
+    if (extra) {
+        slices.emplace_back(extra->key);
+    }
     slices.emplace_back(absent_key);
     std::vector<rocksdb::ColumnFamilyHandle*> families(slices.size(), family);
     std::vector<std::string> result;
@@ -58,6 +77,14 @@ inline rocksdb::Status read(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family
     }
     if (!statuses.back().IsNotFound()) {
         return statuses.back();
+    }
+    if (extra) {
+        const auto& status = statuses[keys.size()];
+        if (status.ok()) {
+            extra->value = std::move(result[keys.size()]);
+        } else if (!status.IsNotFound()) {
+            return status;
+        }
     }
     result.resize(count);
     values->swap(result);

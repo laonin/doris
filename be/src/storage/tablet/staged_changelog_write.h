@@ -17,12 +17,15 @@
 
 #pragma once
 
+#include <fmt/format.h>
 #include <gen_cpp/descriptors.pb.h>
 
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "storage/tablet/changelog_pair.h"
@@ -30,6 +33,43 @@
 #include "storage/tablet/staged_rowset.h"
 
 namespace doris::changelog_pair {
+
+inline constexpr std::string_view ACTIVATION_PREFIX = "changelog_activation_v1_";
+
+inline std::string activation_key(const ChangelogPairPB& pair, const PUniqueId& uid) {
+    return fmt::format("{}{}_{}_{}_{}_{}", ACTIVATION_PREFIX, pair.base_tablet_id(), uid.hi(),
+                       uid.lo(), pair.job_id(), pair.period_id());
+}
+
+// A synced decision can precede the next tablet checkpoint. Project it only
+// onto the local inspection copy. capture_visible must still check both physical
+// headers, the activation boundary, the exact mapping and the original rowset.
+inline bool project_inspection_owner(const std::optional<std::string>& decision,
+                                     const ChangelogPairPB& pair, TabletMetaPB* base) {
+    if (!decision) {
+        return true;
+    }
+    ChangelogPairPB published;
+    const auto& tag = base->changelog_pair();
+    if (!published.ParseFromString(*decision) || !published.has_activation() ||
+        published.phase() != ChangelogPairPB::PUBLISHED || !matches(published, pair) ||
+        !matches(published, tag) ||
+        !same_id(published.activation().base_uid(), base->tablet_uid()) ||
+        base->tablet_id() != published.base_tablet_id()) {
+        return false;
+    }
+    if (tag.phase() == ChangelogPairPB::PUBLISHED) {
+        return base->changelog_tablet_id() == published.companion_tablet_id() &&
+               tag.SerializeAsString() == published.SerializeAsString();
+    }
+    if (tag.phase() != ChangelogPairPB::PREPARED || tag.has_activation() ||
+        base->changelog_tablet_id() != 0) {
+        return false;
+    }
+    base->set_changelog_tablet_id(published.companion_tablet_id());
+    *base->mutable_changelog_pair() = std::move(published);
+    return true;
+}
 
 // The receipt is part of the rowset header, not a second independently
 // committed key. A foreign, compacted or unstamped rowset is never disposable

@@ -315,6 +315,125 @@ TEST_F(StagedWriteSourceTest, OriginalStagedSinkCanBeInspectedAfterActivation) {
     EXPECT_FALSE(visible(12, 502));
 }
 
+TEST_F(StagedWriteSourceTest, SyncedActivationAndSourceShareOneMetadataSnapshot) {
+    plan.set_source_period_id(0);
+    rows.clear_staged_changelog();
+    ASSERT_TRUE(bind_staged_rowset(plan, 4, &rows));
+    const auto original = capture();
+    ASSERT_TRUE(original);
+    rows.set_rowset_state(VISIBLE);
+    rows.set_start_version(11);
+    rows.set_end_version(11);
+    rows.mutable_commit_tso()->set_start_tso(500);
+    rows.mutable_commit_tso()->set_end_tso(500);
+    auto published = pair;
+    published.set_phase(ChangelogPairPB::PUBLISHED);
+    auto* cut = published.mutable_activation();
+    cut->set_version(2);
+    cut->set_db_id(plan.db_id());
+    cut->set_table_id(plan.table_id());
+    cut->set_partition_id(rows.partition_id());
+    cut->set_backend_id(9);
+    cut->set_source_period_id(0);
+    cut->set_base_schema_hash(base.schema_hash());
+    cut->set_base_index_id(plan.source_index_id());
+    cut->set_companion_index_id(plan.companion_index_id());
+    cut->set_frozen(10);
+    cut->set_committed(10);
+    cut->set_start_tso(500);
+    *cut->mutable_base_uid() = base.tablet_uid();
+    *cut->mutable_companion_uid() = companion.tablet_uid();
+    *cut->mutable_mapping() = plan.mapping();
+
+    std::string path = testing::TempDir() + "staged-switch-XXXXXX";
+    ASSERT_NE(nullptr, mkdtemp(path.data()));
+    rocksdb::Options options;
+    options.create_if_missing = true;
+    options.max_background_jobs = 1;
+    rocksdb::DB* raw = nullptr;
+    ASSERT_TRUE(rocksdb::DB::Open(options, path, &raw).ok());
+    std::unique_ptr<rocksdb::DB> db(raw);
+    const std::vector<std::string> keys {"base", "child", "rows"};
+    meta_snapshot::OptionalEntry decision {activation_key(pair, base.tablet_uid()), std::nullopt};
+    EXPECT_EQ("changelog_activation_v1_12_70_80_40_40", decision.key);
+    rocksdb::WriteOptions sync;
+    sync.sync = true;
+    rocksdb::WriteBatch initial;
+    initial.Put(keys[0], base.SerializeAsString());
+    initial.Put(keys[1], companion.SerializeAsString());
+    initial.Put(keys[2], rows.SerializeAsString());
+    initial.Put(decision.key, published.SerializeAsString());
+    ASSERT_TRUE(db->Write(sync, &initial).ok());
+    db.reset();
+    options.create_if_missing = false;
+    raw = nullptr;
+    ASSERT_TRUE(rocksdb::DB::Open(options, path, &raw).ok());
+    db.reset(raw);
+
+    std::vector<std::string> values;
+    auto snapshot = [&] {
+        return meta_snapshot::read(*db, db->DefaultColumnFamily(), keys, "partial", &values, true,
+                                   &decision);
+    };
+    auto inspect = [&]() -> std::optional<StagedWriteSource> {
+        TabletMetaPB owner;
+        TabletMetaPB target;
+        RowsetMetaPB selected;
+        if (!snapshot().ok() || !owner.ParseFromString(values[0]) ||
+            !target.ParseFromString(values[1]) ||
+            !project_inspection_owner(decision.value, pair, &owner) ||
+            owner.changelog_pair().SerializeAsString() != published.SerializeAsString() ||
+            !StagedWriteSource::visible_rows(owner, values, 11, rows.rowset_id_v2(), &selected)) {
+            return std::nullopt;
+        }
+        return StagedWriteSource::capture_visible(plan, pair, 5, -70, owner, target, selected, 11,
+                                                  500);
+    };
+    ASSERT_EQ(original, inspect());
+    EXPECT_EQ(base.SerializeAsString(), values[0]);
+    ASSERT_EQ(3, values.size());
+    ASSERT_TRUE(db->Put(sync, "partial", "conflict").ok());
+    EXPECT_TRUE(snapshot().IsAborted());
+    EXPECT_FALSE(decision.value);
+    EXPECT_TRUE(values.empty());
+    ASSERT_TRUE(db->Delete(sync, "partial").ok());
+    ASSERT_TRUE(db->Delete(sync, decision.key).ok());
+    EXPECT_FALSE(inspect());
+    EXPECT_FALSE(decision.value);
+    ASSERT_TRUE(db->Put(sync, decision.key, "").ok());
+    EXPECT_FALSE(inspect());
+    ASSERT_TRUE(decision.value);
+    EXPECT_TRUE(decision.value->empty());
+    auto conflict = published;
+    conflict.mutable_activation()->mutable_base_uid()->set_lo(123);
+    ASSERT_TRUE(db->Put(sync, decision.key, conflict.SerializeAsString()).ok());
+    EXPECT_FALSE(inspect());
+    auto folded = base;
+    *folded.add_rs_metas() = rows;
+    *folded.mutable_changelog_pair() = published;
+    folded.set_changelog_tablet_id(pair.companion_tablet_id());
+    rocksdb::WriteBatch update;
+    update.Put(keys[0], folded.SerializeAsString());
+    update.Delete(keys[2]);
+    update.Put(decision.key, published.SerializeAsString());
+    ASSERT_TRUE(db->Write(sync, &update).ok());
+    ASSERT_EQ(original, inspect());
+    ASSERT_EQ(2, values.size());
+    conflict = published;
+    conflict.mutable_activation()->set_start_tso(499);
+    ASSERT_TRUE(db->Put(sync, decision.key, conflict.SerializeAsString()).ok());
+    EXPECT_FALSE(inspect());
+    ASSERT_TRUE(db->Delete(sync, decision.key).ok());
+    EXPECT_EQ(original, inspect());
+    EXPECT_FALSE(decision.value);
+    ASSERT_TRUE(db->Delete(sync, keys[1]).ok());
+    EXPECT_TRUE(snapshot().IsNotFound());
+    EXPECT_TRUE(values.empty());
+    EXPECT_FALSE(decision.value);
+    db.reset();
+    ASSERT_TRUE(rocksdb::DestroyDB(path, options).ok());
+}
+
 TEST_F(StagedWriteSourceTest, ReloadedMetadataPreservesIdentityOnly) {
     auto frozen = capture();
     ASSERT_TRUE(frozen);

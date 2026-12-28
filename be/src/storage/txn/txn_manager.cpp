@@ -47,6 +47,7 @@
 #include "storage/changelog.h"
 #include "storage/data_dir.h"
 #include "storage/iterators.h"
+#include "storage/meta_snapshot.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
 #include "storage/olap_meta.h"
@@ -1244,14 +1245,23 @@ Status TxnManager::_inspect_staged_write(
     // Check the durable marker at the same sequence number as the pending rowset.
     auto partial = fmt::format("{}{}_{}_{}", PARTIAL_UPDATE_INFO_PREFIX, pair.base_tablet_id(),
                                partition_id, txn_id);
+    meta_snapshot::OptionalEntry decision;
+    if (inspection_backend > 0) {
+        decision.key = changelog_pair::activation_key(pair, uid.to_proto());
+    }
     RETURN_IF_ERROR(meta->get_snapshot(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, keys, partial,
-                                       &values, pinned != nullptr));
+                                       &values, pinned != nullptr,
+                                       inspection_backend > 0 ? &decision : nullptr));
     TabletMetaPB source;
     TabletMetaPB destination;
     RowsetMetaPB rows;
     if (values.size() < 2 || !source.ParseFromString(values[0]) ||
         !destination.ParseFromString(values[1])) {
         return Status::Aborted("Unreadable staged changelog headers");
+    }
+    if (inspection_backend > 0 &&
+        !changelog_pair::project_inspection_owner(decision.value, pair, &source)) {
+        return Status::Aborted("Conflicting staged changelog activation decision");
     }
     const bool decoded = pinned ? changelog_pair::StagedWriteSource::visible_rows(
                                          source, values, version, rowset_id.to_string(), &rows)
@@ -1352,8 +1362,7 @@ Status TxnManager::_inspect_staged_write(
             return Status::Aborted("Staged changelog source changed during inspection");
         }
         if (inspection_backend > 0) {
-            // During activation the synced decision may precede its folded disk header.
-            // Leave this source unconfirmed until both agree, without waiting on writers.
+            // A synced decision alone does not establish that the live owner has switched.
             const auto& live = base->tablet_meta()->changelog_pair();
             if (!live || live->SerializeAsString() != source.changelog_pair().SerializeAsString() ||
                 base->tablet_meta()->changelog_tablet_id() != source.changelog_tablet_id()) {
