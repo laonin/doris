@@ -2630,7 +2630,7 @@ public final class ChangelogPreparation {
             return delayed == check.getProbes().keySet().stream().anyMatch(id -> !check.isPrecommitted(id));
         }
 
-        private static boolean reconcileSealedWriters(Env env, ChangelogSwitchInfo job,
+        private static boolean reconcilePendingWriters(Env env, ChangelogSwitchInfo job,
                 CommitCheck original, CommitCheck fresh) {
             var previous = original.getPendingWrites().keySet();
             var remaining = fresh.getPrecommitted();
@@ -2727,8 +2727,11 @@ public final class ChangelogPreparation {
             }
             if (pendingRefresh && (delayed || !(sender instanceof HandoffInspector)
                     || !fresh.getPrecommitted().equals(fresh.getPendingWrites().keySet())
-                    || !canVerifyPrefix(original) || !fresh.canInspectSealed(job, env.getGlobalTransactionMgr())
-                    || !reconcileSealedWriters(env, job, original, fresh))) {
+                    || !canVerifyPrefix(original) || !fresh.canInspectSealed(job, env.getGlobalTransactionMgr()))) {
+                return null;
+            }
+            // Even when the last writer left, an unchanged visible range is not a rollback receipt.
+            if (unchanged && !reconcilePendingWriters(env, job, original, fresh)) {
                 return null;
             }
             Verification next = collect(env, table, job, epoch, fresh, previous, upper);

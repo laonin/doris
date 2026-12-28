@@ -2413,7 +2413,31 @@ class ChangelogConcurrentCommitTest {
     }
 
     private enum PeerRollback {
-        NONE, RETAINED, EXPIRED
+        NONE, RETAINED, EXPIRED, LAST_RETAINED, LAST_EXPIRED
+    }
+
+    @Test
+    void expiredFinalRollbackCannotCertifyHistory() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 0, 0,
+                ChangelogWritePlan.Status.COLLECTING, PeerRollback.LAST_EXPIRED);
+    }
+
+    @Test
+    void expiredLateBindingRollbackCannotCertifyHistory() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 0, 0,
+                ChangelogWritePlan.Status.MAY_JOIN, PeerRollback.LAST_EXPIRED);
+    }
+
+    @Test
+    void retainedFinalRollbackAllowsFreshVerification() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 0, 0,
+                ChangelogWritePlan.Status.COLLECTING, PeerRollback.LAST_RETAINED);
+    }
+
+    @Test
+    void retainedLateBindingRollbackAllowsFreshVerification() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 0, 0,
+                ChangelogWritePlan.Status.MAY_JOIN, PeerRollback.LAST_RETAINED);
     }
 
     @Test
@@ -2506,7 +2530,8 @@ class ChangelogConcurrentCommitTest {
             if (reusedPartitions != null && overlapAt == 0 && publishAtRead == 0) {
                 earlier.set(publishWhileSealed(env, global, db, table, job));
             }
-            long abortId = rollback == PeerRollback.NONE ? -1 : beginStream(global, db, table, "other_writer");
+            boolean last = rollback == PeerRollback.LAST_EXPIRED || rollback == PeerRollback.LAST_RETAINED;
+            long abortId = last || rollback == PeerRollback.NONE ? -1 : beginStream(global, db, table, "other_writer");
             if (abortId > 0) {
                 registerBase(global, db, table, abortId);
                 Assertions.assertEquals(Set.of(id, abortId), global.inspectChangelogCommits(job)
@@ -2599,7 +2624,21 @@ class ChangelogConcurrentCommitTest {
                     sealForHandoff(global, db, table, next, be);
                     Assertions.assertEquals(Set.of(id, next), global.inspectChangelogCommits(job).getPrecommitted());
                 }
-                if (sealFrom != null && history.size() == (lateJoin ? 2 : 1)) {
+                boolean transition = sealFrom != null && history.size() == (lateJoin ? 2 : 1);
+                if (transition && last) {
+                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                    Assertions.assertEquals(Map.of(id, sealFrom),
+                            global.inspectChangelogCommits(job).getPendingWrites());
+                    global.abortTransaction(db.getId(), id, "last writer aborted");
+                    var aborted = global.getTransactionState(db.getId(), id);
+                    Assertions.assertEquals(TransactionStatus.ABORTED, aborted.getTransactionStatus());
+                    Assertions.assertNull(aborted.getPublishedChangelogSource(job));
+                    if (rollback == PeerRollback.LAST_EXPIRED) {
+                        global.cleanLabel(db.getId(), "cross_cut", false);
+                        Assertions.assertNull(global.getTransactionState(db.getId(), id));
+                    }
+                    Assertions.assertTrue(global.inspectChangelogCommits(job).getPendingWrites().isEmpty());
+                } else if (transition) {
                     Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
                     Assertions.assertTrue(reads.isEmpty(), "open stream must not grant replica inspection");
                     Assertions.assertEquals(sealFrom, global.inspectChangelogCommits(job).getPendingWrites().get(id));
@@ -2633,6 +2672,18 @@ class ChangelogConcurrentCommitTest {
             });
             var pass = ChangelogPreparation.resume(leader, table, ChangelogPreparation.client(leader, pool));
             Assertions.assertNotNull(pass);
+            if (last) {
+                Assertions.assertEquals(2, history.size());
+                Assertions.assertEquals(job.getPlacement().getPairs().keySet(), Set.copyOf(history));
+                Assertions.assertTrue(reads.isEmpty());
+                if (rollback == PeerRollback.LAST_EXPIRED) {
+                    Assertions.assertNull(pass.prepareActivation(), "missing last rollback proof");
+                } else {
+                    Assertions.assertNotNull(pass.prepareActivation());
+                }
+                Assertions.assertFalse(table.hasChangelog());
+                return;
+            }
             if (newcomerAt > 0) {
                 Assertions.assertEquals(2, history.size(), "a new writer must not duplicate the visible prefix");
                 Assertions.assertEquals(10, inspected.size(), "new stream deferred both sealed writes");

@@ -5897,6 +5897,10 @@ class ChangelogStagedSchemaTest {
     private ChangelogWritePlan.CommitCheck finishWithoutNewVersion(EventPass pass) throws Exception {
         var manager = pass.env.getGlobalTransactionMgr();
         var fresh = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        // The two-page recheck models a retained rollback, not just a missing pending entry.
+        TransactionState aborted = writer(1172L);
+        aborted.setTransactionStatus(TransactionStatus.ABORTED);
+        Mockito.when(manager.getTransactionState(pass.job.getDbId(), 1172L)).thenReturn(aborted);
         Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of(1172L, ChangelogWritePlan.Status.COLLECTING));
         Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
                 .thenAnswer(call -> pass.calls.size() >= 3
@@ -5906,6 +5910,30 @@ class ChangelogStagedSchemaTest {
         Mockito.when(manager.inspectChangelogCommits(pass.job)).thenAnswer(call ->
                 pass.calls.size() >= 3 ? fresh : pass.check);
         return fresh;
+    }
+
+    @Test
+    void swappedAbortCannotRetireTheLastPendingWriter() throws Exception {
+        refuseUnprovenDeparture(1173L, TransactionStatus.ABORTED);
+    }
+
+    @Test
+    void preparedLastWriterIsNotAConfirmedRollback() throws Exception {
+        refuseUnprovenDeparture(1172L, TransactionStatus.PREPARE);
+    }
+
+    private void refuseUnprovenDeparture(long returnedId, TransactionStatus status) throws Exception {
+        EventPass pass = completedTwoPages();
+        finishWithoutNewVersion(pass);
+        TransactionState other = writer(returnedId);
+        other.setTransactionStatus(status);
+        var manager = pass.env.getGlobalTransactionMgr();
+        Mockito.when(manager.getTransactionState(pass.job.getDbId(), 1172L)).thenReturn(other);
+        pass.calls.clear();
+        pass.recovery.schedule(pass.env, Runnable::run, pass);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        Assertions.assertFalse(pass.table.hasChangelog());
     }
 
     @Test
