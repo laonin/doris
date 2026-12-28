@@ -34,6 +34,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ReplicaAllocation;
+import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.Config;
@@ -47,6 +48,7 @@ import org.apache.doris.persist.ChangelogActivationDecisionTest;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.task.AgentBatchTask;
@@ -63,6 +65,7 @@ import org.apache.doris.thrift.TChangelogPairRequest;
 import org.apache.doris.thrift.TChangelogReplicaLookup;
 import org.apache.doris.thrift.TChangelogWriteColumnMapping;
 import org.apache.doris.thrift.TChangelogWriteColumnMappings;
+import org.apache.doris.thrift.TLoadTxnCommitRequest;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TOlapTableSchemaParam;
 import org.apache.doris.thrift.TStatus;
@@ -2411,13 +2414,19 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_TSO);
     }
 
+    @Test
+    void lateStreamLoadResolutionCannotAddAnUnrelatedPublicationLock() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_RESOLUTION);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
-        RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO;
+        RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO, RETRY_RESOLUTION;
 
         boolean lateBinding() {
-            return this == RETRY_LATE_TABLE || this == RETRY_PRECOMMIT || this == RETRY_TSO;
+            return this == RETRY_LATE_TABLE || this == RETRY_PRECOMMIT || this == RETRY_TSO
+                    || this == RETRY_RESOLUTION;
         }
 
         boolean writesDuringDelivery() {
@@ -2648,7 +2657,7 @@ class ChangelogConcurrentCommitTest {
                         case STANDARD, MIXED, BURST, IMAGE -> null;
                         case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
                                 RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT,
-                                RETRY_TSO ->
+                                RETRY_TSO, RETRY_RESOLUTION ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -2811,6 +2820,11 @@ class ChangelogConcurrentCommitTest {
                     id = beginStream(manager, db, table, "during_handoff_" + i);
                 }
                 manager.registerWriteSchema(db.getId(), id, plan(db, table, id));
+                if (recovery == Recovery.RETRY_RESOLUTION) {
+                    commitResolvedStream(manager, db, table, id, clock, time, i == 1);
+                    finishMapped(manager, db, table, id, a + i, b + i, false, time, after);
+                    continue;
+                }
                 if (lateBinding) {
                     manager.updateMultiTableRunningTransactionTableIds(db.getId(), id, List.of(table.getId()));
                     Assertions.assertEquals(List.of(table.getId()),
@@ -2869,6 +2883,37 @@ class ChangelogConcurrentCommitTest {
         } finally {
             Deencapsulation.setField(env, "tsoService", original);
         }
+    }
+
+    private void commitResolvedStream(GlobalTransactionMgr manager, Database db, OlapTable table, long id,
+            org.apache.doris.tso.TSOService clock, long time, boolean multi) throws Exception {
+        var service = new FrontendServiceImpl(null);
+        Table other = db.getTableOrMetaException(CatalogTestUtil.testTableId1);
+        var single = new TLoadTxnCommitRequest();
+        single.setTxnId(id);
+        single.setTbls(List.of(table.getName()));
+        var both = single.deepCopy();
+        both.setTbls(List.of(table.getName(), other.getName()));
+        List<Table> locked = Deencapsulation.invoke(service, "queryLoadCommitTables", multi ? both : single, db);
+        Assertions.assertEquals(multi ? List.of(other, table) : List.of(table), locked);
+        List<Long> expected = locked.stream().map(Table::getId).toList();
+        var state = manager.getTransactionState(db.getId(), id);
+        Assertions.assertEquals(expected, state.getTableIdList());
+        var sampled = new java.util.concurrent.atomic.AtomicBoolean();
+        Mockito.doAnswer(call -> {
+            Assertions.assertEquals(TransactionStatus.PREPARE, state.getTransactionStatus());
+            Deencapsulation.invoke(service, "queryLoadCommitTables", multi ? single : both, db);
+            Assertions.assertEquals(multi ? List.of(table.getId()) : List.of(other.getId(), table.getId()),
+                    state.getTableIdList());
+            sampled.set(true);
+            return time;
+        }).when(clock).getTSO();
+        // Only the mapped table receives rows. The requested lock set can still include the other table.
+        manager.commitTransaction(db, locked, id, mappedReports(table), 0, null);
+        Assertions.assertTrue(sampled.get());
+        Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+        Assertions.assertEquals(Set.of(table.getId()), state.getIdToTableCommitInfos().keySet());
+        Assertions.assertEquals(expected, state.getTableIdList(), "stale request changed publication locks");
     }
 
     private TChangelogEvidenceGrant handoffReply(TNetworkAddress peer, TChangelogReplicaLookup dispatch)

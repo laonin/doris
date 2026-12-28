@@ -532,19 +532,19 @@ public class DatabaseTransactionMgr {
     }
 
     // A second request can resolve its tables during quorum checks or TSO allocation.
-    // Under the existing transaction monitor, keep the validated request's lock set
-    // if a provisional binding has lost one of its actual destinations.
+    // Publish with the same tables the validated request locked, including any
+    // destination without rows. A late resolution cannot add another lock either.
     private void retainStreamCommitTables(TransactionState state, List<Table> tables, Set<Long> written) {
         if (written.isEmpty() || state.getSourceType() != TransactionState.LoadJobSourceType.BACKEND_STREAMING
                 || state.getTransactionStatus() != TransactionStatus.PREPARE || state.getSubTxnIds() != null) {
             return;
         }
-        List<Long> bound = state.getTableIdList();
-        if (bound != null && (written.size() == 1 ? bound.contains(written.iterator().next())
-                : new HashSet<>(bound).containsAll(written))) {
-            return;
+        List<Long> validated = Lists.transform(tables, Table::getId);
+        if (!validated.equals(state.getTableIdList())) {
+            // The request owns the backing list. Keep a detached copy for publication
+            // and journal replay, preserving the lock order established by the caller.
+            state.setTableIdList(new ArrayList<>(validated));
         }
-        state.setTableIdList(tables.stream().map(Table::getId).collect(Collectors.toList()));
     }
 
     private List<Reports> checkCommitStatus(List<Table> tableList, TransactionState transactionState,
