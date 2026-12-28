@@ -2217,6 +2217,48 @@ TEST_F(ChangelogPairManagerTest, VerifyPublishRequiresDurableDecisionAndKeepsLeg
     EXPECT_EQ(102, mgr->get_tablet(101)->tablet_meta()->changelog_tablet_id());
 }
 
+TEST_F(ChangelogPairManagerTest, ActivationRechecksPrivateOrderOnStandaloneBaseRow) {
+    Activation d;
+    ASSERT_NO_FATAL_FAILURE(activation_fixture(&d));
+    const auto old = BackendOptions::get_backend_id();
+    Defer restore([&] { BackendOptions::set_backend_id(old); });
+    BackendOptions::set_backend_id(91);
+    ASSERT_TRUE(verify_activation(d).ok());
+    auto base = mgr->get_tablet(101);
+    RowsetSharedPtr live;
+    {
+        std::shared_lock lock(base->get_header_lock());
+        live = base->get_rowset_by_version({6, 6});
+    }
+    ASSERT_TRUE(live);
+    // The fixture checkpointed this version and removed the standalone key.
+    // Recreate the duplicate that can exist before checkpoint cleanup finishes.
+    const auto original = live->rowset_meta()->get_rowset_pb();
+    ASSERT_TRUE(original.has_staged_publish());
+    ASSERT_EQ(500, original.staged_publish().event_tso());
+    auto save = [&](const RowsetMetaPB& row) {
+        return RowsetMetaManager::save(dir->get_meta(), base->tablet_uid(), live->rowset_id(), row);
+    };
+    ASSERT_TRUE(save(original).ok());
+    ASSERT_TRUE(verify_activation(d).ok());
+    auto other = original;
+    other.mutable_staged_publish()->set_event_tso(501);
+    ASSERT_TRUE(save(other).ok());
+    EXPECT_FALSE(verify_activation(d).ok());
+    other = original;
+    other.mutable_staged_publish()->set_version(7);
+    ASSERT_TRUE(save(other).ok());
+    EXPECT_FALSE(verify_activation(d).ok());
+    other.clear_staged_publish();
+    ASSERT_TRUE(save(other).ok());
+    EXPECT_FALSE(verify_activation(d).ok());
+    ASSERT_TRUE(save(original).ok());
+    EXPECT_TRUE(verify_activation(d).ok());
+    ASSERT_TRUE(
+            RowsetMetaManager::remove(dir->get_meta(), base->tablet_uid(), live->rowset_id()).ok());
+    EXPECT_TRUE(verify_activation(d).ok());
+}
+
 TEST_F(ChangelogPairManagerTest, VerifyPublishBindsReplicaCutMappingAndPartitionLastTso) {
     Activation d;
     ASSERT_NO_FATAL_FAILURE(activation_fixture(&d, true));

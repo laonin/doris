@@ -508,8 +508,21 @@ Status TabletManager::recover_changelog_activations(DataDir* dir) {
     return Status::OK();
 }
 
-
 // Only the empty prefix and this job's ordered private suffix are disposable.
+// Event installation checks the journal order against the original base write.
+// Recheck it when the source is still available after a restart or checkpoint.
+// Old writes may only have the journal proof; never invent a stamp for them.
+static bool agrees_with_private_order(const RowsetMetaPB& source,
+                                      const PStagedEventReceipt& event) {
+    if (!source.has_staged_publish()) {
+        return true;
+    }
+    const auto& stamp = source.staged_publish();
+    return stamp.version() == event.version() && stamp.event_tso() == event.event_tso() &&
+           source.commit_tso().has_start_tso() && source.commit_tso().has_end_tso() &&
+           source.commit_tso().start_tso() == -1 && source.commit_tso().end_tso() == -1;
+}
+
 // Never admit an independent VISIBLE key as an installed event. The installer
 // commits event receipts to the tablet header, not to the rowset key space.
 static bool owns_cleanup_history(const TabletMetaPB& disk, const TabletUid& base_uid,
@@ -525,8 +538,9 @@ static bool owns_cleanup_history(const TabletMetaPB& disk, const TabletUid& base
         if (!row.has_start_version() || !row.has_end_version() ||
             row.end_version() < row.start_version() || !row.has_rowset_state() ||
             row.rowset_state() != VISIBLE || row.has_delete_predicate() || row.is_recycled() ||
-            row.has_staged_changelog() || row.rowset_id_v2().empty() ||
-            !ids.insert(row.rowset_id_v2()).second || !rows.emplace(row.start_version(), &row).second) {
+            row.has_staged_changelog() || row.has_staged_publish() || row.rowset_id_v2().empty() ||
+            !ids.insert(row.rowset_id_v2()).second ||
+            !rows.emplace(row.start_version(), &row).second) {
             return false;
         }
     }
@@ -689,17 +703,24 @@ static void collect_checkpointed_publications(DataDir* dir, const std::string& i
                 const auto& event = row->staged_event();
                 const auto& plan = event.source().plan();
                 auto it = originals.find(v);
-                if (event.prefix_version() != cut.frozen() || event.lower_bound() != cut.start_tso() ||
+                if (event.prefix_version() != cut.frozen() ||
+                    event.lower_bound() != cut.start_tso() ||
                     (last == cut.committed() && event.event_tso() != cut.last_event_tso()) ||
-                    plan.db_id() != cut.db_id() || plan.source_period_id() != cut.source_period_id() ||
+                    plan.db_id() != cut.db_id() ||
+                    plan.source_period_id() != cut.source_period_id() ||
                     plan.source_index_id() != cut.base_index_id() ||
                     plan.companion_index_id() != cut.companion_index_id() ||
                     plan.mapping().SerializeAsString() != mapping || it == originals.end() ||
                     !matches_staged_rowset(plan, *it->second) ||
-                    it->second->staged_changelog().SerializeAsString() != event.source().SerializeAsString() ||
-                    it->second->txn_id() != row->txn_id() || it->second->num_rows() != event.event_rows() ||
-                    it->second->table_id() != cut.table_id() || it->second->db_id() != cut.db_id() ||
-                    it->second->index_id() != cut.base_index_id() || !txns.insert(row->txn_id()).second) {
+                    !agrees_with_private_order(*it->second, event) ||
+                    it->second->staged_changelog().SerializeAsString() !=
+                            event.source().SerializeAsString() ||
+                    it->second->txn_id() != row->txn_id() ||
+                    it->second->num_rows() != event.event_rows() ||
+                    it->second->table_id() != cut.table_id() ||
+                    it->second->db_id() != cut.db_id() ||
+                    it->second->index_id() != cut.base_index_id() ||
+                    !txns.insert(row->txn_id()).second) {
                     return false;
                 }
             } else if (v != last) {
@@ -1794,6 +1815,15 @@ struct PublishBaseRow {
     int64_t end;
     std::string id;
     std::string binding;
+    std::optional<std::string> order;
+
+    static std::optional<std::string> private_order(const RowsetMetaPB& row) {
+        if (!row.has_staged_publish()) {
+            return std::nullopt;
+        }
+        return row.staged_publish().SerializeAsString();
+    }
+
     bool operator==(const PublishBaseRow&) const = default;
 };
 
@@ -1823,7 +1853,8 @@ static Status read_publish_base_rows(Tablet* base, const TabletMetaPB& owner, in
             return false;
         }
         PublishBaseRow ref {row.end_version(), row.rowset_id_v2(),
-                            row.staged_changelog().SerializeAsString()};
+                            row.staged_changelog().SerializeAsString(),
+                            PublishBaseRow::private_order(row)};
         auto [it, fresh] = rows->emplace(row.start_version(), ref);
         return fresh || (standalone && it->second == ref);
     };
@@ -1902,10 +1933,11 @@ static Status check_activation_history(const TabletManager::ChangelogActivation&
             }
             continue;
         }
-        if (live.has_changelog_group() || it == persisted.end() || it->second.end != version.second ||
-            it->second.id != rows->rowset_id().to_string() || rows->rowset_meta_state() != VISIBLE ||
-            live.has_staged_event() ||
+        if (live.has_changelog_group() || it == persisted.end() ||
+            it->second.end != version.second || it->second.id != rows->rowset_id().to_string() ||
+            rows->rowset_meta_state() != VISIBLE || live.has_staged_event() ||
             it->second.binding != live.staged_changelog().SerializeAsString() ||
+            it->second.order != PublishBaseRow::private_order(live) ||
             conflicts_with_empty_history(version, rows, pair.start_version())) {
             return Status::Aborted("Changed changelog activation source");
         }
@@ -1962,6 +1994,7 @@ static Status check_activation_history(const TabletManager::ChangelogActivation&
         if (original) {
             auto pb = original->rowset_meta()->get_rowset_pb(true);
             if (!changelog_pair::matches_staged_rowset(plan, pb) ||
+                !agrees_with_private_order(pb, proof) ||
                 pb.staged_changelog().SerializeAsString() != proof.source().SerializeAsString() ||
                 pb.db_id() != decision.db_id || pb.table_id() != decision.table_id ||
                 pb.index_id() != decision.base_index_id || pb.txn_id() != plan.write_txn_id() ||
