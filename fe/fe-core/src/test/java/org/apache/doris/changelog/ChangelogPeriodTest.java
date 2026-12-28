@@ -988,6 +988,49 @@ class ChangelogPeriodTest {
     }
 
     @Test
+    void reopenedCheckpointRejectsMissingReverseLink() throws Exception {
+        checkReopenedPair(false, false);
+    }
+
+    @Test
+    void reopenedCheckpointRejectsMissingLinkToRetiredBucket() throws Exception {
+        checkReopenedPair(true, false);
+    }
+
+    @Test
+    void reopenedCheckpointRejectsACompanionWithBothRoles() throws Exception {
+        checkReopenedPair(false, true);
+    }
+
+    private void checkReopenedPair(boolean retired, boolean bothRoles) throws Exception {
+        var args = resumeRead(103L, REOPEN).getScanParams();
+        withReopenedScan((table, registry, previous, current, node) -> {
+            var resumed = newReopenedScan(table, args);
+            Assertions.assertDoesNotThrow(resumed::init);
+            resumed.finalizeForNereids();
+            Assertions.assertEquals(2, resumed.getScanRangeLocations(0).size());
+            var base = table.getPartition(4).getBaseIndex().getTablet(current.getChangelogBaseTabletId());
+            Assertions.assertEquals(current.getId(), base.getChangelogTabletId());
+            table.writeLock();
+            try {
+                if (retired) {
+                    base.setChangelogTabletId(previous.getId());
+                }
+                if (bothRoles) {
+                    current.setChangelogTabletId(previous.getId());
+                } else {
+                    Deencapsulation.setField(current, "changelogBaseTabletId", null);
+                }
+            } finally {
+                table.writeUnlock();
+            }
+            Assertions.assertSame(current.getReplicaByBackendId(9), registry.getReplica(current.getId(), 9));
+            assertStaleDispatch(resumed);
+            assertStaleDispatch(node);
+        });
+    }
+
+    @Test
     void reopenedRangeCannotFollowARetiredBaseLinkAfterPlanning() throws Exception {
         withReopenedScan((table, registry, previous, current, node) -> {
             var base = table.getPartition(4).getBaseIndex().getTablet(current.getChangelogBaseTabletId());

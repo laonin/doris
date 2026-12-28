@@ -1224,7 +1224,7 @@ public class OlapScanNode extends ScanNode {
                     index = partition == null ? null : olapTable.getPartitionIndex(partition, selectedIndexId);
                 }
                 if (index == null || !index.isChangelog() || index.getTablet(tablet.getId()) != tablet
-                        || !matchesChangelogBase(partition, tablet)) {
+                        || !matchesChangelogBase(origin, partition, tablet)) {
                     throw new org.apache.doris.nereids.exceptions.AnalysisException(
                             "Stale changelog scan. Re-snapshot the table before resuming: table_id="
                             + origin.getId() + ", period_id=" + origin.getChangelogPeriodId()
@@ -1236,14 +1236,18 @@ public class OlapScanNode extends ScanNode {
         }
     }
 
-    private static boolean matchesChangelogBase(Partition partition, Tablet tablet) {
-        // Older images can predate paired activation. Where a link exists, the base must
-        // still write to this companion, not to the retired tablet of an earlier period.
+    private static boolean matchesChangelogBase(OlapTable origin, Partition partition, Tablet tablet) {
+        // A live replica in the registry does not prove that the current base still writes
+        // to it. Only an older image can legitimately omit the reverse link.
+        if (tablet.hasChangelogTabletId()) {
+            return false;
+        }
         if (!tablet.hasChangelogBaseTabletId()) {
-            return true;
+            return !origin.requiresChangelogTabletLinks();
         }
         Tablet base = partition.getBaseIndex().getTablet(tablet.getChangelogBaseTabletId());
-        return base != null && base.hasChangelogTabletId() && base.getChangelogTabletId() == tablet.getId();
+        return base != null && !base.hasChangelogBaseTabletId() && base.hasChangelogTabletId()
+                && base.getChangelogTabletId() == tablet.getId();
     }
 
     /**

@@ -488,6 +488,12 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return changelogPeriodStartTso;
     }
 
+    // Under the table lock. An installed period always has explicit pairs, unlike
+    // legacy images that may have been written without tablet links.
+    public boolean requiresChangelogTabletLinks() {
+        return installedChangelogActivation != null;
+    }
+
     // Lock-free hint for SHOW. Always re-read the intent under the table lock.
     public boolean hasChangelogSwitchHistory() {
         return changelogSwitchIntent != null || installedChangelogActivation != null;
