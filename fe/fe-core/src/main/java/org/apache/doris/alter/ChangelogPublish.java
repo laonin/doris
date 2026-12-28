@@ -46,6 +46,7 @@ import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.ChangelogSourceWindow;
 import org.apache.doris.transaction.ChangelogWriteMapping;
+import org.apache.doris.transaction.ChangelogWritePlan.Published;
 import org.apache.doris.transaction.TransactionState;
 
 import com.google.common.net.InetAddresses;
@@ -482,6 +483,11 @@ public final class ChangelogPublish {
             }
         }
 
+        private static boolean sameSource(ChangelogSourceWindow.Batch batch, long txn, Published source) {
+            return batch != null && batch.getOrdered().size() == 1
+                    && ChangelogInspection.sameHandoff(source, batch.getOrdered().get(txn));
+        }
+
         // A complete set of inspections is local to this visit. Never cache a source
         // across a lost reply or use it to advance either the catalog or a reader.
         Handoff inspectHandoff(GenericPool<BackendService.Client> pool) {
@@ -521,8 +527,7 @@ public final class ChangelogPublish {
                     return null;
                 }
                 var replay = txns.readChangelogWindow(job, latest);
-                if (replay == null || replay.getOrdered().size() != 1
-                        || !ChangelogInspection.sameHandoff(source, replay.getOrdered().get(txn))
+                if (!sameSource(replay, txn, source)
                         || txns.getTransactionState(projection.dbId, txn) != state || !stillPublished()) {
                     return null;
                 }
@@ -531,7 +536,10 @@ public final class ChangelogPublish {
                     // Each RPC checks its own pair. A previous companion can move while
                     // a later RPC is outstanding, even if its old disk is still online.
                     var confirmedWindow = nextHandoff();
-                    if (confirmedWindow == null || !latest.getAfter().equals(confirmedWindow.getAfter())) {
+                    // The position can also stay unchanged while a different partition loses
+                    // the native receipt that proved this staged event was next in commit order.
+                    if (confirmedWindow == null || !latest.getAfter().equals(confirmedWindow.getAfter())
+                            || !sameSource(txns.readChangelogWindow(job, confirmedWindow), txn, source)) {
                         return null;
                     }
                 }

@@ -2434,11 +2434,16 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_MOVED);
     }
 
+    @Test
+    void ignoreRepliesAfterLosingASeparateNativeOrderingReceipt() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_REVOKED);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
         RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO, RETRY_RESOLUTION,
-        RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE, RETRY_MOVED;
+        RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE, RETRY_MOVED, RETRY_REVOKED;
 
         boolean restoresImage() {
             return this == RETRY_RESOLUTION_IMAGE || this == RETRY_PRECOMMIT_IMAGE;
@@ -2485,7 +2490,7 @@ class ChangelogConcurrentCommitTest {
                     || recovery == Recovery.INTERLEAVED_REBUILD;
             boolean delivery = recovery == Recovery.RETRY_DELIVERY || recovery == Recovery.RETRY_LEADER
                     || recovery == Recovery.RETRY_BACKEND || recovery == Recovery.RETRY_MOVED
-                    || recovery.writesDuringDelivery();
+                    || recovery == Recovery.RETRY_REVOKED || recovery.writesDuringDelivery();
             boolean nativeGap = recovery == Recovery.NATIVE_GAP || recovery == Recovery.ASYMMETRIC
                     || recovery == Recovery.RETRY_CATALOG || delivery || twoBehind;
             int lag = twoBehind ? 2 : 1;
@@ -2671,7 +2676,7 @@ class ChangelogConcurrentCommitTest {
                         case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
                                 RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT,
                                 RETRY_TSO, RETRY_RESOLUTION, RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE,
-                                RETRY_MOVED ->
+                                RETRY_MOVED, RETRY_REVOKED ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -2791,6 +2796,7 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(Map.of(first.getId(), a + 2, second.getId(), b + 1), sampled.getUpper());
                 if (delivery) {
                     checkLostDelivery(elected, retry, id, upper, record.getPrepared(), recovery,
+                            following.get(0).getTransactionId(),
                             () -> publishDuringHandoff(successor, db2, restored, sampled.getAfter(), recovery));
                 } else {
                     checkReceiptBoundary(manager, record.getPrepared(), sampled, id,
@@ -3073,10 +3079,14 @@ class ChangelogConcurrentCommitTest {
 
     @SuppressWarnings("unchecked")
     private void checkLostDelivery(Env leader, ChangelogPublish.Retry retry, long source, Map<Long, Long> versions,
-            ChangelogSwitchInfo job, Recovery recovery, org.junit.jupiter.api.function.Executable write)
+            ChangelogSwitchInfo job, Recovery recovery, long nativeId,
+            org.junit.jupiter.api.function.Executable write)
             throws Exception {
         boolean concurrent = recovery.writesDuringDelivery();
         boolean relocate = recovery == Recovery.RETRY_MOVED;
+        boolean revoke = recovery == Recovery.RETRY_REVOKED;
+        var manager = (GlobalTransactionMgr) leader.getGlobalTransactionMgr();
+        String saved = revoke ? GsonUtils.GSON.toJson(manager.getTransactionState(job.getDbId(), nativeId)) : null;
         Map<Replica, Long> moved = new HashMap<>();
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
@@ -3152,6 +3162,14 @@ class ChangelogConcurrentCommitTest {
                     Mockito.when(leader.getEpoch()).thenReturn(32L);
                 } else if (recovery == Recovery.RETRY_BACKEND) {
                     Mockito.when(backend.getProcessEpoch()).thenReturn(5002L);
+                } else if (revoke) {
+                    // Keep the staged source intact. Revoke the other partition's native ordering proof.
+                    Assertions.assertNotEquals(source, nativeId);
+                    var receipt = manager.getTransactionState(job.getDbId(), nativeId);
+                    Assertions.assertEquals(1001L, receipt.getCommitTSO());
+                    var incomplete = GsonUtils.GSON.toJsonTree(receipt).getAsJsonObject();
+                    Assertions.assertNotNull(incomplete.remove("changelogGapVersions"));
+                    manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(incomplete, TransactionState.class));
                 } else if (relocate) {
                     // The disk is still online, but the first companion has moved since its reply.
                     var first = durable.get(deliveries.get(0)).getSource().getObserved();
@@ -3205,7 +3223,16 @@ class ChangelogConcurrentCommitTest {
         } else {
             lost = retry.inspectHandoff(pool);
         }
-        if (relocate) {
+        if (revoke) {
+            try {
+                Assertions.assertEquals(2, deliveries.size());
+                Assertions.assertFalse(lost != null && lost.confirmed(), "accepted revoked native receipt");
+                Assertions.assertNull(retry.inspectHandoff(pool));
+                Assertions.assertEquals(2, inspections.size());
+            } finally {
+                manager.replayUpsertTransactionState(GsonUtils.GSON.fromJson(saved, TransactionState.class));
+            }
+        } else if (relocate) {
             try {
                 Assertions.assertEquals(1, moved.size());
                 Assertions.assertFalse(lost != null && lost.confirmed(), "accepted moved companion");
@@ -3228,13 +3255,14 @@ class ChangelogConcurrentCommitTest {
             }
             Assertions.assertEquals(ChangelogPublish.Progress.COMPLETE, retry.attemptBackend(pool));
         }
+        boolean sameOwner = recovery == Recovery.RETRY_DELIVERY || concurrent || relocate || revoke;
         for (int count : published.values()) {
-            Assertions.assertEquals(recovery == Recovery.RETRY_DELIVERY || concurrent || relocate ? 1 : 2, count);
+            Assertions.assertEquals(sameOwner ? 1 : 2, count);
         }
         Assertions.assertEquals(published.keySet(), durable.keySet());
         Assertions.assertEquals(published.keySet(), Set.copyOf(inspections));
         Assertions.assertEquals(2, inspections.size());
-        Mockito.verify(pool, Mockito.times(relocate ? 0 : 1)).invalidateObject(peer, client);
+        Mockito.verify(pool, Mockito.times(relocate || revoke ? 0 : 1)).invalidateObject(peer, client);
         var recovered = retry.inspectHandoff(pool);
         Assertions.assertNotNull(recovered);
         Assertions.assertTrue(recovered.confirmed());
