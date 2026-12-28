@@ -533,6 +533,28 @@ public final class ChangelogPublish {
                     && ChangelogInspection.sameHandoff(source, batch.getOrdered().get(txn));
         }
 
+        // Only an original leg reaching its exact version can justify a second inspection.
+        // A rewind, a jump or progress on an unrelated partition needs a separate visit.
+        private static boolean partialReport(ChangelogSourceWindow before, ChangelogSourceWindow after,
+                Published source) {
+            boolean pending = false;
+            for (var entry : before.getAfter().entrySet()) {
+                long id = entry.getKey();
+                long previous = entry.getValue();
+                long current = after.getAfter().get(id);
+                Long version = source.getVersions().get(id);
+                if (previous != current) {
+                    if (current <= previous || current != before.getUpper().get(id)
+                            || version == null || current != version) {
+                        return false;
+                    }
+                } else if (version != null && current < version) {
+                    pending = true;
+                }
+            }
+            return pending;
+        }
+
         // A complete set of inspections is local to this visit. Never cache a source
         // across a lost reply or use it to advance either the catalog or a reader.
         Handoff inspectHandoff(GenericPool<BackendService.Client> pool) {
@@ -559,22 +581,34 @@ public final class ChangelogPublish {
                     return null;
                 }
                 var sender = ChangelogPreparation.client(env, pool).bind(table, job);
-                var reads = ChangelogInspection.inspectHandoff(job, txn, source, sender,
-                        () -> current() && txns.getTransactionState(projection.dbId, txn) == state);
-                if (reads == null || !stillPublished() || txns.getTransactionState(projection.dbId, txn) != state
-                        || !ChangelogInspection.sameHandoff(source, state.getPublishedChangelogSource(job))) {
-                    return null;
-                }
-                // Revisit the frontier after the RPCs. A later base commit alone
-                // is fine, but do not reuse these reads after a repair or rewind.
-                var latest = nextHandoff();
-                if (latest == null || !window.getAfter().equals(latest.getAfter())) {
-                    return null;
-                }
-                var replay = txns.readChangelogWindow(job, latest);
-                if (!sameSource(replay, txn, source)
-                        || txns.getTransactionState(projection.dbId, txn) != state || !stillPublished()) {
-                    return null;
+                Map<Long, TChangelogInspectResult> reads = null;
+                ChangelogSourceWindow latest;
+                while (true) {
+                    var observed = ChangelogInspection.inspectHandoff(job, txn, source, sender,
+                            () -> current() && txns.getTransactionState(projection.dbId, txn) == state);
+                    if (observed == null || (reads != null && !reads.equals(observed)) || !stillPublished()
+                            || txns.getTransactionState(projection.dbId, txn) != state
+                            || !ChangelogInspection.sameHandoff(source, state.getPublishedChangelogSource(job))) {
+                        return null;
+                    }
+                    latest = nextHandoff();
+                    if (latest == null) {
+                        return null;
+                    }
+                    // At most one full resample, before any event RPC. Never retry a lost reply here.
+                    boolean moved = !window.getAfter().equals(latest.getAfter());
+                    if (moved && (reads != null || !partialReport(window, latest, source))) {
+                        return null;
+                    }
+                    if (!sameSource(txns.readChangelogWindow(job, latest), txn, source)
+                            || txns.getTransactionState(projection.dbId, txn) != state || !stillPublished()) {
+                        return null;
+                    }
+                    reads = observed;
+                    if (!moved) {
+                        break;
+                    }
+                    window = latest;
                 }
                 boolean complete = deliver(pool, state, reads, latest, source);
                 if (complete) {

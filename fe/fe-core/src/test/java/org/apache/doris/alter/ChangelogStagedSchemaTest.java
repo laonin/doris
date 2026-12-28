@@ -3725,8 +3725,22 @@ class ChangelogStagedSchemaTest {
             this(false);
         }
 
-        @SuppressWarnings("unchecked")
+        boolean reported;
+
         InstalledRecovery(boolean split) throws Exception {
+            this(split, false);
+        }
+
+        void reportSecondPartition() {
+            var child = table.getPartition(5).getIndex(job.getPlacement().getIndexId());
+            for (var replica : child.getTablets().get(0).getReplicas()) {
+                replica.updateVersion(52);
+            }
+            reported = true;
+        }
+
+        @SuppressWarnings("unchecked")
+        InstalledRecovery(boolean split, boolean racingReport) throws Exception {
             events = new EventPass();
             env = events.env;
             table = events.table;
@@ -3742,13 +3756,11 @@ class ChangelogStagedSchemaTest {
             part.setNextVersion(45);
             part.setVisibleVersionAndTime(44, 123462, 502);
             if (split) {
-                // The second partition already reported the original event before failover.
                 var other = table.getPartition(5);
                 other.setNextVersion(53);
                 other.setVisibleVersionAndTime(52, 123462, 502);
-                var child = other.getIndex(job.getPlacement().getIndexId());
-                for (var replica : child.getTablets().get(0).getReplicas()) {
-                    replica.updateVersion(52);
+                if (!racingReport) {
+                    reportSecondPartition();
                 }
             }
             var txns = env.getGlobalTransactionMgr();
@@ -3757,7 +3769,7 @@ class ChangelogStagedSchemaTest {
                 Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
                 table.writeUnlock();
                 ChangelogSourceWindow cursor = call.getArgument(1);
-                Assertions.assertEquals(Map.of(4L, 43L, 5L, split ? 52L : 51L), cursor.getAfter());
+                Assertions.assertEquals(Map.of(4L, 43L, 5L, reported ? 52L : 51L), cursor.getAfter());
                 Assertions.assertEquals(Map.of(4L, 44L, 5L, split ? 52L : 51L), cursor.getUpper());
                 return ChangelogSourceFixture.readRetained(job, cursor, retained);
             }).when(txns).readChangelogWindow(Mockito.same(job), Mockito.any());
@@ -3806,7 +3818,8 @@ class ChangelogStagedSchemaTest {
                 return result;
             });
             Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> {
-                Assertions.assertEquals(split ? 4 : 2, reads.size());
+                int replicas = split ? 4 : 2;
+                Assertions.assertEquals(racingReport ? 2 * replicas : replicas, reads.size());
                 Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
                 table.writeUnlock();
                 TChangelogDeriveRequest wire = call.getArgument(0);
@@ -4076,6 +4089,58 @@ class ChangelogStagedSchemaTest {
         }
         Assertions.assertThrows(AnalysisException.class,
                 () -> ChangelogSourceWindow.forHandoff(decision, after, Map.of(4L, 45L, 5L, 53L)));
+    }
+
+    @Test
+    void reportOnFirstInspectionCompletesSplitEvent() throws Exception {
+        checkRacingReport(1, false, false);
+    }
+
+    @Test
+    void reportOnLastInspectionCompletesSplitEvent() throws Exception {
+        checkRacingReport(4, false, false);
+    }
+
+    @Test
+    void splitReportDoesNotRetryMissingInspection() throws Exception {
+        checkRacingReport(2, true, false);
+    }
+
+    @Test
+    void splitReportDoesNotAcceptReplacedRowset() throws Exception {
+        checkRacingReport(3, false, true);
+    }
+
+    private void checkRacingReport(int reportAt, boolean lose, boolean replace) throws Exception {
+        var pass = new InstalledRecovery(true, true);
+        pass.acknowledge = true;
+        pass.loseAt = lose ? 8 : 0;
+        pass.afterRead = () -> {
+            if (pass.reads.size() == reportAt) {
+                pass.reportSecondPartition();
+            }
+            // Still unique within the second set, but different from the original rowset.
+            pass.alias = replace && pass.reads.size() == 7;
+        };
+        pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertEquals(8, pass.reads.size(), "reported partition stranded the remaining source");
+        var pairs = pass.job.getPlacement().getPairs().keySet();
+        Assertions.assertEquals(pairs, Set.copyOf(pass.reads.subList(0, 4)));
+        Assertions.assertEquals(pairs, Set.copyOf(pass.reads.subList(4, 8)));
+        if (lose || replace) {
+            Assertions.assertTrue(pass.deliveries.isEmpty());
+            Assertions.assertEquals("", pass.recovery.lastPass(pass.job));
+        } else {
+            Assertions.assertEquals(4, pass.deliveries.size());
+            Assertions.assertEquals(pairs, Set.copyOf(pass.deliveries));
+            Assertions.assertTrue(pass.recovery.lastPass(pass.job).contains("event receipts verified"));
+        }
+        for (long id : List.of(4L, 5L)) {
+            var child = pass.table.getPartition(id).getIndex(pass.job.getPlacement().getIndexId());
+            for (var replica : child.getTablets().get(0).getReplicas()) {
+                Assertions.assertEquals(id == 4 ? 43 : 52, replica.getVersion());
+            }
+        }
     }
 
     @Test
