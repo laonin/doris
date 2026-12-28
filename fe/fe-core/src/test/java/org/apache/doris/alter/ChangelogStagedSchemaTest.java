@@ -5142,17 +5142,62 @@ class ChangelogStagedSchemaTest {
         movingPrivatePages(both, lose, expired, count, 3, 3);
     }
 
+    @Test
+    void collectingWriterCommitsDuringLastPrivateReply() throws Exception {
+        movingPrivatePages(false, 0, false, 1, 262, 262, ChangelogWritePlan.Status.COLLECTING);
+    }
+
+    @Test
+    void lateJoinCommitsBothPartitionsDuringLastPrivateReply() throws Exception {
+        movingPrivatePages(true, 0, false, 1, 262, 262, ChangelogWritePlan.Status.MAY_JOIN);
+    }
+
+    @Test
+    void collectingWriterStillNeedsFreshReceiptsAcrossBothPartitions() throws Exception {
+        movingPrivatePages(true, 263, false, 1, 259, 259, ChangelogWritePlan.Status.COLLECTING);
+    }
+
+    @Test
+    void lateJoinCannotRetryMissingLastPageReceipt() throws Exception {
+        movingPrivatePages(false, 262, false, 1, 259, 259, ChangelogWritePlan.Status.MAY_JOIN);
+    }
+
+    @Test
+    void collectingWriterCannotExceedPrivatePageBudget() throws Exception {
+        movingPrivatePages(true, 0, false, 127, 259, 259, ChangelogWritePlan.Status.COLLECTING);
+    }
+
+    @Test
+    void unknownWriterDoesNotExtendFinalPage() throws Exception {
+        movingPrivatePages(false, 0, false, 1, 262, 262, ChangelogWritePlan.Status.UNKNOWN);
+    }
+
+    @Test
+    void legacyWriterDoesNotExtendFinalPage() throws Exception {
+        movingPrivatePages(true, 0, false, 1, 262, 262, ChangelogWritePlan.Status.LEGACY_OR_STALE);
+    }
+
     private void movingPrivatePages(boolean both, int lose, boolean expired, int count, int firstAt, int lastAt)
             throws Exception {
+        movingPrivatePages(both, lose, expired, count, firstAt, lastAt, null);
+    }
+
+    private void movingPrivatePages(boolean both, int lose, boolean expired, int count, int firstAt, int lastAt,
+            ChangelogWritePlan.Status pending) throws Exception {
         EventPass pass = new EventPass();
         populateTwoPages(pass);
         var manager = pass.env.getGlobalTransactionMgr();
+        if (pending != null) {
+            Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of(1172L, pending));
+        }
+        var initial = pending == null ? ChangelogWritePlan.CommitStatus.BE_UNVERIFIED
+                : ChangelogWritePlan.CommitStatus.PENDING_WRITES;
         var next = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
         Mockito.when(manager.recheckChangelogCommits(pass.table, next))
                 .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
         Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
                 .thenAnswer(call -> pass.manifests.containsKey(1172L)
-                        ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+                        ? ChangelogWritePlan.CommitStatus.CHANGED : initial);
         Mockito.when(manager.inspectChangelogCommits(pass.job))
                 .thenAnswer(call -> pass.manifests.containsKey(1172L) ? next : pass.check);
         pass.starts.clear();
@@ -5190,10 +5235,11 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(171 + count, pass.table.getPartition(4).getVisibleVersion());
         Assertions.assertFalse(pass.table.hasChangelog());
         Assertions.assertEquals(3, pass.journal.size());
-        if (expired || lose != 0 || count > 1) {
+        if (expired || lose != 0 || count > 1 || pending == ChangelogWritePlan.Status.UNKNOWN
+                || pending == ChangelogWritePlan.Status.LEGACY_OR_STALE) {
             Assertions.assertNull(result.prepareActivation());
             Assertions.assertEquals(expired ? 4 : (lose == 0 ? 262 : lose), pass.calls.size());
-            Assertions.assertEquals(lose == 259 ? 169L : 171L, result.cursor.getAfter().get(4L));
+            Assertions.assertEquals(lose >= 259 && lose <= 262 ? 169L : 171L, result.cursor.getAfter().get(4L));
             return;
         }
         Assertions.assertNotNull(result.activation, "moving range deferred a full scheduler tick");

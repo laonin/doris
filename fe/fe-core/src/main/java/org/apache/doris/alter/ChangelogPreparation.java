@@ -416,9 +416,17 @@ public final class ChangelogPreparation {
             return pages < MAX_PAGES_PER_VISIT && previous != null && previous.job == pass.job
                     && previous.cursor != null && !previous.cursor.isComplete() && pass.derivedTransactions > 0
                     && pass.cursor.isComplete() && pass.cursor.getUpper().equals(previous.cursor.getUpper())
-                    // If the writer overtook the FE inspection itself, CHANGED already
-                    // describes this private page. Only schedule a new observation here.
-                    && (pass.commitStatus == CommitStatus.BE_UNVERIFIED || pass.commitStatus == CommitStatus.CHANGED);
+                    && mayRefreshFinalPage(pass);
+        }
+
+        private static boolean mayRefreshFinalPage(CatchUpPass pass) {
+            // The writer can acquire its version after the last FE recheck, while a
+            // replica derives this page. Only request a new sample. The range must
+            // actually advance and the new inspection must prove the complete tail.
+            return pass.commitStatus == CommitStatus.BE_UNVERIFIED || pass.commitStatus == CommitStatus.CHANGED
+                    || (pass.commitStatus == CommitStatus.PENDING_WRITES && !pass.cut.pendingWrites.isEmpty()
+                            && pass.cut.pendingWrites.values().stream()
+                                    .allMatch(state -> state == Status.COLLECTING || state == Status.MAY_JOIN));
         }
 
         // Charge the exact upper bound that catchUp will use, including unchanged
