@@ -829,6 +829,61 @@ class ChangelogPeriodTest {
     }
 
     @Test
+    void reopenedScanRejectsUnavailableBackendAfterPlanning() throws Exception {
+        withReopenedScan((table, registry, previous, current, node) -> {
+            var stream = newReopenedStreamScan(table);
+            Assertions.assertDoesNotThrow(stream::init);
+            stream.finalizeForNereids();
+            Backend backend = Env.getCurrentSystemInfo().getBackend(9L);
+            backend.setQueryDisabled(true);
+            Assertions.assertFalse(backend.isQueryAvailable());
+            assertStaleDispatch(node);
+            assertStaleDispatch(stream);
+            backend.setQueryDisabled(false);
+            Assertions.assertEquals(2, node.getScanRangeLocations(0).size());
+            Assertions.assertEquals(2, stream.getScanRangeLocations(0).size());
+        });
+    }
+
+    @Test
+    void reopenedScanRejectsDuplicateDiskHash() throws Exception {
+        withReopenedScan((table, registry, previous, current, node) -> {
+            Backend backend = Env.getCurrentSystemInfo().getBackend(9L);
+            DiskInfo other = new DiskInfo("/other");
+            other.setPathHash(309);
+            backend.setDisks(ImmutableMap.of("/test", backend.getDisks().get("/test"), "/other", other));
+            assertStaleDispatch(node);
+            other.setState(DiskInfo.DiskState.OFFLINE);
+            assertStaleDispatch(node);
+            other.setPathHash(310);
+            Assertions.assertEquals(2, node.getScanRangeLocations(0).size());
+            Deencapsulation.invoke(node, "toThrift", new TPlanNode());
+        });
+    }
+
+    @Test
+    void reopenedScanChecksReplicaAfterDiskReport() throws Exception {
+        withReopenedScan((table, registry, previous, current, node) -> {
+            Backend backend = Env.getCurrentSystemInfo().getBackend(9L);
+            Replica live = current.getReplicaByBackendId(9);
+            DiskInfo disk = Mockito.mock(DiskInfo.class);
+            Mockito.when(disk.isAlive()).thenReturn(true);
+            Mockito.when(disk.getPathHash()).thenAnswer(ignored -> {
+                live.setBad(true);
+                return 309L;
+            });
+            backend.setDisks(ImmutableMap.of("/test", disk));
+            Assertions.assertAll(() -> {
+                live.setBad(false);
+                assertStale(() -> node.getScanRangeLocations(0));
+            }, () -> {
+                live.setBad(false);
+                assertStale(() -> Deencapsulation.invoke(node, "toThrift", new TPlanNode()));
+            });
+        });
+    }
+
+    @Test
     void reopenedFlinkAndStreamRejectRetiredDiskBeforeReplicaReport() throws Exception {
         var args = resumeRead(103L, REOPEN).getScanParams();
         withReopenedScan((table, registry, previous, current, node) -> {

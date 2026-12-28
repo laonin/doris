@@ -1176,8 +1176,8 @@ public class OlapScanNode extends ScanNode {
         if (changelogBinding == null) {
             return;
         }
-        changelogBinding.validateForDispatch(changelogReplicas);
         if (changelogReplicas.isEmpty()) {
+            changelogBinding.validateForDispatch();
             return;
         }
 
@@ -1186,16 +1186,22 @@ public class OlapScanNode extends ScanNode {
         OlapTable origin = ((OlapChangelogTableWrapper) olapTable).getOriginTable();
         // A disk report can retire a path before the replica report changes its hash.
         // Refresh once per selected backend on each dispatch, before taking the table lock.
-        Map<Long, Set<Long>> alivePaths = Maps.newHashMap();
+        Map<Long, Map<Long, Boolean>> availability = Maps.newHashMap();
         for (var route : changelogReplicas) {
-            if (route.pathHash() == -1) {
-                continue;
-            }
-            Set<Long> paths = alivePaths.computeIfAbsent(route.backendId(), id -> {
+            var paths = availability.computeIfAbsent(route.backendId(), id -> {
                 Backend backend = Env.getCurrentSystemInfo().getBackend(id);
-                return backend == null ? Set.of() : getBackendAlivePathHashes(backend);
+                if (backend == null || !backend.isQueryAvailable()) {
+                    return null;
+                }
+                // Two disks claiming one path hash cannot identify the selected replica,
+                // even if only one disk is online. Ignore unrelated ambiguous paths.
+                Map<Long, Boolean> unique = Maps.newHashMap();
+                for (DiskInfo disk : backend.getDisks().values()) {
+                    unique.merge(disk.getPathHash(), disk.isAlive(), (first, second) -> false);
+                }
+                return unique;
             });
-            if (!paths.contains(route.pathHash())) {
+            if (paths == null || (route.pathHash() != -1 && !paths.getOrDefault(route.pathHash(), false))) {
                 throw new org.apache.doris.nereids.exceptions.AnalysisException(
                         "Stale changelog scan. Re-snapshot the table before resuming: table_id="
                         + origin.getId() + ", period_id=" + origin.getChangelogPeriodId()
@@ -1204,6 +1210,9 @@ public class OlapScanNode extends ScanNode {
             }
         }
 
+        // Disk and replica reports can arrive together. Recheck the selected replica
+        // and recording period after reading system information and before dispatch.
+        changelogBinding.validateForDispatch(changelogReplicas);
         if (!origin.tryReadLock(0, TimeUnit.MILLISECONDS)) {
             throw new org.apache.doris.nereids.exceptions.AnalysisException(
                     "Cannot verify changelog scan during table change. Retry the query.");
