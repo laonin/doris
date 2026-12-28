@@ -405,6 +405,35 @@ public final class ChangelogPreparation {
             return prior != null && prior.job == job && hasPrivatePosition(env, epoch, job, prior) ? prior : null;
         }
 
+        private static boolean emptyRefresh(CatchUpPass pass) {
+            return (pass.prefixAdvanced || pass.commitStatus == CommitStatus.CHANGED)
+                    && pass.derivedTransactions == 0 && pass.cursor.getAfter().equals(pass.cut.committed);
+        }
+
+        // A writer advanced the table between private pages. If there is still room in
+        // this visit, give a complete new observation a turn before the next scheduler tick.
+        // Count partition versions as an upper bound on transactions, never as evidence.
+        private static boolean overtakenRange(CatchUpPass previous, CatchUpPass pass, int pages) {
+            if (pages >= MAX_PAGES_PER_VISIT || previous == null || previous.job != pass.job
+                    || previous.cursor == null || previous.cursor.isComplete() || pass.derivedTransactions == 0
+                    || !pass.cursor.isComplete() || !pass.cursor.getUpper().equals(previous.cursor.getUpper())
+                    || pass.commitStatus != CommitStatus.BE_UNVERIFIED) {
+                return false;
+            }
+            long remaining = (long) (MAX_PAGES_PER_VISIT - pages) * Verification.PAGE_SIZE;
+            boolean moved = false;
+            for (var part : pass.cut.advancedThrough.entrySet()) {
+                long id = part.getKey();
+                long versions = part.getValue() - pass.cut.committed.get(id);
+                if (versions <= 0 || versions > remaining) {
+                    return false;
+                }
+                remaining -= versions;
+                moved |= part.getValue() > pass.cursor.getAfter().get(id);
+            }
+            return moved;
+        }
+
         private void visit(Env env, long epoch, ChangelogSwitchInfo hint,
                 ChangelogStagedSchema.PairSender sender, long pageBudgetNanos) {
             if (!env.isMaster() || !env.isReady()) {
@@ -461,9 +490,10 @@ public final class ChangelogPreparation {
                 // Make progress on a finite range without waiting for another scheduler tick.
                 // A probe-only visit can observe the last missing head becoming visible.
                 // Resume the saved page with a fresh check, under the same time and page limits.
-                // Never chase a moving upper bound, retry a lost
-                // acknowledgement or reuse these receipts for the separate verification pass.
-                for (int pages = 1; pages < MAX_PAGES_PER_VISIT && System.nanoTime() - start < pageBudgetNanos
+                // Do not extend the private range or retry a lost reply. Only a new
+                // observation below can verify a later upper bound.
+                int pages = 1;
+                for (; pages < MAX_PAGES_PER_VISIT && System.nanoTime() - start < pageBudgetNanos
                         && pass != previous && hasPrivatePage(env, epoch, hint, pass)
                         && ChangelogStagedSchema.isCurrent(env, table, pass.job); pages++) {
                     previous = pass;
@@ -482,10 +512,9 @@ public final class ChangelogPreparation {
                 // An expired visit leaves the next sample to the ordinary scheduler.
                 boolean refreshed = pass != null && pass.activation == null
                         && System.nanoTime() - start < pageBudgetNanos
-                        && (pass.prefixAdvanced || pass.commitStatus == CommitStatus.CHANGED)
-                        && pass.requested == pass.acknowledged
-                        && pass.derivedTransactions == 0 && pass.cursor.isComplete()
-                        && pass.cursor.getAfter().equals(pass.cut.committed)
+                        && pass.requested == pass.acknowledged && pass.cursor.isComplete()
+                        && (emptyRefresh(pass) || (overtakenRange(previous, pass, pages)
+                                && hasPrivatePosition(env, epoch, hint, pass)))
                         && ChangelogStagedSchema.isCurrent(env, table, pass.job);
                 if (refreshed) {
                     pass = resumeAt(env, table, sender, System.currentTimeMillis(), pass, this);
