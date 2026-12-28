@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 #include <rocksdb/options.h>
+#include <rocksdb/utilities/stackable_db.h>
 #include <rocksdb/write_batch.h>
 
 #include <atomic>
@@ -451,10 +452,13 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     options.max_background_jobs = 1;
     rocksdb::DB* raw = nullptr;
     ASSERT_TRUE(rocksdb::DB::Open(options, path, &raw).ok());
-    std::unique_ptr<rocksdb::DB> db(raw);
+    std::shared_ptr<rocksdb::DB> db(raw);
     rocksdb::WriteOptions sync;
     sync.sync = true;
-    auto persist = [&] { return sync_installed(*db, db->DefaultColumnFamily(), *valid); };
+    bool submitted = true;
+    auto persist = [&] {
+        return sync_installed(*db, db->DefaultColumnFamily(), *valid, submitted);
+    };
     std::string bytes;
     const std::string base_key = "tabletmeta_12_17";
     const auto row_key = "rst_0000000000000046-0000000000000050_" + rows.rowset_id_v2();
@@ -494,14 +498,18 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     EXPECT_TRUE(persist().IsAborted());
     auto wrong = *valid;
     wrong.slot_key += "7";
-    EXPECT_TRUE(sync_installed(*db, db->DefaultColumnFamily(), wrong).IsInvalidArgument());
+    submitted = true;
+    EXPECT_TRUE(
+            sync_installed(*db, db->DefaultColumnFamily(), wrong, submitted).IsInvalidArgument());
+    EXPECT_FALSE(submitted);
     wrong = *valid;
     auto damaged = companion;
     ASSERT_TRUE(damaged.ParseFromString(wrong.next));
     damaged.mutable_rs_metas(0)->set_rowset_id_v2("displaced");
     wrong.next = damaged.SerializeAsString();
     ASSERT_TRUE(db->Put(sync, base_key, unlinked.SerializeAsString()).ok());
-    EXPECT_TRUE(sync_installed(*db, db->DefaultColumnFamily(), wrong).IsAborted());
+    EXPECT_TRUE(sync_installed(*db, db->DefaultColumnFamily(), wrong, submitted).IsAborted());
+    EXPECT_FALSE(submitted);
     ASSERT_TRUE(db->Put(sync, valid->slot_key, "native").ok());
     EXPECT_TRUE(persist().IsAborted());
     ASSERT_TRUE(db->Get({}, valid->child_key, &bytes).ok());
@@ -516,7 +524,52 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     ASSERT_TRUE(db->Put(sync, base_key, unlinked.SerializeAsString()).ok());
     EXPECT_TRUE(persist().IsAborted());
     ASSERT_TRUE(db->Put(sync, row_key, rows.SerializeAsString()).ok());
+    // A failed validation and a lost write reply can both report an error.
+    // Only the former allows removing the files built by this attempt.
+    {
+        class LostReply final : public rocksdb::StackableDB {
+        public:
+            using rocksdb::StackableDB::StackableDB;
+            using rocksdb::StackableDB::MultiGet;
+            bool fail_read = true;
+
+            std::vector<rocksdb::Status> MultiGet(
+                    const rocksdb::ReadOptions& options,
+                    const std::vector<rocksdb::ColumnFamilyHandle*>& families,
+                    const std::vector<rocksdb::Slice>& keys,
+                    std::vector<std::string>* values) override {
+                if (fail_read) {
+                    values->resize(keys.size());
+                    return std::vector<rocksdb::Status>(keys.size(),
+                                                        rocksdb::Status::IOError("read"));
+                }
+                return StackableDB::MultiGet(options, families, keys, values);
+            }
+
+            rocksdb::Status Write(const rocksdb::WriteOptions& options,
+                                  rocksdb::WriteBatch* batch) override {
+                auto result = StackableDB::Write(options, batch);
+                return result.ok() ? rocksdb::Status::Aborted("lost reply") : result;
+            }
+        };
+        LostReply interrupted(db);
+        const auto prior = db->GetLatestSequenceNumber();
+        submitted = true;
+        EXPECT_TRUE(sync_installed(interrupted, db->DefaultColumnFamily(), *valid, submitted)
+                            .IsIOError());
+        EXPECT_FALSE(submitted);
+        EXPECT_EQ(prior, db->GetLatestSequenceNumber());
+        interrupted.fail_read = false;
+        EXPECT_TRUE(sync_installed(interrupted, db->DefaultColumnFamily(), *valid, submitted)
+                            .IsAborted());
+        EXPECT_TRUE(submitted);
+        EXPECT_GT(db->GetLatestSequenceNumber(), prior);
+    }
+    const auto written = db->GetLatestSequenceNumber();
+    ASSERT_TRUE(recover().ok());
     ASSERT_TRUE(persist().ok());
+    EXPECT_FALSE(submitted);
+    EXPECT_EQ(written, db->GetLatestSequenceNumber());
     ASSERT_TRUE(db->Get({}, base_key, &bytes).ok());
     EXPECT_EQ(unlinked.SerializeAsString(), bytes);
     ASSERT_TRUE(db->Get({}, valid->child_key, &bytes).ok());
@@ -709,7 +762,9 @@ TEST_F(StagedWriteSourceTest, ReopenWithPrivateNativeAndLateEventsRequiresEveryR
     ASSERT_TRUE(first_late);
     ASSERT_TRUE(db->Put(sync, base_key, base.SerializeAsString()).ok());
     ASSERT_TRUE(db->Put(sync, child_key, first_late->previous).ok());
-    auto result = sync_installed(*db, db->DefaultColumnFamily(), *first_late);
+    bool submitted = false;
+    auto result = sync_installed(*db, db->DefaultColumnFamily(), *first_late, submitted);
+    EXPECT_TRUE(submitted);
     ASSERT_TRUE(result.ok()) << result.ToString();
     ASSERT_TRUE(companion.ParseFromString(first_late->next));
     auto native = source(13);
@@ -736,7 +791,9 @@ TEST_F(StagedWriteSourceTest, ReopenWithPrivateNativeAndLateEventsRequiresEveryR
     // first late event are both visible only through their individual keys.
     const auto child13 = "rst_0000000000000046-0000000000000051_" + child.rowset_id_v2();
     ASSERT_TRUE(db->Put(sync, child13, child.SerializeAsString()).ok());
-    auto save = [&] { return sync_installed(*db, db->DefaultColumnFamily(), *second_late); };
+    auto save = [&] {
+        return sync_installed(*db, db->DefaultColumnFamily(), *second_late, submitted);
+    };
     EXPECT_TRUE(save().IsAborted());
     ASSERT_TRUE(db->Put(sync, key, first_late->receipt).ok());
     EXPECT_TRUE(save().IsAborted());

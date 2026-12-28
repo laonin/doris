@@ -988,8 +988,11 @@ inline rocksdb::Status check_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHan
     return add.ok() ? batch->Put(family, entry.slot_key, entry.receipt) : add;
 }
 
+// A failed snapshot has no durable side effects. Once Write is called, its
+// status alone cannot tell the caller whether it is safe to discard event files.
 inline rocksdb::Status sync_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
-                                      const InstalledAppend& entry) {
+                                      const InstalledAppend& entry, bool& submitted) {
+    submitted = false;
     rocksdb::WriteBatch batch;
     auto checked = check_installed(db, family, entry, &batch);
     if (!checked.ok() || !batch.Count()) {
@@ -997,6 +1000,7 @@ inline rocksdb::Status sync_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHand
     }
     rocksdb::WriteOptions options;
     options.sync = true;
+    submitted = true;
     return db.Write(options, &batch);
 }
 

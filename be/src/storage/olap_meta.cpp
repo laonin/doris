@@ -204,17 +204,23 @@ Status OlapMeta::append_installed_event(const changelog_pair::InstalledAppend& e
     }
     int64_t duration_ns = 0;
     rocksdb::Status status;
+    bool submitted = false;
     {
         SCOPED_RAW_TIMER(&duration_ns);
         status = changelog_pair::sync_installed(
-                *_db, get_handle(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX), entry);
+                *_db, get_handle(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX), entry, submitted);
     }
     g_meta_put_latency << (duration_ns / 1000);
-    if (status.IsAborted() || status.IsNotFound()) {
-        return Status::Aborted("Installed changelog metadata changed: {}", status.ToString());
-    }
     if (!status.ok()) {
-        return Status::Error<META_PUT_ERROR>("Installed changelog write failed: {}",
+        // TxnManager retains the rowset on an ambiguous write and recovers from its slot.
+        if (submitted) {
+            return Status::Error<META_PUT_ERROR>("Installed changelog write failed: {}",
+                                                 status.ToString());
+        }
+        if (status.IsAborted() || status.IsNotFound() || status.IsInvalidArgument()) {
+            return Status::Aborted("Installed changelog metadata changed: {}", status.ToString());
+        }
+        return Status::Error<META_GET_ERROR>("Cannot validate installed changelog metadata: {}",
                                              status.ToString());
     }
     return Status::OK();
