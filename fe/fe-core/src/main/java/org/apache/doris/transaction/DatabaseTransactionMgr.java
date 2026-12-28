@@ -2582,8 +2582,18 @@ public class DatabaseTransactionMgr {
         }
         ChangelogSwitchInfo.ActivationDecision decision;
         try {
+            // A frozen cut precedes catalog installation. The base has already accepted
+            // writes beyond the cut, but no installed companion can certify them yet.
+            if (table.hasPendingChangelogIntent()) {
+                return ignored -> -1L;
+            }
             long period = table.getChangelogPeriodId();
             if (period <= 0) {
+                var preparing = table.getChangelogSwitchIntent();
+                if (ChangelogWritePlan.isPreparingEnable(preparing) && preparing.getFrozenCut() != null) {
+                    var cut = preparing.getFrozenCut().getCommitted();
+                    return partition -> cut.getOrDefault(partition, -1L);
+                }
                 return ignored -> Long.MAX_VALUE;
             }
             decision = table.captureChangelogActivation(period);

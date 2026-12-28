@@ -2489,6 +2489,79 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_LOAD_ALL);
     }
 
+    @Test
+    void retainPublishedStreamUntilTheFrozenCutIsInstalled() throws Exception {
+        checkFrozenCleanup(false);
+    }
+
+    @Test
+    void rejectCleanupWhileDerivingAfterTheFrozenCut() throws Exception {
+        checkFrozenCleanup(true);
+    }
+
+    private void checkFrozenCleanup(boolean explicit) throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            var prepared = replayPreparation(env, db, table);
+            var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
+            var original = env.getTSOService();
+            var time = new AtomicLong(498);
+            Mockito.when(clock.tryAllocateStagedCommitTso(env)).thenAnswer(ignored -> time.incrementAndGet());
+            Deencapsulation.setField(env, "tsoService", clock);
+            try {
+                long earlier = commitBase(global, db, table, "earlier");
+                finishBase(global, db, table, earlier);
+                var first = table.getPartition(CatalogTestUtil.testPartitionId2);
+                var second = table.getPartition(SECOND_PARTITION);
+                long a = first.getCommittedVersion();
+                long b = second.getCommittedVersion();
+                var cut = Map.of(first.getId(), a, second.getId(), b);
+                env.replayChangelogSwitchIntent(prepared.withFrozenCut(500, cut));
+                var job = table.getChangelogSwitchIntent();
+                Assertions.assertNotNull(job.getFrozenCut());
+                long event = commitBase(global, db, table, "frozen");
+                finishBase(global, db, table, event);
+                var upper = Map.of(first.getId(), a + 1, second.getId(), b + 1);
+                var window = ChangelogSourceWindow.freeze(job, cut, upper, 500);
+                Assertions.assertEquals(Set.of(event), global.readChangelogWindow(job, window).getOrdered().keySet());
+                Assertions.assertFalse(table.hasChangelog());
+                long expired = Long.MAX_VALUE / 2;
+                if (explicit) {
+                    global.cleanLabel(db.getId(), "earlier", false);
+                    Assertions.assertThrows(DdlException.class, () -> global.cleanLabel(db.getId(), "frozen", false),
+                            "retired frozen event by label");
+                } else {
+                    org.apache.doris.transaction.DatabaseTransactionMgr local =
+                            Deencapsulation.invoke(global, "getDatabaseTransactionMgr", db.getId());
+                    local.removeUselessTxns(expired);
+                }
+                Assertions.assertNull(global.getTransactionState(db.getId(), earlier));
+                Assertions.assertNotNull(global.getTransactionState(db.getId(), event), "expired frozen event");
+                // A protected prefix must not block later transactions. Both versions must
+                // be reconstructible in commit order before installation on the new leader.
+                long later = commitBase(global, db, table, "later");
+                finishBase(global, db, table, later);
+                var loaded = loadTransactionImage(env, db, table, global);
+                var end = Map.of(first.getId(), a + 2, second.getId(), b + 2);
+                var range = ChangelogSourceWindow.freeze(job, cut, end, 500);
+                var ordered = loaded.readChangelogWindow(job, range).getOrdered();
+                Assertions.assertEquals(List.of(event, later), List.copyOf(ordered.keySet()));
+                env.replayChangelogSwitchIntent(job.cancelled());
+                loaded.cleanLabel(db.getId(), "", false);
+                Assertions.assertNull(loaded.getTransactionState(db.getId(), event));
+                Assertions.assertNull(loaded.getTransactionState(db.getId(), later));
+            } finally {
+                Deencapsulation.setField(env, "tsoService", original);
+            }
+        }
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
