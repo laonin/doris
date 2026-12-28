@@ -105,6 +105,9 @@ public final class ChangelogDisableCheck {
     private final Map<Long, MaterializedIndex> companions = new HashMap<>();
     private final Map<Long, Long> versions = new HashMap<>();
     private final Map<Long, Long> lastCommits = new HashMap<>();
+    // Empty companions can retain an older base TSO. Pin it locally without recording
+    // a business event in the closed period or extending that period's retention.
+    private final Map<Long, Long> emptyTimestamps = new HashMap<>();
 
     private ChangelogDisableCheck(long dbId, OlapTable table, long referenceTso, CatalogCheck catalogCheck,
             boolean replay) throws AnalysisException {
@@ -181,6 +184,7 @@ public final class ChangelogDisableCheck {
                 if (latest == null || (latest != -1 && (latest <= 0 || latest >= periodStart))) {
                     throw new AnalysisException("Inconsistent empty changelog period for partition " + id);
                 }
+                emptyTimestamps.put(id, latest);
                 continue;
             }
             if (latest == null || latest <= 0 || latest > referenceTso || latest < periodStart
@@ -586,6 +590,7 @@ public final class ChangelogDisableCheck {
             Partition partition = entry.getValue();
             long expected = versions.get(id);
             Long last = lastCommits.get(id);
+            Long expectedTso = last == null ? emptyTimestamps.get(id) : last;
             if (sourceTable.getPartition(id) != partition || partition.getState() != Partition.PartitionState.NORMAL
                     || partition.getBaseIndex() != bases.get(id)
                     || partition.getIndex(companionId) != companions.get(id)
@@ -593,7 +598,7 @@ public final class ChangelogDisableCheck {
                     || companions.get(id).getState() != MaterializedIndex.IndexState.NORMAL
                     || partition.getVisibleVersion() != expected || partition.getCommittedVersion() != expected
                     || partition.hasEmptyChangelogPeriod(periodId) != (last == null)
-                    || (last != null && !last.equals(partition.getTso()))
+                    || expectedTso == null || !expectedTso.equals(partition.getTso())
                     || !sourceTable.matchesChangelogActivationHistory(id, expected, last, last == null)) {
                 throw new AnalysisException("Changelog partition history changed during disable for partition " + id);
             }
@@ -699,7 +704,7 @@ public final class ChangelogDisableCheck {
                 || baseIndexId != current.baseIndexId || companionId != current.companionId
                 || schemaVersion != current.schemaVersion || !config.equals(current.config)
                 || current.referenceTso < referenceTso || !versions.equals(current.versions)
-                || !lastCommits.equals(current.lastCommits)
+                || !lastCommits.equals(current.lastCommits) || !emptyTimestamps.equals(current.emptyTimestamps)
                 || versions.keySet().stream().anyMatch(id -> partitions.get(id) != current.partitions.get(id)
                         || bases.get(id) != current.bases.get(id)
                         || companions.get(id) != current.companions.get(id))) {

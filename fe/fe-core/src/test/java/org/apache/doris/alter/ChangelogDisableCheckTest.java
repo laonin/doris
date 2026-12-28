@@ -1457,6 +1457,31 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void liveTimestampBehindFirstEmptyMarkerVetoesDisable() throws Exception {
+        changeEmptyTimestampAfterScan(4, LIVE);
+    }
+
+    @Test
+    void invalidTimestampBehindSecondEmptyMarkerVetoesDisable() throws Exception {
+        changeEmptyTimestampAfterScan(5, 0);
+    }
+
+    private void changeEmptyTimestampAfterScan(long id, long tso) throws Exception {
+        Partition partition = table.getPartition(id);
+        long version = partition.getVisibleVersion();
+        long next = table.getNextVersion();
+        Assertions.assertTrue(partition.hasEmptyChangelogPeriod(0));
+        rejectAfterFinalSourceScan(() -> {
+            partition.setVisibleVersionAndTime(version, partition.getVisibleVersionTime(), tso);
+            partition.recordEmptyChangelogPeriod(0, version);
+        }, "partition history changed during disable");
+        Assertions.assertEquals(tso, partition.getTso().longValue());
+        Assertions.assertTrue(partition.hasEmptyChangelogPeriod(0));
+        Assertions.assertEquals(next, table.getNextVersion());
+        Assertions.assertThrows(AnalysisException.class, () -> ChangelogDisableCheck.inspect(1, table, NOW));
+    }
+
+    @Test
     void committedButInvisiblePartitionAfterFinalScanVetoesDisable() throws Exception {
         commit(4, 2, EXPIRED);
         long next = table.getNextVersion();
