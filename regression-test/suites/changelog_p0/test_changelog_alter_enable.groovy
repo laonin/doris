@@ -71,6 +71,9 @@ suite("test_changelog_alter_enable", "changelog_alter,p2") {
     """
     def started = System.nanoTime()
     def activation = null
+    def outstanding = [] as Set
+    Long startTso = null
+    boolean confirmed = false
     while (System.nanoTime() - started < 180_000_000_000L) {
         def currentJobs = jobs().findAll { !previousIds.contains(it.JobId.toLong()) }
         assertTrue(currentJobs.size() <= 1, "Ambiguous changelog jobs: " + currentJobs)
@@ -80,15 +83,45 @@ suite("test_changelog_alter_enable", "changelog_alter,p2") {
             activation = current
             assertTrue(current.State in ["RUNNING", "FINISHED"], "Changelog activation failed: " + current)
             if (current.State == "FINISHED") {
+                // SHOW appends recovery diagnostics to the durable boundary while a staged
+                // source is being published. Keep the numeric TSO separate from that detail.
+                def prefix = "ACTIVE period " + current.JobId + " start TSO "
+                assertTrue(current.Msg?.startsWith(prefix) == true, "Unexpected changelog boundary: " + current)
+                def fields = current.Msg.substring(prefix.length()).split(", ", 2)
+                assertTrue(fields[0] ==~ /[1-9][0-9]*/ && fields[0].isLong(), "Invalid start TSO: " + current)
+                long observed = fields[0].toLong()
+                // Long.MAX_VALUE denotes an unbounded range, never a commit timestamp.
+                assertTrue(observed < Long.MAX_VALUE, "Invalid start TSO: " + current)
+                assertTrue(startTso == null || startTso == observed, "Activation boundary changed: " + current)
+                startTso = observed
+                if (fields.length == 2) {
+                    def detail = fields[1]
+                    def inspection = detail =~ ("last staged source inspection for transaction ([1-9][0-9]*) " +
+                            "on ([1-9][0-9]*) replicas, event (receipts verified|publication unconfirmed)")
+                    if (inspection.matches()) {
+                        String txn = inspection.group(1)
+                        if (inspection.group(3) == "publication unconfirmed") {
+                            outstanding.add(txn)
+                        } else {
+                            outstanding.remove(txn)
+                        }
+                    } else {
+                        assertTrue(detail.startsWith("last catch-up "), "Unexpected changelog detail: " + current)
+                    }
+                }
+                // An empty diagnostic during another visit cannot confirm a missing receipt.
+                if (!outstanding.isEmpty()) {
+                    sleep(200)
+                    continue
+                }
+                confirmed = true
                 break
             }
+            assertTrue(startTso == null, "Finished activation regressed: " + current)
         }
         sleep(200)
     }
-    assertTrue(activation?.State == "FINISHED", "No confirmed changelog activation: " + activation)
-    def boundary = "ACTIVE period " + activation.JobId + " start TSO "
-    assertTrue(activation.Msg.startsWith(boundary), "Unexpected changelog boundary: " + activation)
-    assertTrue(activation.Msg.substring(boundary.length()).toLong() > 0)
+    assertTrue(confirmed, "No confirmed changelog activation: " + activation)
     def ddl = sql("SHOW CREATE TABLE test_changelog_alter_enable")[0][1].toString()
     assertTrue(ddl.contains('"changelog.enable" = "true"'), ddl)
     assertTrue(ddl.contains('"changelog.need_historical_value" = "true"'), ddl)
