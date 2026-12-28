@@ -1390,6 +1390,10 @@ public final class ChangelogPreparation {
             this.sample = sample;
         }
 
+        private int sourceCount() {
+            return reads.values().stream().mapToInt(Map::size).sum();
+        }
+
         private boolean observe(long txn, long replica, TChangelogInspectResult result) {
             if (rereading) {
                 return result.equals(reads.getOrDefault(txn, Map.of()).get(replica));
@@ -2002,6 +2006,7 @@ public final class ChangelogPreparation {
         // checks even if the same writer was inspected before freezing the cut.
         // This observation cannot certify a version or release a pending writer.
         int sources;
+        int probes = check.getProbes().size();
         SealedStreams sealed = null;
         if (inspectSealed) {
             SealedStreams observed = candidate && sender instanceof HandoffInspector ? new SealedStreams(check) : null;
@@ -2254,8 +2259,11 @@ public final class ChangelogPreparation {
                 }
                 advanced |= !ready.end.getUpper().equals(extension.end.getUpper());
                 ready = extension;
-                // A new generation cannot inherit pending source observations.
-                sealed = null;
+                // A new generation cannot inherit pending source observations. Its own
+                // independently sampled streams must also survive the final reverse read.
+                sealed = extension.streams;
+                probes = fresh.getProbes().size();
+                sources = sealed == null ? 0 : sealed.sourceCount();
                 finalCheck = fresh;
                 cut = extension.extendedCut;
                 status = Verification.expectedStatus(fresh);
@@ -2286,7 +2294,7 @@ public final class ChangelogPreparation {
             }
         }
         return new CatchUpPass(job, requested, acknowledged, confirmed, status, advanced,
-                status == CommitStatus.PENDING_WRITES ? check.getProbes().size() : 0,
+                status == CommitStatus.PENDING_WRITES ? probes : 0,
                 status == CommitStatus.PENDING_WRITES ? sources : 0, published, derived, cut, cursor,
                 activation == null ? pins : endpoints, activation, activation == null ? null
                         : new ActivationProof(env, table, staged, verifiedBy, sealed),
@@ -2534,6 +2542,7 @@ public final class ChangelogPreparation {
         }
 
         private CommitCut extendedCut;
+        private SealedStreams streams;
         // Unlike end (the checked prefix), this cursor retains the committed upper bound.
         private ChangelogSourceWindow delayedCursor;
 
@@ -2658,6 +2667,17 @@ public final class ChangelogPreparation {
                     checked, fresh, next.ordered);
             if (!cut.completeOrder || !cut.prefixDebt.isEmpty()) {
                 return null;
+            }
+            // Only a complete visible extension can enter handoff. Observe the fresh
+            // generation before deriving the tail, with no table or transaction lock.
+            if (!delayed && sender instanceof HandoffInspector
+                    && fresh.canInspectSealed(job, env.getGlobalTransactionMgr())) {
+                var observed = new SealedStreams(fresh);
+                if (!verifyPendingLsns(env, table, job, epoch, fresh, sender, observed)
+                        || env.getEpoch() != epoch || !fresh.canInspectSealed(job, env.getGlobalTransactionMgr())) {
+                    return null;
+                }
+                next.streams = observed;
             }
             if (!unchanged && !deriveChunks(env, table, job, fresh, latest, sender, evidence, cut, tail,
                     endpoints, () -> currentSample(env, table, job, epoch, fresh))) {

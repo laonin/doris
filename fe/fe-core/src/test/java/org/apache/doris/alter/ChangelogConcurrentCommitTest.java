@@ -2135,9 +2135,29 @@ class ChangelogConcurrentCommitTest {
         }
     }
 
-    @SuppressWarnings("unchecked")
+    @Test
+    void refreshSealedStreamWhenFirstPrefixOverlapsCommit() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 1);
+    }
+
+    @Test
+    void refreshSealedStreamWhenLastPrefixOverlapsCommit() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 2);
+    }
+
+    @Test
+    void refreshSealedStreamRejectsChangedRowset() throws Exception {
+        checkStreamHandoff(true, false, null, Set.of(), 2);
+    }
+
     private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount,
             Set<Long> reusedPartitions) throws Exception {
+        checkStreamHandoff(changed, join, durableCount, reusedPartitions, 0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount,
+            Set<Long> reusedPartitions, int overlapAt) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2160,7 +2180,11 @@ class ChangelogConcurrentCommitTest {
             env.replayChangelogSwitchIntent(prepared.withFrozenCut(500, prepared.getPartitionVersions()));
             var job = table.getChangelogSwitchIntent();
             boolean collision = reusedPartitions != null && !reusedPartitions.isEmpty();
-            long earlier = reusedPartitions == null ? -1 : publishWhileSealed(env, global, db, table, job);
+            var earlier = new AtomicLong(-1);
+            if (reusedPartitions != null && overlapAt == 0) {
+                earlier.set(publishWhileSealed(env, global, db, table, job));
+            }
+            int expectedReads = overlapAt == 0 ? 4 : 6;
             var history = new ArrayList<Long>();
             Env leader = Mockito.mock(Env.class);
             Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
@@ -2184,13 +2208,17 @@ class ChangelogConcurrentCommitTest {
                 var receipt = ChangelogPreparation.lookupPreparation(peer, ask);
                 Assertions.assertEquals(ask.getDispatchId(), receipt.getDispatchId());
                 prefixes.add(pair.getBaseReplicaId());
+                if (prefixes.size() == overlapAt) {
+                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                    earlier.set(publishWhileSealed(env, global, db, table, job));
+                }
                 return new TStatus(TStatusCode.OK);
             });
             Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
                 TChangelogInspectRequest read = call.getArgument(0);
                 Assertions.assertEquals(read, handoffReply(peer, read.getDispatch()).getInspection());
                 if (read.isSetVisibleVersion()) {
-                    Assertions.assertEquals(earlier, read.getPlan().getWriteTxnId());
+                    Assertions.assertEquals(earlier.get(), read.getPlan().getWriteTxnId());
                     Assertions.assertEquals(job.getPartitionVersions().get(read.getPartitionId()) + 1,
                             read.getVisibleVersion());
                     var copy = read.deepCopy();
@@ -2199,7 +2227,7 @@ class ChangelogConcurrentCommitTest {
                     String label = reusedPartitions.contains(read.getPartitionId()) ? "pending-" : "visible-";
                     return new TChangelogInspectResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(copy)
                             .setBaseUid(new TUniqueId(1, leg)).setCompanionUid(new TUniqueId(2, leg))
-                            .setLoadId(new TUniqueId(3, earlier)).setRowsetId(label + leg);
+                            .setLoadId(new TUniqueId(3, earlier.get())).setRowsetId(label + leg);
                 }
                 Assertions.assertTrue(read.isVerifyPendingLsns());
                 Assertions.assertEquals(id, read.getPlan().getWriteTxnId());
@@ -2208,7 +2236,7 @@ class ChangelogConcurrentCommitTest {
                 reads.add(replica);
                 var observed = read.deepCopy();
                 observed.unsetDispatch();
-                String rowset = (changed && reads.size() == 4 ? "changed-" : "pending-") + replica;
+                String rowset = (changed && reads.size() == expectedReads ? "changed-" : "pending-") + replica;
                 return new TChangelogInspectResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(observed)
                         .setBaseUid(new TUniqueId(1, replica)).setCompanionUid(new TUniqueId(2, replica))
                         .setLoadId(new TUniqueId(3, id)).setRowsetId(rowset);
@@ -2218,7 +2246,7 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(derive, handoffReply(peer, derive.getDispatch()).getDerivation());
                 Assertions.assertEquals(501L, derive.getEventTso());
                 var read = derive.getSource().getObserved();
-                Assertions.assertEquals(earlier, read.getPlan().getWriteTxnId());
+                Assertions.assertEquals(earlier.get(), read.getPlan().getWriteTxnId());
                 long replica = read.getBaseReplicaId();
                 history.add(replica);
                 var observed = derive.deepCopy();
@@ -2231,13 +2259,15 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertEquals(ChangelogWritePlan.CommitStatus.PENDING_WRITES, pass.commitStatus);
             Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
             var replicas = job.getPlacement().getPairs().keySet();
-            Assertions.assertEquals(earlier == -1 ? replicas : Set.of(), Set.copyOf(prefixes));
-            Assertions.assertEquals(earlier == -1 ? Set.of() : replicas, Set.copyOf(history));
+            Assertions.assertEquals(earlier.get() == -1 || overlapAt > 0 ? replicas : Set.of(), Set.copyOf(prefixes));
+            Assertions.assertEquals(earlier.get() == -1 ? Set.of() : replicas, Set.copyOf(history));
             Assertions.assertEquals(replicas, Set.copyOf(reads.subList(0, 2)));
             Config.enable_feature_changelog = true;
             if (!collision) {
-                Assertions.assertEquals(4, reads.size(), "missing sealed stream reread");
-                Assertions.assertEquals(replicas, Set.copyOf(reads.subList(2, 4)));
+                Assertions.assertEquals(expectedReads, reads.size(), "missing sealed stream reread");
+                for (int start = 2; start < expectedReads; start += 2) {
+                    Assertions.assertEquals(replicas, Set.copyOf(reads.subList(start, start + 2)));
+                }
             }
             EditLog.EditLogItem pending = null;
             String precommit = GsonUtils.GSON.toJson(log.getTransaction(id));
@@ -2281,8 +2311,8 @@ class ChangelogConcurrentCommitTest {
                 return;
             }
             finishBase(global, db, table, id);
-            if (active || collision) {
-                verifySealedSource(job, txn, table, active, earlier == -1 ? 1 : 2);
+            if (active || collision || overlapAt > 0) {
+                verifySealedSource(job, txn, table, active, earlier.get() == -1 ? 1 : 2);
             }
         } finally {
             Config.enable_feature_changelog = enabled;
