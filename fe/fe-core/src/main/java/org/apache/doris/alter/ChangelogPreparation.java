@@ -630,7 +630,7 @@ public final class ChangelogPreparation {
                         throw new TException("Expired changelog source transaction");
                     }
                 }
-                return evidence(env, pool, table, job, epoch, grant, installed, retained,
+                return evidence(env, pool, table, job, epoch, grant, installed, retained, writers,
                         (client, wire) -> client.inspectChangelogWrite(wire.getInspection()));
             }
 
@@ -644,7 +644,7 @@ public final class ChangelogPreparation {
                 if (installed != null) {
                     throw new TException("Cannot derive private events after activation");
                 }
-                return evidence(env, pool, table, job, epoch, grant, null, null,
+                return evidence(env, pool, table, job, epoch, grant, null, null, null,
                         (client, wire) -> client.deriveChangelogEvents(wire.getDerivation()));
             }
 
@@ -666,7 +666,8 @@ public final class ChangelogPreparation {
 
     private record PendingEvidence(Env env, OlapTable table, ChangelogSwitchInfo job, String host,
             TChangelogReplicaLookup dispatch, TChangelogEvidenceGrant grant, TChangelogInspectRequest read,
-            BooleanSupplier endpoint, AtomicBoolean answered, ActivationDecision installed, TransactionState retained) {
+            BooleanSupplier endpoint, AtomicBoolean answered, ActivationDecision installed, TransactionState retained,
+            CommitCheck writers) {
         // Rebuild the original report outside the table lock. A native write can also
         // carry a positive TSO. Only a staged full sink retains this exact mapping.
         private boolean retainedSource() {
@@ -713,7 +714,10 @@ public final class ChangelogPreparation {
         }
 
         boolean current() {
+            // A sealed stream can finish or abort during the RPC. Recheck the
+            // same sample before granting work and before using the response.
             if (env.getEpoch() != dispatch.getLeaderEpoch() || !endpoint.getAsBoolean()
+                    || (writers != null && !writers.canInspectSealed(job, env.getGlobalTransactionMgr()))
                     || (installed != null && !retainedSource()) || !table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
                 return false;
             }
@@ -765,7 +769,7 @@ public final class ChangelogPreparation {
             TChangelogDeriveRequest command, TChangelogReplicaActivation replica) throws TException {
         var grant = new TChangelogEvidenceGrant().setDerivation(command.deepCopy()).setInstalled(replica);
         return evidence(env, pool, table, installed.getPrepared(), replica.getLeaderEpoch(), grant,
-                installed, retained, (client, wire) -> client.deriveChangelogEvents(wire.getDerivation()));
+                installed, retained, null, (client, wire) -> client.deriveChangelogEvents(wire.getDerivation()));
     }
 
     private static boolean validSource(ChangelogSwitchInfo job, TChangelogInspectRequest read,
@@ -827,7 +831,7 @@ public final class ChangelogPreparation {
 
     private static <T> T evidence(Env env, GenericPool<BackendService.Client> pool, OlapTable table,
             ChangelogSwitchInfo job, long epoch, TChangelogEvidenceGrant grant, ActivationDecision installed,
-            TransactionState retained, EvidenceCall<T> call)
+            TransactionState retained, CommitCheck writers, EvidenceCall<T> call)
             throws TException {
         TChangelogDeriveRequest derive = grant.getDerivation();
         var read = derive == null ? grant.getInspection() : derive.getSource().getObserved();
@@ -863,7 +867,7 @@ public final class ChangelogPreparation {
                 }
             }
             var pending = new PendingEvidence(env, table, job, node.getHost(), ask, grant, read,
-                    current, new AtomicBoolean(), installed, retained);
+                    current, new AtomicBoolean(), installed, retained, writers);
             if (!pending.current() || EVIDENCE.putIfAbsent(id, pending) != null) {
                 throw new TException("Changelog evidence deferred");
             }

@@ -1413,6 +1413,85 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void sealedStreamChangeBeforeLookupSuppressesTheGrant() throws Exception {
+        verifySealedDispatch(true, false);
+    }
+
+    @Test
+    void sealedStreamChangeAfterLookupDiscardsTheReply() throws Exception {
+        verifySealedDispatch(false, true);
+    }
+
+    @Test
+    void currentSealedStreamCanConfirmOnePendingRead() throws Exception {
+        verifySealedDispatch(false, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void verifySealedDispatch(boolean before, boolean after) throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        var prepared = startCleanupJob(env, table).prepared();
+        env.recordChangelogSwitchIntent(prepared);
+        var manager = env.getGlobalTransactionMgr();
+        Assertions.assertTrue(env.recordChangelogCut(prepared.withFrozenCut(500L, prepared.getPartitionVersions()),
+                manager.inspectChangelogCommits(prepared)));
+        var job = table.getChangelogSwitchIntent();
+        var probe = pendingProbe(job, 73, 4);
+        var read = ChangelogInspection.request(job, 73L, probe.toThrift(), 409L, probe.getTargets().get(409L))
+                .setVerifyPendingLsns(true);
+        var check = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var changed = new CompletableFuture<Void>();
+        Mockito.when(check.canInspectSealed(job, manager)).thenAnswer(call -> !changed.isDone());
+        Mockito.when(check.isPrecommitted(73L)).thenReturn(true);
+        Mockito.when(check.getProbes()).thenReturn(Map.of(73L, probe));
+        Mockito.when(env.getEpoch()).thenReturn(3L);
+        var cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        var node = cleanupBackend(read.getBackendId(), read.getBackendId() + 2);
+        Mockito.when(cluster.getBackend(read.getBackendId())).thenReturn(node);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        var client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        var sender = ChangelogPreparation.client(env, pool).bind(table, job);
+        Assertions.assertThrows(TException.class, () -> sender.inspect(read));
+        var foreign = read.deepCopy();
+        foreign.getPlan().setWriteTxnId(74L);
+        Assertions.assertThrows(TException.class, () -> sender.inspectSealed(foreign, check));
+        Assertions.assertThrows(TException.class,
+                () -> sender.inspectSealed(read.deepCopy().setVisibleVersion(41L).setBaseOnly(true), check));
+        Mockito.verifyNoInteractions(pool);
+        List<Boolean> granted = new ArrayList<>();
+        Mockito.doAnswer(call -> {
+            TChangelogInspectRequest wire = call.getArgument(0);
+            var peer = new TNetworkAddress(node.getHost(), 50233);
+            if (before) {
+                changed.complete(null);
+            }
+            var reply = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
+            granted.add(reply.isSetInspection());
+            if (reply.isSetInspection()) {
+                Assertions.assertEquals(wire, reply.getInspection());
+            }
+            if (after) {
+                changed.complete(null);
+            }
+            Assertions.assertFalse(ChangelogPreparation.lookupEvidence(peer, wire.getDispatch()).isSetInspection());
+            return sourceReply(read.deepCopy());
+        }).when(client).inspectChangelogWrite(Mockito.any());
+        boolean accepted;
+        try {
+            accepted = ChangelogInspection.matches(read, sender.inspectSealed(read, check));
+        } catch (TException deferred) {
+            accepted = false;
+        }
+        Assertions.assertEquals(List.of(!before), granted, "sealed grant outlived writer sample");
+        Assertions.assertEquals(!before && !after, accepted, "sealed reply outlived writer sample");
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void pendingLsnCheckCannotAuthorizeVisibleReadsOrDerivation() throws Exception {
         OlapTable table = existingTable();
