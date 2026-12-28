@@ -2814,6 +2814,9 @@ void ChangelogPairManagerTest::prepare_mapped_pair(TChangelogWriteColumnMappings
     mapping.__set_need_historical_value(false);
 }
 
+static TChangelogReplicaLookup evidence_dispatch(const TChangelogInspectRequest& source,
+                                                 int64_t serial);
+
 void ChangelogPairManagerTest::check_published_source(bool history, bool incomplete, bool overlap,
                                                       bool derive, bool install, bool leave_private,
                                                       TChangelogDeriveResult* lost,
@@ -2882,8 +2885,8 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     BackendOptions::set_backend_id(91);
     index_storage_test::ScopedDebugPoint allow("BackendService.changelog_pair.11.11");
     const auto prepared = *base->tablet_meta()->changelog_pair();
+    Activation record;
     if (installed) {
-        Activation record;
         ASSERT_NO_FATAL_FAILURE(make_activation(&record, mapping, {5, 5, std::nullopt}));
         auto activate = op;
         activate.__set_action(Action::PUBLISH);
@@ -3031,6 +3034,59 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
             return manager->install_published_changelog_events(received, prepared, 456, 6, 500,
                                                                expected, &receipt);
         };
+        // Drive the normal callback path too. The pre-cut private RPC and an
+        // inspection alone must not authorize writes to the public companion.
+        ClusterInfo cluster;
+        TNetworkAddress leader;
+        leader.__set_hostname("leader");
+        leader.__set_port(9020);
+        cluster.update_changelog_route(leader, 31, 91, 5001);
+        TChangelogDeriveRequest command;
+        command.__set_source(reply);
+        command.__set_prefix_version(5);
+        command.__set_lower_bound(500);
+        command.__set_event_tso(500);
+        command.__set_dispatch(evidence_dispatch(visible, 7));
+        auto projected = activation_reply(record);
+        projected.__set_mapping(visible.plan.mapping);
+        projected.__set_committed(5);
+        projected.__set_continuous_through(5);
+        projected.__isset.last_event_tso = false;
+        auto rpc = [&](const TChangelogDeriveRequest& attempt,
+                       const TChangelogReplicaActivation* proof) {
+            return changelog_pair::derive_evidence(
+                    engine, &cluster, attempt,
+                    [&](const auto& address, const auto& ask, auto& grant) {
+                        EXPECT_EQ(leader, address);
+                        EXPECT_EQ(attempt.dispatch, ask);
+                        grant.__set_derivation(attempt);
+                        if (proof) {
+                            grant.__set_installed(*proof);
+                        }
+                        return Status::OK();
+                    });
+        };
+        auto reject = [&](auto change) {
+            auto altered = projected;
+            change(altered);
+            auto denied = rpc(command, &altered);
+            EXPECT_NE(TStatusCode::OK, denied.status.status_code);
+            EXPECT_FALSE(denied.__isset.event_rowset_id);
+        };
+        EXPECT_NE(TStatusCode::OK, rpc(command, nullptr).status.status_code);
+        reject([](auto& p) { p.process_epoch++; });
+        reject([](auto& p) { p.leader_epoch++; });
+        reject([](auto& p) { p.__isset.mapping = false; });
+        reject([](auto& p) { p.activation_version++; });
+        reject([](auto& p) { p.companion_replica_id++; });
+        reject([](auto& p) { p.__set_last_event_tso(499); });
+        reject([](auto& p) { p.base_schema_hash++; });
+        auto stale = command;
+        stale.source.companion_uid.lo++;
+        EXPECT_NE(TStatusCode::OK, rpc(stale, &projected).status.status_code);
+        stale = command;
+        stale.event_tso++;
+        EXPECT_NE(TStatusCode::OK, rpc(stale, &projected).status.status_code);
         EXPECT_FALSE(install(wrong).ok());
         EXPECT_FALSE(receipt.has_event_rowset_id());
         auto* sync = SyncPoint::get_instance();
@@ -3059,9 +3115,10 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
                                                            true};
                     },
                     &guard);
-            auto interrupted = install(source);
-            ASSERT_TRUE(reached) << interrupted;
-            ASSERT_FALSE(interrupted.ok());
+            auto interrupted = rpc(command, &projected);
+            ASSERT_TRUE(reached);
+            ASSERT_NE(TStatusCode::OK, interrupted.status.status_code);
+            EXPECT_FALSE(interrupted.__isset.event_rowset_id);
             EXPECT_FALSE(receipt.has_event_rowset_id());
         }
         {
@@ -3077,6 +3134,12 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
                         *try_any_cast_ret<Status>(args) = {Status::IOError("duplicate"), true};
                     },
                     &guard);
+            command.__set_dispatch(evidence_dispatch(visible, 8));
+            auto restored = rpc(command, &projected);
+            ASSERT_EQ(TStatusCode::OK, restored.status.status_code);
+            ASSERT_TRUE(restored.__isset.observed);
+            EXPECT_FALSE(restored.observed.__isset.dispatch);
+            EXPECT_EQ(command.source, restored.observed.source);
             auto recovered = install(source);
             ASSERT_TRUE(recovered.ok()) << recovered;
             ASSERT_TRUE(receipt.has_event_rowset_id());
@@ -3085,6 +3148,8 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
             EXPECT_EQ(rows->rowset_id().to_string(), receipt.source().rowset_id());
             EXPECT_EQ(rows->num_rows(), receipt.event_rows());
             EXPECT_EQ(owner.SerializeAsString(), receipt.pair().SerializeAsString());
+            EXPECT_EQ(receipt.event_rowset_id(), restored.event_rowset_id);
+            EXPECT_EQ(receipt.event_rows(), restored.event_rows);
             const auto first = receipt.SerializeAsString();
             RowsetSharedPtr attached;
             {

@@ -727,11 +727,70 @@ BackendService::BackendService(StorageEngine& engine) : _engine(engine) {}
 
 #endif
 
+// For a sink that straddled publication, the FE supplies its installed decision
+// on the callback. Bind the two independently inspected physical UIDs to it.
+// The installer compares this whole projection with the durable local owner.
+static Status installed_changelog_owner(const TChangelogReplicaActivation& wire,
+                                        const TChangelogInspectRequest& req,
+                                        const TChangelogDeriveRequest& command,
+                                        const ChangelogPairPB& pair, const PUniqueId& base,
+                                        const PUniqueId& companion, ChangelogPairPB* owner) {
+    const auto& f = wire.__isset;
+    const auto& plan = req.plan;
+    if (!f.activation_version || !f.backend_id || wire.backend_id != req.backend_id ||
+        !f.path_hash || wire.path_hash != req.path_hash || !f.db_id || wire.db_id != plan.db_id ||
+        !f.table_id || wire.table_id != plan.table_id || !f.job_id || wire.job_id != plan.job_id ||
+        !f.source_period_id || wire.source_period_id != plan.source_period_id || !f.base_index_id ||
+        wire.base_index_id != plan.source_index_id || !f.companion_index_id ||
+        wire.companion_index_id != plan.companion_index_id || !f.base_replica_id ||
+        wire.base_replica_id != req.base_replica_id || !f.companion_replica_id ||
+        wire.companion_replica_id != req.companion_replica_id || !f.base_tablet_id ||
+        wire.base_tablet_id != req.base_tablet_id || !f.companion_tablet_id ||
+        wire.companion_tablet_id != req.companion_tablet_id || !f.partition_id ||
+        wire.partition_id != req.partition_id || !f.base_schema_hash ||
+        wire.base_schema_hash != req.base_schema_hash || !f.companion_schema_hash ||
+        wire.companion_schema_hash != req.schema_hash || !f.mapping ||
+        !(wire.mapping == plan.mapping) || !f.start_version ||
+        wire.start_version != req.start_version || !f.frozen || wire.frozen < wire.start_version ||
+        !f.committed || wire.committed < wire.frozen || wire.committed >= req.visible_version ||
+        wire.committed != command.prefix_version || !f.continuous_through ||
+        wire.continuous_through != wire.committed || !f.start_tso || wire.start_tso <= 0 ||
+        wire.start_tso != command.lower_bound || req.commit_tso != command.event_tso ||
+        req.commit_tso < wire.start_tso || f.last_event_tso != (wire.committed > wire.frozen) ||
+        (f.last_event_tso &&
+         (wire.last_event_tso < wire.start_tso || wire.last_event_tso >= req.commit_tso))) {
+        return Status::Aborted("Installed changelog assignment changed");
+    }
+    *owner = pair;
+    owner->set_phase(ChangelogPairPB::PUBLISHED);
+    auto* cut = owner->mutable_activation();
+    cut->set_version(wire.activation_version);
+    cut->set_db_id(wire.db_id);
+    cut->set_table_id(wire.table_id);
+    cut->set_partition_id(wire.partition_id);
+    cut->set_backend_id(wire.backend_id);
+    cut->set_base_schema_hash(wire.base_schema_hash);
+    cut->set_source_period_id(wire.source_period_id);
+    cut->set_base_index_id(wire.base_index_id);
+    cut->set_companion_index_id(wire.companion_index_id);
+    cut->set_start_tso(wire.start_tso);
+    cut->set_frozen(wire.frozen);
+    cut->set_committed(wire.committed);
+    if (f.last_event_tso) {
+        cut->set_last_event_tso(wire.last_event_tso);
+    }
+    RETURN_IF_ERROR(changelog::mapping_from_thrift(wire.mapping, cut->mutable_mapping()));
+    *cut->mutable_base_uid() = base;
+    *cut->mutable_companion_uid() = companion;
+    return Status::OK();
+}
+
 static Status inspect_changelog_source(TxnManager& manager, const TChangelogInspectRequest& req,
                                        TChangelogInspectResult* result,
                                        const TChangelogDeriveRequest* derive = nullptr,
                                        TChangelogDeriveResult* installed = nullptr,
-                                       TabletManager* recovery = nullptr) {
+                                       TabletManager* recovery = nullptr,
+                                       const TChangelogReplicaActivation* decision = nullptr) {
     const auto& f = req.__isset;
     const auto& wire = req.plan;
     const auto& fields = wire.__isset;
@@ -822,7 +881,9 @@ static Status inspect_changelog_source(TxnManager& manager, const TChangelogInsp
         TStatus ok;
         Status::OK().to_thrift(&ok);
         result->__set_status(ok);
-        if (!installed || !f.visible_version || !f.base_only || !req.base_only || f.commit_tso ||
+        const bool late = f.commit_tso && !f.base_only && req.commit_tso > 0;
+        const bool history = f.base_only && req.base_only && !f.commit_tso;
+        if (!installed || !f.visible_version || (decision ? !late : !history) ||
             !derive->__isset.prefix_version || !derive->__isset.lower_bound ||
             !derive->__isset.event_tso || !(*result == derive->source)) {
             return Status::Aborted("Staged source or commit order changed");
@@ -831,7 +892,14 @@ static Status inspect_changelog_source(TxnManager& manager, const TChangelogInsp
                                              req.visible_version, derive->prefix_version,
                                              derive->lower_bound, derive->event_tso};
         PStagedEventReceipt receipt;
-        if (recovered.has_event_rowset_id()) {
+        if (decision) {
+            ChangelogPairPB owner;
+            RETURN_IF_ERROR(installed_changelog_owner(*decision, req, *derive, pair, base,
+                                                      companion, &owner));
+            RETURN_IF_ERROR(manager.install_published_changelog_events(
+                    plan, pair, req.partition_id, req.visible_version, req.commit_tso,
+                    TxnManager::InstalledSource {owner, *source}, &receipt));
+        } else if (recovered.has_event_rowset_id()) {
             receipt = std::move(recovered);
         } else {
             RETURN_IF_ERROR(manager.install_staged_changelog_events(plan, pair, order, *source, &receipt));
@@ -847,7 +915,8 @@ static Status inspect_changelog_source(TxnManager& manager, const TChangelogInsp
 // Derivation consumes its own dispatch, never the one that produced the observation.
 static Status confirm_evidence(const ClusterInfo* cluster, const TChangelogInspectRequest& req,
                                const TChangelogDeriveRequest* derive,
-                               const changelog_pair::EvidenceLookup& lookup) {
+                               const changelog_pair::EvidenceLookup& lookup,
+                               TChangelogReplicaActivation* decision = nullptr) {
     if (!cluster || !lookup ||
         (derive ? (!derive->__isset.dispatch || !derive->__isset.source ||
                    !derive->source.__isset.observed || req.__isset.dispatch)
@@ -875,6 +944,20 @@ static Status confirm_evidence(const ClusterInfo* cluster, const TChangelogInspe
         cluster->changelog_route() != route) {
         return Status::RpcError("Unconfirmed changelog evidence dispatch");
     }
+    const bool late = derive && req.__isset.commit_tso;
+    if (grant.__isset.installed != late) {
+        return Status::Aborted("Missing or unexpected changelog activation");
+    }
+    if (late) {
+        const auto& wire = grant.installed;
+        if (!decision || !wire.__isset.leader_epoch || !wire.__isset.process_epoch ||
+            wire.leader_epoch != route->leader_epoch ||
+            wire.process_epoch != route->process_epoch || !wire.__isset.backend_id ||
+            wire.backend_id != route->backend) {
+            return Status::Aborted("Stale changelog activation route");
+        }
+        *decision = std::move(grant.installed);
+    }
     return Status::OK();
 }
 
@@ -898,14 +981,17 @@ TChangelogDeriveResult changelog_pair::derive_evidence(
         StorageEngine& engine, const ClusterInfo* cluster, const TChangelogDeriveRequest& wire,
         const EvidenceLookup& lookup) {
     TChangelogDeriveResult result;
-    auto status = confirm_evidence(cluster, wire.source.observed, &wire, lookup);
+    TChangelogReplicaActivation decision;
+    auto status = confirm_evidence(cluster, wire.source.observed, &wire, lookup, &decision);
     if (status.ok()) {
         auto local = wire;
         local.dispatch = TChangelogReplicaLookup();
         local.__isset.dispatch = false;
         TChangelogInspectResult observed;
-        status = inspect_changelog_source(*engine.txn_manager(), local.source.observed, &observed,
-                                          &local, &result, engine.tablet_manager());
+        status = inspect_changelog_source(
+                *engine.txn_manager(), local.source.observed, &observed, &local, &result,
+                engine.tablet_manager(),
+                local.source.observed.__isset.commit_tso ? &decision : nullptr);
     }
     result.__set_status(status.to_thrift());
     return result;
