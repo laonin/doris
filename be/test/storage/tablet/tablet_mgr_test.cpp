@@ -6425,10 +6425,22 @@ TEST_F(ChangelogPairManagerTest, RejectRelocatedCompanionEvenWithMatchingTag) {
     moved->serialize(&bytes);
     auto path = other.get_absolute_tablet_path(moved->shard_id(), 102, 4444);
     ASSERT_TRUE(io::global_local_filesystem()->create_directory(path).ok());
-    ASSERT_TRUE(mgr->load_tablet_from_meta(&other, 102, 4444, bytes, true).ok());
+    // A clone must not assign a new UID to a prepared companion. A cold load
+    // can still find the original header on a different disk.
+    auto clone = mgr->load_tablet_from_meta(&other, 102, 4444, bytes, true);
+    ASSERT_TRUE(clone.is<ErrorCode::ABORTED>()) << clone;
+    ASSERT_EQ(nullptr, mgr->get_tablet(102));
+    ASSERT_TRUE(TabletMetaManager::save(&other, 102, 4444, bytes).ok());
+    auto disk = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(&other, 102, 4444, disk).ok());
+    ASSERT_EQ(moved->tablet_uid(), disk->tablet_uid());
+    disk->serialize(&bytes);
+    auto loaded = mgr->load_tablet_from_meta(&other, 102, 4444, bytes, false);
+    ASSERT_TRUE(loaded.ok()) << loaded;
     const auto relocated = mgr->get_tablet(102);
     ASSERT_NE(nullptr, relocated);
     ASSERT_EQ(&other, relocated->data_dir());
+    ASSERT_EQ(moved->tablet_uid(), relocated->tablet_uid());
     expect_relocated_companion_rejected(relocated);
     EXPECT_FALSE(mgr->drop_tablet(102, 202, false).ok());
     EXPECT_EQ(relocated, mgr->get_tablet(102));
