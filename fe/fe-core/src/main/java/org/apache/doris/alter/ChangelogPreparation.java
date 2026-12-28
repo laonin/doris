@@ -379,17 +379,18 @@ public final class ChangelogPreparation {
 
         private static boolean hasPrivatePage(Env env, long epoch, ChangelogSwitchInfo hint, CatchUpPass pass) {
             return pass != null && (pass.derivedTransactions == Verification.PAGE_SIZE || pass.headPublished)
-                    && hasPrivatePosition(env, epoch, hint, pass);
+                    && hasPrivatePosition(env, epoch, hint, pass) && !pass.cursor.isComplete();
         }
 
-        // A visibility gap can leave a short page, then several visits with no new receipts.
-        // Keep the verified scheduling position across writer contention without retrying
-        // a partial page in this visit or using the position as activation evidence.
+        // A writer can also interrupt the visit between the final private page and
+        // independent verification. Keep that position for scheduling, without admitting
+        // a previous proof or continuing past a complete window in this visit.
         private static boolean hasPrivatePosition(Env env, long epoch, ChangelogSwitchInfo hint, CatchUpPass pass) {
             return pass != null && pass.cut != null && pass.cut.epoch == epoch && pass.activation == null
                     && pass.cursor != null && !pass.pinned.isEmpty()
                     && !pass.cursor.getAfter().equals(pass.job.getFrozenCut().getCommitted())
-                    && !pass.cursor.isComplete() && pass.requested == pass.acknowledged
+                    && (!pass.cursor.isComplete() || (pass.derivedTransactions > 0 && pass.proof == null))
+                    && pass.requested == pass.acknowledged
                     && !Thread.currentThread().isInterrupted() && env.isReady() && env.isMaster()
                     && env.getEpoch() == epoch && pass.job.getJobId() == hint.getJobId()
                     && !pass.job.expiredAt(System.currentTimeMillis())
@@ -397,7 +398,7 @@ public final class ChangelogPreparation {
         }
 
         // The writer may already have released the table by the time visit checks the lock.
-        // Preserve only an unfinished position from this exact intent. Returning the same
+        // Preserve only a private position from this exact intent. Returning the same
         // object also stops this visit from immediately retrying a page that yielded.
         private static CatchUpPass deferredPage(Env env, long epoch, ChangelogSwitchInfo job, CatchUpPass prior) {
             return prior != null && prior.job == job && hasPrivatePosition(env, epoch, job, prior) ? prior : null;
@@ -516,7 +517,7 @@ public final class ChangelogPreparation {
                     }
                 } else {
                     // A writer can take the table between two pages or before the final identity
-                    // check. Keep only an unfinished private page, never an activation candidate.
+                    // check. Keep only a private position, never an activation candidate.
                     // resumeAt checks the exact intent and term again before using its cursor.
                     CatchUpPass page = pass == null ? previous : pass;
                     if ((table.isWriteLocked() || table.hasChangelogLockWaiters())

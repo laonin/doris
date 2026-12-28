@@ -5111,6 +5111,68 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void writerBeforeFinalScanDoesNotRewindTheCompletedPages() throws Exception {
+        deferCompletedRange(false, false);
+    }
+
+    @Test
+    void writerCanExtendACompletedRangeBeforeFinalScan() throws Exception {
+        deferCompletedRange(true, false);
+    }
+
+    @Test
+    void deferredCompletedPagesStillRequireEveryFreshReceipt() throws Exception {
+        deferCompletedRange(false, true);
+    }
+
+    private void deferCompletedRange(boolean advance, boolean lose) throws Exception {
+        EventPass pass = completedTwoPages();
+        var saved = pass.recovery.lastObservation(pass.job);
+        var manager = pass.env.getGlobalTransactionMgr();
+        var samples = new AtomicLong();
+        pass.calls.clear();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (samples.incrementAndGet() == 1) {
+                    writer.begin(pass.table);
+                }
+                return pass.check;
+            }).when(manager).inspectChangelogCommits(pass.job);
+            pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+            Assertions.assertEquals(1, samples.get());
+            Assertions.assertTrue(pass.starts.isEmpty());
+            Assertions.assertTrue(pass.calls.isEmpty());
+        }
+        var retained = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(retained, "writer rewound completed pages before final verification");
+        Assertions.assertSame(saved.cursor, retained.cursor);
+        Assertions.assertNull(retained.prepareActivation());
+        if (advance) {
+            pass.manifests.put(2172L, pass.published(2172, Map.of(4L, 172L), 630));
+            commitBase(pass.table, 4, 172);
+            pass.table.getPartition(4).setVisibleVersionAndTime(172, 123471);
+        }
+        if (lose) {
+            pass.loseReplyAt = 259;
+            pass.run(0);
+            Assertions.assertEquals(259, pass.calls.size());
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+            pass.loseReplyAt = 0;
+            pass.starts.clear();
+        }
+        pass.run(0);
+        var decision = pass.recovery.lastObservation(pass.job).activation;
+        Assertions.assertNotNull(decision);
+        Assertions.assertEquals(advance ? 172L : 171L, decision.getCommitted().get(4L));
+        Assertions.assertEquals(advance ? 630L : 629L, decision.getLastCommits().get(4L));
+        Assertions.assertEquals(advance ? 264 : 262, pass.calls.size());
+        Assertions.assertEquals(2 * pass.calls.size(), pass.reads);
+        var first = Map.of(4L, 41L, 5L, 50L);
+        var second = Map.of(4L, 169L, 5L, 51L);
+        Assertions.assertEquals(List.of(first, second, second, first), pass.starts);
+    }
+
+    @Test
     void completedRangeRechecksAllPagesAndKeepsPartitionCommitTimes() throws Exception {
         EventPass pass = completedTwoPages();
         pass.run(0);
