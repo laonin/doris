@@ -2429,11 +2429,16 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_PRECOMMIT_IMAGE);
     }
 
+    @Test
+    void ignoreAReceiptFromAnEarlierReplicaDisplacedDuringDelivery() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_MOVED);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
         RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO, RETRY_RESOLUTION,
-        RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE;
+        RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE, RETRY_MOVED;
 
         boolean restoresImage() {
             return this == RETRY_RESOLUTION_IMAGE || this == RETRY_PRECOMMIT_IMAGE;
@@ -2479,7 +2484,8 @@ class ChangelogConcurrentCommitTest {
             boolean twoBehind = alternating || recovery == Recovery.TWO_BEHIND
                     || recovery == Recovery.INTERLEAVED_REBUILD;
             boolean delivery = recovery == Recovery.RETRY_DELIVERY || recovery == Recovery.RETRY_LEADER
-                    || recovery == Recovery.RETRY_BACKEND || recovery.writesDuringDelivery();
+                    || recovery == Recovery.RETRY_BACKEND || recovery == Recovery.RETRY_MOVED
+                    || recovery.writesDuringDelivery();
             boolean nativeGap = recovery == Recovery.NATIVE_GAP || recovery == Recovery.ASYMMETRIC
                     || recovery == Recovery.RETRY_CATALOG || delivery || twoBehind;
             int lag = twoBehind ? 2 : 1;
@@ -2664,7 +2670,8 @@ class ChangelogConcurrentCommitTest {
                         case STANDARD, MIXED, BURST, IMAGE -> null;
                         case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
                                 RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT,
-                                RETRY_TSO, RETRY_RESOLUTION, RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE ->
+                                RETRY_TSO, RETRY_RESOLUTION, RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE,
+                                RETRY_MOVED ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -3069,6 +3076,8 @@ class ChangelogConcurrentCommitTest {
             ChangelogSwitchInfo job, Recovery recovery, org.junit.jupiter.api.function.Executable write)
             throws Exception {
         boolean concurrent = recovery.writesDuringDelivery();
+        boolean relocate = recovery == Recovery.RETRY_MOVED;
+        Map<Replica, Long> moved = new HashMap<>();
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         installHandoffBackend(leader);
@@ -3143,6 +3152,24 @@ class ChangelogConcurrentCommitTest {
                     Mockito.when(leader.getEpoch()).thenReturn(32L);
                 } else if (recovery == Recovery.RETRY_BACKEND) {
                     Mockito.when(backend.getProcessEpoch()).thenReturn(5002L);
+                } else if (relocate) {
+                    // The disk is still online, but the first companion has moved since its reply.
+                    var first = durable.get(deliveries.get(0)).getSource().getObserved();
+                    Assertions.assertNotEquals(read.getPartitionId(), first.getPartitionId());
+                    var db = leader.getInternalCatalog().getDbOrMetaException(job.getDbId());
+                    var table = (OlapTable) db.getTableOrMetaException(job.getTableId());
+                    Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                    try {
+                        var part = table.getPartition(first.getPartitionId());
+                        var index = part.getIndex(table.getBaseIndexMeta().getChangelogIndexId());
+                        Replica child = index.getTablet(first.getCompanionTabletId())
+                                .getReplicaByBackendId(first.getBackendId());
+                        Assertions.assertEquals(first.getPathHash(), child.getPathHash());
+                        moved.put(child, child.getPathHash());
+                        child.setPathHash(child.getPathHash() + 100);
+                    } finally {
+                        table.writeUnlock();
+                    }
                 } else {
                     if (concurrent) {
                         entered.countDown();
@@ -3178,7 +3205,16 @@ class ChangelogConcurrentCommitTest {
         } else {
             lost = retry.inspectHandoff(pool);
         }
-        if (recovery == Recovery.RETRY_DELIVERY || concurrent) {
+        if (relocate) {
+            try {
+                Assertions.assertEquals(1, moved.size());
+                Assertions.assertFalse(lost != null && lost.confirmed(), "accepted moved companion");
+                Assertions.assertNull(retry.inspectHandoff(pool));
+                Assertions.assertEquals(2, deliveries.size());
+            } finally {
+                moved.forEach(Replica::setPathHash);
+            }
+        } else if (recovery == Recovery.RETRY_DELIVERY || concurrent) {
             Assertions.assertNotNull(lost);
             Assertions.assertFalse(lost.confirmed());
             Assertions.assertEquals(source, lost.transaction());
@@ -3193,12 +3229,12 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertEquals(ChangelogPublish.Progress.COMPLETE, retry.attemptBackend(pool));
         }
         for (int count : published.values()) {
-            Assertions.assertEquals(recovery == Recovery.RETRY_DELIVERY || concurrent ? 1 : 2, count);
+            Assertions.assertEquals(recovery == Recovery.RETRY_DELIVERY || concurrent || relocate ? 1 : 2, count);
         }
         Assertions.assertEquals(published.keySet(), durable.keySet());
         Assertions.assertEquals(published.keySet(), Set.copyOf(inspections));
         Assertions.assertEquals(2, inspections.size());
-        Mockito.verify(pool).invalidateObject(peer, client);
+        Mockito.verify(pool, Mockito.times(relocate ? 0 : 1)).invalidateObject(peer, client);
         var recovered = retry.inspectHandoff(pool);
         Assertions.assertNotNull(recovered);
         Assertions.assertTrue(recovered.confirmed());

@@ -527,6 +527,14 @@ public final class ChangelogPublish {
                     return null;
                 }
                 boolean complete = deliver(pool, state, reads);
+                if (complete) {
+                    // Each RPC checks its own pair. A previous companion can move while
+                    // a later RPC is outstanding, even if its old disk is still online.
+                    var confirmedWindow = nextHandoff();
+                    if (confirmedWindow == null || !latest.getAfter().equals(confirmedWindow.getAfter())) {
+                        return null;
+                    }
+                }
                 return stillPublished() && txns.getTransactionState(projection.dbId, txn) == state
                         && ChangelogInspection.sameHandoff(source, state.getPublishedChangelogSource(job))
                         ? new Handoff(job, txn, reads, complete) : null;
