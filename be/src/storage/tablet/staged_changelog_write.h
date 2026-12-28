@@ -846,8 +846,8 @@ private:
 // a native group for this version. Never hold a tablet write lock for sync.
 // A reboot folds the decision into the base header and removes its separate
 // key. If both exist they must agree. A malformed standalone row is a veto.
-inline rocksdb::Status sync_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
-                                      const InstalledAppend& entry) {
+inline rocksdb::Status check_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
+                                       const InstalledAppend& entry, rocksdb::WriteBatch* batch) {
     ChangelogPairPB owner;
     RowsetMetaPB original;
     TabletMetaPB before;
@@ -941,17 +941,112 @@ inline rocksdb::Status sync_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHand
     if (exists) {
         return rocksdb::Status::Aborted("Installed changelog destination changed");
     }
-    rocksdb::WriteBatch batch;
-    auto add = batch.Put(family, target, encoded);
-    if (add.ok()) {
-        add = batch.Put(family, entry.slot_key, entry.receipt);
+    if (!batch) {
+        return rocksdb::Status::NotFound("No installed receipt");
     }
-    if (!add.ok()) {
-        return add;
+    auto add = batch->Put(family, target, encoded);
+    return add.ok() ? batch->Put(family, entry.slot_key, entry.receipt) : add;
+}
+
+inline rocksdb::Status sync_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
+                                      const InstalledAppend& entry) {
+    rocksdb::WriteBatch batch;
+    auto checked = check_installed(db, family, entry, &batch);
+    if (!checked.ok() || !batch.Count()) {
+        return checked;
     }
     rocksdb::WriteOptions options;
     options.sync = true;
     return db.Write(options, &batch);
+}
+
+// After a restart there is no pending writer or remembered event ID. Start
+// with a freshly observed base row and the logical child prefix before that
+// version. The slot only locates a candidate. The last MultiGet must still
+// prove the complete pair at one sequence number, even across a checkpoint.
+struct InstalledLookup {
+    const StagedWriteSource& observed;
+    int64_t path_hash;
+    int64_t backend_id;
+    const TabletMetaPB& base;
+    const TabletMetaPB& prefix;
+    const RowsetMetaPB& source;
+};
+
+inline rocksdb::Status read_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
+                                      const InstalledLookup& lookup, RowsetMetaPB* result) {
+    if (!result) {
+        return rocksdb::Status::InvalidArgument("Missing installed event output");
+    }
+    result->Clear();
+    const auto& [observed, path, backend, base, prefix, source] = lookup;
+    const auto& pair = prefix.changelog_pair();
+    const auto& owner = base.changelog_pair();
+    if (!family || !base.IsInitialized() || !prefix.IsInitialized() || !source.IsInitialized() ||
+        !source.has_staged_changelog() || !owner.has_activation() ||
+        owner.phase() != ChangelogPairPB::PUBLISHED || !matches(owner, pair) ||
+        owner.activation().backend_id() != backend || owner.path_hash() != path) {
+        return rocksdb::Status::InvalidArgument("Invalid installed lookup");
+    }
+    const auto slot = visible_slot(source, pair);
+    std::string receipt;
+    auto status = db.Get({}, family, slot, &receipt);
+    if (!status.ok()) {
+        return status;
+    }
+    constexpr std::string_view marker = "installed1:";
+    PStagedEventReceipt proof;
+    if (!receipt.starts_with(marker) || !proof.ParseFromString(receipt.substr(marker.size())) ||
+        proof.pair().SerializeAsString() != owner.SerializeAsString() ||
+        proof.source().SerializeAsString() != source.staged_changelog().SerializeAsString() ||
+        proof.version() != source.start_version() || proof.event_rowset_id().empty()) {
+        return rocksdb::Status::Aborted("Unexpected installed receipt");
+    }
+    const auto header = fmt::format("tabletmeta_{}_{}", prefix.tablet_id(), prefix.schema_hash());
+    const auto target =
+            installed_row_key(owner.activation().companion_uid(), proof.event_rowset_id());
+    std::string bytes;
+    RowsetMetaPB event;
+    status = db.Get({}, family, target, &bytes);
+    if (status.ok()) {
+        if (!event.ParseFromString(bytes)) {
+            return rocksdb::Status::Aborted("Unreadable installed event");
+        }
+    } else if (status.IsNotFound()) {
+        status = db.Get({}, family, header, &bytes);
+        if (!status.ok() && !status.IsNotFound()) {
+            return status;
+        }
+        TabletMetaPB checkpoint;
+        const RowsetMetaPB* row = nullptr;
+        if (!status.ok() || !checkpoint.ParseFromString(bytes) ||
+            !StagedWriteSource::find_checkpoint(checkpoint, proof.version(),
+                                                proof.event_rowset_id(), &row) ||
+            !row) {
+            return rocksdb::Status::Aborted("Installed receipt lost its event");
+        }
+        event = *row;
+    } else {
+        return status;
+    }
+    if (!verify_installed_event(pair, owner, observed, path, backend, base, prefix, source, event,
+                                slot, receipt)) {
+        return rocksdb::Status::Aborted("Installed event identity changed");
+    }
+    RowsetMetaPB bare = event;
+    bare.clear_staged_event();
+    auto request = prepare_installed_append(pair, owner, observed, path, backend, base, header,
+                                            prefix.SerializeAsString(), source, bare);
+    if (!request || request->receipt != receipt) {
+        return rocksdb::Status::Aborted("Installed prefix changed");
+    }
+    status = check_installed(db, family, *request, nullptr);
+    if (status.ok()) {
+        result->Swap(&event);
+    } else if (status.IsNotFound()) {
+        return rocksdb::Status::Aborted("Installed evidence disappeared during verification");
+    }
+    return status;
 }
 
 } // namespace doris::changelog_pair

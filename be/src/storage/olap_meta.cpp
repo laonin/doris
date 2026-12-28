@@ -173,6 +173,29 @@ Status OlapMeta::get_snapshot(ColumnFamilyIndex column_family_index,
     return Status::OK();
 }
 
+Status OlapMeta::read_installed_event(const changelog_pair::InstalledLookup& lookup,
+                                      RowsetMetaPB* result) {
+    int64_t duration_ns = 0;
+    rocksdb::Status status;
+    {
+        SCOPED_RAW_TIMER(&duration_ns);
+        status = changelog_pair::read_installed(
+                *_db, get_handle(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX), lookup, result);
+    }
+    g_meta_get_latency << (duration_ns / 1000);
+    if (status.IsNotFound()) {
+        return Status::Error<META_KEY_NOT_FOUND>("Missing installed changelog slot");
+    }
+    if (status.IsAborted() || status.IsInvalidArgument()) {
+        return Status::Aborted("Inconsistent installed changelog metadata: {}", status.ToString());
+    }
+    if (!status.ok()) {
+        return Status::Error<META_GET_ERROR>("Cannot inspect installed changelog: {}",
+                                             status.ToString());
+    }
+    return Status::OK();
+}
+
 Status OlapMeta::append_installed_event(const changelog_pair::InstalledAppend& entry) {
     std::unique_lock worker(_installed_append_lock, std::try_to_lock);
     if (!worker) {

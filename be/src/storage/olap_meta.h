@@ -41,8 +41,11 @@ namespace meta_snapshot {
 struct OptionalEntry;
 } // namespace meta_snapshot
 
+class RowsetMetaPB;
+
 namespace changelog_pair {
 struct InstalledAppend;
+struct InstalledLookup;
 } // namespace changelog_pair
 
 class OlapMeta final {
@@ -66,6 +69,9 @@ public:
                         const std::string& absent_key, std::vector<std::string>* values,
                         bool allow_checkpointed_rowset = false,
                         meta_snapshot::OptionalEntry* extra = nullptr);
+
+    Status read_installed_event(const changelog_pair::InstalledLookup& lookup,
+                                RowsetMetaPB* result);
 
     Status append_installed_event(const changelog_pair::InstalledAppend& entry);
 

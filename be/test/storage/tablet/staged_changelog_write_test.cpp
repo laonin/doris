@@ -459,6 +459,18 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     const std::string base_key = "tabletmeta_12_17";
     const auto row_key = "rst_0000000000000046-0000000000000050_" + rows.rowset_id_v2();
     const std::string partial_key = "pui_12_5_20";
+    RowsetMetaPB fetched;
+    const InstalledLookup lookup {*observed, -70, 9, base, companion, rows};
+    auto recover = [&] {
+        const auto sequence = db->GetLatestSequenceNumber();
+        auto status = read_installed(*db, db->DefaultColumnFamily(), lookup, &fetched);
+        EXPECT_EQ(sequence, db->GetLatestSequenceNumber());
+        if (!status.ok()) {
+            EXPECT_EQ(0, fetched.ByteSizeLong());
+        }
+        return status;
+    };
+    EXPECT_TRUE(recover().IsNotFound());
     const auto event_key = "rst_0000000000000046-0000000000000051_" + event.rowset_id_v2();
     auto unlinked = base;
     unlinked.set_changelog_tablet_id(0);
@@ -514,6 +526,17 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     RowsetMetaPB standalone;
     ASSERT_TRUE(standalone.ParseFromString(row_bytes));
     ASSERT_TRUE(standalone.has_staged_event());
+    ASSERT_TRUE(recover().ok());
+    EXPECT_EQ(row_bytes, fetched.SerializeAsString());
+    ASSERT_TRUE(db->Delete(sync, event_key).ok());
+    EXPECT_TRUE(recover().IsAborted());
+    ASSERT_TRUE(db->Put(sync, event_key, row_bytes).ok());
+    ASSERT_TRUE(db->Put(sync, partial_key, "").ok());
+    EXPECT_TRUE(recover().IsAborted());
+    ASSERT_TRUE(db->Delete(sync, partial_key).ok());
+    ASSERT_TRUE(db->Put(sync, valid->slot_key, "native").ok());
+    EXPECT_TRUE(recover().IsAborted());
+    ASSERT_TRUE(db->Put(sync, valid->slot_key, valid->receipt).ok());
     EXPECT_EQ(event.rowset_id_v2(), standalone.rowset_id_v2());
     // Reproduce the recovery sequence: fold the link, then drop its redundant key.
     ASSERT_TRUE(db->Put(sync, base_key, base.SerializeAsString()).ok());
@@ -526,6 +549,8 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     ASSERT_TRUE(rocksdb::DB::Open(options, path, &raw).ok());
     db.reset(raw);
     const auto seq = db->GetLatestSequenceNumber();
+    ASSERT_TRUE(recover().ok());
+    EXPECT_EQ(row_bytes, fetched.SerializeAsString());
     ASSERT_TRUE(persist().ok());
     EXPECT_EQ(seq, db->GetLatestSequenceNumber());
     ASSERT_TRUE(db->Get({}, base_key, &bytes).ok());
@@ -551,10 +576,13 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     ASSERT_TRUE(db->Put(sync, valid->child_key, valid->next).ok());
     ASSERT_TRUE(persist().ok());
     ASSERT_TRUE(db->Put(sync, event_key, "conflict").ok());
+    EXPECT_TRUE(recover().IsAborted());
     EXPECT_TRUE(persist().IsAborted());
     ASSERT_TRUE(db->Delete(sync, event_key).ok());
     ASSERT_TRUE(persist().ok());
     ASSERT_TRUE(db->Get({}, valid->child_key, &bytes).ok());
+    ASSERT_TRUE(recover().ok());
+    EXPECT_EQ(row_bytes, fetched.SerializeAsString());
     TabletMetaPB restored;
     ASSERT_TRUE(restored.ParseFromString(bytes));
     ASSERT_EQ(2, restored.rs_metas_size());
@@ -578,6 +606,7 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     EXPECT_TRUE(persist().IsAborted());
     ASSERT_TRUE(db->Put(sync, valid->child_key, valid->next).ok());
     ASSERT_TRUE(db->Delete(sync, valid->slot_key).ok());
+    EXPECT_TRUE(recover().IsNotFound());
     EXPECT_TRUE(persist().IsAborted());
     db.reset();
     ASSERT_TRUE(rocksdb::DestroyDB(path, options).ok());
@@ -763,7 +792,18 @@ TEST_F(StagedWriteSourceTest, ReopenWithPrivateNativeAndLateEventsRequiresEveryR
     const auto seq = db->GetLatestSequenceNumber();
     EXPECT_TRUE(save().ok());
     EXPECT_EQ(seq, db->GetLatestSequenceNumber());
+    const auto& latest = base.rs_metas(base.rs_metas_size() - 1);
+    auto observed = StagedWriteSource::capture_visible(plan, pair, 5, -70, base, companion, latest,
+                                                       14, 503);
+    ASSERT_TRUE(observed);
+    const InstalledLookup lookup {*observed, -70, 9, base, companion, latest};
+    RowsetMetaPB fetched;
+    ASSERT_TRUE(read_installed(*db, db->DefaultColumnFamily(), lookup, &fetched).ok());
+    EXPECT_EQ(14, fetched.start_version());
+    EXPECT_EQ(seq, db->GetLatestSequenceNumber());
     ASSERT_TRUE(db->Delete(sync, key).ok());
+    EXPECT_TRUE(read_installed(*db, db->DefaultColumnFamily(), lookup, &fetched).IsAborted());
+    EXPECT_EQ(0, fetched.ByteSizeLong());
     EXPECT_TRUE(save().IsAborted());
     ASSERT_TRUE(db->Get({}, child_key, &stored).ok());
     EXPECT_EQ(newer.SerializeAsString(), stored);
