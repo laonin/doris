@@ -1385,6 +1385,7 @@ public final class ChangelogPreparation {
         private final Set<TUniqueId> tablets = new HashSet<>();
         private final Set<String> rowsets = new HashSet<>();
         private boolean rereading;
+        private boolean interrupted;
 
         private SealedStreams(CommitCheck sample) {
             this.sample = sample;
@@ -1416,8 +1417,16 @@ public final class ChangelogPreparation {
                 return false;
             }
             rereading = true;
-            return verifyPendingLsns(env, table, job, epoch, sample, sender, this)
-                    && sample.canInspectSealed(job, env.getGlobalTransactionMgr()) && env.getEpoch() == epoch;
+            if (!verifyPendingLsns(env, table, job, epoch, sample, sender, this)) {
+                return false;
+            }
+            interrupted = !sample.canInspectSealed(job, env.getGlobalTransactionMgr());
+            return !interrupted && env.getEpoch() == epoch;
+        }
+
+        private boolean overtaken(Env env, ChangelogSwitchInfo job, long epoch) {
+            return rereading && interrupted && env.getEpoch() == epoch
+                    && !sample.canInspectSealed(job, env.getGlobalTransactionMgr());
         }
     }
 
@@ -1440,6 +1449,9 @@ public final class ChangelogPreparation {
                 var manager = env.getGlobalTransactionMgr();
                 if (env.getEpoch() != epoch || !(frozen ? writers.canInspectSealed(job, manager)
                         : writers.canFreeze(job, manager)) || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+                    if (sealed != null) {
+                        sealed.interrupted = true;
+                    }
                     return false;
                 }
                 try {
@@ -1455,6 +1467,9 @@ public final class ChangelogPreparation {
                         return false;
                     }
                 } catch (AnalysisException | TException e) {
+                    if (sealed != null && e instanceof TException) {
+                        sealed.interrupted = true;
+                    }
                     LOG.debug("Unconfirmed pending LSNs for transaction {} replica {}", txn, target.getKey(), e);
                     return false;
                 }
@@ -2235,15 +2250,23 @@ public final class ChangelogPreparation {
                     if (!moved && stableSample(env, table, job, epoch, finalCheck, sealed)) {
                         // A single-page pass has not yet indexed the visible base rowsets. Include
                         // them before comparing pending streams, as the chunked path already does.
-                        if (sealed != null && (!evidence.fold(cut)
-                                || !sealed.confirm(env, table, job, epoch, sender, evidence))) {
+                        if (sealed != null && !evidence.fold(cut)) {
                             break;
                         }
-                        var attempt = finishActivation(env, table, job, staged, epoch, finalCheck, cut,
-                                ready.end.getUpper(), evidence, endpoints, retained, sealed);
-                        if (!attempt.changed()) {
-                            activation = attempt.decision();
-                            break;
+                        if (sealed != null && !sealed.confirm(env, table, job, epoch, sender, evidence)) {
+                            // A concurrent commit can invalidate an in-flight inspection. Discard
+                            // the pending reads and require extend() to prove a changed generation.
+                            // A conflicting reply or a transport failure alone ends this pass.
+                            if (!sealed.overtaken(env, job, epoch)) {
+                                break;
+                            }
+                        } else {
+                            var attempt = finishActivation(env, table, job, staged, epoch, finalCheck, cut,
+                                    ready.end.getUpper(), evidence, endpoints, retained, sealed);
+                            if (!attempt.changed()) {
+                                activation = attempt.decision();
+                                break;
+                            }
                         }
                         // A writer finished during the last replica checks. Charge it against
                         // this visit's existing refresh budget and reread the extended range.

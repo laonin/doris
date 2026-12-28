@@ -2175,9 +2175,29 @@ class ChangelogConcurrentCommitTest {
         checkStreamHandoff(changed, join, durableCount, reusedPartitions, overlapAt, 0);
     }
 
-    @SuppressWarnings("unchecked")
     private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount,
             Set<Long> reusedPartitions, int overlapAt, int rollbackAt) throws Exception {
+        checkStreamHandoff(changed, join, durableCount, reusedPartitions, overlapAt, rollbackAt, 0);
+    }
+
+    @Test
+    void refreshAfterCommitDuringFirstSealedReread() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 0, 3);
+    }
+
+    @Test
+    void refreshAfterCommitDuringLastSealedReread() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 0, 0, 4);
+    }
+
+    @Test
+    void lateRefreshRejectsChangedSealedSource() throws Exception {
+        checkStreamHandoff(true, false, null, Set.of(), 0, 0, 4);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount,
+            Set<Long> reusedPartitions, int overlapAt, int rollbackAt, int publishAtRead) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2201,10 +2221,10 @@ class ChangelogConcurrentCommitTest {
             var job = table.getChangelogSwitchIntent();
             boolean collision = reusedPartitions != null && !reusedPartitions.isEmpty();
             var earlier = new AtomicLong(-1);
-            if (reusedPartitions != null && overlapAt == 0) {
+            if (reusedPartitions != null && overlapAt == 0 && publishAtRead == 0) {
                 earlier.set(publishWhileSealed(env, global, db, table, job));
             }
-            int expectedReads = overlapAt == 0 && rollbackAt == 0 ? 4 : 6;
+            int expectedReads = overlapAt == 0 && rollbackAt == 0 ? publishAtRead + 4 : 6;
             var history = new ArrayList<Long>();
             Env leader = Mockito.mock(Env.class);
             Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
@@ -2254,6 +2274,12 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertFalse(read.isSetCommitTso() || read.isSetVisibleVersion());
                 long replica = read.getBaseReplicaId();
                 reads.add(replica);
+                if (reads.size() == publishAtRead) {
+                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                    earlier.set(publishWhileSealed(env, global, db, table, job));
+                    Assertions.assertEquals(TransactionStatus.PRECOMMITTED,
+                            global.getTransactionState(db.getId(), id).getTransactionStatus());
+                }
                 var observed = read.deepCopy();
                 observed.unsetDispatch();
                 String rowset = (changed && reads.size() == expectedReads ? "changed-" : "pending-") + replica;
@@ -2285,7 +2311,14 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertEquals(ChangelogWritePlan.CommitStatus.PENDING_WRITES, pass.commitStatus);
             Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
             var replicas = job.getPlacement().getPairs().keySet();
-            Assertions.assertEquals(earlier.get() == -1 || overlapAt > 0 ? replicas : Set.of(), Set.copyOf(prefixes));
+            if (publishAtRead > 0) {
+                Assertions.assertTrue(earlier.get() > 0);
+                Assertions.assertEquals(expectedReads, reads.size(), "lost refresh during sealed confirmation");
+                Assertions.assertEquals(2, history.size(), "commit must be derived once on both replicas");
+                Assertions.assertEquals(publishAtRead - 2, Set.copyOf(reads.subList(2, publishAtRead)).size());
+            }
+            boolean emptyAtStart = earlier.get() == -1 || overlapAt > 0 || publishAtRead > 0;
+            Assertions.assertEquals(emptyAtStart ? replicas : Set.of(), Set.copyOf(prefixes));
             Assertions.assertEquals(earlier.get() == -1 ? Set.of() : replicas, Set.copyOf(history));
             if (rollbackAt > 0) {
                 Assertions.assertEquals(2, history.size(), "a rollback must not duplicate visible events");
@@ -2294,7 +2327,7 @@ class ChangelogConcurrentCommitTest {
             Config.enable_feature_changelog = true;
             if (!collision) {
                 Assertions.assertEquals(expectedReads, reads.size(), "missing sealed stream reread");
-                for (int start = 2; start < expectedReads; start += 2) {
+                for (int start = Math.max(2, publishAtRead); start < expectedReads; start += 2) {
                     Assertions.assertEquals(replicas, Set.copyOf(reads.subList(start, start + 2)));
                 }
             }
@@ -2340,7 +2373,7 @@ class ChangelogConcurrentCommitTest {
                 return;
             }
             finishBase(global, db, table, id);
-            if (active || collision || overlapAt > 0 || rollbackAt > 0) {
+            if (active || collision || overlapAt > 0 || rollbackAt > 0 || publishAtRead > 0) {
                 verifySealedSource(job, txn, table, active, earlier.get() == -1 ? 1 : 2);
             }
         } finally {
