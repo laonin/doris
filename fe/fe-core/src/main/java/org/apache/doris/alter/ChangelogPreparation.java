@@ -1742,13 +1742,13 @@ public final class ChangelogPreparation {
                 return false;
             }
             try {
-                return matchesLocked(() -> true);
+                return matchesLocked(() -> true, true);
             } finally {
                 proof.table.readUnlock();
             }
         }
 
-        private boolean matchesLocked(BooleanSupplier pending) throws AnalysisException {
+        private boolean matchesLocked(BooleanSupplier pending, boolean checkEndpoints) throws AnalysisException {
             OlapTable table = proof.table;
             Env env = proof.env;
             if (table.getChangelogSwitchIntent() != job || table.getChangelogPlanEpoch() != proof.planEpoch
@@ -1763,6 +1763,19 @@ public final class ChangelogPreparation {
             if (!matchesVisibleCut(table, job, activation.getCommitted(), pending)) {
                 return false;
             }
+            if (checkEndpoints && !matchesEndpoints(pending)) {
+                return false;
+            }
+            return pending.getAsBoolean() && !table.hasChangelogLockWaiters()
+                    && !job.expiredAt(System.currentTimeMillis())
+                    && env.isMaster() && env.isReady()
+                    && env.getEpoch() == cut.epoch
+                    && mayOrder(env.getGlobalTransactionMgr().recheckChangelogCommits(table, proof.check),
+                            proof.check, proof.sealed);
+        }
+
+        private boolean matchesEndpoints(BooleanSupplier pending) {
+            OlapTable table = proof.table;
             // A writer can queue during a backend identity check under either lock.
             // Discard this observation before visiting another replica or checking the writer generation.
             for (BooleanSupplier pin : activationPins) {
@@ -1781,12 +1794,7 @@ public final class ChangelogPreparation {
                     }
                 }
             }
-            return pending.getAsBoolean() && !table.hasChangelogLockWaiters()
-                    && !job.expiredAt(System.currentTimeMillis())
-                    && env.isMaster() && env.isReady()
-                    && env.getEpoch() == cut.epoch
-                    && mayOrder(env.getGlobalTransactionMgr().recheckChangelogCommits(table, proof.check),
-                            proof.check, proof.sealed);
+            return pending.getAsBoolean() && !table.hasChangelogLockWaiters();
         }
     }
 
@@ -1833,12 +1841,13 @@ public final class ChangelogPreparation {
 
         JournalBatch.Entity takeForReplay() throws AnalysisException {
             return pass.proof.table.isWriteLockHeldByCurrentThread() && taken.compareAndSet(false, true)
-                    && matchesUnderLock(() -> true) ? entity : null;
+                    && matchesUnderLock(() -> true, true) ? entity : null;
         }
 
-        private boolean matchesUnderLock(BooleanSupplier pending) throws AnalysisException {
+        private boolean matchesUnderLock(BooleanSupplier pending, boolean checkEndpoints)
+                throws AnalysisException {
             return pass.proof.staged.matchesActivationPlacement(pass.proof.table, pass.job, unverified, pending)
-                    && !pass.proof.table.hasChangelogLockWaiters() && pass.matchesLocked(pending)
+                    && !pass.proof.table.hasChangelogLockWaiters() && pass.matchesLocked(pending, checkEndpoints)
                     && pending.getAsBoolean() && !pass.proof.table.hasChangelogLockWaiters();
         }
 
@@ -1903,17 +1912,20 @@ public final class ChangelogPreparation {
                         return null;
                     }
                 }
+                BooleanSupplier pending = slot::isPending;
                 if (!slot.isPending() || !table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
                     return null;
                 }
                 try {
-                    if (!matchesUnderLock(slot::isPending)) {
+                    // A live draft still has to validate both registry directions. Check the original
+                    // endpoint pins once, at the last opportunity before accepting the journal slot.
+                    if (!matchesUnderLock(pending, draft == null)) {
                         return null;
                     }
                     return draft == null ? slot.accept()
                             : draft.tryInstall(pass.proof.env.getTabletInvertedIndex(),
                                     new ChangelogStagedSchema.WriteOrder(pass.activation, pass.proof, slot,
-                                            () -> canAccept(live)));
+                                            () -> pass.matchesEndpoints(pending) && canAccept(live)));
                 } finally {
                     table.writeUnlock();
                 }

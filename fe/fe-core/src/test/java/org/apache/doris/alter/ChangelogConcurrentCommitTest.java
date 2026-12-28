@@ -618,6 +618,26 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void backendRestartDuringRegistryScanDefersOnlyActivation() throws Exception {
+        handoff("journalRegistryRestart");
+    }
+
+    @Test
+    void diskRoundTripDuringRegistryScanDefersOnlyActivation() throws Exception {
+        handoff("journalRegistryDisk");
+    }
+
+    @Test
+    void finalReplicaCheckYieldsToQueuedWriter() throws Exception {
+        handoff("journalRegistryQueuedPin");
+    }
+
+    @Test
+    void flusherCanDiscardTheSlotDuringFinalReplicaCheck() throws Exception {
+        handoff("journalRegistryDrainPin");
+    }
+
+    @Test
     void leadershipChangeDuringRegistryValidationOnlyDiscardsActivation() throws Exception {
         handoff("journalRegistryEpoch");
     }
@@ -1515,6 +1535,16 @@ class ChangelogConcurrentCommitTest {
                 }
                 Assertions.assertTrue(table.hasChangelogLockWaiters());
             };
+            boolean restart = "journalRegistryRestart".equals(mode);
+            boolean diskCycle = "journalRegistryDisk".equals(mode);
+            boolean finalWaiter = "journalRegistryQueuedPin".equals(mode);
+            boolean finalDrain = "journalRegistryDrainPin".equals(mode);
+            boolean checkDestination = restart || diskCycle || finalWaiter || finalDrain;
+            if (checkDestination) {
+                installHandoffBackend(leader);
+            }
+            var finalCheck = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+            AtomicLong finalReads = new AtomicLong();
             boolean queueOnRead = "queuedReadPin".equals(mode);
             boolean queueOnWrite = "queuedWritePin".equals(mode);
             var drain = new java.util.concurrent.atomic.AtomicReference<Runnable>();
@@ -1541,7 +1571,18 @@ class ChangelogConcurrentCommitTest {
                     }
 
                     @Override
-                    public java.util.function.BooleanSupplier pin(long backendId, long pathHash) {
+                    public java.util.function.BooleanSupplier pin(long backendId, long pathHash)
+                            throws org.apache.thrift.TException {
+                        if (checkDestination) {
+                            var pin = ChangelogPreparation.client(leader, null).pin(backendId, pathHash);
+                            return () -> {
+                                if (examined.get() > 0 && finalCheck.get() != null
+                                        && finalReads.incrementAndGet() == 1) {
+                                    finalCheck.get().run();
+                                }
+                                return pin.getAsBoolean();
+                            };
+                        }
                         return () -> {
                             if (drain.get() != null && table.isWriteLockHeldByCurrentThread()
                                     && examined.incrementAndGet() == 1) {
@@ -1634,7 +1675,11 @@ class ChangelogConcurrentCommitTest {
             boolean stopFlusher = "journalRegistryDead".equals(mode);
             boolean closeJournal = "journalRegistryClosed".equals(mode);
             boolean reopen = "journalScheduleReopen".equals(mode);
-            if ("queued".equals(mode) || drainRegistry || changeEpoch || pause || stopFlusher || closeJournal || reopen) {
+            if (finalWaiter || finalDrain) {
+                finalCheck.set(finalWaiter ? enqueue : () -> ChangelogActivationDecisionTest.drain(queue, null));
+            }
+            if ("queued".equals(mode) || drainRegistry || changeEpoch || pause || stopFlusher || closeJournal
+                    || reopen || checkDestination) {
                 Map<Long, TabletMeta> metas = Deencapsulation.getField(registry, "tabletMetaMap");
                 for (var part : table.getPartitions()) {
                     for (var tablet : part.getBaseIndex().getTablets()) {
@@ -1651,7 +1696,16 @@ class ChangelogConcurrentCommitTest {
                                     if (reopen) {
                                         leader.getEditLog().open();
                                     }
-                                } else if (!changeEpoch) {
+                                } else if (restart || diskCycle) {
+                                    var be = leader.getClusterInfo().getBackend(CatalogTestUtil.testBackendId1);
+                                    if (restart) {
+                                        Mockito.when(be.getProcessEpoch()).thenReturn(5002L);
+                                    } else {
+                                        DiskInfo disk = be.getDisks().get("/second");
+                                        disk.setState(DiskInfo.DiskState.OFFLINE);
+                                        disk.setState(DiskInfo.DiskState.ONLINE);
+                                    }
+                                } else if (!changeEpoch && !checkDestination) {
                                     interruptScan.run();
                                 }
                             }
@@ -1670,6 +1724,18 @@ class ChangelogConcurrentCommitTest {
             } finally {
                 if (stamp != 0) {
                     indexLock.unlockRead(stamp);
+                }
+            }
+            if (checkDestination) {
+                Assertions.assertTrue(examined.get() > 0, "did not reach registration");
+                Assertions.assertNull(accepted, "activation accepted with stale replica confirmations");
+                if (finalWaiter || finalDrain) {
+                    Assertions.assertEquals(1, finalReads.get(), "continued checking after losing the slot or lock");
+                    if (finalWaiter) {
+                        waiter.get().get(5, TimeUnit.SECONDS);
+                    } else {
+                        Assertions.assertTrue(queue.isEmpty());
+                    }
                 }
             }
             if (changeEpoch || pause || stopFlusher || closeJournal) {
