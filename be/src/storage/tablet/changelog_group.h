@@ -28,6 +28,12 @@ inline bool same_id(const PUniqueId& a, const PUniqueId& b) {
     return a.IsInitialized() && b.IsInitialized() && a.hi() == b.hi() && a.lo() == b.lo();
 }
 
+// Private source order must never double as proof of a grouped writer,
+// even if the private plan was lost and only its publish stamp survived.
+inline bool has_private_evidence(const RowsetMetaPB& row) {
+    return row.has_staged_event() || row.has_staged_changelog() || row.has_staged_publish();
+}
+
 // Neither a transaction number nor the existence of a companion proves that a
 // COMMITTED rowset was sent by a grouped writer. Validate both persisted halves.
 inline bool group_half(const PChangelogGroupBinding& g, const RowsetMetaPB& row, bool child) {
@@ -35,19 +41,18 @@ inline bool group_half(const PChangelogGroupBinding& g, const RowsetMetaPB& row,
     return g.version() == 1 && valid(p) && p.phase() == ChangelogPairPB::PREPARED &&
            !p.has_activation() && g.table_id() > 0 && g.partition_id() > 0 && g.txn_id() > 0 &&
            !g.base_rowset().empty() && !g.companion_rowset().empty() &&
-           g.base_rowset() != g.companion_rowset() &&
-           (g.base_uid().hi() || g.base_uid().lo()) &&
+           g.base_rowset() != g.companion_rowset() && (g.base_uid().hi() || g.base_uid().lo()) &&
            (g.companion_uid().hi() || g.companion_uid().lo()) &&
-           !same_id(g.base_uid(), g.companion_uid()) &&
-           row.has_rowset_state() && row.rowset_state() == COMMITTED &&
-           !row.is_recycled() && !row.has_staged_event() && !row.has_staged_changelog() &&
+           !same_id(g.base_uid(), g.companion_uid()) && row.has_rowset_state() &&
+           row.rowset_state() == COMMITTED && !row.is_recycled() && !has_private_evidence(row) &&
            row.is_changelog() == child && row.table_id() == g.table_id() &&
            row.partition_id() == g.partition_id() && row.txn_id() == g.txn_id() &&
            same_id(row.load_id(), g.load_id()) &&
            row.tablet_id() == (child ? p.companion_tablet_id() : p.base_tablet_id()) &&
            same_id(row.tablet_uid(), child ? g.companion_uid() : g.base_uid()) &&
            row.rowset_id_v2() == (child ? g.companion_rowset() : g.base_rowset()) &&
-           (!child || (row.has_tablet_schema_hash() && row.tablet_schema_hash() == p.schema_hash()));
+           (!child ||
+            (row.has_tablet_schema_hash() && row.tablet_schema_hash() == p.schema_hash()));
 }
 
 inline bool bind_group(const ChangelogPairPB& prepared, const RowsetMetaPB& base,

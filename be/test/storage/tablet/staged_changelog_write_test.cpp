@@ -30,6 +30,7 @@
 #include "exec/sink/staged_changelog_lsns.h"
 #include "storage/meta_snapshot.h"
 #include "storage/segment/staged_segment_lsns.h"
+#include "storage/tablet/changelog_activation_tail.h"
 
 namespace doris::changelog_pair {
 namespace {
@@ -450,6 +451,88 @@ TEST_F(StagedWriteSourceTest, PrivateEventCleanupRejectsAnOverlappingBaseOrGroup
     EXPECT_FALSE(owns());
     event.clear_changelog_group();
     EXPECT_TRUE(owns());
+}
+
+TEST_F(StagedWriteSourceTest, GroupRecoveryAndActivationRejectMixedPublicationReceipts) {
+    rows.clear_staged_changelog();
+    auto child = rows;
+    child.set_tablet_id(companion.tablet_id());
+    child.set_tablet_schema_hash(companion.schema_hash());
+    *child.mutable_tablet_uid() = companion.tablet_uid();
+    child.set_index_id(plan.companion_index_id());
+    child.set_is_changelog(true);
+    child.set_rowset_id_v2("0200000000000001000000000000000200000000000000030000000000000005");
+    PChangelogGroupBinding group;
+    ASSERT_TRUE(bind_group(pair, rows, child, &group));
+    *rows.mutable_changelog_group() = group;
+    *child.mutable_changelog_group() = group;
+    ASSERT_TRUE(committed_group(rows, child));
+
+    auto owner = pair;
+    owner.set_phase(ChangelogPairPB::PUBLISHED);
+    auto* cut = owner.mutable_activation();
+    cut->set_version(2);
+    cut->set_db_id(plan.db_id());
+    cut->set_table_id(plan.table_id());
+    cut->set_partition_id(rows.partition_id());
+    cut->set_backend_id(9);
+    cut->set_source_period_id(0);
+    cut->set_base_schema_hash(base.schema_hash());
+    cut->set_base_index_id(plan.source_index_id());
+    cut->set_companion_index_id(plan.companion_index_id());
+    cut->set_frozen(10);
+    cut->set_committed(10);
+    cut->set_start_tso(490);
+    *cut->mutable_base_uid() = base.tablet_uid();
+    *cut->mutable_companion_uid() = companion.tablet_uid();
+    *cut->mutable_mapping() = plan.mapping();
+    ActivationPending::Groups live {{rows.txn_id(), group}};
+    ActivationTail pending(10);
+    ASSERT_TRUE(pending.pending().begin(live, owner));
+    auto with_stamp = [](const RowsetMetaPB& row) {
+        auto other = row;
+        other.mutable_staged_publish()->set_version(11);
+        other.mutable_staged_publish()->set_event_tso(500);
+        return other;
+    };
+    EXPECT_FALSE(committed_group(with_stamp(rows), child));
+    EXPECT_FALSE(committed_group(rows, with_stamp(child)));
+    ASSERT_TRUE(pending.add(rows, false, true));
+    ASSERT_TRUE(pending.add(child, true, true));
+    ASSERT_TRUE(pending.pending().confirm(live));
+
+    for (auto* row : {&rows, &child}) {
+        row->set_rowset_state(VISIBLE);
+        row->set_start_version(11);
+        row->set_end_version(11);
+        row->mutable_commit_tso()->set_start_tso(500);
+        row->mutable_commit_tso()->set_end_tso(500);
+    }
+    ActivationTail visible(10);
+    ASSERT_TRUE(visible.add(rows, false, false));
+    ASSERT_TRUE(visible.add(child, true, false));
+    EXPECT_TRUE(visible.live(rows, false));
+    EXPECT_FALSE(visible.live(with_stamp(rows), false));
+    EXPECT_FALSE(visible.add(with_stamp(child), true, true));
+    ActivationTail mixed(10);
+    EXPECT_FALSE(mixed.add(with_stamp(rows), false, false));
+    EXPECT_FALSE(mixed.add(with_stamp(child), true, false));
+    PendingPublishInfoPB receipt;
+    receipt.set_transaction_id(rows.txn_id());
+    receipt.set_partition_id(rows.partition_id());
+    receipt.set_commit_tso(500);
+    *receipt.mutable_changelog_column_mappings() = plan.mapping();
+    auto verify = [&] {
+        return visible.verify(pair, *cut, companion, [&](const auto&, const auto&, auto* result) {
+            *result = receipt;
+            return true;
+        });
+    };
+    ASSERT_TRUE(verify());
+    receipt.mutable_staged_publish()->mutable_stamp()->set_version(11);
+    EXPECT_FALSE(verify());
+    receipt.clear_staged_publish();
+    EXPECT_TRUE(verify());
 }
 
 TEST_F(StagedWriteSourceTest, PrivateOrderSurvivesReopenAndCannotBeRetimed) {

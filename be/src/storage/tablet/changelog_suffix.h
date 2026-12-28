@@ -85,10 +85,10 @@ inline bool visible_half(const RowsetMetaPB& row, const ChangelogPairPB& pair,
                          const ChangelogPairPB::Activation& cut, const PChangelogGroupBinding& g,
                          int64_t tso, bool child) {
     return row.IsInitialized() && row.has_rowset_state() && row.rowset_state() == VISIBLE &&
-           !row.is_recycled() && !row.has_staged_changelog() && !row.has_staged_event() &&
-           !row.has_source_tablet_id() && !row.has_source_rowset_id() &&
-           row.is_changelog() == child && row.db_id() == cut.db_id() &&
-           row.table_id() == cut.table_id() && row.partition_id() == cut.partition_id() &&
+           !row.is_recycled() && !has_private_evidence(row) && !row.has_source_tablet_id() &&
+           !row.has_source_rowset_id() && row.is_changelog() == child &&
+           row.db_id() == cut.db_id() && row.table_id() == cut.table_id() &&
+           row.partition_id() == cut.partition_id() &&
            row.index_id() == (child ? cut.companion_index_id() : cut.base_index_id()) &&
            row.tablet_id() == (child ? pair.companion_tablet_id() : pair.base_tablet_id()) &&
            same_id(row.tablet_uid(), child ? cut.companion_uid() : cut.base_uid()) &&
@@ -179,7 +179,7 @@ inline bool verify_visible_suffix(const ChangelogPairPB& pair,
             g.SerializeAsString() != b.changelog_group().SerializeAsString() ||
             pub.partition_id() != cut.partition_id() || pub.transaction_id() != g.txn_id() ||
             !pub.has_commit_tso() || tso <= previous || tso == sentinel ||
-            !pub.has_changelog_column_mappings() ||
+            pub.has_staged_publish() || !pub.has_changelog_column_mappings() ||
             pub.changelog_column_mappings().SerializeAsString() != mapping ||
             !suffix_detail::visible_half(a, pair, cut, g, tso, false) ||
             !suffix_detail::visible_half(b, pair, cut, g, tso, true)) {

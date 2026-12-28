@@ -50,11 +50,11 @@ inline bool valid_rows(const RowsetMetaPB& a, const RowsetMetaPB& b) {
     const auto tso = a.commit_tso().start_tso();
     auto half = [&](const RowsetMetaPB& row, bool child) {
         return row.IsInitialized() && row.has_rowset_state() && row.rowset_state() == VISIBLE &&
-               !row.is_recycled() && !row.has_staged_event() && !row.has_staged_changelog() &&
-               !row.has_source_tablet_id() && !row.has_source_rowset_id() &&
-               row.is_changelog() == child && row.table_id() == g.table_id() &&
-               row.partition_id() == g.partition_id() && row.txn_id() == g.txn_id() &&
-               same_id(row.load_id(), g.load_id()) && row.has_tablet_schema_hash() &&
+               !row.is_recycled() && !has_private_evidence(row) && !row.has_source_tablet_id() &&
+               !row.has_source_rowset_id() && row.is_changelog() == child &&
+               row.table_id() == g.table_id() && row.partition_id() == g.partition_id() &&
+               row.txn_id() == g.txn_id() && same_id(row.load_id(), g.load_id()) &&
+               row.has_tablet_schema_hash() &&
                row.tablet_id() == (child ? p.companion_tablet_id() : p.base_tablet_id()) &&
                same_id(row.tablet_uid(), child ? g.companion_uid() : g.base_uid()) &&
                row.rowset_id_v2() == (child ? g.companion_rowset() : g.base_rowset()) &&
@@ -93,7 +93,7 @@ inline std::string binding(const RowsetMetaPB& a, const RowsetMetaPB& b) {
 inline bool matches_publish(const RowsetMetaPB& a, const PendingPublishInfoPB& info) {
     return info.partition_id() == a.partition_id() && info.transaction_id() == a.txn_id() &&
            info.has_commit_tso() && info.commit_tso() == a.commit_tso().start_tso() &&
-           info.has_changelog_column_mappings() &&
+           !info.has_staged_publish() && info.has_changelog_column_mappings() &&
            suffix_detail::valid_mapping(info.changelog_column_mappings());
 }
 

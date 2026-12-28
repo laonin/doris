@@ -117,12 +117,11 @@ public:
         if (!_pending.disjoint(row)) {
             return false;
         }
-        if (!row.has_start_version() || !row.has_end_version() ||
-            row.start_version() <= _cut || row.start_version() != row.end_version() ||
-            !row.has_rowset_state() || row.rowset_state() != VISIBLE ||
-            row.rowset_id_v2().empty() || !row.has_changelog_group() ||
-            row.is_changelog() != child || row.has_staged_changelog() ||
-            row.has_staged_event() || row.is_recycled()) {
+        if (!row.has_start_version() || !row.has_end_version() || row.start_version() <= _cut ||
+            row.start_version() != row.end_version() || !row.has_rowset_state() ||
+            row.rowset_state() != VISIBLE || row.rowset_id_v2().empty() ||
+            !row.has_changelog_group() || row.is_changelog() != child ||
+            has_private_evidence(row) || row.is_recycled()) {
             return false;
         }
         auto& rows = child ? _child : _base;
@@ -211,17 +210,18 @@ private:
         const auto& g = ref.changelog_group();
         return row.IsInitialized() && row.has_changelog_group() &&
                g.SerializeAsString() == row.changelog_group().SerializeAsString() &&
-               row.has_rowset_state() && row.rowset_state() == VISIBLE &&
-               !row.is_recycled() && !row.has_staged_changelog() && !row.has_staged_event() &&
-               !row.has_source_tablet_id() && !row.has_source_rowset_id() &&
-               row.has_start_version() && row.start_version() == ref.start_version() &&
-               row.has_end_version() && row.end_version() == ref.end_version() &&
-               row.is_changelog() == ref.is_changelog() && row.db_id() == ref.db_id() &&
-               row.table_id() == ref.table_id() && row.index_id() == ref.index_id() &&
-               row.tablet_id() == ref.tablet_id() && row.partition_id() == ref.partition_id() &&
-               row.has_tablet_schema_hash() && row.tablet_schema_hash() == ref.tablet_schema_hash() &&
-               same_id(row.tablet_uid(), ref.tablet_uid()) && same_id(row.load_id(), ref.load_id()) &&
-               row.txn_id() == ref.txn_id() && row.rowset_id_v2() == ref.rowset_id_v2() &&
+               row.has_rowset_state() && row.rowset_state() == VISIBLE && !row.is_recycled() &&
+               !has_private_evidence(row) && !row.has_source_tablet_id() &&
+               !row.has_source_rowset_id() && row.has_start_version() &&
+               row.start_version() == ref.start_version() && row.has_end_version() &&
+               row.end_version() == ref.end_version() && row.is_changelog() == ref.is_changelog() &&
+               row.db_id() == ref.db_id() && row.table_id() == ref.table_id() &&
+               row.index_id() == ref.index_id() && row.tablet_id() == ref.tablet_id() &&
+               row.partition_id() == ref.partition_id() && row.has_tablet_schema_hash() &&
+               row.tablet_schema_hash() == ref.tablet_schema_hash() &&
+               same_id(row.tablet_uid(), ref.tablet_uid()) &&
+               same_id(row.load_id(), ref.load_id()) && row.txn_id() == ref.txn_id() &&
+               row.rowset_id_v2() == ref.rowset_id_v2() &&
                row.commit_tso().SerializeAsString() == ref.commit_tso().SerializeAsString() &&
                row.empty() == ref.empty() && row.num_rows() == ref.num_rows() &&
                row.num_segments() == ref.num_segments() &&
