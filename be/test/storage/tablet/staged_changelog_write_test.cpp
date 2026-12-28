@@ -817,6 +817,85 @@ TEST_F(StagedWriteSourceTest, ReopenWithPrivateNativeAndLateEventsRequiresEveryR
     ASSERT_TRUE(rocksdb::DestroyDB(path, options).ok());
 }
 
+TEST_F(StagedWriteSourceTest, SyncedPreparationPrecedesCheckpointAndCannotHideCancel) {
+    const auto expected = capture();
+    ASSERT_TRUE(expected);
+    ChangelogPreparationPB prepare;
+    *prepare.mutable_base_uid() = base.tablet_uid();
+    prepare.set_partition_id(base.partition_id());
+    prepare.set_table_id(base.table_id());
+    prepare.set_base_schema_hash(base.schema_hash());
+    *prepare.mutable_prepared() = pair;
+    ASSERT_TRUE(valid_preparation(prepare));
+    auto unlinked = base;
+    unlinked.clear_changelog_pair();
+    EXPECT_FALSE(StagedWriteSource::capture(plan, pair, 5, -70, unlinked, companion, rows));
+    const auto key = preparation_slot(12, base.tablet_uid());
+    EXPECT_EQ("changelog_prepare_v1_12_70_80", key);
+    std::string path = testing::TempDir() + "synced-prepare-XXXXXX";
+    ASSERT_NE(nullptr, mkdtemp(path.data()));
+    rocksdb::Options options;
+    options.create_if_missing = true;
+    options.max_background_jobs = 1;
+    rocksdb::DB* raw = nullptr;
+    ASSERT_TRUE(rocksdb::DB::Open(options, path, &raw).ok());
+    std::unique_ptr<rocksdb::DB> db(raw);
+    const std::vector<std::string> keys {"base", "companion", "rows"};
+    rocksdb::WriteOptions sync;
+    sync.sync = true;
+    rocksdb::WriteBatch initial;
+    initial.Put(keys[0], unlinked.SerializeAsString());
+    initial.Put(keys[1], companion.SerializeAsString());
+    initial.Put(keys[2], rows.SerializeAsString());
+    initial.Put(key, prepare.SerializeAsString());
+    ASSERT_TRUE(db->Write(sync, &initial).ok());
+    meta_snapshot::OptionalEntry prep {key, std::nullopt};
+    auto inspected = [&]() -> std::optional<StagedWriteSource> {
+        std::vector<std::string> values;
+        TabletMetaPB owner;
+        TabletMetaPB target;
+        RowsetMetaPB input;
+        if (!meta_snapshot::read(*db, db->DefaultColumnFamily(), keys, "partial", &values, false,
+                                 nullptr, &prep)
+                     .ok() ||
+            !owner.ParseFromString(values[0]) || !target.ParseFromString(values[1]) ||
+            !input.ParseFromString(values[2]) ||
+            !project_inspection_preparation(prep.value, pair, &owner)) {
+            return std::nullopt;
+        }
+        return StagedWriteSource::capture(plan, pair, 5, -70, owner, target, input);
+    };
+    const auto seq = db->GetLatestSequenceNumber();
+    EXPECT_EQ(expected, inspected());
+    EXPECT_EQ(seq, db->GetLatestSequenceNumber());
+    ASSERT_TRUE(db->Delete(sync, key).ok());
+    EXPECT_FALSE(inspected());
+    EXPECT_FALSE(prep.value);
+    ASSERT_TRUE(db->Put(sync, keys[0], base.SerializeAsString()).ok());
+    EXPECT_EQ(expected, inspected());
+    ASSERT_TRUE(db->Put(sync, key, "").ok());
+    EXPECT_FALSE(inspected());
+    auto changed = prepare;
+    changed.mutable_base_uid()->set_lo(85);
+    ASSERT_TRUE(db->Put(sync, key, changed.SerializeAsString()).ok());
+    EXPECT_FALSE(inspected());
+    changed = prepare;
+    changed.mutable_prepared()->set_path_hash(90);
+    ASSERT_TRUE(db->Put(sync, key, changed.SerializeAsString()).ok());
+    EXPECT_FALSE(inspected());
+    changed = prepare;
+    *changed.mutable_previous() = pair;
+    changed.mutable_prepared()->set_phase(ChangelogPairPB::CANCELLED);
+    ASSERT_TRUE(valid_preparation(changed));
+    ASSERT_TRUE(db->Put(sync, key, changed.SerializeAsString()).ok());
+    EXPECT_FALSE(inspected());
+    ASSERT_TRUE(db->Put(sync, "partial", "").ok());
+    EXPECT_FALSE(inspected());
+    EXPECT_FALSE(prep.value);
+    db.reset();
+    ASSERT_TRUE(rocksdb::DestroyDB(path, options).ok());
+}
+
 TEST_F(StagedWriteSourceTest, SyncedActivationAndSourceShareOneMetadataSnapshot) {
     plan.set_source_period_id(0);
     rows.clear_staged_changelog();
@@ -841,6 +920,7 @@ TEST_F(StagedWriteSourceTest, SyncedActivationAndSourceShareOneMetadataSnapshot)
     const std::vector<std::string> keys {"base", "child", "rows"};
     meta_snapshot::OptionalEntry decision {activation_key(pair, base.tablet_uid()), std::nullopt};
     EXPECT_EQ("changelog_activation_v1_12_70_80_40_40", decision.key);
+    meta_snapshot::OptionalEntry prep {preparation_slot(12, base.tablet_uid()), std::nullopt};
     rocksdb::WriteOptions sync;
     sync.sync = true;
     rocksdb::WriteBatch initial;
@@ -858,7 +938,7 @@ TEST_F(StagedWriteSourceTest, SyncedActivationAndSourceShareOneMetadataSnapshot)
     std::vector<std::string> values;
     auto snapshot = [&] {
         return meta_snapshot::read(*db, db->DefaultColumnFamily(), keys, "partial", &values, true,
-                                   &decision);
+                                   &decision, &prep);
     };
     auto inspect = [&]() -> std::optional<StagedWriteSource> {
         TabletMetaPB owner;
@@ -866,6 +946,7 @@ TEST_F(StagedWriteSourceTest, SyncedActivationAndSourceShareOneMetadataSnapshot)
         RowsetMetaPB selected;
         if (!snapshot().ok() || !owner.ParseFromString(values[0]) ||
             !target.ParseFromString(values[1]) ||
+            !project_inspection_preparation(prep.value, pair, &owner) ||
             !project_inspection_owner(decision.value, pair, &owner) ||
             owner.changelog_pair().SerializeAsString() != published.SerializeAsString() ||
             !StagedWriteSource::visible_rows(owner, values, 11, rows.rowset_id_v2(), &selected)) {
@@ -877,9 +958,25 @@ TEST_F(StagedWriteSourceTest, SyncedActivationAndSourceShareOneMetadataSnapshot)
     ASSERT_EQ(original, inspect());
     EXPECT_EQ(base.SerializeAsString(), values[0]);
     ASSERT_EQ(3, values.size());
+    auto plain = base;
+    plain.clear_changelog_pair();
+    ASSERT_TRUE(db->Put(sync, keys[0], plain.SerializeAsString()).ok());
+    EXPECT_FALSE(inspect());
+    ChangelogPreparationPB record;
+    *record.mutable_base_uid() = base.tablet_uid();
+    record.set_partition_id(base.partition_id());
+    record.set_table_id(base.table_id());
+    record.set_base_schema_hash(base.schema_hash());
+    *record.mutable_prepared() = pair;
+    ASSERT_TRUE(db->Put(sync, prep.key, record.SerializeAsString()).ok());
+    ASSERT_EQ(original, inspect());
+    ASSERT_TRUE(db->Put(sync, prep.key, "").ok());
+    EXPECT_FALSE(inspect());
+    ASSERT_TRUE(db->Put(sync, prep.key, record.SerializeAsString()).ok());
     ASSERT_TRUE(db->Put(sync, "partial", "conflict").ok());
     EXPECT_TRUE(snapshot().IsAborted());
     EXPECT_FALSE(decision.value);
+    EXPECT_FALSE(prep.value);
     EXPECT_TRUE(values.empty());
     ASSERT_TRUE(db->Delete(sync, "partial").ok());
     ASSERT_TRUE(db->Delete(sync, decision.key).ok());

@@ -38,21 +38,26 @@ struct OptionalEntry {
 inline rocksdb::Status read(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
                             const std::vector<std::string>& keys, const std::string& absent_key,
                             std::vector<std::string>* values,
-                            bool allow_checkpointed_rowset = false,
-                            OptionalEntry* extra = nullptr) {
+                            bool allow_checkpointed_rowset = false, OptionalEntry* extra = nullptr,
+                            OptionalEntry* preparation = nullptr) {
     values->clear();
-    if (extra) {
-        extra->value.reset();
-        if (extra->key.empty()) {
-            return rocksdb::Status::InvalidArgument("Empty optional metadata key");
+    for (auto* entry : {extra, preparation}) {
+        if (entry) {
+            entry->value.reset();
         }
+    }
+    if ((extra && extra->key.empty()) || (preparation && preparation->key.empty()) ||
+        (extra && preparation && extra->key == preparation->key)) {
+        return rocksdb::Status::InvalidArgument("Invalid optional metadata keys");
     }
     if (!family || keys.empty() || absent_key.empty()) {
         return rocksdb::Status::InvalidArgument("Missing metadata family or keys");
     }
     std::vector<rocksdb::Slice> slices(keys.begin(), keys.end());
-    if (extra) {
-        slices.emplace_back(extra->key);
+    for (auto* entry : {extra, preparation}) {
+        if (entry) {
+            slices.emplace_back(entry->key);
+        }
     }
     slices.emplace_back(absent_key);
     std::vector<rocksdb::ColumnFamilyHandle*> families(slices.size(), family);
@@ -78,12 +83,18 @@ inline rocksdb::Status read(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family
     if (!statuses.back().IsNotFound()) {
         return statuses.back();
     }
-    if (extra) {
-        const auto& status = statuses[keys.size()];
-        if (status.ok()) {
-            extra->value = std::move(result[keys.size()]);
-        } else if (!status.IsNotFound()) {
-            return status;
+    for (size_t i = keys.size(); i + 1 < statuses.size(); ++i) {
+        if (!statuses[i].ok() && !statuses[i].IsNotFound()) {
+            return statuses[i];
+        }
+    }
+    size_t i = keys.size();
+    for (auto* entry : {extra, preparation}) {
+        if (entry) {
+            if (statuses[i].ok()) {
+                entry->value = std::move(result[i]);
+            }
+            ++i;
         }
     }
     result.resize(count);

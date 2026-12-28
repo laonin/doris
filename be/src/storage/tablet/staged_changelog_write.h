@@ -45,6 +45,32 @@ inline std::string activation_key(const ChangelogPairPB& pair, const PUniqueId& 
                        uid.lo(), pair.job_id(), pair.period_id());
 }
 
+inline std::string preparation_slot(int64_t tablet, const PUniqueId& uid) {
+    return fmt::format("changelog_prepare_v1_{}_{}_{}", tablet, uid.hi(), uid.lo());
+}
+
+// PREPARE deliberately avoids checkpointing the owner's rowsets. Resolve the
+// same durable chain as cold recovery before evaluating any later publication.
+// A synced cancellation cannot be hidden by a stale PREPARED checkpoint.
+inline bool project_inspection_preparation(const std::optional<std::string>& value,
+                                           const ChangelogPairPB& pair, TabletMetaPB* base) {
+    if (!value) {
+        return true;
+    }
+    ChangelogPreparationPB record;
+    if (!record.ParseFromString(*value) || !same_preparation(record.prepared(), pair)) {
+        return false;
+    }
+    const auto state = resolve_preparation(record, *base, static_cast<uint64_t>(pair.path_hash()));
+    if (state == PreparationState::CONFLICT) {
+        return false;
+    }
+    if (state == PreparationState::INSTALL) {
+        *base->mutable_changelog_pair() = record.prepared();
+    }
+    return base->changelog_pair().phase() != ChangelogPairPB::CANCELLED;
+}
+
 // A synced decision can precede the next tablet checkpoint. Project it only
 // onto the local inspection copy. capture_visible must still check both physical
 // headers, the activation boundary, the exact mapping and the original rowset.
@@ -874,8 +900,14 @@ inline rocksdb::Status check_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHan
     const auto& event = after.rs_metas(after.rs_metas_size() - 1);
     const auto target = installed_row_key(cut.companion_uid(), event.rowset_id_v2());
     InstalledHistory prior;
-    std::vector<std::string> requested {
-            header, entry.child_key, entry.decision_key, entry.slot_key, row, partial, target};
+    std::vector<std::string> requested {header,
+                                        entry.child_key,
+                                        entry.decision_key,
+                                        entry.slot_key,
+                                        row,
+                                        partial,
+                                        target,
+                                        preparation_slot(owner.base_tablet_id(), uid)};
     if (!prior.collect(owner, before, original, event, &requested)) {
         return rocksdb::Status::Aborted("Invalid installed changelog version sequence");
     }
@@ -893,6 +925,7 @@ inline rocksdb::Status check_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHan
     }
     TabletMetaPB base;
     if (status[5].ok() || !base.ParseFromString(values[0]) ||
+        (status[7].ok() && !project_inspection_preparation(values[7], pair, &base)) ||
         (status[2].ok() &&
          (values[2] != entry.decision || !project_inspection_owner(values[2], pair, &base))) ||
         base.changelog_pair().SerializeAsString() != entry.decision) {

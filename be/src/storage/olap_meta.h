@@ -68,7 +68,8 @@ public:
     Status get_snapshot(ColumnFamilyIndex column_family_index, const std::vector<std::string>& keys,
                         const std::string& absent_key, std::vector<std::string>* values,
                         bool allow_checkpointed_rowset = false,
-                        meta_snapshot::OptionalEntry* extra = nullptr);
+                        meta_snapshot::OptionalEntry* extra = nullptr,
+                        meta_snapshot::OptionalEntry* preparation = nullptr);
 
     Status read_installed_event(const changelog_pair::InstalledLookup& lookup,
                                 RowsetMetaPB* result);

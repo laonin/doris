@@ -1242,6 +1242,8 @@ Status TxnManager::_inspect_staged_write(
     // Check the durable marker at the same sequence number as the pending rowset.
     auto partial = fmt::format("{}{}_{}_{}", PARTIAL_UPDATE_INFO_PREFIX, pair.base_tablet_id(),
                                partition_id, txn_id);
+    meta_snapshot::OptionalEntry preparation {
+            changelog_pair::preparation_slot(pair.base_tablet_id(), uid.to_proto()), std::nullopt};
     meta_snapshot::OptionalEntry decision;
     // The synced decision can precede the folded header. An ordinary private
     // build or retry must not fall back to PREPARED in that interval.
@@ -1249,13 +1251,17 @@ Status TxnManager::_inspect_staged_write(
         decision.key = changelog_pair::activation_key(pair, uid.to_proto());
     }
     RETURN_IF_ERROR(meta->get_snapshot(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, keys, partial,
-                                       &values, pinned != nullptr, pinned ? &decision : nullptr));
+                                       &values, pinned != nullptr, pinned ? &decision : nullptr,
+                                       &preparation));
     TabletMetaPB source;
     TabletMetaPB destination;
     RowsetMetaPB rows;
     if (values.size() < 2 || !source.ParseFromString(values[0]) ||
         !destination.ParseFromString(values[1])) {
         return Status::Aborted("Unreadable staged changelog headers");
+    }
+    if (!changelog_pair::project_inspection_preparation(preparation.value, pair, &source)) {
+        return Status::Aborted("Conflicting staged changelog preparation");
     }
     if (pinned && !changelog_pair::project_inspection_owner(decision.value, pair, &source)) {
         return Status::Aborted("Conflicting staged changelog activation decision");
