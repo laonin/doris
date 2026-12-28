@@ -780,6 +780,30 @@ TEST_F(StagedWriteSourceTest, ReopenWithPrivateNativeAndLateEventsRequiresEveryR
     future->set_txn_id(114);
     ASSERT_TRUE(db->Put(sync, child_key, newer.SerializeAsString()).ok());
     EXPECT_TRUE(save().IsAborted());
+    // Version 14 belongs at TSO 503. An out-of-order later checkpoint must
+    // reject even the proposed batch without rewriting the native version.
+    auto reject_later = [&](const RowsetMetaPB& later, const char* reason) {
+        *future = later;
+        ASSERT_TRUE(db->Put(sync, child_key, newer.SerializeAsString()).ok());
+        rocksdb::WriteBatch proposed;
+        auto checked = check_installed(*db, db->DefaultColumnFamily(), *second_late, &proposed);
+        EXPECT_TRUE(checked.IsAborted() && proposed.Count() == 0) << reason;
+        EXPECT_TRUE(db->Get({}, second_late->slot_key, &stored).IsNotFound());
+    };
+    auto reordered = extra;
+    publish(reordered, 15, 502);
+    reject_later(reordered, "later checkpoint precedes repair");
+    publish(reordered, 15, 503);
+    reject_later(reordered, "later checkpoint repeats repair time");
+    publish(reordered, 15, 504);
+    reordered.mutable_commit_tso()->set_end_tso(503);
+    reject_later(reordered, "later checkpoint reverses interval");
+    reordered.mutable_commit_tso()->clear_end_tso();
+    reject_later(reordered, "later checkpoint lacks upper time");
+    reordered.clear_commit_tso();
+    reject_later(reordered, "later checkpoint lacks event time");
+    publish(reordered, 15, std::numeric_limits<int64_t>::max());
+    reject_later(reordered, "later checkpoint uses a sentinel");
     *future = extra;
     ASSERT_TRUE(db->Put(sync, child_key, newer.SerializeAsString()).ok());
     result = save();
@@ -801,6 +825,14 @@ TEST_F(StagedWriteSourceTest, ReopenWithPrivateNativeAndLateEventsRequiresEveryR
     ASSERT_TRUE(read_installed(*db, db->DefaultColumnFamily(), lookup, &fetched).ok());
     EXPECT_EQ(14, fetched.start_version());
     EXPECT_EQ(seq, db->GetLatestSequenceNumber());
+    publish(*future, 15, 503);
+    ASSERT_TRUE(db->Put(sync, child_key, newer.SerializeAsString()).ok());
+    auto retry = read_installed(*db, db->DefaultColumnFamily(), lookup, &fetched);
+    EXPECT_TRUE(retry.IsAborted() && fetched.ByteSizeLong() == 0) << "reopen must reject tied time";
+    *future = extra;
+    ASSERT_TRUE(db->Put(sync, child_key, newer.SerializeAsString()).ok());
+    ASSERT_TRUE(read_installed(*db, db->DefaultColumnFamily(), lookup, &fetched).ok());
+    EXPECT_EQ(14, fetched.start_version());
     ASSERT_TRUE(db->Delete(sync, key).ok());
     EXPECT_TRUE(read_installed(*db, db->DefaultColumnFamily(), lookup, &fetched).IsAborted());
     EXPECT_EQ(0, fetched.ByteSizeLong());

@@ -739,7 +739,14 @@ public:
                 return false;
             }
             if (row.start_version() > event.start_version()) {
-                if (row.rowset_id_v2() == event.rowset_id_v2() || row.txn_id() == event.txn_id()) {
+                // A checkpoint may already include a later native event. It cannot
+                // prove this gap, and inserting here must preserve commit order.
+                const auto& later = row.commit_tso();
+                if (row.rowset_id_v2() == event.rowset_id_v2() || row.txn_id() == event.txn_id() ||
+                    !later.has_start_tso() || !later.has_end_tso() ||
+                    later.start_tso() <= event.commit_tso().end_tso() ||
+                    later.end_tso() < later.start_tso() ||
+                    later.end_tso() == std::numeric_limits<int64_t>::max()) {
                     return false;
                 }
                 continue;
