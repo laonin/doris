@@ -4161,6 +4161,66 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void restoredQuietBaseCannotAuthorizeLaterEventLegs() throws Exception {
+        changeQuietIndexDuringDelivery(false, false, false);
+    }
+
+    @Test
+    void restoredQuietCompanionCannotAuthorizeLaterEventLegs() throws Exception {
+        changeQuietIndexDuringDelivery(true, false, false);
+    }
+
+    @Test
+    void lastReplyCannotHideRekeyedQuietIndex() throws Exception {
+        changeQuietIndexDuringDelivery(true, true, false);
+    }
+
+    @Test
+    void changelogCannotReplaceTheQuietBaseInPlace() throws Exception {
+        changeQuietIndexDuringDelivery(false, false, true);
+    }
+
+    private void changeQuietIndexDuringDelivery(boolean companion, boolean last, boolean role) throws Exception {
+        var pass = new InstalledRecovery();
+        pass.acknowledge = true;
+        var quiet = pass.table.getPartition(5);
+        var index = companion ? quiet.getIndex(pass.job.getPlacement().getIndexId()) : quiet.getBaseIndex();
+        long old = index.getId();
+        Assertions.assertEquals(companion, index.isChangelog());
+        pass.beforeGrant = () -> {
+            if (pass.deliveries.size() == (last ? 1 : 0)) {
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    if (role) {
+                        index.setIsChangelog(true);
+                    } else {
+                        // The map still resolves the old key until restore installs the new layout.
+                        index.setIdForRestore(old + 10000);
+                    }
+                } finally {
+                    pass.table.writeUnlock();
+                }
+            }
+        };
+        String progress = pass.visit();
+        Assertions.assertEquals(last ? 2 : 1, pass.deliveries.size(), "delivery crossed a restored index");
+        Assertions.assertFalse(progress.contains("event receipts verified"), "accepted stale index receipts");
+        pass.beforeGrant = () -> {};
+        Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+        try {
+            index.setIdForRestore(old);
+            index.setIsChangelog(companion);
+        } finally {
+            pass.table.writeUnlock();
+        }
+        pass.deliveries.clear();
+        Assertions.assertTrue(pass.visit().contains("event receipts verified"));
+        Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(pass.deliveries));
+        Assertions.assertEquals(2, pass.deliveries.size());
+        Assertions.assertEquals(51, quiet.getVisibleVersion());
+    }
+
+    @Test
     void visibleNativeAdvanceDuringEventDeliveryPreservesOrder() throws Exception {
         var pass = new InstalledRecovery();
         pass.acknowledge = true;

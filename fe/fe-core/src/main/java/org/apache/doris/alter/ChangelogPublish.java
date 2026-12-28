@@ -418,13 +418,20 @@ public final class ChangelogPublish {
                             || table.captureChangelogActivation(projection.jobId) != installed) {
                         return null;
                     }
+                    // During restore the old lookup key can still resolve a rekeyed index.
+                    // Quiet partitions contribute to the ordered frontier as well.
+                    var parentIndex = part.getBaseIndex();
+                    if (parentIndex == null || parentIndex.getId() != projection.baseIndexId
+                            || parentIndex.isChangelog()) {
+                        return null;
+                    }
                     var index = part.getIndex(projection.companionIndexId);
-                    if (index == null || !index.isChangelog()) {
+                    if (index == null || index.getId() != projection.companionIndexId || !index.isChangelog()) {
                         return null;
                     }
                     // Even a partition with no pending reads contributes a bound to the
                     // commit-ordered window. Do not use a report from a displaced pair.
-                    var base = part.getBaseIndex().getTablet(replica.pair.getBaseTabletId());
+                    var base = parentIndex.getTablet(replica.pair.getBaseTabletId());
                     var parent = base == null ? null : base.getReplicaByBackendId(replica.backendId);
                     if (parent == null || parent.getId() != replica.baseReplicaId || !parent.isAlive()
                             || parent.getPathHash() != replica.pair.getPathHash()
