@@ -38,8 +38,11 @@ enum class ColumnFamilyIndex;
 
 namespace meta_snapshot {
 struct OptionalEntry;
-struct InstalledAppend;
 } // namespace meta_snapshot
+
+namespace changelog_pair {
+struct InstalledAppend;
+} // namespace changelog_pair
 
 class OlapMeta final {
 public:
@@ -63,7 +66,7 @@ public:
                         bool allow_checkpointed_rowset = false,
                         meta_snapshot::OptionalEntry* extra = nullptr);
 
-    Status append_installed_event(const meta_snapshot::InstalledAppend& entry);
+    Status append_installed_event(const changelog_pair::InstalledAppend& entry);
 
     bool key_may_exist(ColumnFamilyIndex column_family_index, const std::string& key,
                        std::string* value);

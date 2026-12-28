@@ -18,7 +18,6 @@
 #pragma once
 
 #include <rocksdb/db.h>
-#include <rocksdb/write_batch.h>
 
 #include <optional>
 #include <string>
@@ -90,66 +89,6 @@ inline rocksdb::Status read(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family
     result.resize(count);
     values->swap(result);
     return rocksdb::Status::OK();
-}
-
-// Caller serializes with companion publication and checkpointing. This is not
-// a compare-and-swap. Never hold a source write lock during the sync. The base
-// can already be checkpointed and is not rewritten or put back into rst_.
-struct InstalledAppend {
-    std::string decision_key;
-    std::string decision;
-    std::string slot_key;
-    std::string receipt;
-    std::string child_key;
-    std::string previous;
-    std::string next;
-};
-
-inline rocksdb::Status sync_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
-                                      const InstalledAppend& entry) {
-    if (!family || entry.decision_key.empty() || entry.decision.empty() || entry.slot_key.empty() ||
-        entry.receipt.empty() || entry.child_key.empty() || entry.previous.empty() ||
-        entry.next.empty() || entry.child_key == entry.slot_key ||
-        entry.decision_key == entry.slot_key || entry.decision_key == entry.child_key) {
-        return rocksdb::Status::InvalidArgument("Incomplete installed changelog append");
-    }
-    const std::vector<rocksdb::Slice> keys {entry.decision_key, entry.child_key, entry.slot_key};
-    std::vector<rocksdb::ColumnFamilyHandle*> families(keys.size(), family);
-    std::vector<std::string> values;
-    const auto status = db.MultiGet(rocksdb::ReadOptions(), families, keys, &values);
-    if (status.size() != keys.size() || values.size() != keys.size()) {
-        return rocksdb::Status::Corruption("Incomplete installed changelog snapshot");
-    }
-    for (size_t i = 0; i < keys.size(); ++i) {
-        if (!status[i].ok() && !(i == 2 && status[i].IsNotFound())) {
-            return status[i];
-        }
-    }
-    if (values[0] != entry.decision) {
-        return rocksdb::Status::Aborted("Installed changelog decision changed");
-    }
-    if (status[2].ok()) {
-        // An acknowledgement may have been lost. A detached marker alone
-        // cannot prove the child. Re-read a newer header before retrying.
-        if (values[2] == entry.receipt && values[1] == entry.next) {
-            return rocksdb::Status::OK();
-        }
-        return rocksdb::Status::Aborted("Conflicting installed changelog receipt");
-    }
-    if (values[1] != entry.previous || entry.previous == entry.next) {
-        return rocksdb::Status::Aborted("Installed changelog destination changed");
-    }
-    rocksdb::WriteBatch batch;
-    auto add = batch.Put(family, entry.child_key, entry.next);
-    if (add.ok()) {
-        add = batch.Put(family, entry.slot_key, entry.receipt);
-    }
-    if (!add.ok()) {
-        return add;
-    }
-    rocksdb::WriteOptions options;
-    options.sync = true;
-    return db.Write(options, &batch);
 }
 
 } // namespace doris::meta_snapshot

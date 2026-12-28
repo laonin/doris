@@ -19,6 +19,8 @@
 
 #include <fmt/format.h>
 #include <gen_cpp/descriptors.pb.h>
+#include <rocksdb/db.h>
+#include <rocksdb/write_batch.h>
 
 #include <cstdint>
 #include <limits>
@@ -29,7 +31,6 @@
 #include <utility>
 #include <vector>
 
-#include "storage/meta_snapshot.h"
 #include "storage/tablet/changelog_pair.h"
 #include "storage/tablet/changelog_suffix.h"
 #include "storage/tablet/staged_rowset.h"
@@ -493,9 +494,20 @@ inline std::optional<PStagedEventReceipt> installed_receipt(
     return proof;
 }
 
+struct InstalledAppend {
+    std::string decision_key;
+    std::string decision;
+    std::string slot_key;
+    std::string receipt;
+    std::string child_key;
+    std::string previous;
+    std::string next;
+    std::string source;
+};
+
 // Only build a new append at the exact end of the checked child prefix. Never
 // turn an arbitrary existing child's metadata into an acknowledgement.
-inline std::optional<meta_snapshot::InstalledAppend> prepare_installed_append(
+inline std::optional<InstalledAppend> prepare_installed_append(
         const ChangelogPairPB& pair, const ChangelogPairPB& owner,
         const StagedWriteSource& observed, int64_t path_hash, int64_t backend_id,
         const TabletMetaPB& base, const std::string& child_key, const std::string& previous,
@@ -555,13 +567,14 @@ inline std::optional<meta_snapshot::InstalledAppend> prepare_installed_append(
     auto* stored = child.add_rs_metas();
     *stored = event;
     *stored->mutable_staged_event() = *proof;
-    return meta_snapshot::InstalledAppend {activation_key(pair, base.tablet_uid()),
-                                           owner.SerializeAsString(),
-                                           visible_slot(source, pair),
-                                           "installed1:" + proof->SerializeAsString(),
-                                           child_key,
-                                           previous,
-                                           child.SerializeAsString()};
+    return InstalledAppend {activation_key(pair, base.tablet_uid()),
+                            owner.SerializeAsString(),
+                            visible_slot(source, pair),
+                            "installed1:" + proof->SerializeAsString(),
+                            child_key,
+                            previous,
+                            child.SerializeAsString(),
+                            source.SerializeAsString()};
 }
 
 // Restoring a publication always requires both pieces of persisted evidence.
@@ -578,6 +591,108 @@ inline bool verify_installed_event(const ChangelogPairPB& pair, const ChangelogP
     auto proof = installed_receipt(pair, owner, observed, path_hash, backend_id, base, companion,
                                    source, event);
     return proof && value == "installed1:" + proof->SerializeAsString();
+}
+
+// Called with exclusive publication and checkpoint access to the companion.
+// The source is observed at a single sequence number, never locked for sync.
+// A reboot folds the decision into the base header and removes its separate
+// key. If both exist they must agree. A malformed standalone row is a veto.
+inline rocksdb::Status sync_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
+                                      const InstalledAppend& entry) {
+    ChangelogPairPB owner;
+    RowsetMetaPB original;
+    TabletMetaPB before;
+    TabletMetaPB after;
+    if (!family || !owner.ParseFromString(entry.decision) ||
+        !original.ParseFromString(entry.source) || !before.ParseFromString(entry.previous) ||
+        !after.ParseFromString(entry.next) || after.rs_metas_size() == 0 ||
+        owner.phase() != ChangelogPairPB::PUBLISHED || !owner.has_activation() ||
+        entry.decision_key != activation_key(owner, owner.activation().base_uid()) ||
+        entry.slot_key != visible_slot(original, owner) ||
+        entry.child_key !=
+                fmt::format("tabletmeta_{}_{}", owner.companion_tablet_id(), owner.schema_hash())) {
+        return rocksdb::Status::InvalidArgument("Incomplete installed changelog append");
+    }
+    const auto& cut = owner.activation();
+    const auto& uid = cut.base_uid();
+    const auto& pair = before.changelog_pair();
+    const auto& plan = original.staged_changelog().plan();
+    const auto header =
+            fmt::format("tabletmeta_{}_{}", owner.base_tablet_id(), cut.base_schema_hash());
+    const auto row = fmt::format("rst_{:016x}-{:016x}_{}", static_cast<uint64_t>(uid.hi()),
+                                 static_cast<uint64_t>(uid.lo()), original.rowset_id_v2());
+    const auto partial = fmt::format("pui_{}_{}_{}", owner.base_tablet_id(), cut.partition_id(),
+                                     original.txn_id());
+    const std::vector<rocksdb::Slice> keys {
+            header, entry.child_key, entry.decision_key, entry.slot_key, row, partial};
+    std::vector<rocksdb::ColumnFamilyHandle*> families(keys.size(), family);
+    std::vector<std::string> values;
+    const auto status = db.MultiGet(rocksdb::ReadOptions(), families, keys, &values);
+    if (status.size() != keys.size() || values.size() != keys.size()) {
+        return rocksdb::Status::Corruption("Incomplete installed changelog snapshot");
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (!status[i].ok() && !(i >= 2 && status[i].IsNotFound())) {
+            return status[i];
+        }
+    }
+    TabletMetaPB base;
+    if (status[5].ok() || !base.ParseFromString(values[0]) ||
+        (status[2].ok() &&
+         (values[2] != entry.decision || !project_inspection_owner(values[2], pair, &base))) ||
+        base.changelog_pair().SerializeAsString() != entry.decision) {
+        return rocksdb::Status::Aborted("Installed changelog decision changed");
+    }
+    // Only the original source must match. Unrelated newer base versions can
+    // advance before this check without forcing a retry of the writer.
+    RowsetMetaPB source;
+    if (status[4].ok()) {
+        if (values[4] != entry.source) {
+            return rocksdb::Status::Aborted("Conflicting installed changelog source");
+        }
+        source = original;
+    } else {
+        const RowsetMetaPB* checkpoint = nullptr;
+        if (!StagedWriteSource::find_checkpoint(base, original.start_version(),
+                                                original.rowset_id_v2(), &checkpoint) ||
+            !checkpoint || checkpoint->SerializeAsString() != entry.source) {
+            return rocksdb::Status::Aborted("Missing installed changelog source");
+        }
+        source = *checkpoint;
+    }
+    auto physical = StagedWriteSource::capture_visible(
+            plan, pair, cut.partition_id(), owner.path_hash(), base, before, source,
+            source.start_version(), source.commit_tso().start_tso());
+    const auto& event = after.rs_metas(after.rs_metas_size() - 1);
+    if (!physical ||
+        !verify_installed_event(pair, owner, *physical, owner.path_hash(), cut.backend_id(), base,
+                                after, source, event, entry.slot_key, entry.receipt)) {
+        return rocksdb::Status::Aborted("Unverified installed changelog rowset");
+    }
+    after.mutable_rs_metas()->RemoveLast();
+    if (before.SerializeAsString() != after.SerializeAsString()) {
+        return rocksdb::Status::Aborted("Installed changelog append changed prior history");
+    }
+    if (status[3].ok()) {
+        if (values[3] == entry.receipt && values[1] == entry.next) {
+            return rocksdb::Status::OK();
+        }
+        return rocksdb::Status::Aborted("Conflicting installed changelog receipt");
+    }
+    if (values[1] != entry.previous) {
+        return rocksdb::Status::Aborted("Installed changelog destination changed");
+    }
+    rocksdb::WriteBatch batch;
+    auto add = batch.Put(family, entry.child_key, entry.next);
+    if (add.ok()) {
+        add = batch.Put(family, entry.slot_key, entry.receipt);
+    }
+    if (!add.ok()) {
+        return add;
+    }
+    rocksdb::WriteOptions options;
+    options.sync = true;
+    return db.Write(options, &batch);
 }
 
 } // namespace doris::changelog_pair

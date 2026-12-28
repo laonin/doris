@@ -43,6 +43,7 @@
 #include "runtime/runtime_profile.h"
 #include "storage/meta_snapshot.h"
 #include "storage/olap_define.h"
+#include "storage/tablet/staged_changelog_write.h"
 #include "util/defer_op.h"
 
 using rocksdb::DB;
@@ -172,12 +173,12 @@ Status OlapMeta::get_snapshot(ColumnFamilyIndex column_family_index,
     return Status::OK();
 }
 
-Status OlapMeta::append_installed_event(const meta_snapshot::InstalledAppend& entry) {
+Status OlapMeta::append_installed_event(const changelog_pair::InstalledAppend& entry) {
     int64_t duration_ns = 0;
     rocksdb::Status status;
     {
         SCOPED_RAW_TIMER(&duration_ns);
-        status = meta_snapshot::sync_installed(
+        status = changelog_pair::sync_installed(
                 *_db, get_handle(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX), entry);
     }
     g_meta_put_latency << (duration_ns / 1000);
