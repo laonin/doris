@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "storage/tablet/changelog_pair.h"
+#include "storage/tablet/changelog_suffix.h"
 #include "storage/tablet/staged_rowset.h"
 
 namespace doris::changelog_pair {
@@ -191,17 +192,40 @@ public:
             rows.commit_tso().end_tso() != commit_tso) {
             return std::nullopt;
         }
-        return verify(plan, pair, partition_id, path_hash, base, companion, rows);
+        // A full-row sink can finish after its PREPARED owner has been installed.
+        // The source is still the original load, never proof that its child exists.
+        const auto& owner = base.changelog_pair();
+        const bool installed = owner.phase() == ChangelogPairPB::PUBLISHED;
+        if (installed) {
+            const auto& cut = owner.activation();
+            if (!owner.has_activation() || !suffix_detail::valid_cut(pair, cut) ||
+                version <= cut.committed() || version == std::numeric_limits<int64_t>::max() ||
+                commit_tso < cut.start_tso() ||
+                (cut.has_last_event_tso() && commit_tso <= cut.last_event_tso()) ||
+                cut.db_id() != plan.db_id() || cut.table_id() != plan.table_id() ||
+                cut.partition_id() != partition_id ||
+                cut.source_period_id() != plan.source_period_id() ||
+                cut.base_index_id() != plan.source_index_id() ||
+                cut.companion_index_id() != plan.companion_index_id() ||
+                cut.base_schema_hash() != base.schema_hash() ||
+                !same_id(cut.base_uid(), base.tablet_uid()) ||
+                !same_id(cut.companion_uid(), companion.tablet_uid()) ||
+                cut.mapping().SerializeAsString() != plan.mapping().SerializeAsString() ||
+                rows.has_source_tablet_id() || rows.has_source_rowset_id()) {
+                return std::nullopt;
+            }
+        }
+        return verify(plan, pair, partition_id, path_hash, base, companion, rows, installed);
     }
 
 private:
     static std::optional<StagedWriteSource> verify(
-            const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
-            int64_t partition_id, int64_t path_hash, const TabletMetaPB& base,
-            const TabletMetaPB& companion, const RowsetMetaPB& rows) {
+            const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, int64_t partition_id,
+            int64_t path_hash, const TabletMetaPB& base, const TabletMetaPB& companion,
+            const RowsetMetaPB& rows, bool installed = false) {
         if (partition_id <= 0 || pair.phase() != ChangelogPairPB::PREPARED ||
-            pair.path_hash() != path_hash || pair.job_id() != plan.job_id() ||
-            pair.period_id() != plan.target_period_id() ||
+            pair.has_activation() || pair.path_hash() != path_hash ||
+            pair.job_id() != plan.job_id() || pair.period_id() != plan.target_period_id() ||
             plan.job_id() != plan.target_period_id() || !plan.has_source_period_id() ||
             plan.source_period_id() < 0 || plan.source_period_id() == plan.target_period_id() ||
             plan.db_id() <= 0 || plan.table_id() <= 0 || plan.write_txn_id() <= 0 ||
@@ -211,7 +235,7 @@ private:
             return std::nullopt;
         }
 
-        if (!owns(base, pair, plan.table_id(), partition_id, TABLET_ROLE_DATA) ||
+        if (!owns(base, pair, plan.table_id(), partition_id, TABLET_ROLE_DATA, installed) ||
             !owns(companion, pair, plan.table_id(), partition_id, TABLET_ROLE_CHANGELOG) ||
             base.tablet_id() != pair.base_tablet_id() ||
             base.replica_id() != pair.base_replica_id() ||
@@ -276,15 +300,18 @@ private:
     }
 
     static bool owns(const TabletMetaPB& tablet, const ChangelogPairPB& pair, int64_t table_id,
-                     int64_t partition_id, TabletRolePB role) {
+                     int64_t partition_id, TabletRolePB role, bool installed = false) {
         const auto& tag = tablet.changelog_pair();
         return tablet.tablet_state() == PB_RUNNING && !tablet.in_restore_mode() &&
-               tablet.tablet_role() == role && tablet.changelog_tablet_id() == 0 &&
+               tablet.tablet_role() == role &&
+               tablet.changelog_tablet_id() == (installed ? pair.companion_tablet_id() : 0) &&
                tablet.table_id() == table_id && tablet.partition_id() == partition_id &&
                tablet.has_schema_hash() && tablet.has_tablet_uid() &&
                tablet.tablet_uid().IsInitialized() &&
                (tablet.tablet_uid().hi() != 0 || tablet.tablet_uid().lo() != 0) &&
-               tag.phase() == ChangelogPairPB::PREPARED && matches(tag, pair);
+               tag.phase() ==
+                       (installed ? ChangelogPairPB::PUBLISHED : ChangelogPairPB::PREPARED) &&
+               tag.has_activation() == installed && matches(tag, pair);
     }
 
     StagedWriteSource(const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,

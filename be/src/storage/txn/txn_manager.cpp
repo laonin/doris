@@ -26,8 +26,8 @@
 #include <atomic>
 #include <filesystem>
 #include <iterator>
-#include <list>
 #include <limits>
+#include <list>
 #include <map>
 #include <new>
 #include <optional>
@@ -40,15 +40,13 @@
 #include "common/config.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "core/block/block.h"
 #include "cpp/sync_point.h"
 #include "load/delta_writer/delta_writer.h"
-#include "core/block/block.h"
+#include "service/backend_options.h"
 #include "storage/changelog.h"
-#include "storage/transform/changelog_derive.h"
-#include "storage/iterators.h"
-#include "storage/rowset/rowset_writer.h"
-#include "storage/schema.h"
 #include "storage/data_dir.h"
+#include "storage/iterators.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
 #include "storage/olap_meta.h"
@@ -58,19 +56,22 @@
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/rowset/rowset_meta_manager.h"
+#include "storage/rowset/rowset_writer.h"
+#include "storage/schema.h"
 #include "storage/schema_change/schema_change.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_loader.h"
 #include "storage/segment/staged_segment_lsns.h"
 #include "storage/storage_engine.h"
-#include "storage/tablet/staged_changelog_write.h"
 #include "storage/tablet/changelog_group.h"
 #include "storage/tablet/changelog_suffix.h"
 #include "storage/tablet/changelog_visible_publish.h"
+#include "storage/tablet/staged_changelog_write.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_meta_manager.h"
 #include "storage/task/engine_publish_version_task.h"
+#include "storage/transform/changelog_derive.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/time.h"
@@ -764,7 +765,8 @@ Status TxnManager::inspect_visible_staged_write(
     if (version <= pair.start_version() || version <= 0 || commit_tso <= 0) {
         return Status::Aborted("Missing staged changelog commit identity");
     }
-    return _inspect_staged_write(plan, pair, partition_id, version, commit_tso, result, pinned);
+    return _inspect_staged_write(plan, pair, partition_id, version, commit_tso, result, pinned,
+                                 nullptr, nullptr, false, BackendOptions::get_backend_id());
 }
 
 TxnManager::PendingChangelogEvents::~PendingChangelogEvents() {
@@ -1146,7 +1148,8 @@ Status TxnManager::_inspect_staged_write(
         const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
         int64_t version, int64_t commit_tso,
         std::shared_ptr<const changelog_pair::StagedWriteSource>* result, RowsetSharedPtr* pinned,
-        PendingChangelogEvents* draft, const StagedCommitOrder* order, bool verify_pending_lsns) {
+        PendingChangelogEvents* draft, const StagedCommitOrder* order, bool verify_pending_lsns,
+        int64_t inspection_backend) {
     result->reset();
     const auto txn_id = plan.write_txn_id();
     if (txn_id <= 0 || partition_id <= 0 || !changelog_pair::valid(pair) ||
@@ -1275,6 +1278,13 @@ Status TxnManager::_inspect_staged_write(
         observed = Source::capture_base_only(plan, pair, partition_id, path, source, destination,
                                              rows, version);
     } else {
+        // Only the read-only inspection RPC may follow a staged sink across activation.
+        // Never let a build, retry or install target an already published companion.
+        if (source.changelog_pair().phase() == ChangelogPairPB::PUBLISHED &&
+            (draft || inspection_backend <= 0 ||
+             source.changelog_pair().activation().backend_id() != inspection_backend)) {
+            return Status::Aborted("No matching backend for installed changelog inspection");
+        }
         observed = Source::capture_visible(plan, pair, partition_id, path, source, destination,
                                            rows, version, commit_tso);
     }
@@ -1340,6 +1350,15 @@ Status TxnManager::_inspect_staged_write(
         if (!lock || !base->is_used() || !companion->is_used() ||
             visible != base->get_rowset_by_version(Version(version, version))) {
             return Status::Aborted("Staged changelog source changed during inspection");
+        }
+        if (inspection_backend > 0) {
+            // During activation the synced decision may precede its folded disk header.
+            // Leave this source unconfirmed until both agree, without waiting on writers.
+            const auto& live = base->tablet_meta()->changelog_pair();
+            if (!live || live->SerializeAsString() != source.changelog_pair().SerializeAsString() ||
+                base->tablet_meta()->changelog_tablet_id() != source.changelog_tablet_id()) {
+                return Status::Aborted("Staged owner changed during inspection");
+            }
         }
         *pinned = std::move(visible);
     }

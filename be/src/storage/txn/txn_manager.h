@@ -351,12 +351,12 @@ public:
                                 TTabletId tablet_id, TabletUid tablet_uid);
 
 private:
-    Status _inspect_staged_write(
-            const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
-            TPartitionId partition_id, int64_t version, int64_t commit_tso,
-            std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
-            RowsetSharedPtr* pinned, PendingChangelogEvents* draft = nullptr,
-            const StagedCommitOrder* order = nullptr, bool verify_pending_lsns = false);
+    Status _inspect_staged_write(const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
+                                 TPartitionId partition_id, int64_t version, int64_t commit_tso,
+                                 std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
+                                 RowsetSharedPtr* pinned, PendingChangelogEvents* draft = nullptr,
+                                 const StagedCommitOrder* order = nullptr,
+                                 bool verify_pending_lsns = false, int64_t inspection_backend = 0);
 
     using TxnKey = std::pair<int64_t, int64_t>; // partition_id, transaction_id;
 

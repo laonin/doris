@@ -232,6 +232,89 @@ TEST_F(StagedWriteSourceTest, VisibleBasePreservesEvidenceOnlyForTheOriginalPubl
     EXPECT_FALSE(read(11, 500));
 }
 
+TEST_F(StagedWriteSourceTest, OriginalStagedSinkCanBeInspectedAfterActivation) {
+    plan.set_source_period_id(0);
+    rows.clear_staged_changelog();
+    ASSERT_TRUE(bind_staged_rowset(plan, 4, &rows));
+    const auto prepared = capture();
+    ASSERT_TRUE(prepared);
+    auto* owner = base.mutable_changelog_pair();
+    owner->set_phase(ChangelogPairPB::PUBLISHED);
+    auto* cut = owner->mutable_activation();
+    cut->set_version(2);
+    cut->set_db_id(plan.db_id());
+    cut->set_table_id(plan.table_id());
+    cut->set_partition_id(rows.partition_id());
+    cut->set_backend_id(9);
+    cut->set_source_period_id(0);
+    cut->set_base_schema_hash(base.schema_hash());
+    cut->set_base_index_id(plan.source_index_id());
+    cut->set_companion_index_id(plan.companion_index_id());
+    cut->set_frozen(10);
+    cut->set_committed(10);
+    cut->set_start_tso(500);
+    *cut->mutable_base_uid() = base.tablet_uid();
+    *cut->mutable_companion_uid() = companion.tablet_uid();
+    *cut->mutable_mapping() = plan.mapping();
+    base.set_changelog_tablet_id(pair.companion_tablet_id());
+    EXPECT_FALSE(capture());
+    auto visible = [&](int64_t version, int64_t tso) {
+        rows.set_rowset_state(VISIBLE);
+        rows.set_start_version(version);
+        rows.set_end_version(version);
+        rows.mutable_commit_tso()->set_start_tso(tso);
+        rows.mutable_commit_tso()->set_end_tso(tso);
+        return StagedWriteSource::capture_visible(plan, pair, 5, -70, base, companion, rows,
+                                                  version, tso);
+    };
+    EXPECT_FALSE(visible(11, 499));
+    EXPECT_FALSE(visible(11, -1));
+    EXPECT_FALSE(
+            StagedWriteSource::capture_base_only(plan, pair, 5, -70, base, companion, rows, 11));
+    EXPECT_FALSE(StagedWriteSource::capture_ordered(plan, pair, 5, -70, base, companion, rows, 11,
+                                                    10, 500, 500));
+    ASSERT_TRUE(visible(11, 500));
+    EXPECT_EQ(prepared, visible(11, 500));
+    cut->set_committed(11);
+    cut->set_last_event_tso(501);
+    EXPECT_FALSE(visible(11, 502));
+    EXPECT_FALSE(visible(12, 501));
+    ASSERT_TRUE(visible(12, 502));
+    *base.add_rs_metas() = rows;
+    const std::vector<std::string> headers {base.SerializeAsString(),
+                                            companion.SerializeAsString()};
+    ASSERT_TRUE(base.ParseFromString(headers[0]));
+    ASSERT_TRUE(companion.ParseFromString(headers[1]));
+    const auto id = rows.rowset_id_v2();
+    ASSERT_TRUE(StagedWriteSource::visible_rows(base, headers, 12, id, &rows));
+    EXPECT_EQ(prepared, StagedWriteSource::capture_visible(plan, pair, 5, -70, base, companion,
+                                                           rows, 12, 502));
+    auto reject = [&](auto change) {
+        auto other = base;
+        change(other, *other.mutable_changelog_pair()->mutable_activation());
+        EXPECT_FALSE(StagedWriteSource::capture_visible(plan, pair, 5, -70, other, companion, rows,
+                                                        12, 502));
+    };
+    reject([](auto& header, auto&) { header.clear_changelog_tablet_id(); });
+    reject([](auto& header, auto&) { header.mutable_changelog_pair()->clear_activation(); });
+    reject([](auto&, auto& a) { a.mutable_companion_uid()->set_lo(777); });
+    reject([](auto&, auto& a) { a.mutable_base_uid()->set_hi(777); });
+    reject([](auto&, auto& a) { a.set_companion_index_id(777); });
+    reject([](auto&, auto& a) { a.set_base_schema_hash(777); });
+    reject([](auto&, auto& a) { a.set_db_id(777); });
+    reject([](auto&, auto& a) { a.set_partition_id(777); });
+    reject([](auto&, auto& a) { a.clear_last_event_tso(); });
+    reject([](auto&, auto& a) {
+        a.mutable_mapping()->mutable_entries(0)->set_current_column_unique_id(3);
+    });
+    auto mixed = rows;
+    mixed.mutable_staged_publish()->set_version(12);
+    EXPECT_FALSE(StagedWriteSource::capture_visible(plan, pair, 5, -70, base, companion, mixed, 12,
+                                                    502));
+    companion.mutable_changelog_pair()->mutable_activation();
+    EXPECT_FALSE(visible(12, 502));
+}
+
 TEST_F(StagedWriteSourceTest, ReloadedMetadataPreservesIdentityOnly) {
     auto frozen = capture();
     ASSERT_TRUE(frozen);
