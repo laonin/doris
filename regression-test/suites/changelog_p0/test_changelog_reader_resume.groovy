@@ -165,11 +165,19 @@ suite("test_changelog_reader_resume", "changelog_alter,p2") {
 
     assertTrue(oldPeriod > 0 && oldPeriod != period)
     long lower = Long.parseLong(System.getenv("DORIS_READER_PERIOD_START_TSO"))
-    assertTrue(start < lower)
+    assertTrue(start < lower && lower < Long.MAX_VALUE)
     // Key 2 was committed during the recording gap. Fail before writing if the fixture is wrong.
     test {
         sql "SELECT k,v FROM reader_resume_period ORDER BY k"
         result([[1,10],[2,20]])
+    }
+    // The table ID and rows survive a restart or another recording period. Require the FE
+    // to identify this exact new period and the saved cursor before either fixture writes.
+    test {
+        sql """SELECT k FROM ${tbl}@incr('incrementType'='DETAIL',
+               'periodId'='${oldPeriod}','startTso'='${start}')"""
+        exception "period_id=${period}, period_start_tso=${lower}, requested_period_id=${oldPeriod}, " +
+                "start_tso=${start}, end_tso=null"
     }
     if (splitRead) {
         // Bind the old physical IDs to this exact checkpoint before writing anything.
@@ -189,13 +197,6 @@ suite("test_changelog_reader_resume", "changelog_alter,p2") {
         def activeIds = layout.collectMany { it.base + it.logIds }
         assertEquals(4, oldIds.toSet().size())
         assertTrue(oldIds.intersect(activeIds).isEmpty())
-        // Verify the supplied current period and lower bound against the FE before INSERT.
-        test {
-            sql """SELECT k FROM ${tbl}@incr('incrementType'='DETAIL',
-                   'periodId'='${oldPeriod}','startTso'='${start}')"""
-            exception "period_id=${period}, period_start_tso=${lower}, requested_period_id=${oldPeriod}"
-        }
-
         // Both commits must reach every split. A single batch cannot expose a dropped range.
         def insertBatch = { batchKeys ->
             String tuples = batchKeys.collect { "(${it},${it * 10})" }.join(",")
@@ -240,6 +241,18 @@ suite("test_changelog_reader_resume", "changelog_alter,p2") {
         String invalid = "does not belong to the selected partitions of the current changelog period"
         def byPartition = []
         layout.eachWithIndex { part, i ->
+            // A restored split can be assigned a valid new tablet while retaining its old offset.
+            // Neither a new assignment nor relabeling the checkpoint may bridge the recording gap.
+            String target = "${part.clause} TABLET (${part.logIds.first()})"
+            test {
+                sql """SELECT k FROM ${tbl}@incr('incrementType'='DETAIL','periodId'='${oldPeriod}',
+                       'startTso'='${start}','endTso'='${nextTso}') ${target}"""
+                exception "Changelog period mismatch. Re-snapshot"
+            }
+            test {
+                sql "SELECT k FROM ${exactScan(start, nextTso)} ${target}"
+                exception "Changelog range is outside the current recording period. Re-snapshot"
+            }
             def rows = read(part.clause)
             def baseKeys = sql("SELECT k FROM ${tbl} ${part.clause} WHERE k >= 3 ORDER BY k")
                     .collect { it[0] as long }
