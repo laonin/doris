@@ -1665,6 +1665,7 @@ public final class ChangelogPreparation {
         // Scheduling hints only. Never infer publishability from a completed window.
         final ChangelogSourceWindow cursor;
         final Map<Long, BooleanSupplier> pinned;
+        private final List<BooleanSupplier> activationPins;
 
         CatchUpPass(ChangelogSwitchInfo job, int requested, int acknowledged, Map<Long, Long> confirmedVersions,
                 CommitStatus commitStatus, boolean prefixAdvanced, int unverifiedTransactions,
@@ -1685,6 +1686,7 @@ public final class ChangelogPreparation {
             this.cut = cut;
             this.cursor = cursor;
             this.pinned = Map.copyOf(pinned);
+            this.activationPins = proof == null ? List.of() : List.copyOf(this.pinned.values());
             this.activation = activation;
             this.proof = proof;
         }
@@ -1746,9 +1748,20 @@ public final class ChangelogPreparation {
             }
             // A writer can queue during a backend identity check under either lock.
             // Discard this observation before visiting another replica or checking the writer generation.
-            for (BooleanSupplier pin : pinned.values()) {
+            for (BooleanSupplier pin : activationPins) {
                 if (!pending.getAsBoolean() || table.hasChangelogLockWaiters() || !pin.getAsBoolean()) {
                     return false;
+                }
+            }
+            // Disk reports are independent of the table lock. At final ordering, recheck
+            // earlier endpoints around the last observation before sampling writer activity.
+            // Reuse the captured predicates only. Never repin or perform an RPC here.
+            if (table.isWriteLockHeldByCurrentThread()) {
+                for (int i = activationPins.size() - 2; i >= 0; --i) {
+                    if (!pending.getAsBoolean() || table.hasChangelogLockWaiters()
+                            || !activationPins.get(i).getAsBoolean()) {
+                        return false;
+                    }
                 }
             }
             return pending.getAsBoolean() && !table.hasChangelogLockWaiters()

@@ -117,6 +117,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 import java.util.stream.Collectors;
 
 class ChangelogStagedSchemaTest {
@@ -2915,6 +2916,8 @@ class ChangelogStagedSchemaTest {
         Consumer<TChangelogPairRequest> mutate = request -> {};
         Runnable onRecheck = () -> {};
         boolean pinned = true;
+        long nextPin;
+        LongPredicate current = id -> true;
         boolean loseWindow;
         long missing = -1;
         int windows;
@@ -2946,7 +2949,8 @@ class ChangelogStagedSchemaTest {
 
         @Override
         public BooleanSupplier pin(long backend, long path) {
-            return () -> pinned;
+            long id = ++nextPin;
+            return () -> pinned && current.test(id);
         }
 
         @Override
@@ -3502,6 +3506,63 @@ class ChangelogStagedSchemaTest {
             }
             Assertions.assertFalse(quiet.table.hasChangelog());
         }
+    }
+
+    @Test
+    void queueCannotAcceptFirstEndpointReplacedDuringFinalCheck() throws Exception {
+        changeEndpointDuringOrder(0);
+    }
+
+    @Test
+    void queueCannotAcceptMiddleEndpointReplacedDuringFinalCheck() throws Exception {
+        changeEndpointDuringOrder(2);
+    }
+
+    private void changeEndpointDuringOrder(int replace) throws Exception {
+        var quiet = new QuietPass();
+        var sample = quiet.observe();
+        var prepared = sample.prepareActivation();
+        Assertions.assertNotNull(prepared);
+        Assertions.assertEquals(4, sample.pinned.size());
+        var checked = new ArrayList<Long>();
+        quiet.current = id -> {
+            Assertions.assertTrue(quiet.table.isWriteLockHeldByCurrentThread());
+            checked.add(id);
+            // While reading the last endpoint an earlier disk generation changes.
+            return checked.size() < 4 || id != checked.get(replace);
+        };
+        var queue = new ArrayBlockingQueue<EditLog.EditLogItem>(2);
+        Assertions.assertNull(prepared.tryOrder(queue), "ordered a replaced endpoint");
+        Assertions.assertEquals(4, new HashSet<>(checked.subList(0, 4)).size());
+        Assertions.assertEquals(checked.get(replace), checked.get(checked.size() - 1));
+        Assertions.assertNull(prepared.tryOrder(queue));
+        Assertions.assertFalse(quiet.table.hasChangelog());
+        quiet.current = id -> true;
+        var fresh = quiet.observe().prepareActivation();
+        Assertions.assertNotNull(fresh);
+        Assertions.assertNotNull(fresh.tryOrder(queue));
+    }
+
+    @Test
+    void activationYieldsToWriterDuringEndpointRecheck() throws Exception {
+        var quiet = new QuietPass();
+        var prepared = quiet.observe().prepareActivation();
+        Assertions.assertNotNull(prepared);
+        var writer = new CompletableFuture<Void>();
+        AtomicLong checked = new AtomicLong();
+        quiet.current = id -> {
+            if (checked.incrementAndGet() == 5) {
+                queueWriter(quiet.table, writer, () -> commitBase(quiet.table, 4, 41));
+            }
+            return true;
+        };
+        var queue = new ArrayBlockingQueue<EditLog.EditLogItem>(1);
+        Assertions.assertNull(prepared.tryOrder(queue));
+        writer.get(5, TimeUnit.SECONDS);
+        Assertions.assertEquals(5, checked.get());
+        Assertions.assertEquals(41, quiet.table.getPartition(4).getCommittedVersion());
+        Assertions.assertFalse(quiet.table.hasChangelog());
+        Assertions.assertEquals(3, quiet.journal.size());
     }
 
     @Test
