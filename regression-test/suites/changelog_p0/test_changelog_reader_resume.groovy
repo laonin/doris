@@ -104,12 +104,27 @@ suite("test_changelog_reader_resume", "changelog_alter,p2") {
         assertEquals(8, layout.collectMany { it.base + it.logIds }.toSet().size())
     }
     if (stage == "save-old" || stage == "save-old-split") {
+        // An empty table with the same ID can belong to a later recording period.
+        // Verify the confirmed activation before inserting the first checkpoint row.
+        def jobs = sql_return_maparray("SHOW ALTER TABLE COLUMN WHERE TableName = '${tbl}'")
+                .findAll { it.TableName == tbl && it.IndexName == "CHANGELOG" }
+        assertEquals(1, jobs.size())
+        def job = jobs[0]
+        assertEquals("FINISHED", job.State)
+        assertEquals(period, job.JobId as long)
+        String prefix = "ACTIVE period ${period} start TSO "
+        assertTrue(job.Msg?.startsWith(prefix) == true)
+        String observed = job.Msg.substring(prefix.length()).split(", ", 2)[0]
+        assertTrue(observed ==~ /[1-9][0-9]*/ && observed.isLong())
+        long recordingStart = observed.toLong()
+        assertTrue(recordingStart < Long.MAX_VALUE)
         test {
             sql "SELECT k,v FROM reader_resume_period ORDER BY k"
             result([])
         }
         sql "INSERT INTO reader_resume_period VALUES (1,10)"
         long first = commit(1)
+        assertTrue(first >= recordingStart)
         long next = Math.addExact(first, 1L)
         test {
             sql """SELECT k,v FROM reader_resume_period@incr('incrementType'='DETAIL',
