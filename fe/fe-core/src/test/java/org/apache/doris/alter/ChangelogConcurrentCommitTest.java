@@ -1367,6 +1367,10 @@ class ChangelogConcurrentCommitTest {
 
     private void commitMapped(GlobalTransactionMgr global, Database db, OlapTable table, long writer)
             throws Exception {
+        global.commitTransaction(db, List.of(table), writer, mappedReports(table), 1000, null);
+    }
+
+    private List<TabletCommitInfo> mappedReports(OlapTable table) throws Exception {
         var registry = Env.getCurrentEnv().getTabletInvertedIndex();
         var reports = new java.util.ArrayList<TabletCommitInfo>();
         for (var part : table.getPartitions()) {
@@ -1380,7 +1384,7 @@ class ChangelogConcurrentCommitTest {
                 }
             }
         }
-        global.commitTransaction(db, List.of(table), writer, reports, 1000, null);
+        return reports;
     }
 
     private void recoverInterruptedFlush(List<byte[]> durable, ChangelogSwitchInfo initial, ChangelogSwitchInfo prepared,
@@ -2397,10 +2401,23 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_LATE_TABLE);
     }
 
+    @Test
+    void lateBindingCannotRedirectASealedTwoPhaseStream() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_PRECOMMIT);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
-        RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE
+        RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT;
+
+        boolean lateBinding() {
+            return this == RETRY_LATE_TABLE || this == RETRY_PRECOMMIT;
+        }
+
+        boolean writesDuringDelivery() {
+            return this == RETRY_WRITES || lateBinding();
+        }
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
@@ -2429,8 +2446,7 @@ class ChangelogConcurrentCommitTest {
             boolean twoBehind = alternating || recovery == Recovery.TWO_BEHIND
                     || recovery == Recovery.INTERLEAVED_REBUILD;
             boolean delivery = recovery == Recovery.RETRY_DELIVERY || recovery == Recovery.RETRY_LEADER
-                    || recovery == Recovery.RETRY_BACKEND || recovery == Recovery.RETRY_WRITES
-                    || recovery == Recovery.RETRY_LATE_TABLE;
+                    || recovery == Recovery.RETRY_BACKEND || recovery.writesDuringDelivery();
             boolean nativeGap = recovery == Recovery.NATIVE_GAP || recovery == Recovery.ASYMMETRIC
                     || recovery == Recovery.RETRY_CATALOG || delivery || twoBehind;
             int lag = twoBehind ? 2 : 1;
@@ -2626,7 +2642,7 @@ class ChangelogConcurrentCommitTest {
                                 record.getPrepared(), followups - lag);
                         case STANDARD, MIXED, BURST, IMAGE -> null;
                         case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
-                                RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE ->
+                                RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -2746,8 +2762,7 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(Map.of(first.getId(), a + 2, second.getId(), b + 1), sampled.getUpper());
                 if (delivery) {
                     checkLostDelivery(elected, retry, id, upper, record.getPrepared(), recovery,
-                            () -> publishDuringHandoff(successor, db2, restored, sampled.getAfter(),
-                                    recovery == Recovery.RETRY_LATE_TABLE));
+                            () -> publishDuringHandoff(successor, db2, restored, sampled.getAfter(), recovery));
                 } else {
                     checkReceiptBoundary(manager, record.getPrepared(), sampled, id,
                             following.get(0).getTransactionId());
@@ -2765,7 +2780,8 @@ class ChangelogConcurrentCommitTest {
     }
 
     private void publishDuringHandoff(Env env, Database db, OlapTable table, Map<Long, Long> after,
-            boolean lateBinding) throws Exception {
+            Recovery recovery) throws Exception {
+        boolean lateBinding = recovery.lateBinding();
         var manager = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
         long first = CatalogTestUtil.testPartitionId2;
         long a = table.getPartition(first).getVisibleVersion();
@@ -2797,7 +2813,19 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS),
                         "handoff retained a table lock across delivery");
                 try {
-                    commitMapped(manager, db, table, id);
+                    if (recovery == Recovery.RETRY_PRECOMMIT) {
+                        var reports = mappedReports(table);
+                        manager.preCommitTransaction2PC(db, List.of(table), id, reports, 1000, null);
+                        var preparing = manager.getTransactionState(db.getId(), id);
+                        Assertions.assertEquals(TransactionStatus.PRECOMMITTED, preparing.getTransactionStatus());
+                        manager.updateMultiTableRunningTransactionTableIds(db.getId(), id,
+                                List.of(CatalogTestUtil.testTableId1));
+                        Assertions.assertEquals(List.of(table.getId()), preparing.getTableIdList());
+                        Assertions.assertEquals(Set.of(table.getId()), preparing.getIdToTableCommitInfos().keySet());
+                        manager.commitTransaction2PC(db, List.of(table), id, 1000);
+                    } else {
+                        commitMapped(manager, db, table, id);
+                    }
                 } finally {
                     table.writeUnlock();
                 }
@@ -2852,7 +2880,7 @@ class ChangelogConcurrentCommitTest {
     private void checkLostDelivery(Env leader, ChangelogPublish.Retry retry, long source, Map<Long, Long> versions,
             ChangelogSwitchInfo job, Recovery recovery, org.junit.jupiter.api.function.Executable write)
             throws Exception {
-        boolean concurrent = recovery == Recovery.RETRY_WRITES || recovery == Recovery.RETRY_LATE_TABLE;
+        boolean concurrent = recovery.writesDuringDelivery();
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         installHandoffBackend(leader);
