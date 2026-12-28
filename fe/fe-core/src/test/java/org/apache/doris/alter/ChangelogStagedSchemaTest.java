@@ -5182,6 +5182,31 @@ class ChangelogStagedSchemaTest {
         movingPrivatePages(both, lose, expired, count, firstAt, lastAt, null);
     }
 
+    @Test
+    void precommittedStreamPublishesAsLastPrivateReplyArrives() throws Exception {
+        movingPrivatePages(false, 0, false, 1, 262, 262, ChangelogWritePlan.Status.BE_UNVERIFIED);
+    }
+
+    @Test
+    void precommittedStreamPublishesAcrossPartitionsDuringLastPage() throws Exception {
+        movingPrivatePages(true, 0, false, 1, 259, 259, ChangelogWritePlan.Status.BE_UNVERIFIED);
+    }
+
+    @Test
+    void precommittedTailStillNeedsFreshReplicaReceipts() throws Exception {
+        movingPrivatePages(true, 263, false, 1, 262, 262, ChangelogWritePlan.Status.BE_UNVERIFIED);
+    }
+
+    @Test
+    void precommittedTailCannotReplaceMissingPageReceipt() throws Exception {
+        movingPrivatePages(false, 262, false, 1, 259, 259, ChangelogWritePlan.Status.BE_UNVERIFIED);
+    }
+
+    @Test
+    void precommittedTailCannotExceedTheRemainingVisitBudget() throws Exception {
+        movingPrivatePages(false, 0, false, 127, 259, 259, ChangelogWritePlan.Status.BE_UNVERIFIED);
+    }
+
     private void movingPrivatePages(boolean both, int lose, boolean expired, int count, int firstAt, int lastAt,
             ChangelogWritePlan.Status pending) throws Exception {
         EventPass pass = new EventPass();
@@ -5189,6 +5214,15 @@ class ChangelogStagedSchemaTest {
         var manager = pass.env.getGlobalTransactionMgr();
         if (pending != null) {
             Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of(1172L, pending));
+        }
+        if (pending == ChangelogWritePlan.Status.BE_UNVERIFIED) {
+            var versions = both ? Map.of(4L, 172L, 5L, 52L) : Map.of(4L, 172L);
+            var probe = pass.published(1172L, versions, 630L).getProbe();
+            Mockito.when(pass.check.getProbes()).thenReturn(Map.of(1172L, probe));
+            Mockito.when(pass.check.isPrecommitted(1172L)).thenReturn(true);
+            Mockito.when(pass.check.getPrecommitted()).thenReturn(Set.of(1172L));
+            Mockito.when(pass.check.canInspectSealed(pass.job, manager))
+                    .thenAnswer(call -> !pass.manifests.containsKey(1172L));
         }
         var initial = pending == null ? ChangelogWritePlan.CommitStatus.BE_UNVERIFIED
                 : ChangelogWritePlan.CommitStatus.PENDING_WRITES;

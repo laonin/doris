@@ -424,9 +424,7 @@ public final class ChangelogPreparation {
             // replica derives this page. Only request a new sample. The range must
             // actually advance and the new inspection must prove the complete tail.
             return pass.commitStatus == CommitStatus.BE_UNVERIFIED || pass.commitStatus == CommitStatus.CHANGED
-                    || (pass.commitStatus == CommitStatus.PENDING_WRITES && !pass.cut.pendingWrites.isEmpty()
-                            && pass.cut.pendingWrites.values().stream()
-                                    .allMatch(state -> state == Status.COLLECTING || state == Status.MAY_JOIN));
+                    || (pass.commitStatus == CommitStatus.PENDING_WRITES && pass.cut.pendingPrefix);
         }
 
         // Charge the exact upper bound that catchUp will use, including unchanged
@@ -1590,6 +1588,7 @@ public final class ChangelogPreparation {
         final Map<Long, Long> prefixDebt;
         final Map<Long, Long> advancedThrough;
         private final Map<Long, Status> pendingWrites;
+        private final boolean pendingPrefix;
 
         final boolean completeOrder;
         final Map<Long, Published> ordered;
@@ -1605,6 +1604,9 @@ public final class ChangelogPreparation {
             this.epoch = epoch;
             this.lowerBound = lowerBound;
             pendingWrites = Map.copyOf(check.getPendingWrites());
+            // An unversioned two-phase writer can finish while the last page is in flight.
+            // Preserve only permission to resample, never a pending writer's proof.
+            pendingPrefix = !pendingWrites.isEmpty() && Verification.canVerifyPrefix(check);
             Map<Long, Long> versions = new HashMap<>();
             Map<Long, Long> debt = new HashMap<>();
             Map<Long, Long> after = new HashMap<>();
