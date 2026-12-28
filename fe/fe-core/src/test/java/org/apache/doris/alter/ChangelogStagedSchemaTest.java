@@ -3683,6 +3683,106 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void recoveryFindsInstalledEventAfterRecycledTableReturns() throws Exception {
+        restoreInstalledHandoff(false, false);
+    }
+
+    @Test
+    void recoveryRetriesLostDeliveryAfterRecycledTableReturns() throws Exception {
+        restoreInstalledHandoff(false, true);
+    }
+
+    @Test
+    void recoveryFindsInstalledEventAfterRecycledDatabaseReturns() throws Exception {
+        restoreInstalledHandoff(true, false);
+    }
+
+    @Test
+    void recoveryRetriesLostDeliveryAfterRecycledDatabaseReturns() throws Exception {
+        restoreInstalledHandoff(true, true);
+    }
+
+    private void restoreInstalledHandoff(boolean wholeDb, boolean split) throws Exception {
+        var pass = new InstalledRecovery(split);
+        var env = pass.env;
+        var table = pass.table;
+        var db = env.getInternalCatalog().getDbNullable(1L);
+        var bin = env.getRecycleBin();
+        pass.acknowledge = true;
+        if (split) {
+            pass.lostDelivery = 1;
+            pass.recovery.schedule(env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+            Assertions.assertTrue(pass.recovery.lastPass(pass.job).contains("event publication unconfirmed"));
+            pass.publishes.clear();
+            pass.reads.clear();
+            pass.deliveries.clear();
+            pass.lostDelivery = 0;
+        }
+        table.markDropped();
+        Mockito.when(db.getTables()).thenReturn(List.of());
+        Mockito.when(db.getTableNullable(2L)).thenReturn(null);
+        Assertions.assertTrue(bin.recycleTable(1L, table, true, false, 101L));
+        var restored = new Database(1L, "restore");
+        if (wholeDb) {
+            restored.markDropped();
+            Assertions.assertTrue(bin.recycleDatabase(restored, Set.of(table.getName()), Set.of(table.getId()),
+                    true, false, 101L));
+            Mockito.when(env.getInternalCatalog().getDbNullable(1L)).thenReturn(null);
+        }
+        // A new leader has finished its only discovery pass while the table is still dropped.
+        Mockito.when(env.getEpoch()).thenReturn(23L);
+        pass.recovery.schedule(env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertTrue(pass.publishes.isEmpty());
+        Assertions.assertTrue(pass.reads.isEmpty());
+        var edit = Mockito.mock(EditLog.class);
+        Mockito.when(env.getEditLog()).thenReturn(edit);
+        var scheduler = Mockito.mock(org.apache.doris.clone.DynamicPartitionScheduler.class);
+        Mockito.when(env.getDynamicPartitionScheduler()).thenReturn(scheduler);
+        var handler = env.getSchemaChangeHandler();
+        Mockito.doAnswer(call -> {
+            if (wholeDb) {
+                Mockito.verify(edit).logRecoverDb(Mockito.any());
+            } else {
+                Mockito.verify(edit).logRecoverTable(Mockito.any());
+            }
+            Assertions.assertSame(table, restored.getTableNullable(2L));
+            Assertions.assertFalse(restored.isDropped());
+            Assertions.assertFalse(table.isDropped);
+            Assertions.assertSame(pass.job, call.getArgument(0));
+            pass.recovery.track(call.getArgument(0));
+            return null;
+        }).when(handler).trackChangelogPreparation(Mockito.any());
+        var catalog = new InternalCatalog();
+        try (var current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            current.when(Env::getCurrentRecycleBin).thenReturn(bin);
+            if (wholeDb) {
+                catalog.recoverDatabase("restore", 1L, "");
+                Assertions.assertSame(restored, catalog.getDbNullable(1L));
+            } else {
+                restored.writeLock();
+                try {
+                    Assertions.assertTrue(bin.recoverTable(restored, table.getName(), table.getId(), ""));
+                } finally {
+                    restored.writeUnlock();
+                }
+            }
+        }
+        Mockito.when(env.getInternalCatalog().getDbNullable(1L)).thenReturn(db);
+        Assertions.assertSame(table, restored.getTableNullable(2L));
+        Assertions.assertFalse(table.isDropped);
+        Mockito.when(db.getTables()).thenReturn(List.of(table));
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table);
+        Assertions.assertTrue(pass.publishes.isEmpty(), "RECOVER must not publish under DDL locks");
+        pass.recovery.schedule(env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertEquals(4, pass.publishes.stream().distinct().count(), "missing restored publication");
+        Assertions.assertEquals(split ? 4 : 2, pass.reads.size());
+        Assertions.assertEquals(split ? pass.job.getPlacement().getPairs().keySet() : Set.of(409L, 410L),
+                Set.copyOf(pass.deliveries));
+        Assertions.assertTrue(pass.recovery.lastPass(pass.job).contains("event receipts verified"));
+    }
+
+    @Test
     void laterCrossPartitionEventCannotBlockTheFirstCompleteHandoff() throws Exception {
         var pass = new InstalledRecovery();
         pass.acknowledge = true;

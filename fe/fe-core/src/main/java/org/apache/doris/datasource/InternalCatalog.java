@@ -673,6 +673,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 RecoverInfo recoverInfo = new RecoverInfo(db.getId(), -1L, -1L, newDbName, "", "", "", "");
                 Env.getCurrentEnv().getEditLog().logRecoverDb(recoverInfo);
                 db.unmarkDropped();
+                tableList.forEach(CatalogRecycleBin::trackRecoveredChangelog);
                 registerDbFunctionsToNereids(db);
             } finally {
                 MetaLockUtils.writeUnlockTables(tableList);

@@ -378,6 +378,18 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 && latency > Config.catalog_trash_expire_second * 1000L;
     }
 
+    // A leader elected during DROP cannot discover an installed period in the recycle bin.
+    // After the RECOVER journal is durable, queue only a hint under the table write lock.
+    // The recovery worker resolves the live catalog and revalidates the decision before RPC.
+    public static void trackRecoveredChangelog(Table table) {
+        if (table instanceof OlapTable olap && olap.hasChangelogSwitchHistory()) {
+            var installed = olap.captureChangelogActivation(olap.getChangelogPeriodId());
+            if (installed != null && installed.getPrepared() != null) {
+                Env.getCurrentEnv().getSchemaChangeHandler().trackChangelogPreparation(installed.getPrepared());
+            }
+        }
+    }
+
     public static void checkChangelogTableErasure(Table table) throws DdlException {
         // The recycle entry owns the frozen destinations until the last CANCEL is journaled.
         // Erasure holds the recycle lock, opposite to DROP. Never wait for the table here.
@@ -1117,6 +1129,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 RecoverInfo recoverInfo = new RecoverInfo(db.getId(), table.getId(),
                                                     -1L, "", table.getName(), newTableName, "", "");
                 Env.getCurrentEnv().getEditLog().logRecoverTable(recoverInfo);
+                trackRecoveredChangelog(table);
             }
             // Only olap table need recover dynamic partition, other table like jdbc odbc view.. do not need it
             if (table.isManagedTable()) {
