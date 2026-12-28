@@ -384,6 +384,32 @@ public final class ChangelogSwitchInfo implements Writable {
             return plan.coversPartitions(committed, continuousThrough);
         }
 
+        // A restored partition may carry an empty marker from a different version.
+        // Compare only this partition under the table lock, never the full placement.
+        public boolean matchesPartitionHistory(long id, long visible, Long latest, boolean empty) {
+            if (version != 2 || prepared == null || prepared.partitionVersions == null || prepared.frozenCut == null
+                    || prepared.frozenCut.committed == null || committed == null || lastCommits == null) {
+                return false;
+            }
+            Long cut = prepared.frozenCut.committed.get(id);
+            Long end = committed.get(id);
+            Long last = lastCommits.get(id);
+            if (!prepared.partitionVersions.containsKey(id)) {
+                // ADD PARTITION after activation has no original watermark.
+                return !prepared.frozenCut.committed.containsKey(id) && !committed.containsKey(id)
+                        && !lastCommits.containsKey(id);
+            }
+            if (cut == null || end == null || end < cut || visible < end
+                    || (end > cut) != lastCommits.containsKey(id)
+                    || (end > cut && (last == null || last < startTso || last > TSOTimestamp.MAX_REAL_TSO))) {
+                return false;
+            }
+            if (visible == end) {
+                return last == null ? empty : !empty && last.equals(latest);
+            }
+            return !empty && latest != null && (last == null || latest > last);
+        }
+
         public boolean sameActivation(ActivationDecision other) {
             return other != null && valid() && other.valid() && matches(other.prepared)
                     && committed.equals(other.committed) && continuousThrough.equals(other.continuousThrough)

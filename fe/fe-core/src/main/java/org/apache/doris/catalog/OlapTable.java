@@ -715,6 +715,13 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 || prepared.getFrozenCut().getLowerBound() != changelogPeriodStartTso;
     }
 
+    // A disable intent already occupies the switch slot. Compare its current partition
+    // with the original decision under the caller's table lock, without authorizing publication.
+    public boolean matchesChangelogActivationHistory(long id, long visible, Long latest, boolean empty) {
+        ActivationDecision installed = installedChangelogActivation;
+        return installed == null || installed.matchesPartitionHistory(id, visible, latest, empty);
+    }
+
     // Under the table lock. A generation increase alone can be a retry or a shorter TTL.
     // A longer TTL than the one installed for this period proves at least one extension.
     public boolean changelogRetentionExceedsActivation() {

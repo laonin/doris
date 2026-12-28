@@ -171,9 +171,13 @@ public final class ChangelogDisableCheck {
             partitions.put(id, partition);
             companions.put(id, companion);
             Long latest = partition.getTso();
+            boolean empty = partition.hasEmptyChangelogPeriod(periodId);
+            if (!table.matchesChangelogActivationHistory(id, visible, latest, empty)) {
+                throw new AnalysisException("Changelog history conflicts with activation for partition " + id);
+            }
             // A version reset can reproduce version 1 with TSO -1. Only an explicit
             // empty companion from this period proves that no events have been written.
-            if (partition.hasEmptyChangelogPeriod(periodId)) {
+            if (empty) {
                 if (latest == null || (latest != -1 && (latest <= 0 || latest >= periodStart))) {
                     throw new AnalysisException("Inconsistent empty changelog period for partition " + id);
                 }
@@ -589,7 +593,8 @@ public final class ChangelogDisableCheck {
                     || companions.get(id).getState() != MaterializedIndex.IndexState.NORMAL
                     || partition.getVisibleVersion() != expected || partition.getCommittedVersion() != expected
                     || partition.hasEmptyChangelogPeriod(periodId) != (last == null)
-                    || (last != null && !last.equals(partition.getTso()))) {
+                    || (last != null && !last.equals(partition.getTso()))
+                    || !sourceTable.matchesChangelogActivationHistory(id, expected, last, last == null)) {
                 throw new AnalysisException("Changelog partition history changed during disable for partition " + id);
             }
             var left = bases.get(id).getTablets();

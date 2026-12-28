@@ -238,6 +238,63 @@ class ChangelogDisableCheckTest {
         }
     }
 
+    private OlapTable restoredActivationForDisable() throws Exception {
+        ChangelogTabletRegistryTest fixture = new ChangelogTabletRegistryTest();
+        fixture.restorePreparedImage();
+        OlapTable restored = Deencapsulation.getField(fixture, "restored");
+        ChangelogDisableCheck.inspect(1, restored, TSOTimestamp.MAX_REAL_TSO);
+        return restored;
+    }
+
+    private void rejectFalseEmptyHistory(OlapTable restored, long version) {
+        Partition partition = restored.getPartition(4);
+        partition.updateVisibleVersion(version);
+        partition.setNextVersion(version + 1);
+        partition.recordEmptyChangelogPeriod(101, version);
+        AnalysisException failure = Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogDisableCheck.inspect(1, restored, TSOTimestamp.MAX_REAL_TSO));
+        Assertions.assertTrue(failure.getMessage().contains("conflicts with activation for partition 4"),
+                failure.getMessage());
+        Assertions.assertTrue(restored.hasChangelog());
+        Assertions.assertTrue(partition.hasEmptyChangelogPeriod(101));
+        Assertions.assertNull(restored.getRetiredChangelogPeriod(101));
+    }
+
+    @Test
+    void restoredEmptyPartitionCannotPredateActivation() throws Exception {
+        rejectFalseEmptyHistory(restoredActivationForDisable(), 39);
+    }
+
+    @Test
+    void advancedPartitionCannotReuseEmptyActivation() throws Exception {
+        OlapTable restored = restoredActivationForDisable();
+        Partition partition = restored.getPartition(4);
+        partition.setVisibleVersionAndTime(41, 123456, 501);
+        partition.setNextVersion(42);
+        ChangelogDisableCheck.inspect(1, restored, TSOTimestamp.MAX_REAL_TSO);
+        rejectFalseEmptyHistory(restored, 41);
+    }
+
+    @Test
+    void restoredEmptyMarkerCannotEraseFirstRecordedCommit() throws Exception {
+        OlapTable source = restoredActivationForDisable();
+        JsonObject image = GsonUtils.GSON.toJsonTree(source).getAsJsonObject();
+        JsonObject decision = image.getAsJsonObject("installedChangelogActivation");
+        decision.getAsJsonObject("committed").addProperty("4", 41);
+        decision.getAsJsonObject("continuousThrough").addProperty("204", 41);
+        decision.getAsJsonObject("continuousThrough").addProperty("205", 41);
+        decision.getAsJsonObject("lastCommits").addProperty("4", 501);
+        OlapTable restored = GsonUtils.GSON.fromJson(image, OlapTable.class);
+        Partition partition = restored.getPartition(4);
+        partition.setVisibleVersionAndTime(41, 123456, 501);
+        partition.setNextVersion(42);
+        var activation = restored.captureChangelogActivation(101);
+        Assertions.assertNotNull(activation);
+        Assertions.assertTrue(activation.confirms(activation.getPrepared()));
+        ChangelogDisableCheck.inspect(1, restored, TSOTimestamp.MAX_REAL_TSO);
+        rejectFalseEmptyHistory(restored, 41);
+    }
+
     @Test
     void disableCannotArchiveTheGapBeforeAReopenedPeriod() throws Exception {
         ChangelogTabletRegistryTest fixture = new ChangelogTabletRegistryTest();
