@@ -55,6 +55,7 @@ import org.apache.doris.task.PublishVersionTask;
 import org.apache.doris.thrift.BackendService;
 import org.apache.doris.thrift.TChangelogDeriveRequest;
 import org.apache.doris.thrift.TChangelogDeriveResult;
+import org.apache.doris.thrift.TChangelogEvidenceGrant;
 import org.apache.doris.thrift.TChangelogInspectRequest;
 import org.apache.doris.thrift.TChangelogInspectResult;
 import org.apache.doris.thrift.TChangelogPairAction;
@@ -2370,9 +2371,20 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_DELIVERY);
     }
 
+    @Test
+    void refreshEveryLegWhenLeadershipChangesDuringHandoff() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_LEADER);
+    }
+
+    @Test
+    void refreshEveryLegWhenBackendRestartsDuringHandoff() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_BACKEND);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
-        INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY
+        INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
+        RETRY_LEADER, RETRY_BACKEND
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
@@ -2400,8 +2412,10 @@ class ChangelogConcurrentCommitTest {
             boolean checkpointReplay = recovery == Recovery.IMAGE || recovery == Recovery.ALTERNATING_IMAGE;
             boolean twoBehind = alternating || recovery == Recovery.TWO_BEHIND
                     || recovery == Recovery.INTERLEAVED_REBUILD;
+            boolean delivery = recovery == Recovery.RETRY_DELIVERY || recovery == Recovery.RETRY_LEADER
+                    || recovery == Recovery.RETRY_BACKEND;
             boolean nativeGap = recovery == Recovery.NATIVE_GAP || recovery == Recovery.ASYMMETRIC
-                    || recovery == Recovery.RETRY_CATALOG || recovery == Recovery.RETRY_DELIVERY || twoBehind;
+                    || recovery == Recovery.RETRY_CATALOG || delivery || twoBehind;
             int lag = twoBehind ? 2 : 1;
             if (mixed) {
                 addSecondPartitionReplicas(table);
@@ -2594,7 +2608,8 @@ class ChangelogConcurrentCommitTest {
                                 alternating ? probeIndex + 1 : delayed, originalSchema,
                                 record.getPrepared(), followups - lag);
                         case STANDARD, MIXED, BURST, IMAGE -> null;
-                        case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY ->
+                        case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
+                                RETRY_LEADER, RETRY_BACKEND ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -2700,7 +2715,7 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertTrue(child.getLastSuccessVersion() < version + caught);
                 Assertions.assertTrue(child.getLastFailedVersion() < 0);
             }
-            if (recovery == Recovery.RETRY_CATALOG || recovery == Recovery.RETRY_DELIVERY) {
+            if (recovery == Recovery.RETRY_CATALOG || delivery) {
                 var elected = Mockito.mock(Env.class);
                 Mockito.when(elected.isReady()).thenReturn(true);
                 Mockito.when(elected.isMaster()).thenReturn(true);
@@ -2712,8 +2727,8 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertNotNull(sampled);
                 Assertions.assertEquals(Map.of(first.getId(), a + 1, second.getId(), b), sampled.getAfter());
                 Assertions.assertEquals(Map.of(first.getId(), a + 2, second.getId(), b + 1), sampled.getUpper());
-                if (recovery == Recovery.RETRY_DELIVERY) {
-                    checkLostDelivery(elected, retry, id, upper);
+                if (delivery) {
+                    checkLostDelivery(elected, retry, id, upper, record.getPrepared(), recovery);
                 } else {
                     checkReceiptBoundary(manager, record.getPrepared(), sampled, id,
                             following.get(0).getTransactionId());
@@ -2728,6 +2743,16 @@ class ChangelogConcurrentCommitTest {
         } finally {
             Config.enable_feature_changelog = enabled;
         }
+    }
+
+    private TChangelogEvidenceGrant handoffReply(TNetworkAddress peer, TChangelogReplicaLookup dispatch)
+            throws TException {
+        var granted = ChangelogPreparation.lookupEvidence(peer, dispatch);
+        var response = new TChangelogEvidenceGrant();
+        byte[] encoded = new org.apache.thrift.TSerializer().serialize(granted);
+        new org.apache.thrift.TDeserializer().deserialize(response, encoded);
+        Assertions.assertEquals(granted, response);
+        return response;
     }
 
     private void installHandoffBackend(Env leader) {
@@ -2750,9 +2775,10 @@ class ChangelogConcurrentCommitTest {
     }
 
     @SuppressWarnings("unchecked")
-    private void checkLostDelivery(Env leader, ChangelogPublish.Retry retry, long source, Map<Long, Long> versions)
-            throws Exception {
+    private void checkLostDelivery(Env leader, ChangelogPublish.Retry retry, long source, Map<Long, Long> versions,
+            ChangelogSwitchInfo job, Recovery recovery) throws Exception {
         installHandoffBackend(leader);
+        Backend backend = leader.getClusterInfo().getBackend(CatalogTestUtil.testBackendId1);
         GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
         var client = Mockito.mock(BackendService.Client.class);
         var peer = new TNetworkAddress("127.0.0.1", 9060);
@@ -2767,7 +2793,7 @@ class ChangelogConcurrentCommitTest {
             long id = pair.getBaseReplicaId();
             var ask = new TChangelogReplicaLookup().setDispatchId(pair.getDispatchId().deepCopy())
                     .setLeaderEpoch(pair.getLeaderEpoch()).setBackendId(CatalogTestUtil.testBackendId1)
-                    .setProcessEpoch(5001L).setBaseReplicaId(id).setPathHash(pair.getPathHash());
+                    .setProcessEpoch(backend.getProcessEpoch()).setBaseReplicaId(id).setPathHash(pair.getPathHash());
             var record = ChangelogPublish.lookupDispatched(peer, ask);
             Assertions.assertTrue(record.isSetActivationVersion());
             Assertions.assertEquals(id, record.getBaseReplicaId());
@@ -2776,7 +2802,7 @@ class ChangelogConcurrentCommitTest {
         });
         Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
             TChangelogInspectRequest read = call.getArgument(0);
-            var grant = ChangelogPreparation.lookupEvidence(peer, read.getDispatch());
+            var grant = handoffReply(peer, read.getDispatch());
             Assertions.assertEquals(read, grant.getInspection());
             Assertions.assertFalse(grant.isSetInstalled());
             Assertions.assertEquals(source, read.getPlan().getWriteTxnId());
@@ -2792,9 +2818,21 @@ class ChangelogConcurrentCommitTest {
         });
         Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> {
             TChangelogDeriveRequest derive = call.getArgument(0);
-            var grant = ChangelogPreparation.lookupEvidence(peer, derive.getDispatch());
+            var grant = handoffReply(peer, derive.getDispatch());
             Assertions.assertEquals(derive, grant.getDerivation());
             Assertions.assertTrue(grant.isSetInstalled());
+            var installed = grant.getInstalled();
+            var read = derive.getSource().getObserved();
+            Assertions.assertEquals(leader.getEpoch(), installed.getLeaderEpoch());
+            Assertions.assertEquals(backend.getProcessEpoch(), installed.getProcessEpoch());
+            Assertions.assertEquals(read.getPlan().getMapping(), installed.getMapping());
+            Assertions.assertEquals(read.getBaseTabletId(), installed.getBaseTabletId());
+            Assertions.assertEquals(read.getCompanionTabletId(), installed.getCompanionTabletId());
+            Assertions.assertEquals(read.getPathHash(), installed.getPathHash());
+            Assertions.assertEquals(read.getPartitionId(), installed.getPartitionId());
+            Assertions.assertEquals(derive.getLowerBound(), installed.getStartTso());
+            Assertions.assertEquals(installed.getCommitted(), installed.getContinuousThrough());
+            Assertions.assertTrue(installed.getCommitted() < read.getVisibleVersion());
             long replica = derive.getSource().getObserved().getBaseReplicaId();
             Assertions.assertEquals(replica, grant.getInstalled().getBaseReplicaId());
             Assertions.assertEquals(1000L, derive.getEventTso());
@@ -2807,7 +2845,13 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertEquals(prior, observed);
             }
             if (deliveries.size() == 2) {
-                throw new TException("lost reply after both legs were written");
+                if (recovery == Recovery.RETRY_LEADER) {
+                    Mockito.when(leader.getEpoch()).thenReturn(32L);
+                } else if (recovery == Recovery.RETRY_BACKEND) {
+                    Mockito.when(backend.getProcessEpoch()).thenReturn(5002L);
+                } else {
+                    throw new TException("lost reply after both legs were written");
+                }
             }
             return new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(observed)
                     .setEventRows(1).setEventRowsetId("derived-" + source + "-" + replica);
@@ -2815,9 +2859,23 @@ class ChangelogConcurrentCommitTest {
         Assertions.assertEquals(ChangelogPublish.Progress.COMPLETE, retry.attemptBackend(pool));
         Assertions.assertEquals(2, published.size());
         var lost = retry.inspectHandoff(pool);
-        Assertions.assertNotNull(lost);
-        Assertions.assertFalse(lost.confirmed());
-        Assertions.assertEquals(source, lost.transaction());
+        if (recovery == Recovery.RETRY_DELIVERY) {
+            Assertions.assertNotNull(lost);
+            Assertions.assertFalse(lost.confirmed());
+            Assertions.assertEquals(source, lost.transaction());
+        } else {
+            // The old receipt must not be accepted even when both RPCs returned OK.
+            Assertions.assertNull(lost);
+            Assertions.assertNull(retry.inspectHandoff(pool));
+            if (recovery == Recovery.RETRY_LEADER) {
+                Assertions.assertEquals(ChangelogPublish.Progress.STALE, retry.attemptBackend(pool));
+                retry = ChangelogPublish.retryFromCatalog(leader, job.getDbId(), job.getTableId(), job.getJobId());
+            }
+            Assertions.assertEquals(ChangelogPublish.Progress.COMPLETE, retry.attemptBackend(pool));
+        }
+        for (int count : published.values()) {
+            Assertions.assertEquals(recovery == Recovery.RETRY_DELIVERY ? 1 : 2, count);
+        }
         Assertions.assertEquals(published.keySet(), durable.keySet());
         Assertions.assertEquals(published.keySet(), Set.copyOf(inspections));
         Assertions.assertEquals(2, inspections.size());
@@ -2826,7 +2884,9 @@ class ChangelogConcurrentCommitTest {
         Assertions.assertNotNull(recovered);
         Assertions.assertTrue(recovered.confirmed());
         Assertions.assertEquals(source, recovered.transaction());
-        Assertions.assertEquals(lost.reads(), recovered.reads());
+        if (lost != null) {
+            Assertions.assertEquals(lost.reads(), recovered.reads());
+        }
         Assertions.assertEquals(4, inspections.size());
         Assertions.assertEquals(4, deliveries.size());
         Assertions.assertEquals(published.keySet(), Set.copyOf(inspections.subList(2, 4)));
