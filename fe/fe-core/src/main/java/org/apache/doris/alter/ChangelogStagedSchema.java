@@ -432,10 +432,15 @@ public final class ChangelogStagedSchema {
                 return false;
             }
             for (Tablet tablet : tablets) {
-                List<Replica> replicas = tablet.getReplicas();
+                // Writers resolve a bucket by ID. A restore can reuse the object and its replicas
+                // while the base index still maps the old ID. Never install against that split.
                 if (!pending.getAsBoolean() || table.hasChangelogLockWaiters()
-                        || tablet.hasChangelogTabletId() || tablet.hasChangelogBaseTabletId()
-                        || replicas.size() != expected) {
+                        || partition.getBaseIndex().getTablet(tablet.getId()) != tablet
+                        || tablet.hasChangelogTabletId() || tablet.hasChangelogBaseTabletId()) {
+                    return false;
+                }
+                List<Replica> replicas = tablet.getReplicas();
+                if (replicas.size() != expected) {
                     return false;
                 }
                 for (Replica replica : replicas) {

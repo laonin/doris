@@ -648,6 +648,41 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void staleFirstBaseLookupDefersOnlyTheActivation() throws Exception {
+        handoff("journalLookupFirst");
+    }
+
+    @Test
+    void staleSecondBaseLookupDefersOnlyTheActivation() throws Exception {
+        handoff("journalLookupSecond");
+    }
+
+    @Test
+    void staleLookupsInBothPartitionsDoNotInstallTheMapping() throws Exception {
+        handoff("journalLookupBoth");
+    }
+
+    @Test
+    void rebuiltBaseLookupStillSelectsTheOriginalTablet() throws Exception {
+        handoff("journalLookupRebuilt");
+    }
+
+    private void rebuildBaseLookup(Partition part, boolean stale) {
+        var base = part.getBaseIndex();
+        Assertions.assertEquals(1, base.getTablets().size());
+        var bucket = base.getTablets().get(0);
+        long id = bucket.getId();
+        base.clearTabletsForRestore();
+        if (stale) {
+            bucket.setTabletId(id + 10000);
+        }
+        base.addTablet(bucket, null, true);
+        bucket.setTabletId(id);
+        Assertions.assertSame(bucket, base.getTablets().get(0));
+        Assertions.assertEquals(!stale, base.getTablet(id) == bucket);
+    }
+
+    @Test
     void backendRestartDuringRegistryScanDefersOnlyActivation() throws Exception {
         handoff("journalRegistryRestart");
     }
@@ -1671,11 +1706,26 @@ class ChangelogConcurrentCommitTest {
             Config.enable_feature_changelog = true;
             var registry = env.getTabletInvertedIndex();
             Mockito.when(leader.getTabletInvertedIndex()).thenReturn(registry);
+            boolean restore = mode.startsWith("journalLookup");
+            boolean rebuilt = "journalLookupRebuilt".equals(mode);
             var queue = new LinkedBlockingQueue<EditLog.EditLogItem>() {
                 @Override
                 public boolean offer(EditLog.EditLogItem item) {
                     Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
                     boolean added = super.offer(item);
+                    if (restore) {
+                        table.writeLock();
+                        try {
+                            if (!"journalLookupSecond".equals(mode)) {
+                                rebuildBaseLookup(first, !rebuilt);
+                            }
+                            if (!"journalLookupFirst".equals(mode)) {
+                                rebuildBaseLookup(second, !rebuilt);
+                            }
+                        } finally {
+                            table.writeUnlock();
+                        }
+                    }
                     if ("journalPaused".equals(mode)) {
                         Config.forbid_running_alter_job = true;
                     }
@@ -1787,6 +1837,18 @@ class ChangelogConcurrentCommitTest {
                     indexLock.unlockRead(stamp);
                 }
             }
+            if (restore && !rebuilt) {
+                Assertions.assertEquals(1, queue.size());
+                Assertions.assertNull(accepted, "installed a mapping against a stale base lookup");
+                // Repair the test catalog before exercising the next ordinary writer.
+                table.writeLock();
+                try {
+                    rebuildBaseLookup(first, false);
+                    rebuildBaseLookup(second, false);
+                } finally {
+                    table.writeUnlock();
+                }
+            }
             if (checkDestination) {
                 Assertions.assertTrue(examined.get() > 0, "did not reach registration");
                 Assertions.assertNull(accepted, "activation accepted with stale replica confirmations");
@@ -1833,7 +1895,7 @@ class ChangelogConcurrentCommitTest {
                     table.writeUnlock();
                 }
             }
-            boolean successful = sealedOther || snapshot != null || mode.startsWith("journalPublished")
+            boolean successful = rebuilt || sealedOther || snapshot != null || mode.startsWith("journalPublished")
                     || mode.startsWith("journalCrash") || "delayed".equals(mode)
                     || "confirmed".equals(mode) || "removed".equals(mode) || "replayCommitted".equals(mode)
                     || "journalReady".equals(mode) || "journalSchedule".equals(mode)
