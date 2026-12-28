@@ -487,15 +487,45 @@ class ChangelogDisableCheckTest {
         rejectChangedPair(() -> table.getPartition(5).getIndex(16).getTablet(205).setChangelogTabletId(204));
     }
 
+    @Test
+    void removingBothTabletListsInvalidatesEncodedClose() throws Exception {
+        rejectChangedPair(() -> clearForRestore(table.getPartition(5)));
+    }
+
+    @Test
+    void replacingBothTabletsWithTheSameIdsInvalidatesClose() throws Exception {
+        rejectChangedPair(() -> {
+            var part = table.getPartition(5);
+            clearForRestore(part);
+            addLinkedBuckets(part);
+        });
+    }
+
+    @Test
+    void unchangedPairSnapshotsStillAllowAnExpiredPeriodToClose() throws Exception {
+        table.getPartitions().forEach(this::addLinkedBuckets);
+        var closed = simulatedClose();
+        Assertions.assertEquals(ChangelogSwitchInfo.State.DISABLED, closed.getState());
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertEquals(205L, table.getPartition(5).getBaseIndex().getTablet(105).getChangelogTabletId());
+    }
+
+    private void clearForRestore(Partition part) {
+        part.getBaseIndex().clearTabletsForRestore();
+        part.getIndex(16).clearTabletsForRestore();
+    }
+
+    private void addLinkedBuckets(Partition part) {
+        var base = new LocalTablet(100 + part.getId());
+        var companion = new LocalTablet(200 + part.getId());
+        base.setChangelogTabletId(companion.getId());
+        companion.setChangelogBaseTabletId(base.getId());
+        part.getBaseIndex().addTablet(base, null, true);
+        part.getIndex(16).addTablet(companion, null, true);
+    }
+
     private void rejectChangedPair(Runnable change) throws Exception {
-        for (var part : table.getPartitions()) {
-            var base = new LocalTablet(100 + part.getId());
-            var companion = new LocalTablet(200 + part.getId());
-            base.setChangelogTabletId(companion.getId());
-            companion.setChangelogBaseTabletId(base.getId());
-            part.getBaseIndex().addTablet(base, null, true);
-            part.getIndex(16).addTablet(companion, null, true);
-        }
+        table.getPartitions().forEach(this::addLinkedBuckets);
         rejectDuringEncoding(() -> {
             table.writeLock();
             try {

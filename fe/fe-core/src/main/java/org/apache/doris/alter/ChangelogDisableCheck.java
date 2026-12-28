@@ -26,6 +26,7 @@ import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.Tablet;
 import org.apache.doris.cloud.catalog.CloudPartition;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
@@ -103,6 +104,10 @@ public final class ChangelogDisableCheck {
     private final Map<Long, Partition> partitions = new HashMap<>();
     private final Map<Long, MaterializedIndex> bases = new HashMap<>();
     private final Map<Long, MaterializedIndex> companions = new HashMap<>();
+    // MaterializedIndex publishes immutable bucket lists. Keep their original objects
+    // so an in-place restore cannot replace both ends with a self-consistent new pair.
+    private final Map<Long, List<Tablet>> baseBuckets = new HashMap<>();
+    private final Map<Long, List<Tablet>> companionBuckets = new HashMap<>();
     private final Map<Long, Long> versions = new HashMap<>();
     private final Map<Long, Long> lastCommits = new HashMap<>();
     // Empty companions can retain an older base TSO. Pin it locally without recording
@@ -173,6 +178,10 @@ public final class ChangelogDisableCheck {
             }
             partitions.put(id, partition);
             companions.put(id, companion);
+            if (!replay) {
+                baseBuckets.put(id, base.getTablets());
+                companionBuckets.put(id, companion.getTablets());
+            }
             Long latest = partition.getTso();
             boolean empty = partition.hasEmptyChangelogPeriod(periodId);
             if (!table.matchesChangelogActivationHistory(id, visible, latest, empty)) {
@@ -604,10 +613,19 @@ public final class ChangelogDisableCheck {
             }
             var left = bases.get(id).getTablets();
             var right = companions.get(id).getTablets();
+            var previousLeft = baseBuckets.get(id);
+            var previousRight = companionBuckets.get(id);
+            if (left.size() != previousLeft.size() || right.size() != previousRight.size()) {
+                throw new AnalysisException("Changelog tablet pairing changed in partition " + id);
+            }
             for (int i = 0; i < Math.max(left.size(), right.size()); i++) {
                 checkScanAvailable(sourceTable, false);
                 var base = i < left.size() ? left.get(i) : null;
                 var companion = i < right.size() ? right.get(i) : null;
+                if ((base != null && base != previousLeft.get(i))
+                        || (companion != null && companion != previousRight.get(i))) {
+                    throw new AnalysisException("Changelog tablet pairing changed in partition " + id);
+                }
                 if ((base == null || (!base.hasChangelogTabletId() && !base.hasChangelogBaseTabletId()))
                         && (companion == null || (!companion.hasChangelogBaseTabletId()
                                 && !companion.hasChangelogTabletId()))) {
