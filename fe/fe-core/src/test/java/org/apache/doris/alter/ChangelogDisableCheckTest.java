@@ -1522,6 +1522,49 @@ class ChangelogDisableCheckTest {
         Assertions.assertEquals(2, partition.getVisibleVersion());
     }
 
+    @Test
+    void restoringBaseIdAfterRetentionScanVetoesClose() throws Exception {
+        var index = table.getPartition(4).getBaseIndex();
+        rejectAfterFinalSourceScan(() -> index.setIdForRestore(33), "partition history changed during disable");
+        Assertions.assertSame(index, table.getPartition(4).getBaseIndex());
+    }
+
+    @Test
+    void restoringCompanionIdAfterRetentionScanVetoesClose() throws Exception {
+        var index = table.getPartition(5).getIndex(16);
+        rejectAfterFinalSourceScan(() -> index.setIdForRestore(36), "partition history changed during disable");
+        Assertions.assertSame(index, table.getPartition(5).getIndex(16));
+    }
+
+    @Test
+    void restoringPartitionIdAfterRetentionScanVetoesClose() throws Exception {
+        var part = table.getPartition(4);
+        rejectAfterFinalSourceScan(() -> part.setIdForRestore(34), "partition history changed during disable");
+        Assertions.assertSame(part, table.getPartition(4));
+    }
+
+    @Test
+    void changingCompanionRoleAfterRetentionScanVetoesClose() throws Exception {
+        var index = table.getPartition(4).getIndex(16);
+        rejectAfterFinalSourceScan(() -> index.setIsChangelog(false), "partition history changed during disable");
+    }
+
+    @Test
+    void companionCannotAlsoServeAsTheBaseAtPreflight() throws Exception {
+        var base = table.getPartition(5).getBaseIndex();
+        base.setIsChangelog(true);
+        var rejected = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(rejected.getMessage().contains("base index for partition 5"), rejected.getMessage());
+        base.setIsChangelog(false);
+        Assertions.assertNotNull(check());
+    }
+
+    @Test
+    void changingBaseRoleAfterRetentionScanVetoesClose() throws Exception {
+        var base = table.getPartition(5).getBaseIndex();
+        rejectAfterFinalSourceScan(() -> base.setIsChangelog(true), "partition history changed during disable");
+    }
+
     private void rejectAfterFinalSourceScan(Executable change, String reason) throws Exception {
         table = Mockito.spy(table);
         Mockito.when(db.getTableNullable(2L)).thenReturn(table);

@@ -160,8 +160,7 @@ public final class ChangelogDisableCheck {
             checkScanAvailable(table, replay);
             long id = partition.getId();
             MaterializedIndex base = partition.getBaseIndex();
-            if (partition instanceof CloudPartition || base == null || base.getId() != baseIndexId
-                    || base.getState() != MaterializedIndex.IndexState.NORMAL) {
+            if (partition instanceof CloudPartition || !matchesIndex(base, baseIndexId, false)) {
                 throw new AnalysisException("Cannot verify local base index for partition " + id);
             }
             bases.put(id, base);
@@ -172,8 +171,7 @@ public final class ChangelogDisableCheck {
                 throw new AnalysisException("Missing or unsettled changelog version for partition " + id);
             }
             MaterializedIndex companion = partition.getIndex(companionId);
-            if (companion == null || !companion.isChangelog() || companion.getId() != companionId
-                    || companion.getState() != MaterializedIndex.IndexState.NORMAL) {
+            if (!matchesIndex(companion, companionId, true)) {
                 throw new AnalysisException("Cannot verify the changelog index for partition " + id);
             }
             partitions.put(id, partition);
@@ -210,6 +208,13 @@ public final class ChangelogDisableCheck {
         if (versions.isEmpty()) {
             throw new AnalysisException("No partition versions available to verify changelog retention");
         }
+    }
+
+    // Restore can rekey an index in place before the old lookup key is removed.
+    // Validate the object behind that key both at sampling and at the final lock.
+    private static boolean matchesIndex(MaterializedIndex index, long id, boolean companion) {
+        return index != null && index.getId() == id && index.isChangelog() == companion
+                && index.getState() == MaterializedIndex.IndexState.NORMAL;
     }
 
     private static void checkScanAvailable(OlapTable table, boolean replay) throws AnalysisException {
@@ -600,11 +605,11 @@ public final class ChangelogDisableCheck {
             long expected = versions.get(id);
             Long last = lastCommits.get(id);
             Long expectedTso = last == null ? emptyTimestamps.get(id) : last;
-            if (sourceTable.getPartition(id) != partition || partition.getState() != Partition.PartitionState.NORMAL
-                    || partition.getBaseIndex() != bases.get(id)
+            if (sourceTable.getPartition(id) != partition || partition.getId() != id
+                    || partition.getState() != Partition.PartitionState.NORMAL
+                    || partition.getBaseIndex() != bases.get(id) || !matchesIndex(bases.get(id), baseIndexId, false)
                     || partition.getIndex(companionId) != companions.get(id)
-                    || bases.get(id).getState() != MaterializedIndex.IndexState.NORMAL
-                    || companions.get(id).getState() != MaterializedIndex.IndexState.NORMAL
+                    || !matchesIndex(companions.get(id), companionId, true)
                     || partition.getVisibleVersion() != expected || partition.getCommittedVersion() != expected
                     || partition.hasEmptyChangelogPeriod(periodId) != (last == null)
                     || expectedTso == null || !expectedTso.equals(partition.getTso())
