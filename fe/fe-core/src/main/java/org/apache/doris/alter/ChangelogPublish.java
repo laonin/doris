@@ -488,7 +488,13 @@ public final class ChangelogPublish {
                     if (!first) {
                         var txns = env.getGlobalTransactionMgr();
                         long txn = state.getTransactionId();
-                        var next = txns.readChangelogWindow(installed.getPrepared(), window);
+                        // The old cursor cannot detect a displaced pair on a quiet partition.
+                        // Resample without waiting on a writer and keep the original lower bounds.
+                        var latest = nextHandoff();
+                        if (latest == null || !window.getAfter().equals(latest.getAfter())) {
+                            return false;
+                        }
+                        var next = txns.readChangelogWindow(installed.getPrepared(), latest);
                         if (!sameSource(next, txn, event) || txns.getTransactionState(projection.dbId, txn) != state) {
                             return false;
                         }

@@ -4060,6 +4060,67 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void interruptedMappingOnQuietPartitionStopsRemainingEventLegs() throws Exception {
+        checkQuietLinkDuringDelivery(true);
+    }
+
+    @Test
+    void lostReverseLinkOnQuietPartitionStopsRemainingEventLegs() throws Exception {
+        checkQuietLinkDuringDelivery(false);
+    }
+
+    private void checkQuietLinkDuringDelivery(boolean forward) throws Exception {
+        var pass = new InstalledRecovery();
+        pass.acknowledge = true;
+        var quiet = pass.table.getPartition(5);
+        var parent = quiet.getBaseIndex().getTablet(105);
+        var child = quiet.getIndex(pass.job.getPlacement().getIndexId()).getTablets().get(0);
+        var other = pass.table.getPartition(4).getBaseIndex().getTablet(104);
+        pass.beforeGrant = () -> {
+            Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                if (forward) {
+                    parent.setChangelogTabletId(other.getChangelogTabletId());
+                } else {
+                    child.setChangelogBaseTabletId(other.getId());
+                }
+            } finally {
+                pass.table.writeUnlock();
+            }
+        };
+        Assertions.assertFalse(pass.visit().contains("event receipts verified"));
+        Assertions.assertEquals(1, pass.deliveries.size(), "sent an event on a stale frontier");
+        pass.beforeGrant = () -> {};
+        parent.setChangelogTabletId(child.getId());
+        child.setChangelogBaseTabletId(parent.getId());
+        pass.deliveries.clear();
+        Assertions.assertTrue(pass.visit().contains("event receipts verified"));
+        Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(pass.deliveries));
+        Assertions.assertEquals(51, quiet.getVisibleVersion());
+    }
+
+    @Test
+    void visibleNativeAdvanceDuringEventDeliveryPreservesOrder() throws Exception {
+        var pass = new InstalledRecovery();
+        pass.acknowledge = true;
+        var part = pass.table.getPartition(4);
+        pass.beforeGrant = () -> {
+            if (pass.deliveries.isEmpty()) {
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    part.setNextVersion(46);
+                    part.setVisibleVersionAndTime(45, 123467, 503);
+                } finally {
+                    pass.table.writeUnlock();
+                }
+            }
+        };
+        Assertions.assertTrue(pass.visit().contains("event receipts verified"));
+        Assertions.assertEquals(45, part.getVisibleVersion());
+        Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(pass.deliveries));
+    }
+
+    @Test
     void installedFrontierRejectsUnrelatedReverseLink() throws Exception {
         var pass = new InstalledRecovery();
         pass.acknowledge = true;
