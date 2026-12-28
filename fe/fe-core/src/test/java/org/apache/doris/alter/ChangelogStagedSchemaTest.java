@@ -5112,7 +5112,38 @@ class ChangelogStagedSchemaTest {
         movingPrivatePages(false, 0, false, 127);
     }
 
+    @Test
+    void newCommitOnFirstReplyOfLastPage() throws Exception {
+        movingPrivatePages(false, 0, false, 1, 259, 259);
+    }
+
+    @Test
+    void bothPartitionsAdvanceOnFinalReply() throws Exception {
+        movingPrivatePages(true, 0, false, 1, 262, 262);
+    }
+
+    @Test
+    void missingRecheckAfterLastReply() throws Exception {
+        movingPrivatePages(true, 263, false, 1, 262, 262);
+    }
+
+    @Test
+    void lateBurstOutgrowsRemainingVisit() throws Exception {
+        // One new version fits at the start of page two. The next 126 do not.
+        movingPrivatePages(false, 0, false, 127, 3, 262);
+    }
+
+    @Test
+    void onlyLateBurstOutgrowsRemainingVisit() throws Exception {
+        movingPrivatePages(false, 0, false, 127, 259, 259);
+    }
+
     private void movingPrivatePages(boolean both, int lose, boolean expired, int count) throws Exception {
+        movingPrivatePages(both, lose, expired, count, 3, 3);
+    }
+
+    private void movingPrivatePages(boolean both, int lose, boolean expired, int count, int firstAt, int lastAt)
+            throws Exception {
         EventPass pass = new EventPass();
         populateTwoPages(pass);
         var manager = pass.env.getGlobalTransactionMgr();
@@ -5127,18 +5158,21 @@ class ChangelogStagedSchemaTest {
         pass.starts.clear();
         pass.loseReplyAt = lose;
         pass.change = reply -> {
-            if (pass.calls.size() == 3 && !pass.manifests.containsKey(1172L)) {
+            int call = pass.calls.size();
+            if (call == firstAt || call == lastAt) {
+                int start = call == firstAt ? 1 : 2;
+                int end = call == lastAt ? count : 1;
                 Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
                 try {
-                    for (long n = 1; n <= count; n++) {
+                    for (long n = start; n <= end; n++) {
                         var versions = both ? Map.of(4L, 171 + n, 5L, 51 + n) : Map.of(4L, 171 + n);
                         pass.manifests.put(1171 + n, pass.published(1171 + n, versions, 629 + n));
                     }
-                    commitBase(pass.table, 4, 171 + count);
-                    pass.table.getPartition(4).setVisibleVersionAndTime(171 + count, 123471);
+                    commitBase(pass.table, 4, 171 + end);
+                    pass.table.getPartition(4).setVisibleVersionAndTime(171 + end, 123471);
                     if (both) {
-                        commitBase(pass.table, 5, 51 + count);
-                        pass.table.getPartition(5).setVisibleVersionAndTime(51 + count, 123471);
+                        commitBase(pass.table, 5, 51 + end);
+                        pass.table.getPartition(5).setVisibleVersionAndTime(51 + end, 123471);
                     }
                 } finally {
                     pass.table.writeUnlock();

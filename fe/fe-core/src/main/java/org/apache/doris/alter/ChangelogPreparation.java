@@ -410,26 +410,30 @@ public final class ChangelogPreparation {
                     && pass.derivedTransactions == 0 && pass.cursor.getAfter().equals(pass.cut.committed);
         }
 
-        // A writer advanced the table between private pages. If there is still room in
-        // this visit, give a complete new observation a turn before the next scheduler tick.
-        // Count partition versions as an upper bound on transactions, never as evidence.
-        private static boolean overtakenRange(CatchUpPass previous, CatchUpPass pass, int pages) {
-            if (pages >= MAX_PAGES_PER_VISIT || previous == null || previous.job != pass.job
-                    || previous.cursor == null || previous.cursor.isComplete() || pass.derivedTransactions == 0
-                    || !pass.cursor.isComplete() || !pass.cursor.getUpper().equals(previous.cursor.getUpper())
-                    || pass.commitStatus != CommitStatus.BE_UNVERIFIED) {
-                return false;
-            }
+        // A commit can arrive even during the last private replica RPC. In that case
+        // the page's own version sample still describes the old upper bound.
+        private static boolean finishedRange(CatchUpPass previous, CatchUpPass pass, int pages) {
+            return pages < MAX_PAGES_PER_VISIT && previous != null && previous.job == pass.job
+                    && previous.cursor != null && !previous.cursor.isComplete() && pass.derivedTransactions > 0
+                    && pass.cursor.isComplete() && pass.cursor.getUpper().equals(previous.cursor.getUpper())
+                    && pass.commitStatus == CommitStatus.BE_UNVERIFIED;
+        }
+
+        // Charge the exact upper bound that catchUp will use, including unchanged
+        // partitions and the already read prefix. This is only a scheduling decision.
+        private static boolean overtakenRange(CatchUpPass pass, int pages, Map<Long, CatchUpTarget> targets) {
             long remaining = (long) (MAX_PAGES_PER_VISIT - pages) * Verification.PAGE_SIZE;
             boolean moved = false;
-            for (var part : pass.cut.advancedThrough.entrySet()) {
+            for (var part : targets.entrySet()) {
                 long id = part.getKey();
-                long versions = part.getValue() - pass.cut.committed.get(id);
-                if (versions <= 0 || versions > remaining) {
+                long committed = part.getValue().committed;
+                long after = pass.cursor.getAfter().get(id);
+                long versions = committed - pass.cut.committed.get(id);
+                if (versions < 0 || versions > remaining || part.getValue().visible != committed || committed < after) {
                     return false;
                 }
                 remaining -= versions;
-                moved |= part.getValue() > pass.cursor.getAfter().get(id);
+                moved |= committed > after;
             }
             return moved;
         }
@@ -497,7 +501,7 @@ public final class ChangelogPreparation {
                         && pass != previous && hasPrivatePage(env, epoch, hint, pass)
                         && ChangelogStagedSchema.isCurrent(env, table, pass.job); pages++) {
                     previous = pass;
-                    pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous, this, true);
+                    pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous, this, pages);
                     if (pass == null || pass.cursor == null
                             || !previous.cursor.getUpper().equals(pass.cursor.getUpper())
                             || previous.cursor.getAfter().equals(pass.cursor.getAfter())) {
@@ -513,11 +517,13 @@ public final class ChangelogPreparation {
                 boolean refreshed = pass != null && pass.activation == null
                         && System.nanoTime() - start < pageBudgetNanos
                         && pass.requested == pass.acknowledged && pass.cursor.isComplete()
-                        && (emptyRefresh(pass) || (overtakenRange(previous, pass, pages)
+                        && (emptyRefresh(pass) || (finishedRange(previous, pass, pages)
                                 && hasPrivatePosition(env, epoch, hint, pass)))
                         && ChangelogStagedSchema.isCurrent(env, table, pass.job);
                 if (refreshed) {
-                    pass = resumeAt(env, table, sender, System.currentTimeMillis(), pass, this);
+                    previous = pass;
+                    pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous, this,
+                            emptyRefresh(previous) ? 0 : pages);
                 }
                 if (pass != null && ChangelogStagedSchema.isCurrent(env, table, pass.job)) {
                     observations.put(hint.getTableId(), pass);
@@ -2998,11 +3004,11 @@ public final class ChangelogPreparation {
 
     private static CatchUpPass resumeAt(Env env, OlapTable table, ChangelogStagedSchema.PairSender sender,
             long nowMs, CatchUpPass prior, Recovery recovery) throws UserException, TException {
-        return resumeAt(env, table, sender, nowMs, prior, recovery, false);
+        return resumeAt(env, table, sender, nowMs, prior, recovery, 0);
     }
 
     private static CatchUpPass resumeAt(Env env, OlapTable table, ChangelogStagedSchema.PairSender sender,
-            long nowMs, CatchUpPass prior, Recovery recovery, boolean sameRange) throws UserException, TException {
+            long nowMs, CatchUpPass prior, Recovery recovery, int pages) throws UserException, TException {
         long epoch = env.getEpoch();
         ChangelogSwitchInfo job;
         if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
@@ -3016,7 +3022,7 @@ public final class ChangelogPreparation {
         if (job == null || job.isReleased()) {
             return null;
         }
-        if (sameRange && (job != prior.job || epoch != prior.cut.epoch || job.expiredAt(nowMs)
+        if (pages > 0 && (job != prior.job || epoch != prior.cut.epoch || job.expiredAt(nowMs)
                 || !env.isReady() || !env.isMaster())) {
             return null;
         }
@@ -3110,6 +3116,10 @@ public final class ChangelogPreparation {
                 // Revalidate endpoint pins only after releasing the table.
                 if (targets == null) {
                     return Recovery.deferredPage(env, epoch, job, previous);
+                }
+                if (pages > 0 && previous.cursor.isComplete()
+                        && !Recovery.overtakenRange(previous, pages, targets)) {
+                    return previous;
                 }
                 return catchUp(env, table, job, staged, targets, previous, epoch, check, sender);
             }
