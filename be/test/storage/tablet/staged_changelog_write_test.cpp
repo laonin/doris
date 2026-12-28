@@ -566,6 +566,170 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     ASSERT_TRUE(rocksdb::DestroyDB(path, options).ok());
 }
 
+TEST_F(StagedWriteSourceTest, ReopenWithPrivateNativeAndLateEventsRequiresEveryReceipt) {
+    plan.set_source_period_id(0);
+    auto owner = installed_owner();
+    owner.mutable_activation()->set_committed(11);
+    owner.mutable_activation()->set_last_event_tso(500);
+    base.set_changelog_tablet_id(pair.companion_tablet_id());
+    *base.mutable_changelog_pair() = owner;
+    auto* empty = companion.add_rs_metas();
+    empty->set_rowset_id(0);
+    empty->set_rowset_id_v2("prefix");
+    empty->set_rowset_state(VISIBLE);
+    empty->set_start_version(0);
+    empty->set_end_version(10);
+    empty->set_empty(true);
+    auto publish = [](RowsetMetaPB& row, int64_t version, int64_t tso) {
+        row.set_rowset_state(VISIBLE);
+        row.set_start_version(version);
+        row.set_end_version(version);
+        row.mutable_commit_tso()->set_start_tso(tso);
+        row.mutable_commit_tso()->set_end_tso(tso);
+    };
+    auto source = [&](int64_t version) {
+        auto row = rows;
+        row.clear_staged_changelog();
+        row.set_txn_id(100 + version);
+        row.set_rowset_id_v2("source" + std::to_string(version));
+        row.mutable_load_id()->set_lo(version);
+        row.set_num_rows(3);
+        row.set_num_segments(1);
+        row.set_empty(false);
+        row.set_rowset_type(BETA_ROWSET);
+        return row;
+    };
+    auto derived = [&](const RowsetMetaPB& row) {
+        auto event = row;
+        event.clear_staged_changelog();
+        event.set_tablet_id(companion.tablet_id());
+        event.set_tablet_schema_hash(companion.schema_hash());
+        *event.mutable_tablet_uid() = companion.tablet_uid();
+        event.set_index_id(plan.companion_index_id());
+        event.set_is_changelog(true);
+        event.set_rowset_id_v2("event" + row.rowset_id_v2());
+        return event;
+    };
+    auto history = source(11);
+    plan.set_write_txn_id(history.txn_id());
+    ASSERT_TRUE(bind_staged_rowset(plan, 4, &history));
+    auto first = derived(history);
+    publish(history, 11, -1);
+    publish(first, 11, 500);
+    auto* proof = first.mutable_staged_event();
+    *proof->mutable_source() = history.staged_changelog();
+    *proof->mutable_pair() = pair;
+    *proof->mutable_companion_uid() = companion.tablet_uid();
+    proof->set_prefix_version(10);
+    proof->set_lower_bound(500);
+    proof->set_version(11);
+    proof->set_event_tso(500);
+    proof->set_event_rowset_id(first.rowset_id_v2());
+    proof->set_event_rows(3);
+    *base.add_rs_metas() = history;
+    *companion.add_rs_metas() = first;
+
+    std::string path = testing::TempDir() + "mixed-history-XXXXXX";
+    ASSERT_NE(nullptr, mkdtemp(path.data()));
+    rocksdb::Options options;
+    options.create_if_missing = true;
+    options.max_background_jobs = 1;
+    rocksdb::DB* raw = nullptr;
+    ASSERT_TRUE(rocksdb::DB::Open(options, path, &raw).ok());
+    std::unique_ptr<rocksdb::DB> db(raw);
+    const std::string base_key = "tabletmeta_12_17";
+    const std::string child_key = "tabletmeta_15_0";
+    rocksdb::WriteOptions sync;
+    sync.sync = true;
+    auto late = [&](int64_t version) -> std::optional<InstalledAppend> {
+        auto row = source(version);
+        plan.set_write_txn_id(row.txn_id());
+        if (!bind_staged_rowset(plan, 4, &row)) {
+            return std::nullopt;
+        }
+        auto event = derived(row);
+        publish(row, version, 489 + version);
+        publish(event, version, 489 + version);
+        *base.add_rs_metas() = row;
+        auto observed = StagedWriteSource::capture_visible(plan, pair, 5, -70, base, companion, row,
+                                                           version, 489 + version);
+        if (!observed) {
+            return std::nullopt;
+        }
+        return prepare_installed_append(pair, owner, *observed, -70, 9, base, child_key,
+                                        companion.SerializeAsString(), row, event);
+    };
+    auto first_late = late(12);
+    ASSERT_TRUE(first_late);
+    ASSERT_TRUE(db->Put(sync, base_key, base.SerializeAsString()).ok());
+    ASSERT_TRUE(db->Put(sync, child_key, first_late->previous).ok());
+    auto result = sync_installed(*db, db->DefaultColumnFamily(), *first_late);
+    ASSERT_TRUE(result.ok()) << result.ToString();
+    ASSERT_TRUE(companion.ParseFromString(first_late->next));
+    auto native = source(13);
+    auto child = derived(native);
+    PChangelogGroupBinding group;
+    ASSERT_TRUE(bind_group(pair, native, child, &group));
+    *native.mutable_changelog_group() = group;
+    *child.mutable_changelog_group() = group;
+    publish(native, 13, 502);
+    publish(child, 13, 502);
+    *base.add_rs_metas() = native;
+    *companion.add_rs_metas() = child;
+    PendingPublishInfoPB info;
+    info.set_partition_id(native.partition_id());
+    info.set_transaction_id(native.txn_id());
+    info.set_commit_tso(502);
+    *info.mutable_changelog_column_mappings() = plan.mapping();
+    const auto key = visible_detail::key(native);
+    const auto value = visible_detail::binding(native, child) + info.SerializeAsString();
+    auto second_late = late(14);
+    ASSERT_TRUE(second_late);
+    ASSERT_TRUE(db->Put(sync, base_key, base.SerializeAsString()).ok());
+    ASSERT_TRUE(db->Put(sync, child_key, second_late->previous).ok());
+    auto save = [&] { return sync_installed(*db, db->DefaultColumnFamily(), *second_late); };
+    EXPECT_TRUE(save().IsAborted());
+    ASSERT_TRUE(db->Put(sync, key, first_late->receipt).ok());
+    EXPECT_TRUE(save().IsAborted());
+    ASSERT_TRUE(db->Put(sync, key, value).ok());
+    ASSERT_TRUE(db->Delete(sync, first_late->slot_key).ok());
+    EXPECT_TRUE(save().IsAborted());
+    ASSERT_TRUE(db->Put(sync, first_late->slot_key, first_late->receipt).ok());
+    auto conflict = base;
+    conflict.mutable_rs_metas(0)->mutable_staged_publish()->set_event_tso(499);
+    ASSERT_TRUE(db->Put(sync, base_key, conflict.SerializeAsString()).ok());
+    EXPECT_TRUE(save().IsAborted());
+    conflict = base;
+    conflict.mutable_rs_metas(1)->set_num_rows(4);
+    ASSERT_TRUE(db->Put(sync, base_key, conflict.SerializeAsString()).ok());
+    EXPECT_TRUE(save().IsAborted());
+    ASSERT_TRUE(db->Put(sync, base_key, base.SerializeAsString()).ok());
+    const auto partial = "pui_12_5_113";
+    ASSERT_TRUE(db->Put(sync, partial, "pending").ok());
+    EXPECT_TRUE(save().IsAborted());
+    ASSERT_TRUE(db->Delete(sync, partial).ok());
+    std::string stored;
+    ASSERT_TRUE(db->Get({}, child_key, &stored).ok());
+    EXPECT_EQ(second_late->previous, stored);
+    EXPECT_TRUE(db->Get({}, second_late->slot_key, &stored).IsNotFound());
+    result = save();
+    ASSERT_TRUE(result.ok()) << result.ToString();
+    db.reset();
+    options.create_if_missing = false;
+    raw = nullptr;
+    ASSERT_TRUE(rocksdb::DB::Open(options, path, &raw).ok());
+    db.reset(raw);
+    const auto seq = db->GetLatestSequenceNumber();
+    EXPECT_TRUE(save().ok());
+    EXPECT_EQ(seq, db->GetLatestSequenceNumber());
+    ASSERT_TRUE(db->Delete(sync, key).ok());
+    EXPECT_TRUE(save().IsAborted());
+    ASSERT_TRUE(db->Get({}, child_key, &stored).ok());
+    EXPECT_EQ(second_late->next, stored);
+    db.reset();
+    ASSERT_TRUE(rocksdb::DestroyDB(path, options).ok());
+}
+
 TEST_F(StagedWriteSourceTest, SyncedActivationAndSourceShareOneMetadataSnapshot) {
     plan.set_source_period_id(0);
     rows.clear_staged_changelog();

@@ -28,6 +28,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -228,6 +229,30 @@ public:
             return std::nullopt;
         }
         return verify(plan, pair, partition_id, path_hash, base, companion, rows);
+    }
+
+    // A historical, pre-install event stays private even after the owner has
+    // become public. Validate its original order without producing a new draft.
+    static bool matches_private_prefix(const ChangelogPairPB& pair, const TabletMetaPB& base,
+                                       const TabletMetaPB& child, const RowsetMetaPB& source,
+                                       const PStagedEventReceipt& receipt) {
+        const auto& owner = base.changelog_pair();
+        const auto& cut = owner.activation();
+        const auto& plan = source.staged_changelog().plan();
+        const auto& tso = source.commit_tso();
+        return owner.phase() == ChangelogPairPB::PUBLISHED && owner.has_activation() &&
+               receipt.version() > cut.frozen() && receipt.version() <= cut.committed() &&
+               receipt.prefix_version() == cut.frozen() &&
+               receipt.lower_bound() == cut.start_tso() && source.rowset_state() == VISIBLE &&
+               source.start_version() == receipt.version() &&
+               source.end_version() == receipt.version() && tso.has_start_tso() &&
+               tso.has_end_tso() && tso.start_tso() == -1 && tso.end_tso() == -1 &&
+               !source.has_source_tablet_id() && !source.has_source_rowset_id() &&
+               (!source.has_staged_publish() ||
+                (source.staged_publish().version() == receipt.version() &&
+                 source.staged_publish().event_tso() == receipt.event_tso())) &&
+               verify(plan, pair, cut.partition_id(), owner.path_hash(), base, child, source, true)
+                       .has_value();
     }
 
     // A base publish can outrun the preparation worker. Only a single original
@@ -593,6 +618,161 @@ inline bool verify_installed_event(const ChangelogPairPB& pair, const ChangelogP
     return proof && value == "installed1:" + proof->SerializeAsString();
 }
 
+// Pin both kinds of publication to the same RocksDB sequence as the candidate.
+// Entries are indexed by actual rows, never by a potentially corrupt high-water
+// mark. A checkpointed source and an individual key must agree byte for byte.
+class InstalledHistory {
+public:
+    bool collect(const ChangelogPairPB& owner, const TabletMetaPB& child, const RowsetMetaPB& next,
+                 const RowsetMetaPB& event, std::vector<std::string>* keys) {
+        const auto& cut = owner.activation();
+        std::map<int64_t, const RowsetMetaPB*> ordered;
+        std::unordered_set<int64_t> transactions {next.txn_id()};
+        std::unordered_set<std::string_view> ids {next.rowset_id_v2(), event.rowset_id_v2()};
+        if (ids.size() != 2 || next.start_version() <= cut.committed() ||
+            !suffix_detail::valid_cut(child.changelog_pair(), cut)) {
+            return false;
+        }
+        for (const auto& row : child.rs_metas()) {
+            if (!row.has_start_version() || !row.has_end_version() || row.start_version() < 0 ||
+                row.start_version() > row.end_version() ||
+                row.end_version() >= next.start_version() || !row.has_rowset_state() ||
+                row.rowset_state() != VISIBLE || row.is_recycled() || row.has_delete_predicate() ||
+                row.rowset_id_v2().empty() || !ids.insert(row.rowset_id_v2()).second ||
+                !ordered.emplace(row.start_version(), &row).second) {
+                return false;
+            }
+        }
+        int64_t expected = 0;
+        int64_t previous = cut.start_tso() - 1;
+        for (const auto& [version, row] : ordered) {
+            if (version != expected) {
+                return false;
+            }
+            expected = row->end_version() + 1;
+            if (version <= cut.frozen()) {
+                if (row->end_version() > cut.frozen() || !row->empty() || row->num_rows() ||
+                    row->num_segments() || has_private_evidence(*row) ||
+                    row->has_changelog_group()) {
+                    return false;
+                }
+                continue;
+            }
+            const auto tso = row->commit_tso().start_tso();
+            if (version != row->end_version() || !row->is_changelog() ||
+                row->has_staged_event() == row->has_changelog_group() ||
+                row->has_staged_changelog() || row->has_staged_publish() || row->txn_id() <= 0 ||
+                !transactions.insert(row->txn_id()).second || !row->commit_tso().has_start_tso() ||
+                !row->commit_tso().has_end_tso() || tso <= previous ||
+                tso >= next.commit_tso().start_tso() || tso != row->commit_tso().end_tso() ||
+                (version == cut.committed() && tso != cut.last_event_tso())) {
+                return false;
+            }
+            previous = tso;
+            const auto& id = source_id(*row);
+            if (id.empty() || !ids.insert(id).second) {
+                return false;
+            }
+            _rows.emplace_back(row, keys->size());
+            const auto& uid = cut.base_uid();
+            keys->push_back(fmt::format("rst_{:016x}-{:016x}_{}", static_cast<uint64_t>(uid.hi()),
+                                        static_cast<uint64_t>(uid.lo()), id));
+            keys->push_back(fmt::format("pui_{}_{}_{}", owner.base_tablet_id(), cut.partition_id(),
+                                        row->txn_id()));
+            keys->push_back(visible_slot(uid, owner, version));
+        }
+        return expected == next.start_version();
+    }
+
+    bool verify(const ChangelogPairPB& owner, const TabletMetaPB& base, const TabletMetaPB& child,
+                const std::vector<rocksdb::Status>& status,
+                const std::vector<std::string>& values) const {
+        const auto& pair = child.changelog_pair();
+        const auto& cut = owner.activation();
+        for (const auto& [event, index] : _rows) {
+            if (index + 2 >= values.size() || status.size() != values.size() ||
+                !status[index + 1].IsNotFound()) {
+                return false;
+            }
+            const auto version = event->start_version();
+            const auto tso = event->commit_tso().start_tso();
+            const auto& id = source_id(*event);
+            const RowsetMetaPB* checkpoint = nullptr;
+            if (!StagedWriteSource::find_checkpoint(base, version, id, &checkpoint)) {
+                return false;
+            }
+            RowsetMetaPB standalone;
+            const RowsetMetaPB* selected = checkpoint;
+            if (status[index].ok()) {
+                if (!standalone.ParseFromString(values[index]) ||
+                    (checkpoint &&
+                     checkpoint->SerializeAsString() != standalone.SerializeAsString())) {
+                    return false;
+                }
+                selected = &standalone;
+            }
+            if (!selected || selected->rowset_id_v2() != id ||
+                selected->start_version() != version || selected->end_version() != version) {
+                return false;
+            }
+            const auto& source = *selected;
+            const auto& plan = source.staged_changelog().plan();
+            const auto& slot = values[index + 2];
+            if (version <= cut.committed()) {
+                const auto& proof = event->staged_event();
+                if (!status[index + 2].IsNotFound() ||
+                    !owns_private_event(*event, pair, child.tablet_uid(), cut.table_id(),
+                                        cut.partition_id()) ||
+                    proof.prefix_version() != cut.frozen() ||
+                    proof.lower_bound() != cut.start_tso() ||
+                    proof.source().SerializeAsString() !=
+                            source.staged_changelog().SerializeAsString() ||
+                    source.num_rows() != event->num_rows() || plan.db_id() != cut.db_id() ||
+                    plan.source_period_id() != cut.source_period_id() ||
+                    plan.source_index_id() != cut.base_index_id() ||
+                    plan.companion_index_id() != cut.companion_index_id() ||
+                    plan.mapping().SerializeAsString() != cut.mapping().SerializeAsString() ||
+                    !StagedWriteSource::matches_private_prefix(pair, base, child, source, proof)) {
+                    return false;
+                }
+            } else if (!status[index + 2].ok()) {
+                return false;
+            } else if (event->has_staged_event()) {
+                auto observed = StagedWriteSource::capture_visible(plan, pair, cut.partition_id(),
+                                                                   owner.path_hash(), base, child,
+                                                                   source, version, tso);
+                if (!observed ||
+                    !verify_installed_event(pair, owner, *observed, owner.path_hash(),
+                                            cut.backend_id(), base, child, source, *event,
+                                            visible_slot(source, pair), slot)) {
+                    return false;
+                }
+            } else {
+                PendingPublishInfoPB info;
+                const auto& group = source.changelog_group();
+                if (!visible_detail::valid_rows(source, *event) ||
+                    !matches(pair, group.prepared()) ||
+                    !visible_detail::decode(source, *event, slot, &info) ||
+                    info.changelog_column_mappings().SerializeAsString() !=
+                            cut.mapping().SerializeAsString() ||
+                    !suffix_detail::visible_half(source, pair, cut, group, tso, false) ||
+                    !suffix_detail::visible_half(*event, pair, cut, group, tso, true)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+private:
+    static const std::string& source_id(const RowsetMetaPB& event) {
+        return event.has_staged_event() ? event.staged_event().source().rowset_id()
+                                        : event.changelog_group().base_rowset();
+    }
+
+    std::vector<std::pair<const RowsetMetaPB*, size_t>> _rows;
+};
+
 // Called with exclusive publication and checkpoint access to the companion.
 // The source is observed at a single sequence number, never locked for sync.
 // A reboot folds the decision into the base header and removes its separate
@@ -623,8 +803,14 @@ inline rocksdb::Status sync_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHand
                                  static_cast<uint64_t>(uid.lo()), original.rowset_id_v2());
     const auto partial = fmt::format("pui_{}_{}_{}", owner.base_tablet_id(), cut.partition_id(),
                                      original.txn_id());
-    const std::vector<rocksdb::Slice> keys {
-            header, entry.child_key, entry.decision_key, entry.slot_key, row, partial};
+    const auto& event = after.rs_metas(after.rs_metas_size() - 1);
+    InstalledHistory prior;
+    std::vector<std::string> requested {header, entry.child_key, entry.decision_key, entry.slot_key,
+                                        row,    partial};
+    if (!prior.collect(owner, before, original, event, &requested)) {
+        return rocksdb::Status::Aborted("Invalid installed changelog version sequence");
+    }
+    const std::vector<rocksdb::Slice> keys(requested.begin(), requested.end());
     std::vector<rocksdb::ColumnFamilyHandle*> families(keys.size(), family);
     std::vector<std::string> values;
     const auto status = db.MultiGet(rocksdb::ReadOptions(), families, keys, &values);
@@ -663,8 +849,7 @@ inline rocksdb::Status sync_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHand
     auto physical = StagedWriteSource::capture_visible(
             plan, pair, cut.partition_id(), owner.path_hash(), base, before, source,
             source.start_version(), source.commit_tso().start_tso());
-    const auto& event = after.rs_metas(after.rs_metas_size() - 1);
-    if (!physical ||
+    if (!physical || !prior.verify(owner, base, before, status, values) ||
         !verify_installed_event(pair, owner, *physical, owner.path_hash(), cut.backend_id(), base,
                                 after, source, event, entry.slot_key, entry.receipt)) {
         return rocksdb::Status::Aborted("Unverified installed changelog rowset");
