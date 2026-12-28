@@ -200,43 +200,48 @@ public final class ChangelogSourceWindow {
         // Only the exact sampled registration is eligible for retirement.
         final class Expiry {
             private final Set<Registration> released = new HashSet<>();
-            private final Map<Long, LongUnaryOperator> frontiers = new HashMap<>();
 
             void inspect(Iterable<TransactionState> queue, int budget, Function<Long, LongUnaryOperator> read) {
                 if (byTransaction.isEmpty()) {
                     return;
                 }
+                List<Registration> snapshot = new ArrayList<>();
                 for (TransactionState state : queue) {
                     if (budget-- <= 0) {
-                        return;
+                        break;
                     }
-                    if (!inspect(state.getTransactionId(), read)) {
-                        // The V2 journal removes a prefix. Never skip over a protected entry.
-                        return;
-                    }
-                }
-            }
-
-            private boolean inspect(long id, Function<Long, LongUnaryOperator> read) {
-                Registration current = byTransaction.get(id);
-                if (current == null) {
-                    return true;
-                }
-                for (Key key : current.keys) {
-                    long end = frontiers.computeIfAbsent(key.table, read).applyAsLong(key.partition);
-                    if (key.version > end) {
-                        return false;
+                    Registration current = byTransaction.get(state.getTransactionId());
+                    if (current != null) {
+                        snapshot.add(current);
                     }
                 }
-                released.add(current);
-                return true;
+                evaluate(snapshot, read);
             }
 
             void inspectLabels(LongPredicate selected, Function<Long, LongUnaryOperator> read) {
-                for (long id : byTransaction.keySet()) {
-                    if (selected.test(id) && !inspect(id, read)) {
-                        return;
+                List<Registration> snapshot = new ArrayList<>();
+                byTransaction.forEach((id, current) -> {
+                    if (selected.test(id)) {
+                        snapshot.add(current);
                     }
+                });
+                evaluate(snapshot, read);
+            }
+
+            // Collect identities before the first catalog lookup. A queue or label traversal
+            // may otherwise pick up a later write and release it using a pre-cut frontier.
+            // The other FIFO has its own snapshot and must sample its own frontiers.
+            private void evaluate(List<Registration> snapshot, Function<Long, LongUnaryOperator> read) {
+                Map<Long, LongUnaryOperator> frontiers = new HashMap<>();
+                for (Registration current : snapshot) {
+                    for (Key key : current.keys) {
+                        long end = frontiers.computeIfAbsent(key.table, read).applyAsLong(key.partition);
+                        if (key.version > end) {
+                            // V2 journals a prefix. Explicit cleanup also requires every selected registration.
+                            return;
+                        }
+                    }
+                    released.add(current);
                 }
             }
 

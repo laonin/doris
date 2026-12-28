@@ -486,6 +486,53 @@ class ChangelogWritePlanTest {
         return GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class);
     }
 
+    @Test
+    void retirementCannotBorrowAFrontierFromTheOtherQueue() throws Exception {
+        windowJob();
+        var index = new ChangelogSourceWindow.Index();
+        var earlier = windowSource(91, 101, 11, 0);
+        var later = windowSource(92, 102, 12, 0);
+        var retained = Map.of(91L, earlier, 92L, later);
+        index.add(earlier, retained);
+        var expiry = index.new Expiry();
+        expiry.inspect(List.of(earlier), 1, tableId -> partition -> Long.MAX_VALUE);
+        // The cut is frozen after inspecting the first queue. A new event can be in
+        // the second queue by the time the same cleanup round reaches it.
+        index.add(later, retained);
+        expiry.inspect(List.of(later), 1, tableId -> partition -> 11L);
+        Assertions.assertTrue(expiry.allows(91));
+        Assertions.assertFalse(expiry.allows(92), "second queue borrowed the pre-cut frontier");
+        var complete = index.new Expiry();
+        complete.inspect(List.of(earlier, later), 2, tableId -> partition -> 12L);
+        Assertions.assertTrue(complete.allowsAll());
+    }
+
+    @Test
+    void manualRetirementChecksRegistrationsBeforeReadingTheCut() throws Exception {
+        windowJob();
+        var index = new ChangelogSourceWindow.Index();
+        var retained = Map.of(91L, windowSource(91, 101, 11, 0), 92L, windowSource(92, 102, 12, 0));
+        retained.values().forEach(state -> index.add(state, retained));
+        var expiry = index.new Expiry();
+        AtomicBoolean replaced = new AtomicBoolean();
+        expiry.inspectLabels(id -> true, tableId -> {
+            if (replaced.compareAndSet(false, true)) {
+                // Replay can replace both registrations while the catalog is sampled.
+                // Neither new registration was present when the old frontier was read.
+                retained.forEach((id, state) -> {
+                    index.remove(id);
+                    index.add(state, retained);
+                });
+            }
+            return partition -> Long.MAX_VALUE;
+        });
+        Assertions.assertTrue(replaced.get());
+        Assertions.assertFalse(expiry.allows(91) || expiry.allows(92), "replayed source borrowed an old frontier");
+        var retry = index.new Expiry();
+        retry.inspectLabels(id -> true, tableId -> partition -> 12L);
+        Assertions.assertTrue(retry.allowsAll());
+    }
+
     private TPublishVersionRequest publishWire(PublishVersionTask task) throws Exception {
         byte[] bytes = new TSerializer(new TCompactProtocol.Factory()).serialize(task.toThrift());
         TPublishVersionRequest decoded = new TPublishVersionRequest();
