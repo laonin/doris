@@ -354,6 +354,104 @@ TEST_F(StagedWriteSourceTest, BaselineRequiresExplicitNativeMarkerAndCannotSuppl
     EXPECT_FALSE(baseline());
 }
 
+TEST_F(StagedWriteSourceTest, PrivatePublishOnlyBelongsToTheOriginalBaseVersion) {
+    auto baseline = [&] {
+        return StagedWriteSource::capture_base_only(plan, pair, 5, -70, base, companion, rows, 11);
+    };
+    auto published = [&] {
+        return StagedWriteSource::capture_visible(plan, pair, 5, -70, base, companion, rows, 11,
+                                                  500);
+    };
+    ASSERT_TRUE(capture());
+    rows.mutable_staged_publish()->set_version(11);
+    rows.mutable_staged_publish()->set_event_tso(500);
+    EXPECT_FALSE(capture());
+    rows.set_rowset_state(VISIBLE);
+    rows.set_start_version(11);
+    rows.set_end_version(11);
+    rows.mutable_commit_tso()->set_start_tso(-1);
+    rows.mutable_commit_tso()->set_end_tso(-1);
+    ASSERT_TRUE(baseline());
+    auto saved = rows.SerializeAsString();
+    rows.mutable_staged_publish()->set_version(12);
+    EXPECT_FALSE(baseline());
+    rows.mutable_staged_publish()->set_version(11);
+    rows.mutable_staged_publish()->clear_event_tso();
+    EXPECT_FALSE(baseline());
+    rows.mutable_staged_publish()->set_event_tso(INT64_MAX);
+    EXPECT_FALSE(baseline());
+    ASSERT_TRUE(rows.ParseFromString(saved));
+    rows.mutable_commit_tso()->set_start_tso(500);
+    rows.mutable_commit_tso()->set_end_tso(500);
+    EXPECT_FALSE(published());
+    rows.clear_staged_publish();
+    EXPECT_TRUE(published());
+}
+
+TEST_F(StagedWriteSourceTest, MixedReceiptsCannotChangeTheWriterAfterRestart) {
+    const auto original = rows.SerializeAsString();
+    auto reject = [&](auto set_receipt) {
+        ASSERT_TRUE(rows.ParseFromString(original));
+        set_receipt(rows);
+        EXPECT_FALSE(capture());
+        rows.clear_staged_changelog();
+        const auto before = rows.SerializeAsString();
+        EXPECT_FALSE(bind_staged_rowset(plan, 4, &rows));
+        EXPECT_EQ(before, rows.SerializeAsString());
+    };
+    reject([](auto& r) { r.set_is_changelog(true); });
+    reject([](auto& r) { r.mutable_staged_event(); });
+    reject([](auto& r) { r.mutable_changelog_group(); });
+    ASSERT_TRUE(rows.ParseFromString(original));
+    rows.clear_staged_changelog();
+    rows.mutable_staged_publish()->set_version(11);
+    rows.mutable_staged_publish()->set_event_tso(500);
+    EXPECT_FALSE(bind_staged_rowset(plan, 4, &rows));
+    rows.clear_staged_publish();
+    ASSERT_TRUE(bind_staged_rowset(plan, 4, &rows));
+    EXPECT_EQ(original, rows.SerializeAsString());
+}
+
+TEST_F(StagedWriteSourceTest, PrivateEventCleanupRejectsAnOverlappingBaseOrGroupReceipt) {
+    auto event = rows;
+    event.clear_staged_changelog();
+    event.set_rowset_state(VISIBLE);
+    event.set_is_changelog(true);
+    event.set_tablet_id(companion.tablet_id());
+    event.set_tablet_schema_hash(companion.schema_hash());
+    event.set_index_id(plan.companion_index_id());
+    *event.mutable_tablet_uid() = companion.tablet_uid();
+    event.set_rowset_id_v2("0200000000000001000000000000000200000000000000030000000000000005");
+    event.set_start_version(11);
+    event.set_end_version(11);
+    event.set_num_rows(1);
+    event.mutable_commit_tso()->set_start_tso(500);
+    event.mutable_commit_tso()->set_end_tso(500);
+    auto* proof = event.mutable_staged_event();
+    *proof->mutable_source() = rows.staged_changelog();
+    *proof->mutable_pair() = pair;
+    *proof->mutable_companion_uid() = companion.tablet_uid();
+    proof->set_prefix_version(10);
+    proof->set_lower_bound(490);
+    proof->set_event_tso(500);
+    proof->set_version(11);
+    proof->set_event_rowset_id(event.rowset_id_v2());
+    proof->set_event_rows(1);
+    auto owns = [&] { return owns_private_event(event, pair, companion.tablet_uid(), 2, 5); };
+    ASSERT_TRUE(owns());
+    event.mutable_staged_publish()->set_version(11);
+    event.mutable_staged_publish()->set_event_tso(500);
+    EXPECT_FALSE(owns());
+    event.clear_staged_publish();
+    *event.mutable_staged_changelog() = rows.staged_changelog();
+    EXPECT_FALSE(owns());
+    event.clear_staged_changelog();
+    event.mutable_changelog_group();
+    EXPECT_FALSE(owns());
+    event.clear_changelog_group();
+    EXPECT_TRUE(owns());
+}
+
 TEST_F(StagedWriteSourceTest, PrivateOrderSurvivesReopenAndCannotBeRetimed) {
     PendingPublishInfoPB record;
     record.set_partition_id(5);

@@ -35,7 +35,8 @@ namespace doris::changelog_pair {
 // as the result of this job.
 inline bool owns_private_event(const RowsetMetaPB& row, const ChangelogPairPB& pair,
                                const PUniqueId& uid, int64_t table, int64_t partition) {
-    if (!row.has_staged_event() || !row.has_rowset_state() || row.rowset_state() != VISIBLE ||
+    if (!row.has_staged_event() || row.has_staged_publish() || row.has_staged_changelog() ||
+        row.has_changelog_group() || !row.has_rowset_state() || row.rowset_state() != VISIBLE ||
         !row.is_changelog() || row.has_delete_predicate() || row.is_recycled() ||
         row.tablet_id() != pair.companion_tablet_id() || row.partition_id() != partition ||
         !row.has_tablet_uid() || !uid.IsInitialized() || row.tablet_uid().hi() != uid.hi() ||
@@ -78,7 +79,8 @@ public:
                                                     const TabletMetaPB& base,
                                                     const TabletMetaPB& companion,
                                                     const RowsetMetaPB& rows) {
-        if (!rows.has_rowset_state() || rows.rowset_state() != COMMITTED) {
+        if (!rows.has_rowset_state() || rows.rowset_state() != COMMITTED ||
+            rows.has_staged_publish()) {
             return std::nullopt;
         }
         return verify(plan, pair, partition_id, path_hash, base, companion, rows);
@@ -131,6 +133,15 @@ public:
             const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
             int64_t partition_id, int64_t path_hash, const TabletMetaPB& base,
             const TabletMetaPB& companion, const RowsetMetaPB& rows, int64_t version) {
+        // Old journals can be the only source of private order. A persisted
+        // stamp, if present, must still describe this exact base publication.
+        if (rows.has_staged_publish()) {
+            const auto& stamp = rows.staged_publish();
+            if (stamp.version() != version || stamp.event_tso() <= 0 ||
+                stamp.event_tso() == std::numeric_limits<int64_t>::max()) {
+                return std::nullopt;
+            }
+        }
         const auto& tso = rows.commit_tso();
         if (rows.rowset_state() != VISIBLE || !pair.has_start_version() ||
             version <= pair.start_version() || version <= 0 || rows.start_version() != version ||
@@ -174,9 +185,10 @@ public:
             int64_t commit_tso) {
         if (rows.rowset_state() != VISIBLE || !pair.has_start_version() ||
             version <= pair.start_version() || version <= 0 || rows.start_version() != version ||
-            rows.end_version() != version || commit_tso <= 0 ||
+            rows.end_version() != version || rows.has_staged_publish() || commit_tso <= 0 ||
             commit_tso == std::numeric_limits<int64_t>::max() ||
-            rows.commit_tso().start_tso() != commit_tso || rows.commit_tso().end_tso() != commit_tso) {
+            rows.commit_tso().start_tso() != commit_tso ||
+            rows.commit_tso().end_tso() != commit_tso) {
             return std::nullopt;
         }
         return verify(plan, pair, partition_id, path_hash, base, companion, rows);
