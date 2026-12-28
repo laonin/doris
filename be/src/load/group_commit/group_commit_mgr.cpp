@@ -18,6 +18,7 @@
 #include "load/group_commit/group_commit_mgr.h"
 
 #include <bvar/bvar.h>
+#include <gen_cpp/Descriptors_types.h>
 #include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
 
@@ -494,11 +495,49 @@ void LoadBlockQueue::_cancel_without_lock(const Status& st, WakeupDeps& wakeups)
                << ", inner load_id=" << load_instance_id;
 }
 
+std::optional<std::vector<std::string>> LoadBlockQueue::changelog_suffix(
+        const TOlapTableSchemaParam& schema, int64_t db_id, int64_t table_id) {
+    if (!schema.__isset.changelog_previous_slot_count || schema.db_id != db_id ||
+        schema.table_id != table_id || schema.version <= 0 || schema.indexes.size() != 1 ||
+        schema.changelog_index_schemas.size() != 1 || schema.is_partial_update ||
+        schema.__isset.staged_changelog_write || schema.changelog_previous_slot_count <= 0) {
+        return std::nullopt;
+    }
+    const auto& index = schema.indexes.front();
+    const auto width = static_cast<size_t>(schema.changelog_previous_slot_count);
+    const auto size = schema.slot_descs.size();
+    if (index.changelog_index_id <= 0 ||
+        index.changelog_index_id != schema.changelog_index_schemas.front().id ||
+        !index.__isset.changelog_column_mappings || index.columns.size() != size || size < width ||
+        size - width > 2) {
+        return std::nullopt;
+    }
+    std::vector<std::string> added;
+    for (size_t i = 0; i < size; ++i) {
+        const auto& slot = schema.slot_descs[i];
+        if (slot.colName != index.columns[i]) {
+            return std::nullopt;
+        }
+        if (i < width) {
+            continue;
+        }
+        if ((slot.colName != "__DORIS_COMMIT_TSO_COL__" &&
+             slot.colName != "__DORIS_ROW_LSN_COL__") ||
+            slot.is_key || slot.is_auto_increment || slot.slotType.types.size() != 1 ||
+            slot.slotType.types.front().scalar_type.type != TPrimitiveType::BIGINT ||
+            (!added.empty() && added.back() == slot.colName)) {
+            return std::nullopt;
+        }
+        added.emplace_back(slot.colName);
+    }
+    return added;
+}
+
 Status GroupCommitTable::get_first_block_load_queue(
         int64_t table_id, int64_t base_schema_version, int64_t index_size, const UniqueId& load_id,
         std::shared_ptr<LoadBlockQueue>& load_block_queue, int be_exe_version,
         TGroupCommitMode::type group_commit_mode, std::shared_ptr<Dependency> create_plan_dep,
-        std::shared_ptr<Dependency> put_block_dep) {
+        std::shared_ptr<Dependency> put_block_dep, bool changelog_successor) {
     DCHECK(table_id == _table_id);
     std::unique_lock l(_lock);
     auto try_to_get_matched_queue = [&](bool& need_create_plan) -> Status {
@@ -518,7 +557,14 @@ Status GroupCommitTable::get_first_block_load_queue(
                 continue;
             }
             if (!inner_block_queue->accepts_input(base_schema_version, index_size)) {
-                incompatible = true;
+                // A newly activated writer can arrive while the previous queue still
+                // owns loads. Never append a wider block there. Let ordinary async plan
+                // creation provide its own queue without draining the previous one.
+                if (!changelog_successor || index_size != 1 || inner_block_queue->index_size != 1 ||
+                    base_schema_version <= 0 ||
+                    inner_block_queue->schema_version != base_schema_version - 1) {
+                    incompatible = true;
+                }
                 continue;
             }
             if (inner_block_queue->add_load_id(load_id, put_block_dep).ok()) {
@@ -776,45 +822,9 @@ Status GroupCommitTable::_create_group_commit_load(
                     result.wait_internal_group_commit_finish, result.group_commit_interval_ms,
                     result.group_commit_data_bytes);
             const auto& schema = pipeline_params.fragment.output_sink.olap_table_sink.schema;
-            if (schema.__isset.changelog_previous_slot_count && schema.db_id == _db_id &&
-                schema.table_id == _table_id && schema.version > 0 &&
-                schema.indexes.size() == 1 && schema.changelog_index_schemas.size() == 1 &&
-                schema.indexes.front().changelog_index_id > 0 &&
-                schema.indexes.front().changelog_index_id ==
-                        schema.changelog_index_schemas.front().id &&
-                schema.indexes.front().__isset.changelog_column_mappings &&
-                schema.indexes.front().columns.size() == schema.slot_descs.size() &&
-                !schema.is_partial_update && !schema.__isset.staged_changelog_write) {
-                const auto width = static_cast<size_t>(schema.changelog_previous_slot_count);
-                const auto size = schema.slot_descs.size();
-                if (width > 0 && size >= width && size - width <= 2) {
-                    std::vector<std::string> added;
-                    bool compatible = true;
-                    for (size_t i = 0; i < size; ++i) {
-                        const auto& slot = schema.slot_descs[i];
-                        if (slot.colName != schema.indexes.front().columns[i]) {
-                            compatible = false;
-                            break;
-                        }
-                        if (i < width) {
-                            continue;
-                        }
-                        if ((slot.colName != "__DORIS_COMMIT_TSO_COL__" &&
-                             slot.colName != "__DORIS_ROW_LSN_COL__") ||
-                            slot.is_key || slot.is_auto_increment ||
-                            slot.slotType.types.size() != 1 ||
-                            slot.slotType.types.front().scalar_type.type != TPrimitiveType::BIGINT ||
-                            (!added.empty() && added.back() == slot.colName)) {
-                            compatible = false;
-                            break;
-                        }
-                        added.emplace_back(slot.colName);
-                    }
-                    if (compatible) {
-                        load_block_queue->previous_slot_count = schema.changelog_previous_slot_count;
-                        load_block_queue->added_slots = std::move(added);
-                    }
-                }
+            if (auto suffix = LoadBlockQueue::changelog_suffix(schema, _db_id, _table_id)) {
+                load_block_queue->previous_slot_count = schema.changelog_previous_slot_count;
+                load_block_queue->added_slots = std::move(*suffix);
             }
             RETURN_IF_ERROR(load_block_queue->create_wal(
                     _db_id, _table_id, txn_id, label, _exec_env->wal_mgr(),
@@ -1174,7 +1184,8 @@ Status GroupCommitMgr::get_first_block_load_queue(
         int64_t db_id, int64_t table_id, int64_t base_schema_version, int64_t index_size,
         const UniqueId& load_id, std::shared_ptr<LoadBlockQueue>& load_block_queue,
         int be_exe_version, TGroupCommitMode::type group_commit_mode,
-        std::shared_ptr<Dependency> create_plan_dep, std::shared_ptr<Dependency> put_block_dep) {
+        std::shared_ptr<Dependency> create_plan_dep, std::shared_ptr<Dependency> put_block_dep,
+        bool changelog_successor) {
     std::shared_ptr<GroupCommitTable> group_commit_table;
     {
         std::lock_guard wlock(_lock);
@@ -1187,7 +1198,7 @@ Status GroupCommitMgr::get_first_block_load_queue(
     }
     RETURN_IF_ERROR(group_commit_table->get_first_block_load_queue(
             table_id, base_schema_version, index_size, load_id, load_block_queue, be_exe_version,
-            group_commit_mode, create_plan_dep, put_block_dep));
+            group_commit_mode, create_plan_dep, put_block_dep, changelog_successor));
     return Status::OK();
 }
 

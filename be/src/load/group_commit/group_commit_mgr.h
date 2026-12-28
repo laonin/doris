@@ -47,6 +47,7 @@ namespace doris {
 class ExecEnv;
 class GroupCommitMgr;
 class TUniqueId;
+class TOlapTableSchemaParam;
 class RuntimeState;
 
 class Dependency;
@@ -124,6 +125,8 @@ public:
 
     // Initialized before the queue becomes visible. Exact matches still take
     // the ordinary path. Only a master-planned activation can bridge versions.
+    static std::optional<std::vector<std::string>> changelog_suffix(
+            const TOlapTableSchemaParam& schema, int64_t db_id, int64_t table_id);
     int32_t previous_slot_count = 0;
     std::vector<std::string> added_slots;
     bool accepts_input(int64_t version, int64_t indexes) const {
@@ -222,7 +225,8 @@ public:
                                       std::shared_ptr<LoadBlockQueue>& load_block_queue,
                                       int be_exe_version, TGroupCommitMode::type group_commit_mode,
                                       std::shared_ptr<Dependency> create_plan_dep,
-                                      std::shared_ptr<Dependency> put_block_dep);
+                                      std::shared_ptr<Dependency> put_block_dep,
+                                      bool changelog_successor = false);
     Status get_load_block_queue(const TUniqueId& instance_id,
                                 std::shared_ptr<LoadBlockQueue>& load_block_queue,
                                 std::shared_ptr<Dependency> get_block_dep);
@@ -280,7 +284,8 @@ public:
                                       std::shared_ptr<LoadBlockQueue>& load_block_queue,
                                       int be_exe_version, TGroupCommitMode::type group_commit_mode,
                                       std::shared_ptr<Dependency> create_plan_dep,
-                                      std::shared_ptr<Dependency> put_block_dep);
+                                      std::shared_ptr<Dependency> put_block_dep,
+                                      bool changelog_successor = false);
     void remove_load_id(int64_t table_id, const UniqueId& load_id);
     std::promise<Status> debug_promise;
     std::future<Status> debug_future = debug_promise.get_future();

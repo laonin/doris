@@ -17,6 +17,7 @@
 
 #include "exec/operator/group_commit_block_sink_operator.h"
 
+#include <gen_cpp/Descriptors_types.h>
 #include <gtest/gtest.h>
 
 #include "common/config.h"
@@ -133,6 +134,96 @@ TEST(GroupCommitBlockSinkTest, OldGroupUsesActivatedQueueWithoutReplanning) {
     EXPECT_TRUE(table._create_plan_deps.empty());
 }
 
+TEST(GroupCommitBlockSinkTest, ActivatedLoadPlansAlongsideThePreviousOpenQueue) {
+    auto bytes = std::make_shared<std::atomic_size_t>(0);
+    GroupCommitTable table(nullptr, nullptr, 1, 2, bytes, nullptr);
+    table._is_creating_plan_fragment = true;
+    std::string label = "activation_overlap";
+    auto create = std::make_shared<Dependency>(0, 0, label);
+    auto put = std::make_shared<Dependency>(0, 0, label);
+    auto prior = std::make_shared<LoadBlockQueue>(UniqueId(1, 1), label, 9, 11, 1, bytes, false,
+                                                  60000, 1);
+    table._load_block_queues.emplace(UniqueId(1, 1), prior);
+    const UniqueId old_id(2, 1);
+    const UniqueId new_id(2, 2);
+    std::shared_ptr<LoadBlockQueue> selected;
+    auto route = [&](int64_t version, int64_t indexes, const UniqueId& id, bool activated) {
+        selected.reset();
+        return table.get_first_block_load_queue(2, version, indexes, id, selected, 0,
+                                                TGroupCommitMode::SYNC_MODE, create, put,
+                                                activated);
+    };
+    ASSERT_TRUE(route(11, 1, old_id, false).ok());
+    ASSERT_EQ(prior, selected);
+    EXPECT_FALSE(route(12, 1, new_id, false).ok());
+    EXPECT_FALSE(route(13, 1, new_id, true).ok());
+    EXPECT_FALSE(route(12, 2, new_id, true).ok());
+    EXPECT_TRUE(table._create_plan_deps.empty());
+
+    // open() uses the ordinary asynchronous plan dependency. No owner has been
+    // assigned yet. The existing load can still write to its original queue.
+    auto pending = route(12, 1, new_id, true);
+    ASSERT_EQ(1, table._create_plan_deps.count(new_id));
+    EXPECT_FALSE(pending.is<ErrorCode::DATA_QUALITY_ERROR>());
+    EXPECT_EQ(nullptr, selected);
+    EXPECT_FALSE(prior->contain_load_id(new_id));
+    ASSERT_TRUE(route(11, 1, old_id, false).ok());
+    EXPECT_EQ(prior, selected);
+    EXPECT_FALSE(prior->need_commit());
+
+    // Model the normal async completion assigning the ID before waking the sink.
+    auto current = std::make_shared<LoadBlockQueue>(UniqueId(1, 2), label, 10, 12, 1, bytes, false,
+                                                    60000, 1);
+    table._load_block_queues.emplace(UniqueId(1, 2), current);
+    const auto& request = table._create_plan_deps.at(new_id);
+    ASSERT_TRUE(current->accepts_input(std::get<2>(request), std::get<3>(request)));
+    ASSERT_TRUE(current->add_load_id(new_id, std::get<1>(request)).ok());
+    std::get<0>(request)->set_ready();
+    table._create_plan_deps.erase(new_id);
+    ASSERT_TRUE(route(12, 1, new_id, true).ok());
+    EXPECT_EQ(current, selected);
+    EXPECT_EQ(1, current->group_commit_load_count.load());
+    EXPECT_EQ(1, prior->group_commit_load_count.load());
+}
+
+TEST(GroupCommitBlockSinkTest, RequireAnInstalledLayoutForSuccessorPlanning) {
+    TOlapTableSchemaParam schema;
+    schema.db_id = 1;
+    schema.table_id = 2;
+    schema.version = 12;
+    schema.__set_changelog_previous_slot_count(1);
+    schema.indexes.resize(1);
+    schema.changelog_index_schemas.resize(1);
+    schema.indexes.front().changelog_index_id = 20;
+    schema.indexes.front().__isset.changelog_column_mappings = true;
+    schema.changelog_index_schemas.front().id = 20;
+    schema.indexes.front().columns = {"k", "__DORIS_COMMIT_TSO_COL__"};
+    schema.slot_descs.resize(2);
+    schema.slot_descs.front().colName = "k";
+    auto& tail = schema.slot_descs.back();
+    tail.colName = "__DORIS_COMMIT_TSO_COL__";
+    tail.slotType.types.resize(1);
+    tail.slotType.types.front().scalar_type.type = TPrimitiveType::BIGINT;
+    auto suffix = LoadBlockQueue::changelog_suffix(schema, 1, 2);
+    ASSERT_TRUE(suffix.has_value());
+    ASSERT_EQ(1, suffix->size());
+    EXPECT_EQ(tail.colName, suffix->front());
+    EXPECT_FALSE(LoadBlockQueue::changelog_suffix(schema, 1, 3));
+    schema.__isset.staged_changelog_write = true;
+    EXPECT_FALSE(LoadBlockQueue::changelog_suffix(schema, 1, 2));
+    schema.__isset.staged_changelog_write = false;
+    schema.is_partial_update = true;
+    EXPECT_FALSE(LoadBlockQueue::changelog_suffix(schema, 1, 2));
+    schema.is_partial_update = false;
+    schema.changelog_index_schemas.front().id = 21;
+    EXPECT_FALSE(LoadBlockQueue::changelog_suffix(schema, 1, 2));
+    schema.changelog_index_schemas.front().id = 20;
+    tail.is_key = true;
+    EXPECT_FALSE(LoadBlockQueue::changelog_suffix(schema, 1, 2));
+    tail.is_key = false;
+    schema.__isset.changelog_previous_slot_count = false;
+    EXPECT_FALSE(LoadBlockQueue::changelog_suffix(schema, 1, 2));
+}
 
 TEST(GroupCommitBlockSinkTest, ActivationPadsOnlyTheMissingHiddenTailBeforeBuffering) {
     RowDescriptor row_desc;

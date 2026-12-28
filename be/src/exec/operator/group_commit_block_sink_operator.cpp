@@ -99,7 +99,7 @@ Status GroupCommitBlockSinkLocalState::_initialize_load_queue() {
         RETURN_IF_ERROR(_state->exec_env()->group_commit_mgr()->get_first_block_load_queue(
                 p._db_id, p._table_id, p._base_schema_version, p._schema->indexes().size(),
                 p._load_id, _load_block_queue, _state->be_exec_version(), _group_commit_mode,
-                _create_plan_dependency, _put_block_dependency));
+                _create_plan_dependency, _put_block_dependency, p._changelog_successor));
         _state->set_import_label(_load_block_queue->label);
         _state->set_wal_id(_load_block_queue->txn_id); // wal_id is txn_id
         return Status::OK();
@@ -325,6 +325,8 @@ Status GroupCommitBlockSinkOperatorX::init(const TDataSink& t_sink) {
     _db_id = table_sink.db_id;
     _table_id = table_sink.table_id;
     _base_schema_version = _schema->version();
+    _changelog_successor =
+            LoadBlockQueue::changelog_suffix(table_sink.schema, _db_id, _table_id).has_value();
     _partition = table_sink.partition;
     _group_commit_mode = table_sink.group_commit_mode;
     _load_id = table_sink.load_id;

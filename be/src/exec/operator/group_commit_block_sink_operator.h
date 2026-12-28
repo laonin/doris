@@ -136,6 +136,7 @@ private:
     int64_t _db_id;
     int64_t _table_id;
     int64_t _base_schema_version = 0;
+    bool _changelog_successor = false;
     UniqueId _load_id;
     double _max_filter_ratio = 0.0;
 
