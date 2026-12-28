@@ -2574,8 +2574,29 @@ public class DatabaseTransactionMgr {
     // Do not take the transaction lock while sampling the catalog or wait for a table lock.
     private LongUnaryOperator changelogExpiryFrontier(long tableId) {
         var db = env.getInternalCatalog().getDbNullable(dbId);
-        if (db == null || !(db.getTableNullable(tableId) instanceof OlapTable table)) {
-            return ignored -> Long.MAX_VALUE;
+        // DROP unregisters the table before adding it to the recycle bin. RECOVER
+        // registers it before removing that entry. Neither gap proves delivery.
+        if (db == null || db.isDropped()) {
+            return ignored -> -1L;
+        }
+        long generation = db.getConsumerRegistrationVersion();
+        var entryTable = db.getTableNullable(tableId);
+        if (entryTable == null) {
+            if (generation < 0) {
+                return ignored -> -1L;
+            }
+            entryTable = env.getRecycleBin().getRecycledTable(dbId, tableId);
+            if (entryTable == null) {
+                // The database write lock covers both transfers. Recheck the live
+                // lookup after the bin, without ever waiting on either DDL lock.
+                boolean absent = db.getTableNullable(tableId) == null && !db.isDropped()
+                        && env.getInternalCatalog().getDbNullable(dbId) == db
+                        && db.getConsumerRegistrationVersion() == generation;
+                return ignored -> absent ? Long.MAX_VALUE : -1L;
+            }
+        }
+        if (!(entryTable instanceof OlapTable table) || table.getId() != tableId) {
+            return ignored -> -1L;
         }
         if (table.hasChangelogLockWaiters() || !table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
             return ignored -> -1L;

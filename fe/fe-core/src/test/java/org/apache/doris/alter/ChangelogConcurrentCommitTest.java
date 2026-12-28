@@ -2562,13 +2562,23 @@ class ChangelogConcurrentCommitTest {
         }
     }
 
+    @Test
+    void expiryBetweenUnregisterAndRecycleKeepsHandoff() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_UNREGISTER);
+    }
+
+    @Test
+    void labelCleanupWhileRecycledKeepsHandoffThroughRecovery() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_RECYCLE);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
         RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO, RETRY_RESOLUTION,
         RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE, RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT,
         RETRY_PATH, RETRY_FUTURE, RETRY_EXPIRY, RETRY_COUNT, RETRY_LABEL, RETRY_ALL_LABELS, RETRY_LOAD_LABEL,
-        RETRY_LOAD_ALL;
+        RETRY_LOAD_ALL, RETRY_UNREGISTER, RETRY_RECYCLE;
 
         boolean loadCleanup() {
             return this == RETRY_LOAD_LABEL || this == RETRY_LOAD_ALL;
@@ -2579,7 +2589,8 @@ class ChangelogConcurrentCommitTest {
         }
 
         boolean expiresLabels() {
-            return this == RETRY_EXPIRY || this == RETRY_COUNT || explicitCleanup();
+            return this == RETRY_EXPIRY || this == RETRY_COUNT || explicitCleanup()
+                    || this == RETRY_UNREGISTER || this == RETRY_RECYCLE;
         }
 
         boolean restoresImage() {
@@ -2818,7 +2829,7 @@ class ChangelogConcurrentCommitTest {
                                 RETRY_TSO, RETRY_RESOLUTION, RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE,
                                 RETRY_MOVED, RETRY_REVOKED, RETRY_BETWEEN, RETRY_REPORT, RETRY_PATH,
                                 RETRY_FUTURE, RETRY_EXPIRY, RETRY_COUNT, RETRY_LABEL, RETRY_ALL_LABELS,
-                                RETRY_LOAD_LABEL, RETRY_LOAD_ALL ->
+                                RETRY_LOAD_LABEL, RETRY_LOAD_ALL, RETRY_UNREGISTER, RETRY_RECYCLE ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -3449,6 +3460,39 @@ class ChangelogConcurrentCommitTest {
             String target = manager.getTransactionState(db.getId(), source).getLabel();
             String selected = recovery == Recovery.RETRY_LOAD_LABEL ? target : "";
             var accepted = 82012L;
+            if (recovery == Recovery.RETRY_UNREGISTER || recovery == Recovery.RETRY_RECYCLE) {
+                var bin = env.getRecycleBin();
+                db.writeLock();
+                table.writeLock();
+                try {
+                    db.unregisterTable(table.getId());
+                    if (recovery == Recovery.RETRY_UNREGISTER) {
+                        // DROP has not yet created a recycle entry. Expiry must yield without
+                        // waiting behind the DDL locks or treating the absence as final.
+                        java.util.concurrent.CompletableFuture.runAsync(() -> local.removeUselessTxns(expired))
+                                .get(5, TimeUnit.SECONDS);
+                        Assertions.assertNotNull(manager.getTransactionState(db.getId(), source),
+                                "lost event during unregister");
+                    }
+                    Assertions.assertTrue(bin.recycleTable(db.getId(), table, true, false, 101L));
+                } finally {
+                    table.writeUnlock();
+                    db.writeUnlock();
+                }
+                Assertions.assertSame(table, bin.getRecycledTable(db.getId(), table.getId()));
+                if (recovery == Recovery.RETRY_RECYCLE) {
+                    Assertions.assertThrows(DdlException.class, () -> manager.cleanLabel(db.getId(), target, false),
+                            "retired recoverable handoff");
+                }
+                db.writeLock();
+                try {
+                    bin.replayRecoverTable(db, table.getId(), "");
+                } finally {
+                    db.writeUnlock();
+                }
+                Assertions.assertSame(table, db.getTableNullable(table.getId()));
+                Assertions.assertNull(bin.getRecycledTable(db.getId(), table.getId()));
+            }
             if (recovery.loadCleanup()) {
                 Assertions.assertSame(manager, Env.getCurrentGlobalTransactionMgr());
                 var jobToKeep = Mockito.mock(org.apache.doris.load.loadv2.LoadJob.class);
