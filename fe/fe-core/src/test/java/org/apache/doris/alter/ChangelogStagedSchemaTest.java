@@ -1652,6 +1652,53 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void firstActiveLsnRangeWithoutStagedPrefetch() throws Exception {
+        verifyActiveLsnRange(1L, false);
+    }
+
+    @Test
+    void firstActiveLsnRangePreservesReplayedReservation() throws Exception {
+        verifyActiveLsnRange(500000L, false);
+    }
+
+    @Test
+    void activeLsnRangeContinuesPrefetchedBatch() throws Exception {
+        verifyActiveLsnRange(4L, true);
+    }
+
+    private void verifyActiveLsnRange(long first, boolean prefetch) throws Exception {
+        QuietPass quiet = new QuietPass();
+        var pass = quiet.observe();
+        var env = quiet.env;
+        var log = Mockito.mock(EditLog.class);
+        Mockito.when(env.getEditLog()).thenReturn(log);
+        var api = new FrontendServiceImpl(null);
+        try (var current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            var staged = stagedLsnRequest(pass.job.getJobId());
+            if (prefetch) {
+                Assertions.assertEquals(1L, api.getAutoIncrementRange(staged).getStart());
+            } else if (first > 1) {
+                quiet.table.replayAutoIncrementRange(Column.CHANGELOG_LSN_AUTO_INC_ID, first);
+            }
+            Assertions.assertTrue(replayActivation(quiet.table, pass.activation));
+            var active = staged.deepCopy();
+            active.unsetStagedChangelogJobId();
+            active.setLength(40640L);
+            var range = api.getAutoIncrementRange(active);
+            Assertions.assertEquals(TStatusCode.OK, range.getStatus().getStatusCode(), "first active LSN range");
+            Assertions.assertEquals(first, range.getStart());
+            Assertions.assertEquals(40640L, range.getLength());
+            Assertions.assertFalse(range.isSetStagedChangelogJobId());
+            Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, api.getAutoIncrementRange(staged)
+                    .getStatus().getStatusCode());
+            Assertions.assertTrue(replayActivation(quiet.table, pass.activation));
+            Assertions.assertEquals(first + 40640L, api.getAutoIncrementRange(active).getStart());
+            Mockito.verify(log, Mockito.times(1)).logUpdateAutoIncrementId(Mockito.any());
+        }
+    }
+
+    @Test
     void stagedLsnPrefetchRejectsLostAuthorityAndActivation() throws Exception {
         QuietPass quiet = new QuietPass();
         var pass = quiet.observe();

@@ -960,6 +960,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         changelogSourceSlotCount = getBaseIndexMeta().getSchema(true).size();
         indexIdToMeta.put(baseIndexId, base);
         setChangelogIndexMeta(schema.getChangelogIndex(), indexName);
+        // A quiet cut has no staged allocation to bind the journal. Rebind on replay too,
+        // retaining the existing reservation high-water mark before publishing the allocator.
+        stagedChangelogLsns.setEditLog(Env.getCurrentEnv().getEditLog());
         autoIncrementGenerator = stagedChangelogLsns;
         stagedChangelogLsns = null;
         changelogPeriodId = decision.getPeriodId();
