@@ -113,13 +113,18 @@ public final class ChangelogDisableCheck {
             long[] ids = new long[tablets.size()];
             for (int i = 0; i < ids.length; i++) {
                 checkScanAvailable(table, false);
-                ids[i] = tablets.get(i).getId();
+                Tablet bucket = tablets.get(i);
+                ids[i] = bucket.getId();
+                if (index.getTablet(ids[i]) != bucket) {
+                    throw new AnalysisException("Changelog tablet pairing disagrees with index " + index.getId());
+                }
             }
             return new Buckets(tablets, ids);
         }
 
-        boolean matches(int offset, Tablet current) {
-            return tablets.get(offset) == current && ids[offset] == current.getId();
+        boolean matches(MaterializedIndex index, int offset, Tablet current) {
+            return tablets.get(offset) == current && ids[offset] == current.getId()
+                    && index.getTablet(ids[offset]) == current;
         }
     }
 
@@ -635,8 +640,10 @@ public final class ChangelogDisableCheck {
                     || !sourceTable.matchesChangelogActivationHistory(id, expected, last, last == null)) {
                 throw new AnalysisException("Changelog partition history changed during disable for partition " + id);
             }
-            var left = bases.get(id).getTablets();
-            var right = companions.get(id).getTablets();
+            var baseIndex = bases.get(id);
+            var companionIndex = companions.get(id);
+            var left = baseIndex.getTablets();
+            var right = companionIndex.getTablets();
             var previousLeft = baseBuckets.get(id);
             var previousRight = companionBuckets.get(id);
             if (left.size() != previousLeft.ids().length || right.size() != previousRight.ids().length) {
@@ -646,8 +653,8 @@ public final class ChangelogDisableCheck {
                 checkScanAvailable(sourceTable, false);
                 var base = i < left.size() ? left.get(i) : null;
                 var companion = i < right.size() ? right.get(i) : null;
-                if ((base != null && !previousLeft.matches(i, base))
-                        || (companion != null && !previousRight.matches(i, companion))) {
+                if ((base != null && !previousLeft.matches(baseIndex, i, base))
+                        || (companion != null && !previousRight.matches(companionIndex, i, companion))) {
                     throw new AnalysisException("Changelog tablet pairing changed in partition " + id);
                 }
                 if ((base == null || (!base.hasChangelogTabletId() && !base.hasChangelogBaseTabletId()))

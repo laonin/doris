@@ -567,6 +567,50 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void staleBaseLookupPreventsClosing() throws Exception {
+        rejectChangedPair(() -> restoreLookup(table.getPartition(4).getBaseIndex(), true));
+    }
+
+    @Test
+    void staleCompanionLookupPreventsClosing() throws Exception {
+        rejectChangedPair(() -> restoreLookup(table.getPartition(5).getIndex(16), true));
+    }
+
+    @Test
+    void staleLookupAtPreflightCannotCertifyClosure() throws Exception {
+        table.getPartitions().forEach(this::addLinkedBuckets);
+        restoreLookup(table.getPartition(5).getBaseIndex(), true);
+        var failure = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(failure.getMessage().contains("tablet pairing"), failure.getMessage());
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    @Test
+    void consistentRestoredLookupsAllowExpiredHistoryCheck() throws Exception {
+        table.getPartitions().forEach(this::addLinkedBuckets);
+        for (Partition part : table.getPartitions()) {
+            restoreLookup(part.getBaseIndex(), false);
+            restoreLookup(part.getIndex(16), false);
+        }
+        Assertions.assertEquals(ChangelogSwitchInfo.State.DISABLED, simulatedClose().getState());
+        Assertions.assertTrue(table.hasChangelog());
+    }
+
+    private void restoreLookup(MaterializedIndex index, boolean stale) {
+        Assertions.assertEquals(1, index.getTablets().size());
+        var bucket = index.getTablets().get(0);
+        long id = bucket.getId();
+        index.clearTabletsForRestore();
+        if (stale) {
+            bucket.setTabletId(id + 10000);
+        }
+        index.addTablet(bucket, null, true);
+        bucket.setTabletId(id);
+        Assertions.assertSame(bucket, index.getTablets().get(0));
+        Assertions.assertEquals(!stale, index.getTablet(id) == bucket);
+    }
+
+    @Test
     void unchangedPairSnapshotsStillAllowAnExpiredPeriodToClose() throws Exception {
         table.getPartitions().forEach(this::addLinkedBuckets);
         var closed = simulatedClose();
