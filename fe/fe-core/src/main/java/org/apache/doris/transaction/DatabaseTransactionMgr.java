@@ -3491,11 +3491,19 @@ public class DatabaseTransactionMgr {
         if (CollectionUtils.isEmpty(tableIds)) {
             return;
         }
-        //idToRunningTransactionState.get(transactionId).
-        if (null == idToRunningTransactionState.get(transactionId)) {
+        TransactionState state = idToRunningTransactionState.get(transactionId);
+        if (state == null || state.getTransactionStatus() != TransactionStatus.PREPARE) {
             return;
         }
-        idToRunningTransactionState.get(transactionId).setTableIdList(tableIds);
+        // A committed stream stays in the running map until publication. A late
+        // request must not change the tables that finishTransaction will lock.
+        // Use the same per-transaction monitor as precommit and final commit.
+        synchronized (state) {
+            if (state.getTransactionStatus() == TransactionStatus.PREPARE
+                    && idToRunningTransactionState.get(transactionId) == state) {
+                state.setTableIdList(tableIds);
+            }
+        }
     }
 
     private PublishResult finishCheckQuorumReplicas(TransactionState transactionState, Set<Long> errorReplicaIds) {
