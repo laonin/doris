@@ -896,7 +896,14 @@ static Status build_private_events(const PStagedChangelogWrite& plan,
 Status TxnManager::build_staged_changelog_events(
         const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
         int64_t version, int64_t commit_tso, std::unique_ptr<PendingChangelogEvents>* result,
-        const StagedCommitOrder* order) {
+        const StagedCommitOrder* order, const InstalledSource* handoff) {
+    const int64_t backend = handoff ? BackendOptions::get_backend_id() : 0;
+    if (handoff &&
+        (order || backend <= 0 || handoff->owner.phase() != ChangelogPairPB::PUBLISHED ||
+         !handoff->owner.has_activation() || handoff->owner.activation().backend_id() != backend)) {
+        return Status::InvalidArgument("Invalid installed changelog source");
+    }
+    const auto owner = handoff ? handoff->owner.SerializeAsString() : std::string {};
     if (order && (order->txn_id != plan.write_txn_id() || order->partition_id != partition_id ||
                   order->version != version || order->event_tso != commit_tso ||
                   order->lower_bound <= 0 || order->event_tso < order->lower_bound ||
@@ -912,8 +919,8 @@ Status TxnManager::build_staged_changelog_events(
         // source, cancelled pair, new job or a second load of the same txn.
         const auto& saved = **result;
         if (&saved.engine != &_engine || !saved.identity || !saved.events ||
-            saved.version != version || saved.commit_tso != commit_tso ||
-            saved.prefix != (order ? order->prefix : 0) ||
+            saved.installed_owner != owner || saved.version != version ||
+            saved.commit_tso != commit_tso || saved.prefix != (order ? order->prefix : 0) ||
             saved.lower_bound != (order ? order->lower_bound : 0) ||
             saved.events->rowset_meta_state() != COMMITTED ||
             !saved.events->rowset_meta()->is_changelog() ||
@@ -923,7 +930,8 @@ Status TxnManager::build_staged_changelog_events(
         RowsetSharedPtr source;
         std::shared_ptr<const changelog_pair::StagedWriteSource> current;
         RETURN_IF_ERROR(_inspect_staged_write(plan, pair, partition_id, version, commit_tso,
-                                              &current, &source, nullptr, order));
+                                              &current, &source, nullptr, order, false, backend,
+                                              handoff));
         if (!source || source != saved.source || !current || *current != *saved.identity ||
             saved.events->num_rows() != source->num_rows() ||
             (source->num_segments() == 0 &&
@@ -935,7 +943,9 @@ Status TxnManager::build_staged_changelog_events(
     }
     auto draft = std::make_unique<PendingChangelogEvents>(_engine);
     RETURN_IF_ERROR(_inspect_staged_write(plan, pair, partition_id, version, commit_tso,
-                                          &draft->identity, &draft->source, draft.get(), order));
+                                          &draft->identity, &draft->source, draft.get(), order,
+                                          false, backend, handoff));
+    draft->installed_owner = owner;
     if (order) {
         draft->prefix = order->prefix;
         draft->lower_bound = order->lower_bound;
@@ -1150,7 +1160,7 @@ Status TxnManager::_inspect_staged_write(
         int64_t version, int64_t commit_tso,
         std::shared_ptr<const changelog_pair::StagedWriteSource>* result, RowsetSharedPtr* pinned,
         PendingChangelogEvents* draft, const StagedCommitOrder* order, bool verify_pending_lsns,
-        int64_t inspection_backend) {
+        int64_t inspection_backend, const InstalledSource* handoff) {
     result->reset();
     const auto txn_id = plan.write_txn_id();
     if (txn_id <= 0 || partition_id <= 0 || !changelog_pair::valid(pair) ||
@@ -1246,12 +1256,13 @@ Status TxnManager::_inspect_staged_write(
     auto partial = fmt::format("{}{}_{}_{}", PARTIAL_UPDATE_INFO_PREFIX, pair.base_tablet_id(),
                                partition_id, txn_id);
     meta_snapshot::OptionalEntry decision;
-    if (inspection_backend > 0) {
+    // The synced decision can precede the folded header. An ordinary private
+    // build or retry must not fall back to PREPARED in that interval.
+    if (pinned) {
         decision.key = changelog_pair::activation_key(pair, uid.to_proto());
     }
     RETURN_IF_ERROR(meta->get_snapshot(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, keys, partial,
-                                       &values, pinned != nullptr,
-                                       inspection_backend > 0 ? &decision : nullptr));
+                                       &values, pinned != nullptr, pinned ? &decision : nullptr));
     TabletMetaPB source;
     TabletMetaPB destination;
     RowsetMetaPB rows;
@@ -1259,8 +1270,7 @@ Status TxnManager::_inspect_staged_write(
         !destination.ParseFromString(values[1])) {
         return Status::Aborted("Unreadable staged changelog headers");
     }
-    if (inspection_backend > 0 &&
-        !changelog_pair::project_inspection_owner(decision.value, pair, &source)) {
+    if (pinned && !changelog_pair::project_inspection_owner(decision.value, pair, &source)) {
         return Status::Aborted("Conflicting staged changelog activation decision");
     }
     const bool decoded = pinned ? changelog_pair::StagedWriteSource::visible_rows(
@@ -1288,15 +1298,20 @@ Status TxnManager::_inspect_staged_write(
         observed = Source::capture_base_only(plan, pair, partition_id, path, source, destination,
                                              rows, version);
     } else {
-        // Only the read-only inspection RPC may follow a staged sink across activation.
-        // Never let a build, retry or install target an already published companion.
+        // A published owner permits observation or a detached draft bound to
+        // that exact decision. The private installer still uses capture_ordered.
         if (source.changelog_pair().phase() == ChangelogPairPB::PUBLISHED &&
-            (draft || inspection_backend <= 0 ||
+            ((draft && !handoff) || inspection_backend <= 0 ||
              source.changelog_pair().activation().backend_id() != inspection_backend)) {
             return Status::Aborted("No matching backend for installed changelog inspection");
         }
         observed = Source::capture_visible(plan, pair, partition_id, path, source, destination,
                                            rows, version, commit_tso);
+    }
+    if (handoff &&
+        (!observed || *observed != handoff->source ||
+         handoff->owner.SerializeAsString() != source.changelog_pair().SerializeAsString())) {
+        return Status::Aborted("Installed changelog source or decision changed");
     }
     if (!observed) {
         return Status::Aborted("Unverified staged changelog source for transaction {}", txn_id);
@@ -1336,7 +1351,7 @@ Status TxnManager::_inspect_staged_write(
                    rows.num_rows() <= 0 || visible->num_rows() == 0)) {
         RETURN_IF_ERROR(verify_staged_segments(visible, rows, plan.job_id()));
         if (draft) {
-            // Fence only the unpublished destination while building its files.
+            // Building files must not change either tablet or its visible interval.
             std::shared_lock migration(companion->get_migration_lock(), std::try_to_lock);
             if (!migration || !companion->is_used() ||
                 companion->data_dir()->reach_capacity_limit(visible->data_disk_size())) {
@@ -1361,13 +1376,12 @@ Status TxnManager::_inspect_staged_write(
             visible != base->get_rowset_by_version(Version(version, version))) {
             return Status::Aborted("Staged changelog source changed during inspection");
         }
-        if (inspection_backend > 0) {
-            // A synced decision alone does not establish that the live owner has switched.
-            const auto& live = base->tablet_meta()->changelog_pair();
-            if (!live || live->SerializeAsString() != source.changelog_pair().SerializeAsString() ||
-                base->tablet_meta()->changelog_tablet_id() != source.changelog_tablet_id()) {
-                return Status::Aborted("Staged owner changed during inspection");
-            }
+        // A synced decision alone does not establish that the live owner has switched.
+        const auto& live = base->tablet_meta()->changelog_pair();
+        if (!live || live->SerializeAsString() != source.changelog_pair().SerializeAsString() ||
+            base->tablet_meta()->changelog_tablet_id() != source.changelog_tablet_id() ||
+            (handoff && BackendOptions::get_backend_id() != inspection_backend)) {
+            return Status::Aborted("Staged owner changed during inspection");
         }
         *pinned = std::move(visible);
     }

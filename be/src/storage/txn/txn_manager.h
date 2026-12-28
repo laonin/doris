@@ -309,6 +309,13 @@ public:
         int64_t event_tso;
     };
 
+    // Only a source already observed at its public TSO can be replayed after
+    // activation. Neither this observation nor the draft authorizes installation.
+    struct InstalledSource {
+        const ChangelogPairPB& owner;
+        const changelog_pair::StagedWriteSource& source;
+    };
+
     struct PendingChangelogEvents {
         explicit PendingChangelogEvents(StorageEngine& owner) : engine(owner) {}
         PendingChangelogEvents(const PendingChangelogEvents&) = delete;
@@ -320,6 +327,7 @@ public:
         RowsetSharedPtr events;
         RowsetSharedPtr source;
         std::shared_ptr<const changelog_pair::StagedWriteSource> identity;
+        std::string installed_owner;
         int64_t version = 0;
         int64_t commit_tso = 0;
         int64_t prefix = 0;
@@ -330,7 +338,8 @@ public:
                                          const ChangelogPairPB& pair, TPartitionId partition_id,
                                          int64_t version, int64_t commit_tso,
                                          std::unique_ptr<PendingChangelogEvents>* result,
-                                         const StagedCommitOrder* order = nullptr);
+                                         const StagedCommitOrder* order = nullptr,
+                                         const InstalledSource* handoff = nullptr);
 
     Status install_staged_changelog_events(const PStagedChangelogWrite& plan,
                                            const ChangelogPairPB& pair,
@@ -356,7 +365,8 @@ private:
                                  std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
                                  RowsetSharedPtr* pinned, PendingChangelogEvents* draft = nullptr,
                                  const StagedCommitOrder* order = nullptr,
-                                 bool verify_pending_lsns = false, int64_t inspection_backend = 0);
+                                 bool verify_pending_lsns = false, int64_t inspection_backend = 0,
+                                 const InstalledSource* handoff = nullptr);
 
     using TxnKey = std::pair<int64_t, int64_t>; // partition_id, transaction_id;
 

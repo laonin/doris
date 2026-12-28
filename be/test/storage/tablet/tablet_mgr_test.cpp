@@ -972,7 +972,7 @@ protected:
                                 bool derive = false, bool install = false,
                                 bool leave_private = false, TChangelogDeriveResult* lost = nullptr,
                                 TChangelogInspectResult* ready = nullptr, bool empty_bucket = false,
-                                DeferredPublish* deferred = nullptr);
+                                DeferredPublish* deferred = nullptr, bool installed = false);
 
     // Install through the normal derive path, lose the reply, then compact
     // the real two-segment source into [0,6]. Reopen without a stale index so
@@ -2513,6 +2513,16 @@ TEST_F(ChangelogPairManagerTest, ReusedIdInSecondSegmentRejectsOnlyActivation) {
     check_published_source(false, false, true);
 }
 
+TEST_F(ChangelogPairManagerTest, BuildDetachedEventsForSinkArrivingAfterActivation) {
+    check_published_source(false, false, false, true, false, false, nullptr, nullptr, false,
+                           nullptr, true);
+}
+
+TEST_F(ChangelogPairManagerTest, BuildDetachedEmptyBucketAfterActivation) {
+    check_published_source(false, false, false, true, false, false, nullptr, nullptr, true, nullptr,
+                           true);
+}
+
 TEST_F(ChangelogPairManagerTest, RecoverPrivateEventsAfterBaseCheckpoint) {
     check_published_source(false, false, false, true);
 }
@@ -2808,8 +2818,8 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
                                                       bool derive, bool install, bool leave_private,
                                                       TChangelogDeriveResult* lost,
                                                       TChangelogInspectResult* ready,
-                                                      bool empty_bucket,
-                                                      DeferredPublish* deferred) {
+                                                      bool empty_bucket, DeferredPublish* deferred,
+                                                      bool installed) {
     auto& engine = ExecEnv::GetInstance()->storage_engine().to_local();
     auto service = std::make_shared<BackendService>(engine);
     BackendServiceProcessor processor(service);
@@ -2871,6 +2881,15 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
     Defer restore_id([&] { BackendOptions::set_backend_id(old_backend); });
     BackendOptions::set_backend_id(91);
     index_storage_test::ScopedDebugPoint allow("BackendService.changelog_pair.11.11");
+    const auto prepared = *base->tablet_meta()->changelog_pair();
+    if (installed) {
+        Activation record;
+        ASSERT_NO_FATAL_FAILURE(make_activation(&record, mapping, {5, 5, std::nullopt}));
+        auto activate = op;
+        activate.__set_action(Action::PUBLISH);
+        auto lookup = [&](auto, auto) { return std::make_shared<const Activation>(record); };
+        ASSERT_TRUE(mgr->switch_changelog_pair(activate, lookup).ok());
+    }
     ASSERT_TRUE(prepare_writer(false).ok());
     EXPECT_NE(TStatusCode::OK, round_trip(request).status.status_code);
     auto strict = request;
@@ -2943,6 +2962,71 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
         engine.txn_manager()->set_txn_related_delete_bitmap(
                 456, 73, 101, base->tablet_uid(), true, std::make_shared<DeleteBitmap>(101), {},
                 nullptr);
+    }
+    if (installed) {
+        // The sink froze its PREPARED plan before the switch but arrived on
+        // this backend only after the activation journal had been applied.
+        auto* manager = engine.txn_manager();
+        TabletPublishStatistics stats;
+        std::shared_ptr<TabletTxnInfo> lifetime;
+        auto status = manager->publish_txn(dir->get_meta(), 456, 73, 101, base->tablet_uid(),
+                                           Version(6, 6), &stats, lifetime, 500, nullptr, nullptr);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_TRUE(base->add_inc_rowset(rows).ok());
+        auto visible = request;
+        visible.__set_visible_version(6);
+        visible.__set_commit_tso(500);
+        auto reply = round_trip(visible);
+        ASSERT_TRUE(reply.__isset.observed);
+        ASSERT_EQ(rows->rowset_id().to_string(), reply.rowset_id);
+        std::shared_ptr<const changelog_pair::StagedWriteSource> observed;
+        RowsetSharedPtr pinned;
+        ASSERT_TRUE(manager->inspect_visible_staged_write(received, prepared, 456, 6, 500,
+                                                          &observed, &pinned)
+                            .ok());
+        ASSERT_EQ(rows, pinned);
+        ASSERT_TRUE(observed);
+        const auto owner = *base->tablet_meta()->changelog_pair();
+        ASSERT_EQ(ChangelogPairPB::PUBLISHED, owner.phase());
+        const TxnManager::InstalledSource source {owner, *observed};
+        std::unique_ptr<TxnManager::PendingChangelogEvents> draft;
+        auto build = [&](const TxnManager::InstalledSource* expected) {
+            return manager->build_staged_changelog_events(received, prepared, 456, 6, 500, &draft,
+                                                          nullptr, expected);
+        };
+        EXPECT_FALSE(build(nullptr).ok());
+        auto other = owner;
+        other.mutable_activation()->set_start_tso(499);
+        const TxnManager::InstalledSource wrong {other, *observed};
+        EXPECT_FALSE(build(&wrong).ok());
+        EXPECT_FALSE(draft);
+        status = build(&source);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_TRUE(draft);
+        ASSERT_NO_FATAL_FAILURE(verify_private_events(*draft, staged, empty_bucket));
+        const auto id = draft->events->rowset_id();
+        EXPECT_TRUE(engine.pending_local_rowsets().contains(id));
+        EXPECT_FALSE(build(nullptr).ok());
+        EXPECT_FALSE(build(&wrong).ok());
+        {
+            std::unique_lock lock(base->get_header_lock());
+            base->save_meta();
+        }
+        ASSERT_TRUE(
+                RowsetMetaManager::remove(dir->get_meta(), base->tablet_uid(), rows->rowset_id())
+                        .ok());
+        EXPECT_EQ(reply, round_trip(visible));
+        ASSERT_TRUE(build(&source).ok());
+        ASSERT_EQ(id, draft->events->rowset_id());
+        draft.reset();
+        EXPECT_FALSE(engine.pending_local_rowsets().contains(id));
+        EXPECT_EQ(500, rows->rowset_meta()->commit_tso().start_tso());
+        EXPECT_EQ(102, base->tablet_meta()->changelog_tablet_id());
+        {
+            std::shared_lock lock(staged->get_header_lock());
+            EXPECT_FALSE(staged->get_rowset_by_version(Version(6, 6)));
+        }
+        return;
     }
     auto check_manifest = [&](const TChangelogInspectRequest& read) {
         const auto original = rows->rowset_meta()->get_rowset_pb();
