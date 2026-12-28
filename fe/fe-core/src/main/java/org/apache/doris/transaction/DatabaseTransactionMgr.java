@@ -3262,11 +3262,16 @@ public class DatabaseTransactionMgr {
         });
         // Registration, commit and removal all participate in the activity check.
         // Losing a transaction during this scan defers just the cut, never a write.
-        boolean cutCompatible = job.isAwaitingCut()
+        boolean freezing = job.isAwaitingCut();
+        // After the cut, ask for row-level evidence only for a complete set of
+        // sealed, unversioned streams. A quorum alone cannot protect a later handoff.
+        boolean cutCompatible = (freezing || (job.getFrozenCut() != null && !precommitted.isEmpty()
+                && precommitted.equals(pending.keySet())))
                 && coversPrecommittedReplicas(job, precommitted, probes)
                 && pending.keySet().stream().allMatch(id -> {
                     TransactionState txn = idToRunningTransactionState.get(id);
-                    return txn != null && txn.canCrossChangelogCut(job);
+                    return txn != null && (freezing ? txn.canCrossChangelogCut(job)
+                            : txn.isSealedChangelogStream(job));
                 });
         return new CommitCheck(job, changelogActivity, before, pending, probes, precommitted,
                 publishedSources(job), cutCompatible);

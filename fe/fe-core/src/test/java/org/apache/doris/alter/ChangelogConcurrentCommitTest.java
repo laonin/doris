@@ -2064,6 +2064,93 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void frozenCutRechecksEverySealedStreamReplica() throws Exception {
+        checkSealedStream(true, false);
+    }
+
+    @Test
+    void legacyReplyCannotProveASealedStreamAfterTheCut() throws Exception {
+        checkSealedStream(true, true);
+    }
+
+    @Test
+    void baseQuorumCannotRequestSealedLsnVerification() throws Exception {
+        checkSealedStream(false, false);
+    }
+
+    private void checkSealedStream(boolean complete, boolean legacy) throws Exception {
+        try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
+                FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            Env env = CatalogTestUtil.createTestCatalog();
+            GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+            global.setEditLog(env.getEditLog());
+            Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
+            setupTable(db, table);
+            addSecondPartitionReplicas(table);
+            var prepared = replayPreparation(env, db, table);
+            long id = beginStream(global, db, table, "sealed_crossing");
+            registerBase(global, db, table, id);
+            env.replayChangelogSwitchIntent(prepared.withFrozenCut(500, prepared.getPartitionVersions()));
+            var job = table.getChangelogSwitchIntent();
+            List<TabletCommitInfo> reports = new ArrayList<>();
+            reports.add(new TabletCommitInfo(CatalogTestUtil.testTabletId2, CatalogTestUtil.testBackendId1));
+            reports.add(new TabletCommitInfo(SECOND_TABLET, CatalogTestUtil.testBackendId1));
+            reports.add(new TabletCommitInfo(SECOND_TABLET, CatalogTestUtil.testBackendId2));
+            if (complete) {
+                reports.add(new TabletCommitInfo(SECOND_TABLET, CatalogTestUtil.testBackendId3));
+            }
+            global.preCommitTransaction2PC(db, List.of(table), id, reports, 1000, null);
+            Env leader = Mockito.mock(Env.class);
+            Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
+            Mockito.when(leader.isReady()).thenReturn(true);
+            Mockito.when(leader.isMaster()).thenReturn(true);
+            Mockito.when(leader.getInternalCatalog()).thenReturn(env.getInternalCatalog());
+            List<Long> verified = new ArrayList<>();
+            var sender = new ChangelogStagedSchema.PairSender() {
+                @Override
+                public TStatus send(long backend, TChangelogPairRequest request) {
+                    Assertions.assertEquals(TChangelogPairAction.CATCH_UP, request.getAction());
+                    return new TStatus(TStatusCode.OK);
+                }
+
+                @Override
+                public TChangelogInspectResult inspect(TChangelogInspectRequest request) {
+                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                    Assertions.assertEquals(id, request.getPlan().getWriteTxnId());
+                    Assertions.assertFalse(request.isSetVisibleVersion() || request.isSetCommitTso()
+                            || request.isSetBaseOnly());
+                    long replica = request.getBaseReplicaId();
+                    var observed = request.deepCopy();
+                    if (request.isVerifyPendingLsns()) {
+                        verified.add(replica);
+                        if (legacy && verified.size() == 4) {
+                            observed.unsetVerifyPendingLsns();
+                        }
+                    }
+                    return new TChangelogInspectResult().setStatus(new TStatus(TStatusCode.OK))
+                            .setObserved(observed).setBaseUid(new TUniqueId(1, replica))
+                            .setCompanionUid(new TUniqueId(2, replica)).setLoadId(new TUniqueId(3, id))
+                            .setRowsetId("sealed-" + replica);
+                }
+            };
+            var pass = ChangelogPreparation.resume(leader, table, sender);
+            Assertions.assertNotNull(pass);
+            Assertions.assertNull(pass.activation);
+            Assertions.assertNull(pass.prepareActivation());
+            Assertions.assertEquals(ChangelogWritePlan.CommitStatus.PENDING_WRITES, pass.commitStatus);
+            Assertions.assertFalse(global.inspectChangelogCommits(job).stillClearFor(job));
+            global.commitTransaction2PC(db, List.of(table), id, 1000);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, log.getTransaction(id).getTransactionStatus());
+            Assertions.assertEquals(complete ? 4 : 0, verified.size(), "wrong frozen LSN request count");
+            if (complete) {
+                Assertions.assertEquals(job.getPlacement().getPairs().keySet(), Set.copyOf(verified));
+                Assertions.assertEquals(legacy ? 0 : 4, pass.observedSources);
+            }
+        }
+    }
+
+    @Test
     void quorumOnOnePartitionCommitsBaseButCannotFreezeAnIncompleteReplicaSet() throws Exception {
         checkReplicaCoverage(false);
         checkReplicaCoverage(true);

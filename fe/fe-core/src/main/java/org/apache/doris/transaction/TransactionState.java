@@ -699,7 +699,14 @@ public class TransactionState implements Writable, GsonPostProcessable {
                 && !info.getIdToPartitionCommitInfo().isEmpty() ? id : 0;
     }
 
-    // Only used to choose the provisional cut. A committed transaction already
+    // Only a sealed root stream can be checked as an unversioned handoff candidate.
+    // Read the immutable registration captured at precommit, never the live commit map.
+    boolean isSealedChangelogStream(ChangelogSwitchInfo job) {
+        return transactionStatus == TransactionStatus.PRECOMMITTED && sealedStreamTableId == job.getTableId()
+                && subTxnIds == null && canCrossChangelogCut(job);
+    }
+
+    // A committed transaction at the provisional cut already
     // must be covered by the subsequent table-locked prefix sample. An open sink needs an attachment,
     // not just an observation of the job. It must still prove the events later.
     boolean canCrossChangelogCut(ChangelogSwitchInfo job) {

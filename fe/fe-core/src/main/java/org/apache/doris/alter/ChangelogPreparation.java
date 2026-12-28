@@ -590,7 +590,30 @@ public final class ChangelogPreparation {
 
             @Override
             public TChangelogInspectResult inspect(TChangelogInspectRequest request) throws TException {
-                if (request == null || request.isSetDispatch()) {
+                return inspectSource(request, null);
+            }
+
+            @Override
+            public TChangelogInspectResult inspectSealed(TChangelogInspectRequest request, CommitCheck writers)
+                    throws TException {
+                if (writers == null || job == null || installed != null || request == null || !request.isSetPlan()
+                        || !request.isVerifyPendingLsns()
+                        || !writers.canInspectSealed(job, env.getGlobalTransactionMgr())) {
+                    throw new TException("Missing sealed changelog stream sample");
+                }
+                long txn = request.getPlan().getWriteTxnId();
+                var probe = writers.getProbes().get(txn);
+                if (!writers.isPrecommitted(txn) || probe == null || !probe.toThrift().equals(request.getPlan())
+                        || !probe.getTargets().containsKey(request.getBaseReplicaId())) {
+                    throw new TException("Unreported changelog stream replica");
+                }
+                return inspectSource(request, writers);
+            }
+
+            private TChangelogInspectResult inspectSource(TChangelogInspectRequest request, CommitCheck writers)
+                    throws TException {
+                if (request == null || request.isSetDispatch() || (request.isSetVerifyPendingLsns()
+                        && job != null && job.getFrozenCut() != null && writers == null)) {
                     throw new TException("Invalid changelog inspection");
                 }
                 var grant = new TChangelogEvidenceGrant().setInspection(request.deepCopy());
@@ -758,7 +781,8 @@ public final class ChangelogPreparation {
         }
         if (read.isSetVerifyPendingLsns()) {
             // The exact pending request has no visible version, commit TSO or base-only selector.
-            return read.isVerifyPendingLsns() && job.isAwaitingCut() && derive == null
+            return read.isVerifyPendingLsns() && (job.isAwaitingCut() || job.getFrozenCut() != null)
+                    && installed == null && derive == null
                     && expected.setVerifyPendingLsns(true).equals(read);
         }
         if (job.getFrozenCut() == null) {
@@ -1336,7 +1360,10 @@ public final class ChangelogPreparation {
     // sealed reports on the activation worker, before sampling the clock or taking the table lock.
     private static boolean verifyPendingLsns(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
             CommitCheck writers, ChangelogStagedSchema.PairSender sender) {
-        sender = sender.bind(table, job);
+        boolean frozen = job.getFrozenCut() != null;
+        if (!frozen) {
+            sender = sender.bind(table, job);
+        }
         for (long txn : writers.getPrecommitted()) {
             var probe = writers.getProbes().get(txn);
             if (writers.getPendingWrites().get(txn) != Status.BE_UNVERIFIED
@@ -1347,8 +1374,9 @@ public final class ChangelogPreparation {
             for (var target : probe.getTargets().entrySet()) {
                 // A writer can invalidate this sample while a replica is reading segments.
                 // Stop the worker's remaining RPCs, without delaying the original writer.
-                if (env.getEpoch() != epoch || !writers.canFreeze(job, env.getGlobalTransactionMgr())
-                        || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+                var manager = env.getGlobalTransactionMgr();
+                if (env.getEpoch() != epoch || !(frozen ? writers.canInspectSealed(job, manager)
+                        : writers.canFreeze(job, manager)) || !ChangelogStagedSchema.isCurrent(env, table, job)) {
                     return false;
                 }
                 try {
@@ -1357,7 +1385,9 @@ public final class ChangelogPreparation {
                         return false;
                     }
                     read.setVerifyPendingLsns(true);
-                    if (!ChangelogInspection.matches(read, sender.inspect(read.deepCopy()))) {
+                    var result = frozen ? sender.inspectSealed(read.deepCopy(), writers)
+                            : sender.inspect(read.deepCopy());
+                    if (!ChangelogInspection.matches(read, result)) {
                         return false;
                     }
                 } catch (AnalysisException | TException e) {
@@ -1897,7 +1927,18 @@ public final class ChangelogPreparation {
                 }
             }
         }
-        int sources = ChangelogInspection.inspect(env, table, job, check, sender);
+        // A precommit can span the cut. Require a fresh, complete set of LSN
+        // checks even if the same writer was inspected before freezing the cut.
+        // This observation cannot certify a version or release a pending writer.
+        int sources;
+        if (check.canInspectSealed(job, env.getGlobalTransactionMgr())) {
+            boolean complete = verifyPendingLsns(env, table, job, epoch, check, sender)
+                    && env.getEpoch() == epoch && ChangelogStagedSchema.isCurrent(env, table, job)
+                    && check.canInspectSealed(job, env.getGlobalTransactionMgr());
+            sources = complete ? check.getProbes().values().stream().mapToInt(p -> p.getTargets().size()).sum() : 0;
+        } else {
+            sources = ChangelogInspection.inspect(env, table, job, check, sender);
+        }
         Map<Long, Published> manifest = verification == null ? check.getPublished() : verification.ordered;
         boolean chunked = verification != null && verification.legs > Verification.CHUNK_LEGS;
         int published = chunked || deferHistory ? 0 : ChangelogInspection.inspectPublished(

@@ -825,6 +825,11 @@ public final class ChangelogStagedSchema {
             throw new TException("No staged source inspection endpoint");
         }
 
+        default TChangelogInspectResult inspectSealed(TChangelogInspectRequest request, CommitCheck writers)
+                throws TException {
+            return inspect(request);
+        }
+
         default TChangelogDeriveResult derive(TChangelogDeriveRequest request) throws TException {
             throw new TException("No private changelog derivation endpoint");
         }

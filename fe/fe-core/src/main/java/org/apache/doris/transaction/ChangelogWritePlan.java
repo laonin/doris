@@ -271,6 +271,13 @@ public final class ChangelogWritePlan {
                     && activity.startedFor(job.getTableId()) == before;
         }
 
+        /** Permission to inspect sealed streams only. Keep them pending until final commit or abort. */
+        public boolean canInspectSealed(ChangelogSwitchInfo expected, GlobalTransactionMgrIface manager) {
+            return job == expected && job.getFrozenCut() != null && cutCompatible && !precommitted.isEmpty()
+                    && activity == activityFor(manager, job.getDbId())
+                    && activity.startedFor(job.getTableId()) == before;
+        }
+
         /** Immutable subset of this sample that has finished sending but has no final version yet. */
         public Set<Long> getPrecommitted() {
             return precommitted;
