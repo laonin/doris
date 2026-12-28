@@ -174,6 +174,10 @@ Status OlapMeta::get_snapshot(ColumnFamilyIndex column_family_index,
 }
 
 Status OlapMeta::append_installed_event(const changelog_pair::InstalledAppend& entry) {
+    std::unique_lock worker(_installed_append_lock, std::try_to_lock);
+    if (!worker) {
+        return Status::Aborted("Another installed changelog event is being persisted");
+    }
     int64_t duration_ns = 0;
     rocksdb::Status status;
     {

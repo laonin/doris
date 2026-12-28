@@ -459,6 +459,7 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     const std::string base_key = "tabletmeta_12_17";
     const auto row_key = "rst_0000000000000046-0000000000000050_" + rows.rowset_id_v2();
     const std::string partial_key = "pui_12_5_20";
+    const auto event_key = "rst_0000000000000046-0000000000000051_" + event.rowset_id_v2();
     auto unlinked = base;
     unlinked.set_changelog_tablet_id(0);
     *unlinked.mutable_changelog_pair() = pair;
@@ -506,6 +507,14 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     ASSERT_TRUE(persist().ok());
     ASSERT_TRUE(db->Get({}, base_key, &bytes).ok());
     EXPECT_EQ(unlinked.SerializeAsString(), bytes);
+    ASSERT_TRUE(db->Get({}, valid->child_key, &bytes).ok());
+    EXPECT_EQ(valid->previous, bytes);
+    std::string row_bytes;
+    ASSERT_TRUE(db->Get({}, event_key, &row_bytes).ok());
+    RowsetMetaPB standalone;
+    ASSERT_TRUE(standalone.ParseFromString(row_bytes));
+    ASSERT_TRUE(standalone.has_staged_event());
+    EXPECT_EQ(event.rowset_id_v2(), standalone.rowset_id_v2());
     // Reproduce the recovery sequence: fold the link, then drop its redundant key.
     ASSERT_TRUE(db->Put(sync, base_key, base.SerializeAsString()).ok());
     ASSERT_TRUE(db->Delete(sync, row_key).ok());
@@ -530,6 +539,7 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     // A worker starting for the first time after restart can append as well.
     rocksdb::WriteBatch reset;
     ASSERT_TRUE(reset.Delete(valid->slot_key).ok());
+    ASSERT_TRUE(reset.Delete(event_key).ok());
     ASSERT_TRUE(reset.Put(valid->child_key, valid->previous).ok());
     ASSERT_TRUE(db->Write(sync, &reset).ok());
     ASSERT_TRUE(persist().ok());
@@ -537,6 +547,13 @@ TEST_F(StagedWriteSourceTest, InstalledReceiptSurvivesLostReplyWithoutRewritingB
     EXPECT_TRUE(db->Get({}, row_key, &bytes).IsNotFound());
     ASSERT_TRUE(db->Get({}, valid->slot_key, &bytes).ok());
     EXPECT_EQ(valid->receipt, bytes);
+    // A checkpoint can write its header, then delete the redundant row key.
+    ASSERT_TRUE(db->Put(sync, valid->child_key, valid->next).ok());
+    ASSERT_TRUE(persist().ok());
+    ASSERT_TRUE(db->Put(sync, event_key, "conflict").ok());
+    EXPECT_TRUE(persist().IsAborted());
+    ASSERT_TRUE(db->Delete(sync, event_key).ok());
+    ASSERT_TRUE(persist().ok());
     ASSERT_TRUE(db->Get({}, valid->child_key, &bytes).ok());
     TabletMetaPB restored;
     ASSERT_TRUE(restored.ParseFromString(bytes));
@@ -686,7 +703,10 @@ TEST_F(StagedWriteSourceTest, ReopenWithPrivateNativeAndLateEventsRequiresEveryR
     auto second_late = late(14);
     ASSERT_TRUE(second_late);
     ASSERT_TRUE(db->Put(sync, base_key, base.SerializeAsString()).ok());
-    ASSERT_TRUE(db->Put(sync, child_key, second_late->previous).ok());
+    // No checkpoint of v12 or v13 yet. The native publication and the
+    // first late event are both visible only through their individual keys.
+    const auto child13 = "rst_0000000000000046-0000000000000051_" + child.rowset_id_v2();
+    ASSERT_TRUE(db->Put(sync, child13, child.SerializeAsString()).ok());
     auto save = [&] { return sync_installed(*db, db->DefaultColumnFamily(), *second_late); };
     EXPECT_TRUE(save().IsAborted());
     ASSERT_TRUE(db->Put(sync, key, first_late->receipt).ok());
@@ -710,8 +730,29 @@ TEST_F(StagedWriteSourceTest, ReopenWithPrivateNativeAndLateEventsRequiresEveryR
     ASSERT_TRUE(db->Delete(sync, partial).ok());
     std::string stored;
     ASSERT_TRUE(db->Get({}, child_key, &stored).ok());
-    EXPECT_EQ(second_late->previous, stored);
+    EXPECT_EQ(first_late->previous, stored);
     EXPECT_TRUE(db->Get({}, second_late->slot_key, &stored).IsNotFound());
+    ASSERT_TRUE(db->Delete(sync, child13).ok());
+    EXPECT_TRUE(save().IsAborted());
+    ASSERT_TRUE(db->Put(sync, child13, child.SerializeAsString()).ok());
+    auto newer = companion;
+    auto future_base = source(15);
+    auto extra = derived(future_base);
+    PChangelogGroupBinding future_group;
+    ASSERT_TRUE(bind_group(pair, future_base, extra, &future_group));
+    *extra.mutable_changelog_group() = future_group;
+    publish(extra, 15, 504);
+    auto* future = newer.add_rs_metas();
+    *future = extra;
+    future->set_rowset_id_v2("eventsource14");
+    ASSERT_TRUE(db->Put(sync, child_key, newer.SerializeAsString()).ok());
+    EXPECT_TRUE(save().IsAborted());
+    *future = extra;
+    future->set_txn_id(114);
+    ASSERT_TRUE(db->Put(sync, child_key, newer.SerializeAsString()).ok());
+    EXPECT_TRUE(save().IsAborted());
+    *future = extra;
+    ASSERT_TRUE(db->Put(sync, child_key, newer.SerializeAsString()).ok());
     result = save();
     ASSERT_TRUE(result.ok()) << result.ToString();
     db.reset();
@@ -725,7 +766,13 @@ TEST_F(StagedWriteSourceTest, ReopenWithPrivateNativeAndLateEventsRequiresEveryR
     ASSERT_TRUE(db->Delete(sync, key).ok());
     EXPECT_TRUE(save().IsAborted());
     ASSERT_TRUE(db->Get({}, child_key, &stored).ok());
-    EXPECT_EQ(second_late->next, stored);
+    EXPECT_EQ(newer.SerializeAsString(), stored);
+    const std::string child14 = "rst_0000000000000046-0000000000000051_eventsource14";
+    ASSERT_TRUE(db->Get({}, child14, &stored).ok());
+    RowsetMetaPB final_event;
+    ASSERT_TRUE(final_event.ParseFromString(stored));
+    EXPECT_EQ(14, final_event.start_version());
+    EXPECT_EQ(114, final_event.txn_id());
     db.reset();
     ASSERT_TRUE(rocksdb::DestroyDB(path, options).ok());
 }

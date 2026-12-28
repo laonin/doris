@@ -618,6 +618,11 @@ inline bool verify_installed_event(const ChangelogPairPB& pair, const ChangelogP
     return proof && value == "installed1:" + proof->SerializeAsString();
 }
 
+inline std::string installed_row_key(const PUniqueId& uid, const std::string& id) {
+    return fmt::format("rst_{:016x}-{:016x}_{}", static_cast<uint64_t>(uid.hi()),
+                       static_cast<uint64_t>(uid.lo()), id);
+}
+
 // Pin both kinds of publication to the same RocksDB sequence as the candidate.
 // Entries are indexed by actual rows, never by a potentially corrupt high-water
 // mark. A checkpointed source and an individual key must agree byte for byte.
@@ -675,13 +680,75 @@ public:
             }
             _rows.emplace_back(row, keys->size());
             const auto& uid = cut.base_uid();
-            keys->push_back(fmt::format("rst_{:016x}-{:016x}_{}", static_cast<uint64_t>(uid.hi()),
-                                        static_cast<uint64_t>(uid.lo()), id));
+            keys->push_back(installed_row_key(uid, id));
             keys->push_back(fmt::format("pui_{}_{}_{}", owner.base_tablet_id(), cut.partition_id(),
                                         row->txn_id()));
             keys->push_back(visible_slot(uid, owner, version));
+            keys->push_back(installed_row_key(cut.companion_uid(), row->rowset_id_v2()));
         }
         return expected == next.start_version();
+    }
+
+    // A checkpoint may fold any preceding visible rowsets while a worker is
+    // building the next one. Validate the logical prefix against BOTH sources
+    // at this snapshot. Never reinstall an older tablet header over a writer.
+    bool destination(const TabletMetaPB& expected, const RowsetMetaPB& event,
+                     const std::vector<rocksdb::Status>& status,
+                     const std::vector<std::string>& values, bool* exists) const {
+        TabletMetaPB disk;
+        if (!disk.ParseFromString(values[1]) || disk.inc_rs_metas_size() ||
+            disk.stale_rs_metas_size() || expected.stale_rs_metas_size()) {
+            return false;
+        }
+        TabletMetaPB identity = expected;
+        identity.clear_rs_metas();
+        std::map<int64_t, const RowsetMetaPB*> remaining;
+        for (const auto& row : expected.rs_metas()) {
+            remaining.emplace(row.start_version(), &row);
+        }
+        bool folded = false;
+        for (const auto& row : disk.rs_metas()) {
+            if (!row.has_start_version() || !row.has_end_version() ||
+                row.start_version() > row.end_version()) {
+                return false;
+            }
+            if (row.start_version() > event.start_version()) {
+                if (row.rowset_id_v2() == event.rowset_id_v2() || row.txn_id() == event.txn_id()) {
+                    return false;
+                }
+                continue;
+            }
+            if (row.start_version() == event.start_version()) {
+                if (folded || row.SerializeAsString() != event.SerializeAsString()) {
+                    return false;
+                }
+                folded = true;
+                continue;
+            }
+            auto it = remaining.find(row.start_version());
+            if (it == remaining.end() ||
+                it->second->SerializeAsString() != row.SerializeAsString()) {
+                return false;
+            }
+            remaining.erase(it);
+        }
+        disk.clear_rs_metas();
+        if (identity.SerializeAsString() != disk.SerializeAsString()) {
+            return false;
+        }
+        for (const auto& [prior, index] : _rows) {
+            if (status[index + 3].ok()) {
+                if (values[index + 3] != prior->SerializeAsString()) {
+                    return false;
+                }
+                remaining.erase(prior->start_version());
+            }
+        }
+        if (!remaining.empty() || (status[6].ok() && values[6] != event.SerializeAsString())) {
+            return false;
+        }
+        *exists = folded || status[6].ok();
+        return true;
     }
 
     bool verify(const ChangelogPairPB& owner, const TabletMetaPB& base, const TabletMetaPB& child,
@@ -773,8 +840,10 @@ private:
     std::vector<std::pair<const RowsetMetaPB*, size_t>> _rows;
 };
 
-// Called with exclusive publication and checkpoint access to the companion.
-// The source is observed at a single sequence number, never locked for sync.
+// Only competing late-event workers serialize with each other. Ordinary
+// publishers and checkpointing do not take the worker mutex. The original
+// visible base version identifies its sole writer. Its staged tag excludes
+// a native group for this version. Never hold a tablet write lock for sync.
 // A reboot folds the decision into the base header and removes its separate
 // key. If both exist they must agree. A malformed standalone row is a veto.
 inline rocksdb::Status sync_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
@@ -799,14 +868,14 @@ inline rocksdb::Status sync_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHand
     const auto& plan = original.staged_changelog().plan();
     const auto header =
             fmt::format("tabletmeta_{}_{}", owner.base_tablet_id(), cut.base_schema_hash());
-    const auto row = fmt::format("rst_{:016x}-{:016x}_{}", static_cast<uint64_t>(uid.hi()),
-                                 static_cast<uint64_t>(uid.lo()), original.rowset_id_v2());
+    const auto row = installed_row_key(uid, original.rowset_id_v2());
     const auto partial = fmt::format("pui_{}_{}_{}", owner.base_tablet_id(), cut.partition_id(),
                                      original.txn_id());
     const auto& event = after.rs_metas(after.rs_metas_size() - 1);
+    const auto target = installed_row_key(cut.companion_uid(), event.rowset_id_v2());
     InstalledHistory prior;
-    std::vector<std::string> requested {header, entry.child_key, entry.decision_key, entry.slot_key,
-                                        row,    partial};
+    std::vector<std::string> requested {
+            header, entry.child_key, entry.decision_key, entry.slot_key, row, partial, target};
     if (!prior.collect(owner, before, original, event, &requested)) {
         return rocksdb::Status::Aborted("Invalid installed changelog version sequence");
     }
@@ -854,21 +923,26 @@ inline rocksdb::Status sync_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHand
                                 after, source, event, entry.slot_key, entry.receipt)) {
         return rocksdb::Status::Aborted("Unverified installed changelog rowset");
     }
+    bool exists = false;
+    if (!prior.destination(before, event, status, values, &exists)) {
+        return rocksdb::Status::Aborted("Conflicting installed destination snapshot");
+    }
+    const auto encoded = event.SerializeAsString();
     after.mutable_rs_metas()->RemoveLast();
     if (before.SerializeAsString() != after.SerializeAsString()) {
         return rocksdb::Status::Aborted("Installed changelog append changed prior history");
     }
     if (status[3].ok()) {
-        if (values[3] == entry.receipt && values[1] == entry.next) {
+        if (values[3] == entry.receipt && exists) {
             return rocksdb::Status::OK();
         }
         return rocksdb::Status::Aborted("Conflicting installed changelog receipt");
     }
-    if (values[1] != entry.previous) {
+    if (exists) {
         return rocksdb::Status::Aborted("Installed changelog destination changed");
     }
     rocksdb::WriteBatch batch;
-    auto add = batch.Put(family, entry.child_key, entry.next);
+    auto add = batch.Put(family, target, encoded);
     if (add.ok()) {
         add = batch.Put(family, entry.slot_key, entry.receipt);
     }

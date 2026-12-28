@@ -21,6 +21,7 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -95,6 +96,8 @@ public:
     }
 
 private:
+    // Background handoffs only. No foreground publish waits for this lock.
+    std::mutex _installed_append_lock;
     std::string _root_path;
     // keep order of _db && _handles, we need destroy _handles before _db
     std::unique_ptr<rocksdb::DB, std::function<void(rocksdb::DB*)>> _db;
