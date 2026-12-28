@@ -502,6 +502,71 @@ class ChangelogDisableCheckTest {
     }
 
     @Test
+    void changedBaseTabletIdWithRepairedLinksVetoesDisable() throws Exception {
+        rejectRekeyedPair(305, 205);
+    }
+
+    @Test
+    void changedCompanionIdWithRepairedLinksVetoesDisable() throws Exception {
+        rejectRekeyedPair(105, 405);
+    }
+
+    @Test
+    void replacementIdsOnBothOriginalBucketsVetoDisable() throws Exception {
+        rejectRekeyedPair(305, 405);
+    }
+
+    private void rejectRekeyedPair(long baseId, long companionId) throws Exception {
+        rejectChangedPair(() -> {
+            var part = table.getPartition(5);
+            var base = part.getBaseIndex().getTablet(105);
+            var companion = part.getIndex(16).getTablet(205);
+            clearForRestore(part);
+            base.setTabletId(baseId);
+            companion.setTabletId(companionId);
+            base.setChangelogTabletId(companionId);
+            companion.setChangelogBaseTabletId(baseId);
+            part.getBaseIndex().addTablet(base, null, true);
+            part.getIndex(16).addTablet(companion, null, true);
+            Assertions.assertSame(base, part.getBaseIndex().getTablet(baseId));
+            Assertions.assertSame(companion, part.getIndex(16).getTablet(companionId));
+        });
+    }
+
+    @Test
+    void bucketSnapshotYieldsBeforeReadingAnotherTabletId() throws Exception {
+        var index = table.getPartition(4).getBaseIndex();
+        var first = Mockito.spy(new LocalTablet(104));
+        var last = Mockito.spy(new LocalTablet(105));
+        index.addTablet(first, null, true);
+        index.addTablet(last, null, true);
+        var writer = new CompletableFuture<Void>();
+        AtomicBoolean once = new AtomicBoolean();
+        Mockito.doAnswer(call -> {
+            if (once.compareAndSet(false, true)) {
+                CompletableFuture.runAsync(() -> {
+                    table.writeLock();
+                    table.writeUnlock();
+                    writer.complete(null);
+                });
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!table.hasChangelogLockWaiters() && System.nanoTime() < until) {
+                    Thread.yield();
+                }
+                Assertions.assertTrue(table.hasChangelogLockWaiters());
+            }
+            return call.callRealMethod();
+        }).when(first).getId();
+        Mockito.clearInvocations(last);
+        var failure = Assertions.assertThrows(AnalysisException.class, this::check);
+        Assertions.assertTrue(failure.getMessage().contains("retention scan deferred"), failure.getMessage());
+        writer.get(5, TimeUnit.SECONDS);
+        Mockito.verify(last, Mockito.never()).getId();
+        Assertions.assertTrue(table.hasChangelog());
+        check();
+    }
+
+    @Test
     void unchangedPairSnapshotsStillAllowAnExpiredPeriodToClose() throws Exception {
         table.getPartitions().forEach(this::addLinkedBuckets);
         var closed = simulatedClose();

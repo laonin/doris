@@ -104,10 +104,27 @@ public final class ChangelogDisableCheck {
     private final Map<Long, Partition> partitions = new HashMap<>();
     private final Map<Long, MaterializedIndex> bases = new HashMap<>();
     private final Map<Long, MaterializedIndex> companions = new HashMap<>();
-    // MaterializedIndex publishes immutable bucket lists. Keep their original objects
-    // so an in-place restore cannot replace both ends with a self-consistent new pair.
-    private final Map<Long, List<Tablet>> baseBuckets = new HashMap<>();
-    private final Map<Long, List<Tablet>> companionBuckets = new HashMap<>();
+
+    // The list is immutable, but restore can change a tablet ID on the same object.
+    // Capture both identities so rebuilt, mutually consistent links cannot certify an old cut.
+    private record Buckets(List<Tablet> tablets, long[] ids) {
+        static Buckets capture(OlapTable table, MaterializedIndex index) throws AnalysisException {
+            List<Tablet> tablets = index.getTablets();
+            long[] ids = new long[tablets.size()];
+            for (int i = 0; i < ids.length; i++) {
+                checkScanAvailable(table, false);
+                ids[i] = tablets.get(i).getId();
+            }
+            return new Buckets(tablets, ids);
+        }
+
+        boolean matches(int offset, Tablet current) {
+            return tablets.get(offset) == current && ids[offset] == current.getId();
+        }
+    }
+
+    private final Map<Long, Buckets> baseBuckets = new HashMap<>();
+    private final Map<Long, Buckets> companionBuckets = new HashMap<>();
     private final Map<Long, Long> versions = new HashMap<>();
     private final Map<Long, Long> lastCommits = new HashMap<>();
     // Empty companions can retain an older base TSO. Pin it locally without recording
@@ -176,9 +193,11 @@ public final class ChangelogDisableCheck {
             }
             partitions.put(id, partition);
             companions.put(id, companion);
-            if (!replay) {
-                baseBuckets.put(id, base.getTablets());
-                companionBuckets.put(id, companion.getTablets());
+            // Only the original live preflight supplies the final comparison. Replay
+            // and version-only snapshots need neither the extra memory nor the walk.
+            if (catalogCheck != null) {
+                baseBuckets.put(id, Buckets.capture(table, base));
+                companionBuckets.put(id, Buckets.capture(table, companion));
             }
             Long latest = partition.getTso();
             boolean empty = partition.hasEmptyChangelogPeriod(periodId);
@@ -620,15 +639,15 @@ public final class ChangelogDisableCheck {
             var right = companions.get(id).getTablets();
             var previousLeft = baseBuckets.get(id);
             var previousRight = companionBuckets.get(id);
-            if (left.size() != previousLeft.size() || right.size() != previousRight.size()) {
+            if (left.size() != previousLeft.ids().length || right.size() != previousRight.ids().length) {
                 throw new AnalysisException("Changelog tablet pairing changed in partition " + id);
             }
             for (int i = 0; i < Math.max(left.size(), right.size()); i++) {
                 checkScanAvailable(sourceTable, false);
                 var base = i < left.size() ? left.get(i) : null;
                 var companion = i < right.size() ? right.get(i) : null;
-                if ((base != null && base != previousLeft.get(i))
-                        || (companion != null && companion != previousRight.get(i))) {
+                if ((base != null && !previousLeft.matches(i, base))
+                        || (companion != null && !previousRight.matches(i, companion))) {
                     throw new AnalysisException("Changelog tablet pairing changed in partition " + id);
                 }
                 if ((base == null || (!base.hasChangelogTabletId() && !base.hasChangelogBaseTabletId()))
