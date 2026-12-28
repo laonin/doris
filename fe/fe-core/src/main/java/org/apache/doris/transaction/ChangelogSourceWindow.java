@@ -724,6 +724,9 @@ public final class ChangelogSourceWindow {
         }
     }
 
+    private record NativeHead(Slot slot, TransactionState state) {
+    }
+
     // Merge only the exact next version of every unfinished partition. A missing head
     // blocks the whole merge because it might precede even the smallest known TSO.
     private void enqueue(Index index, TreeMap<Long, Set<Long>> heads, long partition, long through, long previous)
@@ -768,8 +771,25 @@ public final class ChangelogSourceWindow {
         Map<Long, Long> through = new HashMap<>(after);
         TreeMap<Long, Set<Long>> heads = new TreeMap<>();
         long previous = lastTso;
+        Map<Key, NativeHead> bounds = installedCut.isEmpty() ? Map.of() : new HashMap<>();
         for (var entry : through.entrySet()) {
-            enqueue(index, heads, entry.getKey(), entry.getValue(), previous);
+            long partition = entry.getKey();
+            long version = entry.getValue();
+            if (!installedCut.isEmpty() && version < upper.get(partition)) {
+                // A partition that already reported a staged event may now face a native receipt.
+                // It bounds the merge by time but can neither supply an event nor advance a cursor.
+                Key key = new Key(job.getTableId(), partition, version + 1);
+                Slot slot = index.slots.get(key);
+                if (slot != null && slot.deferred) {
+                    var state = index.priorReceipt(job, partition, key.version, slot.tso, retained);
+                    if (state == null || slot.tso <= previous || slot.tso > TSOTimestamp.MAX_REAL_TSO) {
+                        throw new AnalysisException("Invalid native changelog receipt for partition " + partition);
+                    }
+                    bounds.put(key, new NativeHead(slot, state));
+                    continue;
+                }
+            }
+            enqueue(index, heads, partition, version, previous);
         }
         Map<Long, Published> ordered = new LinkedHashMap<>();
         Map<Long, TransactionState> sampled = new HashMap<>();
@@ -824,6 +844,15 @@ public final class ChangelogSourceWindow {
                     throw new AnalysisException("Changelog source changed during lookup for transaction "
                             + entry.getKey());
                 }
+            }
+        }
+        for (var entry : bounds.entrySet()) {
+            Key key = entry.getKey();
+            NativeHead bound = entry.getValue();
+            long tso = bound.slot.tso;
+            if (ordered.size() != 1 || previous >= tso || index.slots.get(key) != bound.slot
+                    || index.priorReceipt(job, key.partition, key.version, tso, retained) != bound.state) {
+                throw new AnalysisException("Missing earlier event or stale receipt for partition " + key.partition);
             }
         }
         return new Batch(ordered, new ChangelogSourceWindow(job, through, upper, previous));

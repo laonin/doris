@@ -2346,9 +2346,14 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 401, true, 2, Recovery.ALTERNATING_IMAGE, 5);
     }
 
+    @Test
+    void recoverOlderCrossPartitionEventBesideANativeReceipt() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.ASYMMETRIC);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
-        INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE
+        INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC
     }
 
     private void checkStreamAfterReplay(boolean sealed, int followups, boolean restart, int delayed) throws Exception {
@@ -2376,7 +2381,8 @@ class ChangelogConcurrentCommitTest {
             boolean checkpointReplay = recovery == Recovery.IMAGE || recovery == Recovery.ALTERNATING_IMAGE;
             boolean twoBehind = alternating || recovery == Recovery.TWO_BEHIND
                     || recovery == Recovery.INTERLEAVED_REBUILD;
-            boolean nativeGap = recovery == Recovery.NATIVE_GAP || twoBehind;
+            boolean nativeGap = recovery == Recovery.NATIVE_GAP || recovery == Recovery.ASYMMETRIC
+                    || twoBehind;
             int lag = twoBehind ? 2 : 1;
             if (mixed) {
                 addSecondPartitionReplicas(table);
@@ -2569,7 +2575,7 @@ class ChangelogConcurrentCommitTest {
                                 alternating ? probeIndex + 1 : delayed, originalSchema,
                                 record.getPrepared(), followups - lag);
                         case STANDARD, MIXED, BURST, IMAGE -> null;
-                        case NATIVE_GAP, TWO_BEHIND, ALTERNATING -> new NativeGap(followups - lag,
+                        case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC -> new NativeGap(followups - lag,
                                 new GapReplay(id, originalSchema,
                                         visibleRecord, following.get(0).getTransactionId(), record.getPrepared(), null),
                                 probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -2614,6 +2620,22 @@ class ChangelogConcurrentCommitTest {
                             Map.of(first.getId(), a + 2, second.getId(), b + 2));
                     Assertions.assertThrows(org.apache.doris.common.AnalysisException.class,
                             () -> owner.readChangelogWindow(record.getPrepared(), next));
+                }
+                if (recovery == Recovery.ASYMMETRIC) {
+                    // One partition has reported the staged event. Its next head is a native receipt.
+                    for (boolean left : List.of(true, false)) {
+                        var partial = Map.of(first.getId(), left ? a + 1 : a, second.getId(), left ? b : b + 1);
+                        var high = Map.of(first.getId(), left ? a + 2 : a + 1, second.getId(), left ? b + 1 : b + 2);
+                        var retry = ChangelogSourceWindow.forHandoff(record.getDecision(), partial, high);
+                        var result = Assertions.assertDoesNotThrow(
+                                () -> owner.readChangelogWindow(record.getPrepared(), retry), "lost partition reply");
+                        Assertions.assertEquals(Set.of(id), result.getOrdered().keySet());
+                        Assertions.assertEquals(upper, result.getOrdered().get(id).getVersions());
+                        Assertions.assertEquals(upper, result.getNext().getAfter());
+                        Assertions.assertFalse(result.getNext().isComplete());
+                        Assertions.assertThrows(org.apache.doris.common.AnalysisException.class,
+                                () -> owner.readChangelogWindow(record.getPrepared(), result.getNext()));
+                    }
                 }
                 if (burst || alternating) {
                     for (int index = 0; index < sealedWriters.size(); index++) {
