@@ -1236,6 +1236,12 @@ public class OlapScanNode extends ScanNode {
             MaterializedIndex index = null;
             Tablet previous = null;
             for (var route : changelogReplicas) {
+                // A large scan must not keep a writer behind the rest of the selected buckets.
+                // This is transient contention, so the same checkpoint can be checked again.
+                if (origin.hasChangelogLockWaiters()) {
+                    throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                            "Cannot verify changelog scan during table change. Retry the query.");
+                }
                 Tablet tablet = route.tablet();
                 // Replica routes for one tablet are consecutive.
                 if (tablet == previous) {

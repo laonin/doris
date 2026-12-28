@@ -84,6 +84,9 @@ import org.mockito.Mockito;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
@@ -1175,6 +1178,64 @@ class ChangelogPeriodTest {
         });
     }
 
+    @Test
+    void reopenedFlinkYieldsToWaitingWriterBeforeDispatch() throws Exception {
+        checkQueuedWriter(false);
+    }
+
+    @Test
+    void reopenedTableStreamYieldsBeforeSerialization() throws Exception {
+        checkQueuedWriter(true);
+    }
+
+    private static void checkQueuedWriter(boolean stream) throws Exception {
+        withReopenedScan(Mockito.spy(recorded()), (table, registry, previous, current, flink) -> {
+            OlapScanNode node = stream ? newReopenedStreamScan(table) : flink;
+            if (stream) {
+                Assertions.assertDoesNotThrow(node::init);
+                node.finalizeForNereids();
+            }
+            var queued = new AtomicBoolean();
+            var finished = new CompletableFuture<Void>();
+            Mockito.doAnswer(call -> {
+                Object partition = call.callRealMethod();
+                if (queued.compareAndSet(false, true)) {
+                    CompletableFuture.runAsync(() -> {
+                        table.writeLock();
+                        table.writeUnlock();
+                    }).whenComplete((unused, failure) -> {
+                        if (failure == null) {
+                            finished.complete(null);
+                        } else {
+                            finished.completeExceptionally(failure);
+                        }
+                    });
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (!table.hasChangelogLockWaiters() && System.nanoTime() < deadline) {
+                        Thread.yield();
+                    }
+                    Assertions.assertTrue(table.hasChangelogLockWaiters());
+                }
+                return partition;
+            }).when(table).getPartition(4L);
+            try {
+                var failure = Assertions.assertThrows(AnalysisException.class, () -> {
+                    if (stream) {
+                        Deencapsulation.invoke(node, "toThrift", new TPlanNode());
+                    } else {
+                        node.getScanRangeLocations(0);
+                    }
+                }, "scan kept the table lock across remaining buckets");
+                Assertions.assertTrue(failure.getMessage().contains("Retry the query"));
+            } finally {
+                Assertions.assertTrue(queued.get());
+                finished.orTimeout(5, TimeUnit.SECONDS).join();
+            }
+            Assertions.assertEquals(2, node.getScanRangeLocations(0).size());
+            Deencapsulation.invoke(node, "toThrift", new TPlanNode());
+        });
+    }
+
     private static void assertStaleDispatch(OlapScanNode node) {
         Assertions.assertAll(
                 () -> assertStale(() -> node.getScanRangeLocations(0)),
@@ -1202,7 +1263,10 @@ class ChangelogPeriodTest {
     }
 
     private static void withReopenedScan(ReopenedScanCheck check) throws Exception {
-        OlapTable table = recorded();
+        withReopenedScan(recorded(), check);
+    }
+
+    private static void withReopenedScan(OlapTable table, ReopenedScanCheck check) throws Exception {
         table.setQualifiedDbName("db");
         var registry = new LocalTabletInvertedIndex();
         var previous = table.getPartition(4).getIndex(20).getTablets().get(1);
