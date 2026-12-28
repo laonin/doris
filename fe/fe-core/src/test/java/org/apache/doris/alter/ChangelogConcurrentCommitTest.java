@@ -2078,8 +2078,27 @@ class ChangelogConcurrentCommitTest {
         checkStreamHandoff(false, true);
     }
 
-    @SuppressWarnings("unchecked")
+    @Test
+    void sealedStreamKeepsItsPrecommitBeforeActivationIsDurable() throws Exception {
+        checkStreamHandoff(false, false, 0);
+    }
+
+    @Test
+    void sealedStreamCommitsOnSuccessorAfterOnlyActivationIsDurable() throws Exception {
+        checkStreamHandoff(false, false, 1);
+    }
+
+    @Test
+    void sealedStreamReplaysOnceWhenBothEntriesAreDurable() throws Exception {
+        checkStreamHandoff(false, false, 2);
+    }
+
     private void checkStreamHandoff(boolean changed, boolean join) throws Exception {
+        checkStreamHandoff(changed, join, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2089,7 +2108,10 @@ class ChangelogConcurrentCommitTest {
             Database db = env.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
             OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId2);
             setupTable(db, table);
-            var prepared = replayPreparation(env, db, table);
+            var initial = buildPreparation(db, table);
+            env.replayChangelogSwitchIntent(initial);
+            env.replayChangelogSwitchIntent(initial.prepared());
+            var prepared = table.getChangelogSwitchIntent();
             long id = beginStream(global, db, table, "cross_cut");
             registerBase(global, db, table, id);
             long be = CatalogTestUtil.testBackendId1;
@@ -2146,6 +2168,8 @@ class ChangelogConcurrentCommitTest {
             Assertions.assertEquals(Set.copyOf(prefixes), Set.copyOf(reads.subList(0, 2)));
             Assertions.assertEquals(Set.copyOf(prefixes), Set.copyOf(reads.subList(2, 4)));
             Config.enable_feature_changelog = true;
+            EditLog.EditLogItem pending = null;
+            String precommit = GsonUtils.GSON.toJson(log.getTransaction(id));
             if (changed) {
                 Assertions.assertNull(pass.prepareActivation());
             } else {
@@ -2161,35 +2185,115 @@ class ChangelogConcurrentCommitTest {
                     Assertions.assertNotNull(accepted);
                     ChangelogActivationDecisionTest.drain(queue, accepted);
                     Assertions.assertTrue(table.hasPendingChangelogIntent());
-                    ChangelogActivationDecisionTest.confirm(accepted);
-                    Assertions.assertNotNull(table.captureChangelogActivation(job.getJobId()));
+                    if (durableCount == null) {
+                        ChangelogActivationDecisionTest.confirm(accepted);
+                        Assertions.assertNotNull(table.captureChangelogActivation(job.getJobId()));
+                    } else {
+                        pending = accepted;
+                    }
                 }
             }
             boolean active = !changed && !join;
             Assertions.assertEquals(active, table.hasChangelog());
-            var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
-            Mockito.when(clock.getTSO()).thenReturn(1000L);
-            var oldClock = env.getTSOService();
-            Deencapsulation.setField(env, "tsoService", clock);
-            try {
-                global.commitTransaction2PC(db, List.of(table), id, 1000);
-            } finally {
-                Deencapsulation.setField(env, "tsoService", oldClock);
-            }
+            commitSealed(env, global, db, table, id);
             var txn = global.getTransactionState(db.getId(), id);
             Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
+            if (durableCount != null) {
+                // The original writer did not need the activation acknowledgement to commit.
+                Assertions.assertNotNull(pending);
+                Assertions.assertTrue(table.hasPendingChangelogIntent());
+                Assertions.assertNull(table.captureChangelogActivation(job.getJobId()));
+                Assertions.assertEquals(1000L, txn.getCommitTSO());
+                var durable = ChangelogActivationDecisionTest.interruptFlush(pending, txn, durableCount);
+                recoverSealedStream(precommit, initial, job, durable);
+                return;
+            }
             finishBase(global, db, table, id);
             if (active) {
-                var source = txn.getPublishedChangelogSource(job);
-                Assertions.assertNotNull(source);
-                Assertions.assertEquals(1000L, source.getCommitTso());
-                Assertions.assertEquals(job.getPartitionVersions().keySet(), source.getVersions().keySet());
-                for (var part : source.getVersions().entrySet()) {
-                    Assertions.assertEquals(job.getPartitionVersions().get(part.getKey()) + 1, part.getValue());
-                }
+                verifySealedSource(job, txn, table, true);
             }
         } finally {
             Config.enable_feature_changelog = enabled;
+        }
+    }
+
+    private void commitSealed(Env env, GlobalTransactionMgr global, Database db, OlapTable table, long id)
+            throws Exception {
+        var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
+        Mockito.when(clock.getTSO()).thenReturn(1000L);
+        var oldClock = env.getTSOService();
+        Deencapsulation.setField(env, "tsoService", clock);
+        try {
+            global.commitTransaction2PC(db, List.of(table), id, 1000);
+        } finally {
+            Deencapsulation.setField(env, "tsoService", oldClock);
+        }
+    }
+
+    private void recoverSealedStream(String precommit, ChangelogSwitchInfo initial, ChangelogSwitchInfo job,
+            List<byte[]> durable) throws Exception {
+        Env successor = CatalogTestUtil.createTestCatalog();
+        Database db = successor.getInternalCatalog().getDbOrMetaException(job.getDbId());
+        OlapTable table = (OlapTable) db.getTableOrMetaException(job.getTableId());
+        setupTable(db, table);
+        var global = (GlobalTransactionMgr) successor.getGlobalTransactionMgr();
+        global.setEditLog(successor.getEditLog());
+        // Restore the original intent, including the creation time and frozen placement.
+        for (var entry : List.of(initial, initial.prepared())) {
+            successor.replayChangelogSwitchIntent(GsonUtils.GSON.fromJson(
+                    GsonUtils.GSON.toJson(entry), ChangelogSwitchInfo.class));
+        }
+        var old = GsonUtils.GSON.fromJson(precommit, TransactionState.class);
+        Assertions.assertEquals(TransactionStatus.PRECOMMITTED, old.getTransactionStatus());
+        long id = old.getTransactionId();
+        global.replayUpsertTransactionState(old);
+        successor.replayChangelogSwitchIntent(GsonUtils.GSON.fromJson(
+                GsonUtils.GSON.toJson(job), ChangelogSwitchInfo.class));
+        Assertions.assertEquals(job.getFrozenCut(), table.getChangelogSwitchIntent().getFrozenCut());
+        long logId = 101;
+        for (byte[] bytes : durable) {
+            var entry = new JournalEntity();
+            entry.readFields(new java.io.DataInputStream(new java.io.ByteArrayInputStream(bytes)));
+            EditLog.loadJournal(successor, logId++, entry);
+        }
+        boolean activated = !durable.isEmpty();
+        Assertions.assertEquals(activated, table.hasChangelog());
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+        var activation = table.captureChangelogActivation(job.getJobId());
+        if (activated) {
+            Assertions.assertNotNull(activation);
+            Assertions.assertEquals(job.getFrozenCut(), activation.getPrepared().getFrozenCut());
+        } else {
+            Assertions.assertNull(activation);
+            Assertions.assertEquals(job.getFrozenCut(), table.getChangelogSwitchIntent().getFrozenCut());
+        }
+        for (var part : job.getPartitionVersions().entrySet()) {
+            var partition = table.getPartition(part.getKey());
+            Assertions.assertEquals(part.getValue(), partition.getVisibleVersion());
+            Assertions.assertEquals(part.getValue() + (durable.size() == 2 ? 1 : 0), partition.getCommittedVersion());
+        }
+        if (durable.size() < 2) {
+            // Only the final 2PC decision was lost. Never resubmit the original load or its tablet reports.
+            Assertions.assertEquals(TransactionStatus.PRECOMMITTED,
+                    global.getTransactionState(db.getId(), id).getTransactionStatus());
+            commitSealed(successor, global, db, table, id);
+        }
+        var txn = global.getTransactionState(db.getId(), id);
+        Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
+        Assertions.assertTrue(txn.getChangelogWriteMappings(id).isEmpty());
+        finishBase(global, db, table, id);
+        verifySealedSource(job, txn, table, activated);
+    }
+
+    private void verifySealedSource(ChangelogSwitchInfo job, TransactionState txn, OlapTable table, boolean active) {
+        var source = txn.getPublishedChangelogSource(job);
+        Assertions.assertNotNull(source);
+        Assertions.assertEquals(active ? 1000L : -1L, source.getCommitTso());
+        Assertions.assertEquals(job.getPartitionVersions().keySet(), source.getVersions().keySet());
+        for (var part : source.getVersions().entrySet()) {
+            Assertions.assertEquals(job.getPartitionVersions().get(part.getKey()) + 1, part.getValue());
+            Assertions.assertEquals(part.getValue(), table.getPartition(part.getKey()).getVisibleVersion());
+            Assertions.assertEquals(part.getValue(), table.getPartition(part.getKey()).getCommittedVersion());
         }
     }
 
