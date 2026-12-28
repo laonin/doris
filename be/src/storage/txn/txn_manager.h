@@ -341,6 +341,14 @@ public:
                                          const StagedCommitOrder* order = nullptr,
                                          const InstalledSource* handoff = nullptr);
 
+    // Called only by a background handoff with an independently observed
+    // installed owner and a still-visible, single-version source.
+    Status install_published_changelog_events(const PStagedChangelogWrite& plan,
+                                              const ChangelogPairPB& pair,
+                                              TPartitionId partition_id, int64_t version,
+                                              int64_t commit_tso, const InstalledSource& handoff,
+                                              PStagedEventReceipt* receipt);
+
     Status install_staged_changelog_events(const PStagedChangelogWrite& plan,
                                            const ChangelogPairPB& pair,
                                            const StagedCommitOrder& order,
@@ -360,13 +368,15 @@ public:
                                 TTabletId tablet_id, TabletUid tablet_uid);
 
 private:
+    struct InstalledSnapshot;
     Status _inspect_staged_write(const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
                                  TPartitionId partition_id, int64_t version, int64_t commit_tso,
                                  std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
                                  RowsetSharedPtr* pinned, PendingChangelogEvents* draft = nullptr,
                                  const StagedCommitOrder* order = nullptr,
                                  bool verify_pending_lsns = false, int64_t inspection_backend = 0,
-                                 const InstalledSource* handoff = nullptr);
+                                 const InstalledSource* handoff = nullptr,
+                                 InstalledSnapshot* snapshot = nullptr);
 
     using TxnKey = std::pair<int64_t, int64_t>; // partition_id, transaction_id;
 

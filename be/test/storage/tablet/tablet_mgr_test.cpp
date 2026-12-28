@@ -3026,6 +3026,83 @@ void ChangelogPairManagerTest::check_published_source(bool history, bool incompl
             std::shared_lock lock(staged->get_header_lock());
             EXPECT_FALSE(staged->get_rowset_by_version(Version(6, 6)));
         }
+        PStagedEventReceipt receipt;
+        auto install = [&](const TxnManager::InstalledSource& expected) {
+            return manager->install_published_changelog_events(received, prepared, 456, 6, 500,
+                                                               expected, &receipt);
+        };
+        EXPECT_FALSE(install(wrong).ok());
+        EXPECT_FALSE(receipt.has_event_rowset_id());
+        auto* sync = SyncPoint::get_instance();
+        const auto enabled = sync->get_enable();
+        Defer restore([&] {
+            if (!enabled) {
+                sync->disable_processing();
+            }
+        });
+        sync->enable_processing();
+        {
+            bool reached = false;
+            SyncPoint::CallbackGuard guard;
+            sync->set_call_back(
+                    "TxnManager::late:after_save",
+                    [&](auto&& args) {
+                        reached = true;
+                        // A missing response leaves the original rowset and the
+                        // publish locks alone. The event is only on disk so far.
+                        std::unique_lock primary(base->get_rowset_update_lock(), std::try_to_lock);
+                        std::unique_lock secondary(staged->get_rowset_update_lock(),
+                                                   std::try_to_lock);
+                        EXPECT_TRUE(primary.owns_lock());
+                        EXPECT_TRUE(secondary.owns_lock());
+                        *try_any_cast_ret<Status>(args) = {Status::IOError("lost late reply"),
+                                                           true};
+                    },
+                    &guard);
+            auto interrupted = install(source);
+            ASSERT_TRUE(reached) << interrupted;
+            ASSERT_FALSE(interrupted.ok());
+            EXPECT_FALSE(receipt.has_event_rowset_id());
+        }
+        {
+            std::shared_lock lock(staged->get_header_lock());
+            EXPECT_FALSE(staged->get_rowset_by_version(Version(6, 6)));
+        }
+        {
+            SyncPoint::CallbackGuard guard;
+            sync->set_call_back(
+                    "TxnManager::late:before_save",
+                    [&](auto&& args) {
+                        ADD_FAILURE() << "Retry must not build or store a second event";
+                        *try_any_cast_ret<Status>(args) = {Status::IOError("duplicate"), true};
+                    },
+                    &guard);
+            auto recovered = install(source);
+            ASSERT_TRUE(recovered.ok()) << recovered;
+            ASSERT_TRUE(receipt.has_event_rowset_id());
+            EXPECT_EQ(500, receipt.event_tso());
+            EXPECT_EQ(6, receipt.version());
+            EXPECT_EQ(rows->rowset_id().to_string(), receipt.source().rowset_id());
+            EXPECT_EQ(rows->num_rows(), receipt.event_rows());
+            EXPECT_EQ(owner.SerializeAsString(), receipt.pair().SerializeAsString());
+            const auto first = receipt.SerializeAsString();
+            RowsetSharedPtr attached;
+            {
+                std::unique_lock lock(staged->get_header_lock());
+                attached = staged->get_rowset_by_version(Version(6, 6));
+                ASSERT_TRUE(attached);
+                EXPECT_EQ(receipt.event_rowset_id(), attached->rowset_id().to_string());
+                staged->save_meta();
+            }
+            ASSERT_TRUE(RowsetMetaManager::remove(dir->get_meta(), staged->tablet_uid(),
+                                                  attached->rowset_id())
+                                .ok());
+            auto folded = install(source);
+            ASSERT_TRUE(folded.ok()) << folded;
+            EXPECT_EQ(first, receipt.SerializeAsString());
+            std::shared_lock lock(base->get_header_lock());
+            EXPECT_EQ(rows, base->get_rowset_by_version(Version(6, 6)));
+        }
         return;
     }
     auto check_manifest = [&](const TChangelogInspectRequest& read) {

@@ -1142,12 +1142,211 @@ Status TxnManager::install_staged_changelog_events(
     }
 }
 
+struct TxnManager::InstalledSnapshot {
+    TabletSharedPtr base;
+    TabletSharedPtr child;
+    TabletMetaPB owner;
+    TabletMetaPB prefix;
+    RowsetMetaPB input;
+    RowsetSharedPtr existing;
+    std::vector<RowsetSharedPtr> pinned;
+
+    // The checkpoint may lag published rows, or already contain a newer
+    // version. Pin only the live prefix. check_installed verifies its exact
+    // contents against the checkpoint and the standalone keys before use.
+    Status pin_prefix(const ChangelogPairPB& pair, int64_t version) {
+        {
+            std::shared_lock lock(child->get_header_lock(), std::try_to_lock);
+            if (!lock || !child->is_used() ||
+                child->tablet_state() != TabletState::TABLET_RUNNING ||
+                !child->is_changelog_tablet() || !child->tablet_meta()->changelog_pair() ||
+                !changelog_pair::same_preparation(*child->tablet_meta()->changelog_pair(), pair) ||
+                !(child->tablet_uid() == prefix.tablet_uid())) {
+                return Status::Aborted("Installed changelog destination changed or busy");
+            }
+            for (const auto& [range, row] : child->rowset_map()) {
+                if (!row || range != row->version()) {
+                    return Status::Aborted("Invalid live changelog version");
+                }
+                if (range.second < version) {
+                    pinned.push_back(row);
+                } else if (range.first <= version) {
+                    if (range.first != version || range.second != version || existing) {
+                        return Status::Aborted("Overlapping installed changelog event");
+                    }
+                    existing = row;
+                }
+            }
+        }
+        prefix.clear_rs_metas();
+        for (const auto& row : pinned) {
+            row->rowset_meta()->to_rowset_pb(prefix.add_rs_metas());
+        }
+        return Status::OK();
+    }
+
+    Status attach(int64_t version, const RowsetMetaPB& saved, RowsetSharedPtr event) const {
+        if (!event) {
+            const auto& id = saved.rowset_id_v2();
+            if (id.size() != 48 || id.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                return Status::Aborted("Invalid recovered changelog rowset id");
+            }
+            auto manifest = std::make_shared<RowsetMeta>();
+            if (!manifest->init_from_pb(saved) || manifest->rowset_id().to_string() != id) {
+                return Status::Aborted("Unusable installed changelog manifest");
+            }
+            RETURN_IF_ERROR(child->create_rowset(manifest, &event));
+        }
+        if (!event ||
+            event->rowset_meta()->get_rowset_pb().SerializeAsString() !=
+                    saved.SerializeAsString() ||
+            !event->check_rowset_segment()) {
+            return Status::Aborted("Installed changelog event or files changed");
+        }
+        // Never hold a publication lock during disk access or segment checks.
+        std::unique_lock publish(child->get_rowset_update_lock(), std::try_to_lock);
+        if (!publish) {
+            return Status::Aborted("Installed changelog publisher busy");
+        }
+        std::unique_lock lock(child->get_header_lock(), std::try_to_lock);
+        if (!lock || !child->is_used() || !child->tablet_meta()->changelog_pair() ||
+            !changelog_pair::same_preparation(*child->tablet_meta()->changelog_pair(),
+                                              prefix.changelog_pair()) ||
+            !(child->tablet_uid() == prefix.tablet_uid())) {
+            return Status::Aborted("Installed changelog destination unavailable");
+        }
+        for (const auto& row : pinned) {
+            if (child->get_rowset_by_version(row->version()) != row) {
+                return Status::Aborted("Installed changelog prefix changed");
+            }
+        }
+        const Version target(version, version);
+        if (existing) {
+            if (child->get_rowset_by_version(target) != existing || existing != event) {
+                return Status::Aborted("Installed changelog event replaced");
+            }
+            return Status::OK();
+        }
+        for (const auto& [range, row] : child->rowset_map()) {
+            if ((range.first <= version && range.second >= version) ||
+                row->rowset_id() == event->rowset_id()) {
+                return Status::Aborted("Installed changelog event already occupied");
+            }
+        }
+        std::vector<RowsetSharedPtr> additions {event};
+        std::vector<RowsetSharedPtr> removals;
+        return child->modify_rowsets(additions, removals);
+    }
+};
+
+Status TxnManager::install_published_changelog_events(const PStagedChangelogWrite& plan,
+                                                      const ChangelogPairPB& pair,
+                                                      TPartitionId partition_id, int64_t version,
+                                                      int64_t commit_tso,
+                                                      const InstalledSource& handoff,
+                                                      PStagedEventReceipt* receipt) {
+    if (!receipt) {
+        return Status::InvalidArgument("Missing installed changelog receipt output");
+    }
+    receipt->Clear();
+    const auto& owner = handoff.owner;
+    const auto backend = BackendOptions::get_backend_id();
+    if (!changelog_pair::valid(pair) || pair.phase() != ChangelogPairPB::PREPARED ||
+        !changelog_pair::matches(pair, owner) || owner.phase() != ChangelogPairPB::PUBLISHED ||
+        !owner.has_activation() || backend <= 0 || owner.activation().backend_id() != backend ||
+        partition_id != owner.activation().partition_id() ||
+        version <= owner.activation().committed() ||
+        version == std::numeric_limits<int64_t>::max() || commit_tso <= 0 ||
+        commit_tso == std::numeric_limits<int64_t>::max()) {
+        return Status::InvalidArgument("Invalid published changelog handoff");
+    }
+
+    auto* manager = _engine.tablet_manager();
+    RETURN_IF_ERROR(manager->register_transition_tablet(pair.base_tablet_id(), "late changelog"));
+    Defer release_base([&] {
+        manager->unregister_transition_tablet(pair.base_tablet_id(), "late changelog");
+    });
+    RETURN_IF_ERROR(
+            manager->register_transition_tablet(pair.companion_tablet_id(), "late changelog"));
+    Defer release_child([&] {
+        manager->unregister_transition_tablet(pair.companion_tablet_id(), "late changelog");
+    });
+    InstalledSnapshot view;
+    std::shared_ptr<const changelog_pair::StagedWriteSource> identity;
+    RowsetSharedPtr source;
+    RETURN_IF_ERROR(_inspect_staged_write(plan, pair, partition_id, version, commit_tso, &identity,
+                                          &source, nullptr, nullptr, false, backend, &handoff,
+                                          &view));
+    RETURN_IF_ERROR(view.pin_prefix(pair, version));
+    const auto path = static_cast<int64_t>(view.base->data_dir()->path_hash());
+    auto* meta = view.base->data_dir()->get_meta();
+    const changelog_pair::InstalledLookup lookup {*identity,  path,        backend,
+                                                  view.owner, view.prefix, view.input};
+    RowsetMetaPB saved;
+    auto status = meta->read_installed_event(lookup, &saved);
+    auto event = view.existing;
+    std::unique_ptr<PendingChangelogEvents> draft;
+    if (status.is<META_KEY_NOT_FOUND>()) {
+        if (event) {
+            return Status::Aborted("Live installed event has no durable receipt");
+        }
+        RETURN_IF_ERROR(build_staged_changelog_events(plan, pair, partition_id, version, commit_tso,
+                                                      &draft, nullptr, &handoff));
+        if (!draft->identity || *draft->identity != *identity || draft->source != source ||
+            !draft->events || !draft->events->check_rowset_segment()) {
+            return Status::Aborted("Installed event derivation changed");
+        }
+        event = draft->events;
+        event->make_visible({version, version}, commit_tso);
+        const auto key = fmt::format("{}{}_{}", HEADER_PREFIX, view.child->tablet_id(),
+                                     view.child->schema_hash());
+        auto append = changelog_pair::prepare_installed_append(
+                pair, owner, *identity, path, backend, view.owner, key,
+                view.prefix.SerializeAsString(), view.input, event->rowset_meta()->get_rowset_pb());
+        if (!append) {
+            return Status::Aborted("Installed event cannot extend this prefix");
+        }
+        TabletMetaPB encoded;
+        if (!encoded.ParseFromString(append->next) || encoded.rs_metas_size() == 0) {
+            return Status::InternalError("Invalid installed event encoding");
+        }
+        const auto& last = encoded.rs_metas(encoded.rs_metas_size() - 1);
+        event->rowset_meta()->set_staged_event(last.staged_event());
+        TEST_SYNC_POINT_RETURN_WITH_VALUE("TxnManager::late:before_save", Status::OK());
+        status = meta->append_installed_event(*append);
+        // After an ambiguous storage error we cannot discard files which
+        // might already belong to a durable event. Retry from the slot.
+        if (status.ok() || status.is<META_PUT_ERROR>()) {
+            draft->events.reset();
+        }
+        RETURN_IF_ERROR(status);
+        TEST_SYNC_POINT_RETURN_WITH_VALUE("TxnManager::late:after_save", Status::OK());
+        RETURN_IF_ERROR(meta->read_installed_event(lookup, &saved));
+    } else {
+        RETURN_IF_ERROR(status);
+    }
+    {
+        std::shared_lock lock(view.base->get_header_lock(), std::try_to_lock);
+        if (!lock || !view.base->is_used() ||
+            view.base->get_rowset_by_version({version, version}) != source ||
+            !view.base->tablet_meta()->changelog_pair() ||
+            view.base->tablet_meta()->changelog_pair()->SerializeAsString() !=
+                    owner.SerializeAsString() ||
+            BackendOptions::get_backend_id() != backend) {
+            return Status::Aborted("Published changelog source changed before attachment");
+        }
+    }
+    RETURN_IF_ERROR(view.attach(version, saved, event));
+    *receipt = saved.staged_event();
+    return Status::OK();
+}
+
 Status TxnManager::_inspect_staged_write(
         const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
         int64_t version, int64_t commit_tso,
         std::shared_ptr<const changelog_pair::StagedWriteSource>* result, RowsetSharedPtr* pinned,
         PendingChangelogEvents* draft, const StagedCommitOrder* order, bool verify_pending_lsns,
-        int64_t inspection_backend, const InstalledSource* handoff) {
+        int64_t inspection_backend, const InstalledSource* handoff, InstalledSnapshot* installed) {
     result->reset();
     const auto txn_id = plan.write_txn_id();
     if (txn_id <= 0 || partition_id <= 0 || !changelog_pair::valid(pair) ||
@@ -1377,6 +1576,13 @@ Status TxnManager::_inspect_staged_write(
             return Status::Aborted("Staged owner changed during inspection");
         }
         *pinned = std::move(visible);
+    }
+    if (installed) {
+        installed->base = std::move(base);
+        installed->child = std::move(companion);
+        installed->owner = std::move(source);
+        installed->prefix = std::move(destination);
+        installed->input = std::move(rows);
     }
     *result = std::make_shared<const changelog_pair::StagedWriteSource>(std::move(*observed));
     return Status::OK();
