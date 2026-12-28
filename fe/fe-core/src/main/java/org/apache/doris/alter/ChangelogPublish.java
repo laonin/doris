@@ -457,11 +457,24 @@ public final class ChangelogPublish {
         // Never advance a replica from the RPC result. Reports must independently show the
         // attached version. A partial delivery is retried with fresh reads of every replica.
         private boolean deliver(GenericPool<BackendService.Client> pool, TransactionState state,
-                Map<Long, TChangelogInspectResult> reads) {
+                Map<Long, TChangelogInspectResult> reads, ChangelogSourceWindow window, Published event)
+                throws AnalysisException {
             var ids = new HashSet<String>();
             reads.values().forEach(source -> ids.add(source.getRowsetId()));
             try {
+                boolean first = true;
                 for (var entry : reads.entrySet()) {
+                    // The caller checked the first leg. Replay can revoke an ordering receipt on a
+                    // different partition during any RPC. Stop before sending the remaining legs.
+                    if (!first) {
+                        var txns = env.getGlobalTransactionMgr();
+                        long txn = state.getTransactionId();
+                        var next = txns.readChangelogWindow(installed.getPrepared(), window);
+                        if (!sameSource(next, txn, event) || txns.getTransactionState(projection.dbId, txn) != state) {
+                            return false;
+                        }
+                    }
+                    first = false;
                     if (!stillPublished()) {
                         return false;
                     }
@@ -531,7 +544,7 @@ public final class ChangelogPublish {
                         || txns.getTransactionState(projection.dbId, txn) != state || !stillPublished()) {
                     return null;
                 }
-                boolean complete = deliver(pool, state, reads);
+                boolean complete = deliver(pool, state, reads, latest, source);
                 if (complete) {
                     // Each RPC checks its own pair. A previous companion can move while
                     // a later RPC is outstanding, even if its old disk is still online.
