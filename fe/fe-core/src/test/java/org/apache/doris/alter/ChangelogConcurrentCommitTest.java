@@ -2424,11 +2424,20 @@ class ChangelogConcurrentCommitTest {
         checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_RESOLUTION_IMAGE);
     }
 
+    @Test
+    void publishInCommitOrderAfterRestoringThreePrecommittedStreams() throws Exception {
+        checkStreamAfterReplay(true, 2, true, 0, Recovery.RETRY_PRECOMMIT_IMAGE);
+    }
+
     private enum Recovery {
         STANDARD, LOSE_SOURCE, PARTIAL, MIXED, BURST, REBUILD, IMAGE, NATIVE_GAP, TWO_BEHIND,
         INTERLEAVED_REBUILD, ALTERNATING, ALTERNATING_IMAGE, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
         RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT, RETRY_TSO, RETRY_RESOLUTION,
-        RETRY_RESOLUTION_IMAGE;
+        RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE;
+
+        boolean restoresImage() {
+            return this == RETRY_RESOLUTION_IMAGE || this == RETRY_PRECOMMIT_IMAGE;
+        }
 
         boolean resolvesStream() {
             return this == RETRY_RESOLUTION || this == RETRY_RESOLUTION_IMAGE;
@@ -2436,7 +2445,7 @@ class ChangelogConcurrentCommitTest {
 
         boolean lateBinding() {
             return this == RETRY_LATE_TABLE || this == RETRY_PRECOMMIT || this == RETRY_TSO
-                    || resolvesStream();
+                    || resolvesStream() || this == RETRY_PRECOMMIT_IMAGE;
         }
 
         boolean writesDuringDelivery() {
@@ -2655,7 +2664,7 @@ class ChangelogConcurrentCommitTest {
                         case STANDARD, MIXED, BURST, IMAGE -> null;
                         case NATIVE_GAP, TWO_BEHIND, ALTERNATING, ASYMMETRIC, RETRY_CATALOG, RETRY_DELIVERY,
                                 RETRY_LEADER, RETRY_BACKEND, RETRY_WRITES, RETRY_LATE_TABLE, RETRY_PRECOMMIT,
-                                RETRY_TSO, RETRY_RESOLUTION, RETRY_RESOLUTION_IMAGE ->
+                                RETRY_TSO, RETRY_RESOLUTION, RETRY_RESOLUTION_IMAGE, RETRY_PRECOMMIT_IMAGE ->
                                 new NativeGap(followups - lag, new GapReplay(id, originalSchema, visibleRecord,
                                         following.get(0).getTransactionId(), record.getPrepared(), null),
                                         probeIndex >= 0 ? following.get(probeIndex).getTransactionId() : 0, 0);
@@ -2780,7 +2789,7 @@ class ChangelogConcurrentCommitTest {
                     checkReceiptBoundary(manager, record.getPrepared(), sampled, id,
                             following.get(0).getTransactionId());
                 }
-                if (recovery == Recovery.RETRY_RESOLUTION_IMAGE) {
+                if (recovery.restoresImage()) {
                     var loaded = (GlobalTransactionMgr) successor.getGlobalTransactionMgr();
                     Assertions.assertNotSame(manager, loaded);
                     manager = loaded;
@@ -2811,6 +2820,10 @@ class ChangelogConcurrentCommitTest {
         var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
         try {
             Deencapsulation.setField(env, "tsoService", clock);
+            if (recovery == Recovery.RETRY_PRECOMMIT_IMAGE) {
+                resumePrecommittedStreams(env, db, table, clock, a, b, after);
+                return;
+            }
             for (int i = 0; i < 2; i++) {
                 var manager = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
                 long time = 1003L + i;
@@ -2892,6 +2905,61 @@ class ChangelogConcurrentCommitTest {
             }
         } finally {
             Deencapsulation.setField(env, "tsoService", original);
+        }
+    }
+
+    private void resumePrecommittedStreams(Env env, Database db, OlapTable table,
+            org.apache.doris.tso.TSOService clock, long a, long b, Map<Long, Long> after) throws Exception {
+        var manager = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
+        var coordinator = new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1);
+        List<Long> streams = new ArrayList<>();
+        var service = new FrontendServiceImpl(null);
+        for (int i = 0; i < 3; i++) {
+            long id = manager.beginTransaction(db.getId(), new ArrayList<>(), "restore_pre_" + i,
+                    coordinator, LoadJobSourceType.BACKEND_STREAMING, 600);
+            streams.add(id);
+            manager.registerWriteSchema(db.getId(), id, plan(db, table, id));
+            var req = new TLoadTxnCommitRequest();
+            req.setTxnId(id);
+            req.setTbls(List.of(table.getName()));
+            List<Table> targets = Deencapsulation.invoke(service, "queryLoadCommitTables", req, db);
+            manager.preCommitTransaction2PC(db, targets, id, mappedReports(table), 1000, null);
+            Assertions.assertEquals(TransactionStatus.PRECOMMITTED,
+                    manager.getTransactionState(db.getId(), id).getTransactionStatus());
+        }
+        var loaded = loadTransactionImage(env, db, table, manager);
+        Deencapsulation.setField(env, "globalTransactionMgr", loaded);
+        Assertions.assertSame(loaded, Env.getCurrentGlobalTransactionMgr());
+        for (long id : streams) {
+            var state = loaded.getTransactionState(db.getId(), id);
+            var original = manager.getTransactionState(db.getId(), id);
+            Assertions.assertNotSame(original, state);
+            Assertions.assertEquals(TransactionStatus.PRECOMMITTED, state.getTransactionStatus());
+            Assertions.assertEquals(original.getChangelogWriteMappings(id), state.getChangelogWriteMappings(id));
+            var late = new TLoadTxnCommitRequest();
+            late.setTxnId(id);
+            late.setTbls(List.of(CatalogTestUtil.testTable1));
+            List<Table> other = Deencapsulation.invoke(service, "queryLoadCommitTables", late, db);
+            Assertions.assertEquals(List.of(db.getTableOrMetaException(CatalogTestUtil.testTableId1)), other);
+            Assertions.assertEquals(List.of(table.getId()), state.getTableIdList());
+        }
+        // Aborting the middle stream must leave both partition versions available to the other two.
+        long canceled = streams.get(1);
+        loaded.abortTransaction2PC(db.getId(), canceled, List.of(table));
+        Assertions.assertEquals(TransactionStatus.ABORTED,
+                loaded.getTransactionState(db.getId(), canceled).getTransactionStatus());
+        Assertions.assertEquals(a, table.getPartition(CatalogTestUtil.testPartitionId2).getVisibleVersion());
+        Assertions.assertEquals(b, table.getPartition(SECOND_PARTITION).getVisibleVersion());
+        // Commit in reverse order while the original derivation response is still unavailable.
+        for (int i = 0; i < 2; i++) {
+            long id = streams.get(i == 0 ? 2 : 0);
+            long time = 1003L + i;
+            Mockito.doReturn(time).when(clock).getTSO();
+            var state = loaded.getTransactionState(db.getId(), id);
+            loaded.commitTransaction2PC(db, db.getTablesOnIdOrderOrThrowException(state.getTableIdList()), id, 1000);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+            finishMapped(loaded, db, table, id, a + i, b + i, false, time, after);
+            Assertions.assertEquals(TransactionStatus.VISIBLE, state.getTransactionStatus());
         }
     }
 
