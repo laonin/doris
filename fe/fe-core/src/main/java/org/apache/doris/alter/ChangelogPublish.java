@@ -427,12 +427,16 @@ public final class ChangelogPublish {
                     }
                     long version = child.getVersion();
                     long high = part.getVisibleVersion();
-                    if (version < replica.continuousThrough || version > high
+                    long committed = part.getCommittedVersion();
+                    if (version < replica.continuousThrough || version > committed || high > committed
                             || visible.getOrDefault(id, high) != high) {
                         return null;
                     }
+                    // A continuous report can reach a committed version before FE visibility.
+                    // Bound it to this snapshot: never consume the invisible leg, or let a
+                    // busy partition stall unrelated visible events merely by reporting early.
                     visible.put(id, high);
-                    after.merge(id, version, Math::min);
+                    after.merge(id, Math.min(version, high), Math::min);
                 } finally {
                     table.readUnlock();
                 }

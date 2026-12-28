@@ -3783,6 +3783,73 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void committedReportOnQuietPartitionCannotBlockVisibleHandoff() throws Exception {
+        handoffWithEarlyReport(false);
+    }
+
+    @Test
+    void committedReportDuringInspectionCannotStarveVisibleHandoff() throws Exception {
+        handoffWithEarlyReport(true);
+    }
+
+    private void handoffWithEarlyReport(boolean duringRead) throws Exception {
+        var pass = new InstalledRecovery();
+        pass.acknowledge = true;
+        var other = pass.table.getPartition(5);
+        var index = other.getIndex(pass.job.getPlacement().getIndexId());
+        var replicas = index.getTablets().get(0).getReplicas();
+        Assertions.assertEquals(51, other.getVisibleVersion());
+        other.setNextVersion(53);
+        Runnable report = () -> replicas.forEach(replica -> replica.updateVersion(52));
+        if (duringRead) {
+            pass.afterRead = report;
+        } else {
+            report.run();
+        }
+        pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertTrue(pass.recovery.lastPass(pass.job).contains("event receipts verified"),
+                "committed report blocked visible event");
+        Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(pass.reads));
+        Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(pass.deliveries));
+        Assertions.assertEquals(51, other.getVisibleVersion());
+        Assertions.assertTrue(replicas.stream().allMatch(replica -> replica.getVersion() == 52));
+
+        // A report beyond the commit range must still invalidate the whole sample.
+        pass.reads.clear();
+        pass.deliveries.clear();
+        pass.afterRead = () -> {};
+        replicas.get(0).updateVersion(53);
+        pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertTrue(pass.reads.isEmpty());
+        Assertions.assertTrue(pass.deliveries.isEmpty());
+    }
+
+    @Test
+    void committedReportCannotSupplyAnInvisibleTransactionLeg() throws Exception {
+        var pass = new InstalledRecovery(true);
+        pass.acknowledge = true;
+        var other = pass.table.getPartition(5);
+        // The second leg has been reported, but the FE still exposes only version 51.
+        other.setVisibleVersionAndTime(51, 123459);
+        var txns = pass.env.getGlobalTransactionMgr();
+        Mockito.doAnswer(call -> {
+            ChangelogSourceWindow cursor = call.getArgument(1);
+            long high = other.getVisibleVersion();
+            Assertions.assertEquals(Map.of(4L, 43L, 5L, high), cursor.getAfter());
+            Assertions.assertEquals(Map.of(4L, 44L, 5L, high), cursor.getUpper());
+            return ChangelogSourceFixture.readRetained(pass.job, cursor, pass.retained);
+        }).when(txns).readChangelogWindow(Mockito.same(pass.job), Mockito.any());
+        pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertTrue(pass.reads.isEmpty());
+        Assertions.assertTrue(pass.deliveries.isEmpty());
+        other.setVisibleVersionAndTime(52, 123462, 502);
+        pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertEquals(4, pass.reads.size());
+        Assertions.assertEquals(pass.job.getPlacement().getPairs().keySet(), Set.copyOf(pass.deliveries));
+        Assertions.assertTrue(pass.recovery.lastPass(pass.job).contains("event receipts verified"));
+    }
+
+    @Test
     void laterCrossPartitionEventCannotBlockTheFirstCompleteHandoff() throws Exception {
         var pass = new InstalledRecovery();
         pass.acknowledge = true;
