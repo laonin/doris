@@ -2097,8 +2097,47 @@ class ChangelogConcurrentCommitTest {
         checkStreamHandoff(changed, join, null);
     }
 
-    @SuppressWarnings("unchecked")
+    @Test
+    void sealedStreamCannotReuseFirstPartitionHistory() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(CatalogTestUtil.testPartitionId2));
+    }
+
+    @Test
+    void sealedStreamCannotReuseSecondPartitionHistory() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(SECOND_PARTITION));
+    }
+
+    @Test
+    void sealedStreamCanCrossAfterDistinctVisibleHistory() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of());
+    }
+
     private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount) throws Exception {
+        checkStreamHandoff(changed, join, durableCount, null);
+    }
+
+    private long publishWhileSealed(Env env, GlobalTransactionMgr global, Database db, OlapTable table,
+            ChangelogSwitchInfo job) throws Exception {
+        var clock = Mockito.mock(org.apache.doris.tso.TSOService.class);
+        Mockito.when(clock.tryAllocateStagedCommitTso(env)).thenReturn(501L);
+        var original = env.getTSOService();
+        Deencapsulation.setField(env, "tsoService", clock);
+        try {
+            long earlier = commitBase(global, db, table, "visible_while_sealed");
+            finishBase(global, db, table, earlier);
+            var source = global.getTransactionState(db.getId(), earlier).getPublishedChangelogSource(job);
+            Assertions.assertNotNull(source);
+            Assertions.assertTrue(source.isBaseOnly());
+            Assertions.assertEquals(501L, source.getEventTso());
+            return earlier;
+        } finally {
+            Deencapsulation.setField(env, "tsoService", original);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount,
+            Set<Long> reusedPartitions) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2120,6 +2159,9 @@ class ChangelogConcurrentCommitTest {
                     new TabletCommitInfo(SECOND_TABLET, be)), 1000, null);
             env.replayChangelogSwitchIntent(prepared.withFrozenCut(500, prepared.getPartitionVersions()));
             var job = table.getChangelogSwitchIntent();
+            boolean collision = reusedPartitions != null && !reusedPartitions.isEmpty();
+            long earlier = reusedPartitions == null ? -1 : publishWhileSealed(env, global, db, table, job);
+            var history = new ArrayList<Long>();
             Env leader = Mockito.mock(Env.class);
             Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
             Mockito.when(leader.isReady()).thenReturn(true);
@@ -2147,6 +2189,18 @@ class ChangelogConcurrentCommitTest {
             Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
                 TChangelogInspectRequest read = call.getArgument(0);
                 Assertions.assertEquals(read, handoffReply(peer, read.getDispatch()).getInspection());
+                if (read.isSetVisibleVersion()) {
+                    Assertions.assertEquals(earlier, read.getPlan().getWriteTxnId());
+                    Assertions.assertEquals(job.getPartitionVersions().get(read.getPartitionId()) + 1,
+                            read.getVisibleVersion());
+                    var copy = read.deepCopy();
+                    copy.unsetDispatch();
+                    long leg = read.getBaseReplicaId();
+                    String label = reusedPartitions.contains(read.getPartitionId()) ? "pending-" : "visible-";
+                    return new TChangelogInspectResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(copy)
+                            .setBaseUid(new TUniqueId(1, leg)).setCompanionUid(new TUniqueId(2, leg))
+                            .setLoadId(new TUniqueId(3, earlier)).setRowsetId(label + leg);
+                }
                 Assertions.assertTrue(read.isVerifyPendingLsns());
                 Assertions.assertEquals(id, read.getPlan().getWriteTxnId());
                 Assertions.assertFalse(read.isSetCommitTso() || read.isSetVisibleVersion());
@@ -2159,19 +2213,37 @@ class ChangelogConcurrentCommitTest {
                         .setBaseUid(new TUniqueId(1, replica)).setCompanionUid(new TUniqueId(2, replica))
                         .setLoadId(new TUniqueId(3, id)).setRowsetId(rowset);
             });
+            Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> {
+                TChangelogDeriveRequest derive = call.getArgument(0);
+                Assertions.assertEquals(derive, handoffReply(peer, derive.getDispatch()).getDerivation());
+                Assertions.assertEquals(501L, derive.getEventTso());
+                var read = derive.getSource().getObserved();
+                Assertions.assertEquals(earlier, read.getPlan().getWriteTxnId());
+                long replica = read.getBaseReplicaId();
+                history.add(replica);
+                var observed = derive.deepCopy();
+                observed.unsetDispatch();
+                return new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(observed)
+                        .setEventRows(1).setEventRowsetId("event-" + replica);
+            });
             var pass = ChangelogPreparation.resume(leader, table, ChangelogPreparation.client(leader, pool));
             Assertions.assertNotNull(pass);
             Assertions.assertEquals(ChangelogWritePlan.CommitStatus.PENDING_WRITES, pass.commitStatus);
             Assertions.assertEquals(TransactionStatus.PRECOMMITTED, log.getTransaction(id).getTransactionStatus());
-            Assertions.assertEquals(job.getPlacement().getPairs().keySet(), Set.copyOf(prefixes));
-            Assertions.assertEquals(4, reads.size(), "missing sealed stream reread");
-            Assertions.assertEquals(Set.copyOf(prefixes), Set.copyOf(reads.subList(0, 2)));
-            Assertions.assertEquals(Set.copyOf(prefixes), Set.copyOf(reads.subList(2, 4)));
+            var replicas = job.getPlacement().getPairs().keySet();
+            Assertions.assertEquals(earlier == -1 ? replicas : Set.of(), Set.copyOf(prefixes));
+            Assertions.assertEquals(earlier == -1 ? Set.of() : replicas, Set.copyOf(history));
+            Assertions.assertEquals(replicas, Set.copyOf(reads.subList(0, 2)));
             Config.enable_feature_changelog = true;
+            if (!collision) {
+                Assertions.assertEquals(4, reads.size(), "missing sealed stream reread");
+                Assertions.assertEquals(replicas, Set.copyOf(reads.subList(2, 4)));
+            }
             EditLog.EditLogItem pending = null;
             String precommit = GsonUtils.GSON.toJson(log.getTransaction(id));
-            if (changed) {
-                Assertions.assertNull(pass.prepareActivation());
+            if (changed || collision) {
+                Assertions.assertNull(pass.prepareActivation(), collision
+                        ? "reused pending rowset was accepted" : "changed rowset was accepted");
             } else {
                 var detached = pass.prepareActivation();
                 Assertions.assertNotNull(detached);
@@ -2193,7 +2265,7 @@ class ChangelogConcurrentCommitTest {
                     }
                 }
             }
-            boolean active = !changed && !join;
+            boolean active = !changed && !join && !collision;
             Assertions.assertEquals(active, table.hasChangelog());
             commitSealed(env, global, db, table, id);
             var txn = global.getTransactionState(db.getId(), id);
@@ -2209,8 +2281,8 @@ class ChangelogConcurrentCommitTest {
                 return;
             }
             finishBase(global, db, table, id);
-            if (active) {
-                verifySealedSource(job, txn, table, true);
+            if (active || collision) {
+                verifySealedSource(job, txn, table, active, earlier == -1 ? 1 : 2);
             }
         } finally {
             Config.enable_feature_changelog = enabled;
@@ -2282,16 +2354,17 @@ class ChangelogConcurrentCommitTest {
         Assertions.assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
         Assertions.assertTrue(txn.getChangelogWriteMappings(id).isEmpty());
         finishBase(global, db, table, id);
-        verifySealedSource(job, txn, table, activated);
+        verifySealedSource(job, txn, table, activated, 1);
     }
 
-    private void verifySealedSource(ChangelogSwitchInfo job, TransactionState txn, OlapTable table, boolean active) {
+    private void verifySealedSource(ChangelogSwitchInfo job, TransactionState txn, OlapTable table, boolean active,
+            int advances) {
         var source = txn.getPublishedChangelogSource(job);
         Assertions.assertNotNull(source);
         Assertions.assertEquals(active ? 1000L : -1L, source.getCommitTso());
         Assertions.assertEquals(job.getPartitionVersions().keySet(), source.getVersions().keySet());
         for (var part : source.getVersions().entrySet()) {
-            Assertions.assertEquals(job.getPartitionVersions().get(part.getKey()) + 1, part.getValue());
+            Assertions.assertEquals(job.getPartitionVersions().get(part.getKey()) + advances, part.getValue());
             Assertions.assertEquals(part.getValue(), table.getPartition(part.getKey()).getVisibleVersion());
             Assertions.assertEquals(part.getValue(), table.getPartition(part.getKey()).getCommittedVersion());
         }

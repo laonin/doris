@@ -2215,7 +2215,10 @@ public final class ChangelogPreparation {
                         break;
                     }
                     if (!moved && stableSample(env, table, job, epoch, finalCheck, sealed)) {
-                        if (sealed != null && !sealed.confirm(env, table, job, epoch, sender, evidence)) {
+                        // A single-page pass has not yet indexed the visible base rowsets. Include
+                        // them before comparing pending streams, as the chunked path already does.
+                        if (sealed != null && (!evidence.fold(cut)
+                                || !sealed.confirm(env, table, job, epoch, sender, evidence))) {
                             break;
                         }
                         var attempt = finishActivation(env, table, job, staged, epoch, finalCheck, cut,
