@@ -52,6 +52,7 @@
 #include "common/config.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "exec/sink/autoinc_buffer.h"
 #include "exprs/function/dictionary_factory.h"
 #include "io/fs/connectivity/storage_connectivity_tester.h"
 #include "io/fs/local_file_system.h"
@@ -61,6 +62,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/runtime_profile.h"
+#include "runtime/thread_context.h"
 #include "service/http/http_client.h"
 #include "storage/data_dir_info.h"
 #include "storage/olap_common.h"
@@ -828,6 +830,9 @@ static Status inspect_changelog_source(TxnManager& manager, const TChangelogInsp
     pair.set_schema_hash(req.schema_hash);
     pair.set_start_version(req.start_version);
 
+    // Thrift workers have no query task. Opening a staged segment still needs a
+    // thread context for local scan accounting, including during recovery.
+    SCOPED_INIT_THREAD_CONTEXT();
     std::shared_ptr<const changelog_pair::StagedWriteSource> source;
     RowsetSharedPtr pinned;
     PStagedEventReceipt recovered;
@@ -898,7 +903,7 @@ static Status inspect_changelog_source(TxnManager& manager, const TChangelogInsp
                                                       companion, &owner));
             RETURN_IF_ERROR(manager.install_published_changelog_events(
                     plan, pair, req.partition_id, req.visible_version, req.commit_tso,
-                    TxnManager::InstalledSource {owner, *source}, &receipt));
+                    TxnManager::InstalledSource {owner, *source, true}, &receipt));
         } else if (recovered.has_event_rowset_id()) {
             receipt = std::move(recovered);
         } else {
@@ -1118,6 +1123,7 @@ void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPair
                 client->lookupChangelogReplica(answer, ask);
             });
         };
+        SCOPED_INIT_THREAD_CONTEXT();
         changelog_pair::apply_publication(*_engine.tablet_manager(), *_exec_env->cluster_info(),
                                           request, fetch)
                 .to_thrift(&result);
@@ -1150,9 +1156,18 @@ void BackendService::switch_changelog_pair(TStatus& result, const TChangelogPair
             client->lookupChangelogPreparation(grant, ask);
         });
     };
-    changelog_pair::apply_preparation(*_engine.tablet_manager(),
-                                      _exec_env ? _exec_env->cluster_info() : nullptr, request, fetch)
-            .to_thrift(&result);
+    auto status = changelog_pair::apply_preparation(
+            *_engine.tablet_manager(), _exec_env ? _exec_env->cluster_info() : nullptr, request, fetch);
+    status.to_thrift(&result);
+    if (status.ok() && request.action == TChangelogPairAction::PREPARE &&
+        request.companion.__isset.table_id && request.companion.table_id > 0) {
+        // Only an accepted local pair can prime the sender. A cold first 2PC load may
+        // otherwise finish before the asynchronous range arrives. Never consume an ID
+        // or wait for FE here. A grant still requires the durable PREPARED job.
+        std::vector<int64_t> unused;
+        GlobalAutoIncBuffers::GetInstance()->try_staged_lsns(
+                request.dispatch_db_id, request.companion.table_id, request.job_id, 0, &unused);
+    }
 #endif
 }
 

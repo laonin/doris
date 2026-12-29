@@ -18,13 +18,28 @@
 #pragma once
 
 #include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "storage/tablet/changelog_suffix.h"
+#include "storage/tablet/staged_rowset.h"
 
 namespace doris::changelog_pair {
+
+// A precommitted staged writer has one base key and no event yet. Keep its
+// exact disk manifest and a plan allocated once per registration. Holding the
+// latter across observations also detects a byte-identical re-registration.
+struct PendingStagedSources {
+    struct Source {
+        std::shared_ptr<const PStagedChangelogWrite> plan;
+        std::string manifest;
+        bool operator==(const Source&) const = default;
+    };
+    std::map<int64_t, Source> rows;
+};
 
 // COMMITTED groups do not extend the visible interval. They are admissible
 // only when both individual keys agree with the exact live transaction snapshot.
@@ -33,7 +48,7 @@ class ActivationPending {
 public:
     using Groups = std::map<int64_t, PChangelogGroupBinding>;
 
-    bool begin(Groups groups, const ChangelogPairPB& owner) {
+    bool begin(Groups groups, const ChangelogPairPB& owner, PendingStagedSources staged = {}) {
         const auto& cut = owner.activation();
         if (owner.phase() != ChangelogPairPB::PUBLISHED || !owner.has_activation()) {
             return false;
@@ -49,6 +64,24 @@ public:
                 return false;
             }
         }
+        if (!staged.rows.empty()) {
+            auto prepared = owner;
+            prepared.clear_activation();
+            prepared.set_phase(ChangelogPairPB::PREPARED);
+            if (!suffix_detail::valid_cut(prepared, cut)) {
+                return false;
+            }
+            for (const auto& [txn, source] : staged.rows) {
+                RowsetMetaPB row;
+                if (txn <= 0 || groups.contains(txn) || !source.plan ||
+                    !row.ParseFromString(source.manifest) || !row.IsInitialized() ||
+                    !valid_staged(txn, *source.plan, row, owner) ||
+                    !_ids.insert(row.rowset_id_v2()).second) {
+                    return false;
+                }
+            }
+        }
+        _staged = std::move(staged);
         _db = cut.db_id();
         _base_index = cut.base_index_id();
         _child_index = cut.companion_index_id();
@@ -58,12 +91,53 @@ public:
     }
 
     bool disjoint(const RowsetMetaPB& row) const {
-        return !_groups.contains(row.txn_id()) && !_ids.contains(row.rowset_id_v2()) &&
+        return !_groups.contains(row.txn_id()) && !_staged.rows.contains(row.txn_id()) &&
+               !_ids.contains(row.rowset_id_v2()) &&
                (!row.has_staged_event() ||
                 !_ids.contains(row.staged_event().source().rowset_id()));
     }
 
+    // A delayed prepared writer can become visible at the first version after
+    // the installed cut. Identify its source against a separate FE observation.
+    // This is never a paired row or a receipt. Do not insert it into the visible
+    // suffix, consume a pending registration or advance any reader.
+    bool matches_first_handoff(const ChangelogPairPB& prepared,
+                               const ChangelogPairPB::Activation& cut,
+                               const PStagedChangelogWrite& expected, int64_t version,
+                               int64_t commit_tso, const RowsetMetaPB& row) const {
+        return version > 0 && version - 1 == cut.committed() &&
+               matches_delayed_source(prepared, cut, expected, version, commit_tso, row);
+    }
+
+private:
+    friend class ActivationTail;
+
+    bool matches_delayed_source(const ChangelogPairPB& prepared,
+                                const ChangelogPairPB::Activation& cut,
+                                const PStagedChangelogWrite& expected, int64_t version,
+                                int64_t commit_tso, const RowsetMetaPB& row) const {
+        constexpr auto sentinel = std::numeric_limits<int64_t>::max();
+        if (!suffix_detail::valid_cut(prepared, cut) || version <= 0 || version == sentinel ||
+            version <= cut.committed() || commit_tso < cut.start_tso() ||
+            commit_tso == sentinel || (cut.has_last_event_tso() && commit_tso <= cut.last_event_tso()) ||
+            !row.IsInitialized() || !row.has_rowset_state() || row.rowset_state() != VISIBLE ||
+            !row.has_start_version() || !row.has_end_version() || row.start_version() != version ||
+            row.end_version() != version || !row.has_commit_tso() ||
+            !row.commit_tso().has_start_tso() || !row.commit_tso().has_end_tso() ||
+            row.commit_tso().start_tso() != commit_tso || row.commit_tso().end_tso() != commit_tso ||
+            row.txn_id() <= 0 || !disjoint(row)) {
+            return false;
+        }
+        return same_staged_source(row.txn_id(), expected, row, prepared, cut);
+    }
+
+public:
     bool add(const RowsetMetaPB& row, bool child) {
+        auto s = _staged.rows.find(row.txn_id());
+        if (s != _staged.rows.end()) {
+            return !child && row.IsInitialized() && row.SerializeAsString() == s->second.manifest &&
+                   _staged_seen.insert(row.txn_id()).second;
+        }
         auto i = _groups.find(row.txn_id());
         if (i == _groups.end() || !row.IsInitialized() || !row.has_changelog_group() ||
             row.has_source_tablet_id() || row.has_source_rowset_id() ||
@@ -76,7 +150,10 @@ public:
         return (child ? _right : _left).insert(row.txn_id()).second;
     }
 
-    bool confirm(const Groups& current) const {
+    bool confirm(const Groups& current, const PendingStagedSources& staged = {}) const {
+        if (_staged_seen.size() != _staged.rows.size() || staged.rows != _staged.rows) {
+            return false;
+        }
         if (_left.size() != _groups.size() || _right.size() != _groups.size() ||
             current.size() != _groups.size()) {
             return false;
@@ -91,6 +168,36 @@ public:
     }
 
 private:
+    static bool valid_staged(int64_t txn, const PStagedChangelogWrite& plan,
+                             const RowsetMetaPB& row, const ChangelogPairPB& owner) {
+        return row.has_rowset_state() && row.rowset_state() == COMMITTED &&
+               !row.has_start_version() && !row.has_end_version() &&
+               same_staged_source(txn, plan, row, owner, owner.activation());
+    }
+
+    static bool same_staged_source(int64_t txn, const PStagedChangelogWrite& plan,
+                                   const RowsetMetaPB& row, const ChangelogPairPB& owner,
+                                   const ChangelogPairPB::Activation& cut) {
+        return plan.IsInitialized() && plan.write_txn_id() == txn && plan.job_id() == owner.job_id() &&
+               plan.target_period_id() == owner.period_id() && plan.has_source_period_id() &&
+               plan.source_period_id() == cut.source_period_id() && plan.db_id() == cut.db_id() &&
+               plan.table_id() == cut.table_id() && plan.source_index_id() == cut.base_index_id() &&
+               plan.companion_index_id() == cut.companion_index_id() && plan.has_schema_version() &&
+               plan.mapping().SerializeAsString() == cut.mapping().SerializeAsString() &&
+               !row.is_recycled() && !row.has_staged_publish() &&
+               !row.has_source_tablet_id() && !row.has_source_rowset_id() &&
+               row.has_rowset_id() && !row.rowset_id_v2().empty() && row.txn_id() == txn &&
+               row.db_id() == cut.db_id() && row.table_id() == cut.table_id() &&
+               row.partition_id() == cut.partition_id() && row.index_id() == cut.base_index_id() &&
+               row.tablet_id() == owner.base_tablet_id() && row.has_tablet_uid() &&
+               same_id(row.tablet_uid(), cut.base_uid()) && row.has_tablet_schema_hash() &&
+               row.tablet_schema_hash() == cut.base_schema_hash() && row.has_load_id() &&
+               (!row.has_schema_version() || row.schema_version() == plan.schema_version()) &&
+               matches_staged_rowset(plan, row);
+    }
+
+    PendingStagedSources _staged;
+    std::set<int64_t> _staged_seen;
     int64_t _db = 0;
     int64_t _base_index = 0;
     int64_t _child_index = 0;
@@ -130,6 +237,92 @@ public:
             return true;
         }
         return individual && same_row(i->second, row);
+    }
+
+    // Diagnostic only. The caller supplies the original FE cut, an independently
+    // retained writer plan, a verified child prefix, and all other rows from the
+    // same stable observation. A gap is never proof of delivery or publication.
+    enum class HandoffObservation { REJECTED, MISSING_FIRST_EVENT };
+
+    template <class Lookup>
+    HandoffObservation inspect_first_handoff(const ChangelogPairPB& prepared,
+                                             const ChangelogPairPB::Activation& cut,
+                                             const PStagedChangelogWrite& expected,
+                                             int64_t version, int64_t commit_tso, int64_t end,
+                                             const RowsetMetaPB& first, const TabletMetaPB& prefix,
+                                             Lookup&& lookup) const {
+        constexpr auto rejected = HandoffObservation::REJECTED;
+        constexpr auto sentinel = std::numeric_limits<int64_t>::max();
+        if (_cut != cut.committed() || first.is_changelog() || first.has_changelog_group() ||
+            first.has_staged_event() ||
+            !_pending.matches_delayed_source(prepared, cut, expected, version, commit_tso, first) ||
+            end < version || end == sentinel || _base.size() != _child.size() ||
+            static_cast<uint64_t>(end - _cut - 1) != _base.size() ||
+            !prefix.has_changelog_pair() || !matches(prepared, prefix.changelog_pair()) ||
+            prefix.changelog_pair().phase() != ChangelogPairPB::PREPARED ||
+            prefix.changelog_pair().has_activation() ||
+            prefix.tablet_id() != prepared.companion_tablet_id() ||
+            !same_id(prefix.tablet_uid(), cut.companion_uid())) {
+            return rejected;
+        }
+        // Storage errors are distinct from a confirmed absence.
+        std::optional<std::string> value;
+        if (!lookup(visible_slot(first, prepared), &value) || value) {
+            return rejected;
+        }
+        std::set<int64_t> txns {first.txn_id()};
+        std::set<std::string> ids {first.rowset_id_v2()};
+        for (const auto& row : prefix.rs_metas()) {
+            if (!row.has_end_version() || row.end_version() > _cut ||
+                !ids.insert(row.rowset_id_v2()).second ||
+                (row.has_staged_event() &&
+                 (!txns.insert(row.txn_id()).second ||
+                  !ids.insert(row.staged_event().source().rowset_id()).second))) {
+                return rejected;
+            }
+        }
+        auto previous = cut.has_last_event_tso() ? cut.last_event_tso() : cut.start_tso() - 1;
+        const auto mapping = cut.mapping().SerializeAsString();
+        // Ordinary native groups may have committed between the FE decision and
+        // the first delayed source. Require both legs and a durable slot at every
+        // such version. Never advance the cut or use a replica watermark instead.
+        for (auto v = _cut + 1; v <= end; ++v) {
+            if (v == version) {
+                if (commit_tso <= previous) {
+                    return rejected;
+                }
+                previous = commit_tso;
+                continue;
+            }
+            auto left = _base.find(v);
+            auto it = _child.find(v);
+            if (left == _base.end() || it == _child.end()) {
+                return rejected;
+            }
+            const auto& base = left->second;
+            if (!visible_detail::valid_rows(base, it->second)) {
+                return rejected;
+            }
+            const auto& child = it->second;
+            const auto& group = base.changelog_group();
+            const auto tso = base.commit_tso().start_tso();
+            if (tso <= previous || tso == sentinel || !matches(prepared, group.prepared()) ||
+                !txns.insert(base.txn_id()).second || !ids.insert(base.rowset_id_v2()).second ||
+                !ids.insert(child.rowset_id_v2()).second ||
+                !suffix_detail::visible_half(base, prepared, cut, group, tso, false) ||
+                !suffix_detail::visible_half(child, prepared, cut, group, tso, true)) {
+                return rejected;
+            }
+            value.reset();
+            PendingPublishInfoPB proof;
+            if (!lookup(visible_detail::key(base), &value) || !value ||
+                !visible_detail::decode(base, child, *value, &proof) ||
+                proof.changelog_column_mappings().SerializeAsString() != mapping) {
+                return rejected;
+            }
+            previous = tso;
+        }
+        return HandoffObservation::MISSING_FIRST_EVENT;
     }
 
     // The private prefix must still satisfy all old checks. In particular

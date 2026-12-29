@@ -111,6 +111,7 @@
 #include "storage/storage_engine.h"
 #include "storage/storage_policy.h"
 #include "storage/tablet/base_tablet.h"
+#include "storage/tablet/changelog_pair.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
@@ -593,6 +594,12 @@ Status Tablet::modify_rowsets(std::vector<RowsetSharedPtr>& to_add,
 
     if (check_delete) {
         for (auto&& rs : to_delete) {
+            // PREPARE may have arrived after compaction picked its input. Recheck
+            // under the same header lock, before replacing even a single rowset.
+            if (changelog_pair::protects_prepared_source(_tablet_meta->changelog_pair(),
+                                                         tablet_id(), rs->end_version())) {
+                return Status::Aborted("Compaction would replace a prepared changelog source");
+            }
             if (auto it = _rs_version_map.find(rs->version()); it == _rs_version_map.end()) {
                 return Status::Error<DELETE_VERSION_ERROR>(
                         "try to delete not exist version {} from {}", rs->version().to_string(),
@@ -1346,7 +1353,9 @@ std::vector<RowsetSharedPtr> Tablet::_pick_visible_rowsets_to_compaction_unlocke
         int64_t version_start = version.first;
         // rowset is remote or rowset is not in given range
         if (!rs->is_local() || version_start < min_start_version ||
-            version_start > max_start_version) {
+            version_start > max_start_version ||
+            changelog_pair::protects_prepared_source(_tablet_meta->changelog_pair(), tablet_id(),
+                                                      version.second)) {
             continue;
         }
 
@@ -1365,12 +1374,18 @@ std::vector<RowsetSharedPtr> Tablet::_pick_visible_rowsets_to_compaction_unlocke
 
 std::vector<RowsetSharedPtr> Tablet::pick_candidate_rowsets_to_full_compaction() {
     std::vector<RowsetSharedPtr> candidate_rowsets;
-    traverse_rowsets([&candidate_rowsets](const auto& rs) {
-        // Do full compaction on all local rowsets.
+    bool protected_source = false;
+    traverse_rowsets([&](const auto& rs) {
         if (rs->is_local()) {
+            protected_source |= changelog_pair::protects_prepared_source(
+                    _tablet_meta->changelog_pair(), tablet_id(), rs->end_version());
             candidate_rowsets.emplace_back(rs);
         }
     });
+    // A full compaction cannot operate on just the historical prefix.
+    if (protected_source) {
+        return {};
+    }
     std::sort(candidate_rowsets.begin(), candidate_rowsets.end(), Rowset::comparator);
     return candidate_rowsets;
 }

@@ -58,6 +58,7 @@ namespace changelog_pair {
 class StagedWriteSource;
 struct PendingGroup;
 struct PendingStagedWrite;
+struct PendingStagedSources;
 } // namespace changelog_pair
 struct TabletPublishStatistics;
 struct PartialUpdateInfo;
@@ -251,7 +252,8 @@ public:
     // COMMITTED rowsets and partial markers. A successful scan is not a fence.
     Status try_get_pending_changelog_groups(
             const Tablet* base, const Tablet* child, const ChangelogPairPB& published,
-            std::map<int64_t, PChangelogGroupBinding>* groups);
+            std::map<int64_t, PChangelogGroupBinding>* groups,
+            changelog_pair::PendingStagedSources* sources);
 
     void get_txn_related_tablets(
             const TTransactionId transaction_id, TPartitionId partition_ids,
@@ -314,6 +316,8 @@ public:
     struct InstalledSource {
         const ChangelogPairPB& owner;
         const changelog_pair::StagedWriteSource& source;
+        // Only set after an independent callback for this exact derivation and cut.
+        bool confirmed_dispatch = false;
     };
 
     struct PendingChangelogEvents {
@@ -376,7 +380,8 @@ private:
                                  const StagedCommitOrder* order = nullptr,
                                  bool verify_pending_lsns = false, int64_t inspection_backend = 0,
                                  const InstalledSource* handoff = nullptr,
-                                 InstalledSnapshot* snapshot = nullptr);
+                                 InstalledSnapshot* snapshot = nullptr,
+                                 std::string* pending_manifest = nullptr);
 
     using TxnKey = std::pair<int64_t, int64_t>; // partition_id, transaction_id;
 

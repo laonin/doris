@@ -20,6 +20,7 @@
 #include <bvar/bvar.h>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <google/protobuf/arena.h>
 #include <thrift/protocol/TDebugProtocol.h>
 #include <time.h>
 
@@ -65,6 +66,7 @@
 #include "storage/segment/staged_segment_lsns.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/changelog_group.h"
+#include "storage/tablet/changelog_activation_tail.h"
 #include "storage/tablet/changelog_suffix.h"
 #include "storage/tablet/changelog_visible_publish.h"
 #include "storage/tablet/staged_changelog_write.h"
@@ -385,6 +387,7 @@ static bool empty_staged_event(const RowsetMetaPB& rows) {
 // Keep only the committed manifest dimensions and identity. Reading the live
 // rowset protobuf, even under the txn map lock, can race with make_visible().
 struct changelog_pair::PendingStagedWrite {
+    std::shared_ptr<const PStagedChangelogWrite> plan;
     RowsetSharedPtr rowset;
     int64_t job_id;
     int64_t num_segments;
@@ -495,7 +498,9 @@ Status TxnManager::commit_txn(OlapMeta* meta, TPartitionId partition_id,
             (rs_pb.num_segments() > 0 ? !rs_pb.empty() : empty_staged_bucket(rs_pb))) {
             staged = std::make_shared<changelog_pair::PendingStagedWrite>();
             staged->rowset = rowset_ptr;
-            staged->job_id = rs_pb.staged_changelog().plan().job_id();
+            staged->plan = std::make_shared<const PStagedChangelogWrite>(
+                    rs_pb.staged_changelog().plan());
+            staged->job_id = staged->plan->job_id();
             staged->num_segments = rs_pb.num_segments();
             staged->num_rows = rs_pb.num_rows();
         }
@@ -943,10 +948,30 @@ Status TxnManager::build_staged_changelog_events(
     return Status::OK();
 }
 
+// The first read and the check after building a draft must see fresh bytes. Within
+// this single install the parsed message is read-only between those two reads.
+// Reuse its decoding once, only on byte-for-byte equality. After appending a rowset,
+// always parse the actual readback, even if the old header is returned.
+static bool decode_staged_header(std::string data, TabletMetaPB* disk, std::string* first) {
+    if (first == nullptr) {
+        return disk->ParseFromString(data);
+    }
+    if (!first->empty()) {
+        std::string original;
+        first->swap(original);
+        return original == data || disk->ParseFromString(data);
+    }
+    if (!disk->ParseFromString(data)) {
+        return false;
+    }
+    *first = std::move(data);
+    return true;
+}
+
 // Only the unpublished destination header is locked here. Read back the exact
 // persisted header, including on retry after a lost reply or process restart.
 static Status staged_event_header(Tablet* tablet, const ChangelogPairPB& pair,
-                                  TabletMetaPB* disk) {
+                                  TabletMetaPB* disk, std::string* first) {
     const auto& tag = tablet->tablet_meta()->changelog_pair();
     if (!tablet->is_used() || !tag || tag->phase() != ChangelogPairPB::PREPARED ||
         !changelog_pair::matches(*tag, pair) || !tablet->is_changelog_tablet() ||
@@ -958,7 +983,7 @@ static Status staged_event_header(Tablet* tablet, const ChangelogPairPB& pair,
     auto key = fmt::format("{}{}_{}", HEADER_PREFIX, tablet->tablet_id(), tablet->schema_hash());
     RETURN_IF_ERROR(tablet->data_dir()->get_meta()->get(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX,
                                                        key, &data));
-    if (!disk->ParseFromString(data) || !disk->has_changelog_pair() ||
+    if (!decode_staged_header(std::move(data), disk, first) || !disk->has_changelog_pair() ||
         disk->changelog_pair().phase() != ChangelogPairPB::PREPARED ||
         !changelog_pair::matches(disk->changelog_pair(), pair) ||
         !(tablet->tablet_uid() == disk->tablet_uid()) || disk->tablet_id() != tablet->tablet_id() ||
@@ -1077,6 +1102,11 @@ Status TxnManager::install_staged_changelog_events(
     wanted.set_version(order.version);
     wanted.set_event_rows(source->num_rows());
     std::unique_ptr<PendingChangelogEvents> draft;
+    // Still check the full prefix and live rowsets on every visit. Do not retain
+    // pointers into the header across a read or share it between installs.
+    std::string first_header;
+    google::protobuf::Arena header_arena;
+    auto& disk = *google::protobuf::Arena::CreateMessage<TabletMetaPB>(&header_arena);
     for (;;) {
         {
             std::unique_lock migration(tablet->get_migration_lock(), std::try_to_lock);
@@ -1087,8 +1117,7 @@ Status TxnManager::install_staged_changelog_events(
             if (!header) {
                 return Status::Aborted("Private destination busy");
             }
-            TabletMetaPB disk;
-            RETURN_IF_ERROR(staged_event_header(tablet.get(), pair, &disk));
+            RETURN_IF_ERROR(staged_event_header(tablet.get(), pair, &disk, &first_header));
             PStagedEventReceipt found;
             RETURN_IF_ERROR(verify_event_prefix(tablet.get(), disk, pair, order, wanted, &found));
             if (found.has_event_rowset_id()) {
@@ -1123,9 +1152,8 @@ Status TxnManager::install_staged_changelog_events(
                 std::vector<RowsetSharedPtr> removals;
                 RETURN_IF_ERROR(tablet->modify_rowsets(additions, removals));
                 TEST_SYNC_POINT_RETURN_WITH_VALUE("TxnManager::derive:after_save", Status::OK());
-                TabletMetaPB readback;
-                RETURN_IF_ERROR(staged_event_header(tablet.get(), pair, &readback));
-                RETURN_IF_ERROR(verify_event_prefix(tablet.get(), readback, pair, order, wanted,
+                RETURN_IF_ERROR(staged_event_header(tablet.get(), pair, &disk, nullptr));
+                RETURN_IF_ERROR(verify_event_prefix(tablet.get(), disk, pair, order, wanted,
                                                     &found));
                 if (!found.has_event_rowset_id()) {
                     return Status::Aborted("Private event did not survive readback");
@@ -1143,6 +1171,9 @@ Status TxnManager::install_staged_changelog_events(
 }
 
 struct TxnManager::InstalledSnapshot {
+    // Nonzero only when journal authorization arrived before the first PUBLISH ack.
+    int64_t through = 0;
+    std::string prepared;
     TabletSharedPtr base;
     TabletSharedPtr child;
     TabletMetaPB owner;
@@ -1313,7 +1344,20 @@ Status TxnManager::install_published_changelog_events(const PStagedChangelogWrit
         const auto& last = encoded.rs_metas(encoded.rs_metas_size() - 1);
         event->rowset_meta()->set_staged_event(last.staged_event());
         TEST_SYNC_POINT_RETURN_WITH_VALUE("TxnManager::late:before_save", Status::OK());
-        status = meta->append_installed_event(*append);
+        if (view.through) {
+            changelog_pair::ActivationPending::Groups pending;
+            changelog_pair::PendingStagedSources staged;
+            RETURN_IF_ERROR(try_get_pending_changelog_groups(view.base.get(), view.child.get(),
+                                                               owner, &pending, &staged));
+            if (!pending.empty() || !staged.rows.empty()) {
+                return Status::Aborted("Pending writes during first changelog handoff");
+            }
+            const changelog_pair::FirstHandoff first {owner, plan, handoff.source, version,
+                                                       commit_tso, view.through};
+            status = meta->append_installed_event(*append, &first);
+        } else {
+            status = meta->append_installed_event(*append);
+        }
         // After an ambiguous storage error we cannot discard files which
         // might already belong to a durable event. Retry from the slot.
         if (status.ok() || status.is<META_PUT_ERROR>()) {
@@ -1331,7 +1375,8 @@ Status TxnManager::install_published_changelog_events(const PStagedChangelogWrit
             view.base->get_rowset_by_version({version, version}) != source ||
             !view.base->tablet_meta()->changelog_pair() ||
             view.base->tablet_meta()->changelog_pair()->SerializeAsString() !=
-                    owner.SerializeAsString() ||
+                    (view.through ? view.prepared : owner.SerializeAsString()) ||
+            (view.through && view.base->tablet_meta()->changelog_tablet_id() != 0) ||
             BackendOptions::get_backend_id() != backend) {
             return Status::Aborted("Published changelog source changed before attachment");
         }
@@ -1346,7 +1391,8 @@ Status TxnManager::_inspect_staged_write(
         int64_t version, int64_t commit_tso,
         std::shared_ptr<const changelog_pair::StagedWriteSource>* result, RowsetSharedPtr* pinned,
         PendingChangelogEvents* draft, const StagedCommitOrder* order, bool verify_pending_lsns,
-        int64_t inspection_backend, const InstalledSource* handoff, InstalledSnapshot* installed) {
+        int64_t inspection_backend, const InstalledSource* handoff, InstalledSnapshot* installed,
+        std::string* pending_manifest) {
     result->reset();
     const auto txn_id = plan.write_txn_id();
     if (txn_id <= 0 || partition_id <= 0 || !changelog_pair::valid(pair) ||
@@ -1372,8 +1418,10 @@ Status TxnManager::_inspect_staged_write(
     PUniqueId load_id;
     RowsetId rowset_id;
     RowsetSharedPtr visible;
+    // Pending writers, native commits and installed handoffs stay single-shot.
+    const bool prepared_history = !handoff && (commit_tso == -1 || order != nullptr);
     if (pinned) {
-        std::shared_lock lock(base->get_header_lock(), std::try_to_lock);
+        auto lock = changelog_pair::try_source_header(base->get_header_lock(), prepared_history);
         if (!lock) {
             return Status::Aborted("Busy base header for staged changelog");
         }
@@ -1452,8 +1500,15 @@ Status TxnManager::_inspect_staged_write(
     RETURN_IF_ERROR(meta->get_snapshot(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, keys, partial,
                                        &values, pinned != nullptr, pinned ? &decision : nullptr,
                                        &preparation));
-    TabletMetaPB source;
-    TabletMetaPB destination;
+    // Private inspections decode both complete headers at one sequence number. Release
+    // their nested rowsets together. Installed snapshots move out of this call, so keep
+    // those headers off the arena and preserve their original ownership.
+    google::protobuf::Arena arena;
+    TabletMetaPB owner;
+    TabletMetaPB prefix;
+    auto& source = installed ? owner : *google::protobuf::Arena::CreateMessage<TabletMetaPB>(&arena);
+    auto& destination =
+            installed ? prefix : *google::protobuf::Arena::CreateMessage<TabletMetaPB>(&arena);
     RowsetMetaPB rows;
     if (values.size() < 2 || !source.ParseFromString(values[0]) ||
         !destination.ParseFromString(values[1])) {
@@ -1500,9 +1555,19 @@ Status TxnManager::_inspect_staged_write(
         observed = Source::capture_visible(plan, pair, partition_id, path, source, destination,
                                            rows, version, commit_tso);
     }
+    const bool opening = handoff && handoff->confirmed_dispatch && pinned && !order &&
+                         inspection_backend > 0 && !decision.value && commit_tso > 0 &&
+                         source.changelog_pair().phase() == ChangelogPairPB::PREPARED &&
+                         !source.changelog_pair().has_activation() && !source.changelog_tablet_id() &&
+                         handoff->owner.has_activation() &&
+                         handoff->owner.activation().backend_id() == inspection_backend &&
+                         version > handoff->owner.activation().committed() &&
+                         handoff->owner.activation().committed() >= 0 &&
+                         version - handoff->owner.activation().committed() <= 2;
     if (handoff &&
         (!observed || *observed != handoff->source ||
-         handoff->owner.SerializeAsString() != source.changelog_pair().SerializeAsString())) {
+         (!opening && handoff->owner.SerializeAsString() !=
+                              source.changelog_pair().SerializeAsString()))) {
         return Status::Aborted("Installed changelog source or decision changed");
     }
     if (!observed) {
@@ -1563,7 +1628,7 @@ Status TxnManager::_inspect_staged_write(
     if (pinned) {
         // The disk read can race with compaction. Do not hand a stale source to
         // the derivation worker, even when the standalone metadata is still present.
-        std::shared_lock lock(base->get_header_lock(), std::try_to_lock);
+        auto lock = changelog_pair::try_source_header(base->get_header_lock(), prepared_history);
         if (!lock || !base->is_used() || !companion->is_used() ||
             visible != base->get_rowset_by_version(Version(version, version))) {
             return Status::Aborted("Staged changelog source changed during inspection");
@@ -1575,7 +1640,34 @@ Status TxnManager::_inspect_staged_write(
             (handoff && BackendOptions::get_backend_id() != inspection_backend)) {
             return Status::Aborted("Staged owner changed during inspection");
         }
+        if (opening && installed) {
+            installed->through = base->max_version_unlocked();
+            if (installed->through < version) {
+                return Status::Aborted("First changelog handoff exceeds visible source");
+            }
+        }
         *pinned = std::move(visible);
+    }
+    if (opening) {
+        // The live header above must still be PREPARED. Project the FE decision
+        // only on this detached copy, then independently check both identities.
+        if (installed) {
+            installed->prepared = source.changelog_pair().SerializeAsString();
+        }
+        if (!changelog_pair::project_inspection_owner(handoff->owner.SerializeAsString(), pair,
+                                                       &source)) {
+            return Status::Aborted("Incompatible first changelog handoff");
+        }
+        auto verified = Source::capture_visible(plan, pair, partition_id, path, source,
+                                                destination, rows, version, commit_tso);
+        if (!verified || *verified != *observed) {
+            return Status::Aborted("First changelog handoff changed source");
+        }
+    }
+    if (pending_manifest) {
+        if (!registration || pinned || !rows.SerializeToString(pending_manifest)) {
+            return Status::Aborted("Missing verified staged manifest");
+        }
     }
     if (installed) {
         installed->base = std::move(base);
@@ -2016,11 +2108,13 @@ Status TxnManager::delete_txn(OlapMeta* meta, TPartitionId partition_id,
 
 Status TxnManager::try_get_pending_changelog_groups(
         const Tablet* base, const Tablet* child, const ChangelogPairPB& published,
-        std::map<int64_t, PChangelogGroupBinding>* groups) {
-    if (!groups) {
+        std::map<int64_t, PChangelogGroupBinding>* groups,
+        changelog_pair::PendingStagedSources* sources) {
+    if (!groups || !sources) {
         return Status::InvalidArgument("Missing pending changelog output");
     }
     groups->clear();
+    sources->rows.clear();
     const auto& cut = published.activation();
     auto prepared = published;
     prepared.clear_activation();
@@ -2047,7 +2141,8 @@ Status TxnManager::try_get_pending_changelog_groups(
     };
     // One try-lock at a time. No rowset update lock, protobuf serialization,
     // disk lookup or tablet manager lookup while observing a transaction shard.
-    auto collect = [&](Snapshot* snapshot) {
+    using Singles = std::map<int64_t, std::shared_ptr<const changelog_pair::PendingStagedWrite>>;
+    auto collect = [&](Snapshot* snapshot, Singles* singles) {
         for (int32_t i = 0; i < _txn_map_shard_size; ++i) {
             std::shared_lock lock(_txn_map_locks[i], std::try_to_lock);
             if (!lock) {
@@ -2061,6 +2156,20 @@ Status TxnManager::try_get_pending_changelog_groups(
                     const auto& attached = info->attach_changelog;
                     if (!related(id.tablet_id) &&
                         !(attached.tablet && related(attached.tablet->tablet_id()))) {
+                        continue;
+                    }
+                    if (const auto& staged = info->pending_staged) {
+                        if (id.tablet_id != prepared.base_tablet_id() ||
+                            !(id.tablet_uid == cut.base_uid()) || key.first != cut.partition_id() ||
+                            key.second <= 0 || !info->rowset || info->rowset != staged->rowset ||
+                            info->pending_changelog || attached.tablet || attached.rowset ||
+                            attached.column_mappings || info->state != TxnState::COMMITTED ||
+                            info->ingest || (info->partial_update_info &&
+                                             info->partial_update_info->is_partial_update()) ||
+                            !staged->plan || staged->publishing.load() ||
+                            !singles->emplace(key.second, staged).second) {
+                            return false;
+                        }
                         continue;
                     }
                     const auto& proof = info->pending_changelog;
@@ -2084,7 +2193,8 @@ Status TxnManager::try_get_pending_changelog_groups(
     };
 
     Snapshot first;
-    if (!collect(&first)) {
+    Singles initial;
+    if (!collect(&first, &initial)) {
         return Status::Aborted("Busy or unpaired pending changelog transaction");
     }
     std::map<int64_t, PChangelogGroupBinding> verified;
@@ -2104,10 +2214,25 @@ Status TxnManager::try_get_pending_changelog_groups(
         }
         verified.emplace(txn, g);
     }
+    // Outside all transaction shards, verify the physical segments and load
+    // identity against the detached COMMITTED rowset, just as for FE inspection.
+    changelog_pair::PendingStagedSources staged;
+    for (const auto& [txn, proof] : initial) {
+        if (first.contains(txn) || proof->plan->write_txn_id() != txn) {
+            return Status::Aborted("Conflicting staged changelog registration");
+        }
+        std::shared_ptr<const changelog_pair::StagedWriteSource> observed;
+        auto& source = staged.rows[txn];
+        source.plan = proof->plan;
+        RETURN_IF_ERROR(_inspect_staged_write(*source.plan, prepared, cut.partition_id(), 0, 0,
+                                              &observed, nullptr, nullptr, nullptr, true, 0,
+                                              nullptr, nullptr, &source.manifest));
+    }
     // Identity comparison detects replacement even with identical transaction
     // numbers. This is an observation, never a reservation across the switch.
     Snapshot again;
-    if (!collect(&again) || again != first) {
+    Singles final_sources;
+    if (!collect(&again, &final_sources) || again != first || final_sources != initial) {
         return Status::Aborted("Pending changelog registration changed");
     }
     for (const auto& [txn, proof] : first) {
@@ -2115,6 +2240,12 @@ Status TxnManager::try_get_pending_changelog_groups(
             return Status::Aborted("Pending changelog publish started");
         }
     }
+    for (const auto& [txn, proof] : initial) {
+        if (proof->publishing.load()) {
+            return Status::Aborted("Pending staged changelog publish started");
+        }
+    }
+    sources->rows.swap(staged.rows);
     groups->swap(verified);
     return Status::OK();
 }

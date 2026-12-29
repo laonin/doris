@@ -20,6 +20,7 @@
 #include <fmt/format.h>
 #include <gen_cpp/descriptors.pb.h>
 #include <rocksdb/db.h>
+#include <rocksdb/snapshot.h>
 #include <rocksdb/write_batch.h>
 
 #include <cstdint>
@@ -32,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "storage/tablet/changelog_activation_tail.h"
 #include "storage/tablet/changelog_pair.h"
 #include "storage/tablet/changelog_suffix.h"
 #include "storage/tablet/staged_rowset.h"
@@ -99,6 +101,43 @@ inline bool project_inspection_owner(const std::optional<std::string>& decision,
     base->set_changelog_tablet_id(published.companion_tablet_id());
     *base->mutable_changelog_pair() = std::move(published);
     return true;
+}
+
+// A DUP AS OF scan may need only the truth of commit_tso < exclusive_end.
+// Bind that fact to the current physical activation, never manufacture a TSO.
+// This does not cover the privately derived interval (frozen, committed].
+// The caller must hold a verified, pinned pair and an unmodified AS OF filter.
+inline bool before_recording_period(const TabletMetaPB& base, const TabletMetaPB& companion,
+                                    const RowsetMetaPB& row, int64_t period, int64_t exclusive_end) {
+    const auto& owner = base.changelog_pair();
+    const auto& pair = companion.changelog_pair();
+    const auto& cut = owner.activation();
+    return period > 0 && owner.period_id() == period && owner.phase() == ChangelogPairPB::PUBLISHED &&
+           owner.has_activation() && suffix_detail::valid_cut(pair, cut) && matches(owner, pair) &&
+           exclusive_end > cut.start_tso() && base.tablet_role() == TABLET_ROLE_DATA &&
+           companion.tablet_role() == TABLET_ROLE_CHANGELOG && !base.in_restore_mode() &&
+           !companion.in_restore_mode() && base.tablet_state() == PB_RUNNING &&
+           companion.tablet_state() == PB_RUNNING && base.table_id() == cut.table_id() &&
+           companion.table_id() == cut.table_id() && base.partition_id() == cut.partition_id() &&
+           companion.partition_id() == cut.partition_id() && base.tablet_id() == pair.base_tablet_id() &&
+           companion.tablet_id() == pair.companion_tablet_id() &&
+           base.changelog_tablet_id() == companion.tablet_id() && companion.changelog_tablet_id() == 0 &&
+           base.replica_id() == pair.base_replica_id() && companion.replica_id() == pair.companion_replica_id() &&
+           same_id(base.tablet_uid(), cut.base_uid()) && same_id(companion.tablet_uid(), cut.companion_uid()) &&
+           base.schema_hash() == cut.base_schema_hash() && companion.schema_hash() == pair.schema_hash() &&
+           row.IsInitialized() && row.has_rowset_state() && row.rowset_state() == VISIBLE &&
+           row.has_start_version() && row.has_end_version() && row.start_version() > 0 &&
+           row.end_version() == row.start_version() && row.end_version() <= cut.frozen() &&
+           row.has_tablet_uid() && same_id(row.tablet_uid(), base.tablet_uid()) &&
+           row.tablet_id() == base.tablet_id() && row.partition_id() == cut.partition_id() &&
+           (!row.has_table_id() || row.table_id() == cut.table_id()) &&
+           (!row.has_index_id() || row.index_id() == cut.base_index_id()) &&
+           row.has_tablet_schema_hash() && row.tablet_schema_hash() == cut.base_schema_hash() &&
+           row.has_commit_tso() && row.commit_tso().has_start_tso() && row.commit_tso().has_end_tso() &&
+           row.commit_tso().start_tso() == -1 && row.commit_tso().end_tso() == -1 &&
+           !row.is_changelog() && !row.is_recycled() && !row.has_delete_predicate() && !row.delete_flag() &&
+           !row.has_changelog_group() && !has_private_evidence(row) && !row.has_source_tablet_id() &&
+           !row.has_source_rowset_id() && !row.rowset_id_v2().empty();
 }
 
 // The receipt is part of the rowset header, not a second independently
@@ -628,6 +667,42 @@ inline std::optional<InstalledAppend> prepare_installed_append(
                             source.SerializeAsString()};
 }
 
+// Read-only validation of one prepared pair from a pinned, complete prefix.
+// The caller verifies slot absence, uniqueness, contiguity and the journal cut.
+// A staged event is not interchangeable with an ordinary commit timestamp.
+inline std::optional<int64_t> recording_prefix_tso(
+        const TabletMetaPB& base, const TabletMetaPB& child, const RowsetMetaPB& source,
+        const RowsetMetaPB& event, int64_t period, int64_t version, int64_t previous) {
+    const auto& owner = base.changelog_pair();
+    const auto& pair = child.changelog_pair();
+    const auto& cut = owner.activation();
+    const auto& proof = event.staged_event();
+    const auto& plan = source.staged_changelog().plan();
+    if (period <= 0 || owner.period_id() != period || owner.phase() != ChangelogPairPB::PUBLISHED ||
+        !owner.has_activation() || !matches(owner, pair) || !suffix_detail::valid_cut(pair, cut) ||
+        !cut.has_last_event_tso() || version <= cut.frozen() || version > cut.committed() ||
+        base.in_restore_mode() || child.in_restore_mode() || base.tablet_state() != PB_RUNNING ||
+        child.tablet_state() != PB_RUNNING || !same_id(base.tablet_uid(), cut.base_uid()) ||
+        !same_id(child.tablet_uid(), cut.companion_uid()) || !event.IsInitialized() ||
+        !source.IsInitialized() || !source.has_staged_publish() || !source.has_staged_changelog() ||
+        !owns_private_event(event, pair, child.tablet_uid(), cut.table_id(), cut.partition_id()) ||
+        proof.version() != version || proof.event_tso() > cut.last_event_tso() ||
+        (version == cut.committed()) != (proof.event_tso() == cut.last_event_tso()) ||
+        (version == cut.frozen() + 1 ? previous != cut.start_tso() - 1
+                                     : previous < cut.start_tso()) ||
+        proof.event_tso() <= previous || source.rowset_id_v2() != proof.source().rowset_id() ||
+        proof.source().SerializeAsString() != source.staged_changelog().SerializeAsString() ||
+        source.num_rows() != event.num_rows() || plan.db_id() != cut.db_id() ||
+        plan.source_period_id() != cut.source_period_id() ||
+        plan.source_index_id() != cut.base_index_id() ||
+        plan.companion_index_id() != cut.companion_index_id() ||
+        plan.mapping().SerializeAsString() != cut.mapping().SerializeAsString() ||
+        !StagedWriteSource::matches_private_prefix(pair, base, child, source, proof)) {
+        return std::nullopt;
+    }
+    return proof.event_tso();
+}
+
 // Restoring a publication always requires both pieces of persisted evidence.
 // In particular, never synthesize an acknowledgement from a matching row count.
 inline bool verify_installed_event(const ChangelogPairPB& pair, const ChangelogPairPB& owner,
@@ -873,6 +948,116 @@ private:
     std::vector<std::pair<const RowsetMetaPB*, size_t>> _rows;
 };
 
+// Never infer an activation from a source row or a gap. The caller must
+// independently confirm the FE command, pin the same source, backend and
+// transition, and serialize with publication and cleanup through the sync.
+struct FirstHandoff {
+    const ChangelogPairPB& decision;
+    const PStagedChangelogWrite& plan;
+    const StagedWriteSource& inspected;
+    int64_t version;
+    int64_t event_tso;
+    int64_t through;
+};
+
+// Check the pre-existing native suffix, including any event after the missing
+// one, at the very same sequence as the prefix and the delayed transaction.
+// Never replace a checkpoint. Competing writer registrations are a reason to
+// defer this background attempt, not a reason to wait on a writer.
+inline bool first_handoff_history(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
+                                  const rocksdb::ReadOptions& options, const FirstHandoff& first,
+                                  const TabletMetaPB& base, TabletMetaPB child,
+                                  const RowsetMetaPB& source, const RowsetMetaPB& event) {
+    const auto& pair = child.changelog_pair();
+    const auto& cut = first.decision.activation();
+    if (!options.snapshot || !suffix_detail::valid_cut(pair, cut) ||
+        !matches(first.decision, pair) || !matches(base.changelog_pair(), pair) ||
+        base.changelog_pair().phase() != ChangelogPairPB::PREPARED ||
+        base.changelog_pair().has_activation() || base.changelog_tablet_id() != 0 ||
+        first.version <= cut.committed() || first.version - cut.committed() > 2 ||
+        first.through < first.version || first.through == std::numeric_limits<int64_t>::max() ||
+        base.inc_rs_metas_size() || child.inc_rs_metas_size() ||
+        base.in_restore_mode() || child.in_restore_mode()) {
+        return false;
+    }
+    const auto physical = StagedWriteSource::capture_visible(
+            first.plan, pair, cut.partition_id(), pair.path_hash(), base, child, source,
+            first.version, first.event_tso);
+    if (!physical || *physical != first.inspected) {
+        return false;
+    }
+    ActivationTail tail(cut.committed());
+    bool found = false;
+    auto add = [&](const RowsetMetaPB& row, bool right, bool standalone) {
+        if (!row.IsInitialized() || !row.has_rowset_state() || row.rowset_state() != VISIBLE ||
+            !row.has_start_version() || !row.has_end_version() ||
+            row.start_version() > row.end_version() || row.rowset_id_v2().empty() ||
+            row.rowset_id_v2() == event.rowset_id_v2() || row.is_recycled()) {
+            return false;
+        }
+        if (row.end_version() <= cut.committed()) {
+            return row.txn_id() != source.txn_id() && row.rowset_id_v2() != source.rowset_id_v2();
+        }
+        if (row.start_version() == first.version) {
+            if (right || (found && !standalone) ||
+                row.SerializeAsString() != source.SerializeAsString()) {
+                return false;
+            }
+            found = true;
+            return true;
+        }
+        return tail.add(row, right, standalone);
+    };
+    for (const auto& row : base.rs_metas()) {
+        if (!add(row, false, false)) {
+            return false;
+        }
+    }
+    for (const auto& row : child.rs_metas()) {
+        if (row.rowset_id_v2() == event.rowset_id_v2()) {
+            return false;
+        }
+    }
+    if (!tail.split_child(&child)) {
+        return false;
+    }
+    std::unique_ptr<rocksdb::Iterator> it(db.NewIterator(options, family));
+    for (bool right : {false, true}) {
+        const auto& header = right ? child : base;
+        auto partial = fmt::format("pui_{}_", header.tablet_id());
+        it->Seek(partial);
+        if (!it->status().ok() || (it->Valid() && it->key().starts_with(partial))) {
+            return false;
+        }
+        auto prefix = installed_row_key(header.tablet_uid(), "");
+        for (it->Seek(prefix); it->Valid() && it->key().starts_with(prefix); it->Next()) {
+            RowsetMetaPB row;
+            if (!row.ParseFromString(it->value().ToString()) ||
+                it->key().ToString() != prefix + row.rowset_id_v2() ||
+                row.tablet_id() != header.tablet_id() || !row.has_tablet_uid() ||
+                !same_id(row.tablet_uid(), header.tablet_uid()) ||
+                row.partition_id() != cut.partition_id() || !add(row, right, true)) {
+                return false;
+            }
+        }
+        if (!it->status().ok()) {
+            return false;
+        }
+    }
+    auto lookup = [&](const std::string& key, std::optional<std::string>* out) {
+        std::string value;
+        auto s = db.Get(options, family, key, &value);
+        if (s.ok()) {
+            *out = std::move(value);
+        }
+        return s.ok() || s.IsNotFound();
+    };
+    return found && tail.inspect_first_handoff(pair, cut, first.plan, first.version,
+                                               first.event_tso, first.through, source, child,
+                                               lookup) ==
+                            ActivationTail::HandoffObservation::MISSING_FIRST_EVENT;
+}
+
 // Only competing late-event workers serialize with each other. Ordinary
 // publishers and checkpointing do not take the worker mutex. The original
 // visible base version identifies its sole writer. Its staged tag excludes
@@ -880,7 +1065,9 @@ private:
 // A reboot folds the decision into the base header and removes its separate
 // key. If both exist they must agree. A malformed standalone row is a veto.
 inline rocksdb::Status check_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
-                                       const InstalledAppend& entry, rocksdb::WriteBatch* batch) {
+                                       const InstalledAppend& entry, rocksdb::WriteBatch* batch,
+                                       const FirstHandoff* first = nullptr,
+                                       const rocksdb::Snapshot* snapshot = nullptr) {
     ChangelogPairPB owner;
     RowsetMetaPB original;
     TabletMetaPB before;
@@ -921,7 +1108,9 @@ inline rocksdb::Status check_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHan
     const std::vector<rocksdb::Slice> keys(requested.begin(), requested.end());
     std::vector<rocksdb::ColumnFamilyHandle*> families(keys.size(), family);
     std::vector<std::string> values;
-    const auto status = db.MultiGet(rocksdb::ReadOptions(), families, keys, &values);
+    rocksdb::ReadOptions options;
+    options.snapshot = snapshot;
+    const auto status = db.MultiGet(options, families, keys, &values);
     if (status.size() != keys.size() || values.size() != keys.size()) {
         return rocksdb::Status::Corruption("Incomplete installed changelog snapshot");
     }
@@ -935,8 +1124,19 @@ inline rocksdb::Status check_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHan
         (status[7].ok() && !project_inspection_preparation(values[7], pair, &base)) ||
         (status[2].ok() &&
          (values[2] != entry.decision || !project_inspection_owner(values[2], pair, &base))) ||
-        base.changelog_pair().SerializeAsString() != entry.decision) {
+        (!first && base.changelog_pair().SerializeAsString() != entry.decision)) {
         return rocksdb::Status::Aborted("Installed changelog decision changed");
+    }
+    if (first) {
+        TabletMetaPB durable;
+        if (!batch || batch->Count() || !snapshot || status[2].ok() || status[3].ok() ||
+            status[6].ok() || first->decision.SerializeAsString() != entry.decision ||
+            !durable.ParseFromString(values[1]) ||
+            !first_handoff_history(db, family, options, *first, base, std::move(durable),
+                                    original, event) ||
+            !project_inspection_owner(entry.decision, pair, &base)) {
+            return rocksdb::Status::Aborted("Unverified first changelog handoff");
+        }
     }
     // Only the original source must match. Unrelated newer base versions can
     // advance before this check without forcing a retry of the writer.
@@ -984,8 +1184,37 @@ inline rocksdb::Status check_installed(rocksdb::DB& db, rocksdb::ColumnFamilyHan
     if (!batch) {
         return rocksdb::Status::NotFound("No installed receipt");
     }
+    if (first) {
+        auto bind = batch->Put(family, entry.decision_key, entry.decision);
+        if (!bind.ok()) {
+            return bind;
+        }
+    }
     auto add = batch->Put(family, target, encoded);
     return add.ok() ? batch->Put(family, entry.slot_key, entry.receipt) : add;
+}
+
+// Only the separately authorized first handoff may create an activation.
+// A missing decision remains a hard error for every ordinary append.
+inline rocksdb::Status sync_first_handoff(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
+                                          const InstalledAppend& entry,
+                                          const FirstHandoff& first, bool& submitted) {
+    submitted = false;
+    rocksdb::WriteBatch batch;
+    {
+        rocksdb::ManagedSnapshot pinned(&db);
+        auto check = check_installed(db, family, entry, &batch, &first, pinned.snapshot());
+        if (!check.ok()) {
+            return check;
+        }
+    }
+    if (batch.Count() != 3) {
+        return rocksdb::Status::Aborted("Incomplete first changelog handoff");
+    }
+    rocksdb::WriteOptions options;
+    options.sync = true;
+    submitted = true;
+    return db.Write(options, &batch);
 }
 
 // A failed snapshot has no durable side effects. Once Write is called, its

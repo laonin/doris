@@ -44,6 +44,7 @@ struct OptionalEntry;
 class RowsetMetaPB;
 
 namespace changelog_pair {
+struct FirstHandoff;
 struct InstalledAppend;
 struct InstalledLookup;
 } // namespace changelog_pair
@@ -74,7 +75,8 @@ public:
     Status read_installed_event(const changelog_pair::InstalledLookup& lookup,
                                 RowsetMetaPB* result);
 
-    Status append_installed_event(const changelog_pair::InstalledAppend& entry);
+    Status append_installed_event(const changelog_pair::InstalledAppend& entry,
+                                  const changelog_pair::FirstHandoff* first = nullptr);
 
     bool key_may_exist(ColumnFamilyIndex column_family_index, const std::string& key,
                        std::string* value);

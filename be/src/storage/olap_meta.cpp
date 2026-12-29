@@ -197,7 +197,8 @@ Status OlapMeta::read_installed_event(const changelog_pair::InstalledLookup& loo
     return Status::OK();
 }
 
-Status OlapMeta::append_installed_event(const changelog_pair::InstalledAppend& entry) {
+Status OlapMeta::append_installed_event(const changelog_pair::InstalledAppend& entry,
+                                        const changelog_pair::FirstHandoff* first) {
     std::unique_lock worker(_installed_append_lock, std::try_to_lock);
     if (!worker) {
         return Status::Aborted("Another installed changelog event is being persisted");
@@ -207,8 +208,12 @@ Status OlapMeta::append_installed_event(const changelog_pair::InstalledAppend& e
     bool submitted = false;
     {
         SCOPED_RAW_TIMER(&duration_ns);
-        status = changelog_pair::sync_installed(
-                *_db, get_handle(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX), entry, submitted);
+        auto* family = get_handle(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX);
+        if (first) {
+            status = changelog_pair::sync_first_handoff(*_db, family, entry, *first, submitted);
+        } else {
+            status = changelog_pair::sync_installed(*_db, family, entry, submitted);
+        }
     }
     g_meta_put_latency << (duration_ns / 1000);
     if (!status.ok()) {

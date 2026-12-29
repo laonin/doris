@@ -19,9 +19,12 @@
 
 #include <gen_cpp/olap_file.pb.h>
 
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <shared_mutex>
+#include <thread>
 
 namespace doris::changelog_pair {
 
@@ -37,6 +40,30 @@ inline bool valid(const ChangelogPairPB& pair) {
            pair.start_version() < std::numeric_limits<int64_t>::max() && pair.has_schema_hash() &&
            pair.has_path_hash() && pair.path_hash() != -1 &&
            pair.phase() != ChangelogPairPB::UNKNOWN;
+}
+
+// Only the background reader of an immutable pre-cut source can back off.
+// Never queue a reader ahead of a writer. Retry the lock alone, before pinning
+// or validating the rowset, without repeating any I/O or event installation.
+template <typename Mutex>
+std::shared_lock<Mutex> try_source_header(Mutex& mutex, bool prepared_history) {
+    std::shared_lock<Mutex> lock(mutex, std::try_to_lock);
+    for (int delay = 1; prepared_history && !lock && delay <= 4; delay *= 2) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        if (lock.try_lock()) {
+            break;
+        }
+    }
+    return lock;
+}
+
+// An inspection addresses one physical source per version after the preparation
+// boundary. Even a singleton rewrite can replace its rowset ID. The older prefix
+// can still compact, and cancellation or publication ends this preparation fence.
+inline bool protects_prepared_source(const std::optional<ChangelogPairPB>& pair,
+                                     int64_t tablet_id, int64_t end_version) {
+    return pair && pair->phase() == ChangelogPairPB::PREPARED &&
+           pair->base_tablet_id() == tablet_id && end_version > pair->start_version();
 }
 
 inline bool matches(const ChangelogPairPB& a, const ChangelogPairPB& b) {
