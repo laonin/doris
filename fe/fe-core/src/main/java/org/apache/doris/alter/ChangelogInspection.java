@@ -236,6 +236,27 @@ public final class ChangelogInspection {
             return true;
         }
 
+        // Only a fully folded prefix can seed a private extension. Its saved plans
+        // and tablet identities are read-only. No mutable receipt or pending read
+        // may leak into the next attempt, or be used to certify the earlier range.
+        Evidence forExtension(ChangelogPreparation.CommitCut cut) {
+            if (!fold(cut) || !reads.isEmpty() || !receipts.isEmpty()) {
+                return null;
+            }
+            Evidence next = new Evidence(owner);
+            next.prefixes.putAll(prefixes);
+            next.order.addAll(order);
+            next.baseUids.putAll(baseUids);
+            next.companionUids.putAll(companionUids);
+            next.rowsetIds.addAll(rowsetIds);
+            next.through.putAll(through);
+            next.lastCommits.putAll(lastCommits);
+            next.tablets.addAll(tablets);
+            next.checkedPlans.putAll(checkedPlans);
+            next.lastTso = lastTso;
+            return next;
+        }
+
         boolean fold(ChangelogPreparation.CommitCut cut) {
             ChangelogSwitchInfo job = owner;
             if (!job.hasValidFrozenCut() || !cut.completeOrder || !cut.prefixDebt.isEmpty()

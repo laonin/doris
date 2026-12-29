@@ -2863,6 +2863,9 @@ public final class ChangelogPreparation {
                 shrinking &= growth > 0 && growth < priorGrowth;
                 priorGrowth = growth;
                 advanced |= !ready.end.getUpper().equals(extension.end.getUpper());
+                if (extension.extendedEvidence != null) {
+                    evidence = extension.extendedEvidence;
+                }
                 ready = extension;
                 // A new generation cannot inherit pending source observations. Its own
                 // independently sampled streams must also survive the final reverse read.
@@ -3167,6 +3170,7 @@ public final class ChangelogPreparation {
         }
 
         private CommitCut verifiedCut;
+        private ChangelogInspection.Evidence extendedEvidence;
         private boolean newerCommit;
         private boolean emptyGenerationChanged;
         private SealedStreams streams;
@@ -3436,9 +3440,15 @@ public final class ChangelogPreparation {
             } else if (pendingRefresh) {
                 return null;
             }
-            if (!unchanged && !deriveChunks(env, table, job, fresh, latest, sender, evidence, cut, tail,
-                    endpoints, tailReads)) {
-                return null;
+            // Derivation can finish one transaction and lose a later reply. Keep the
+            // verified head separate until every transaction in this extension is folded.
+            if (!unchanged) {
+                var extended = evidence.forExtension(cut);
+                if (extended == null || !deriveChunks(env, table, job, fresh, latest, sender, extended, cut,
+                        tail, endpoints, tailReads)) {
+                    return null;
+                }
+                next.extendedEvidence = extended;
             }
             next.verifiedCut = cut;
             return next;

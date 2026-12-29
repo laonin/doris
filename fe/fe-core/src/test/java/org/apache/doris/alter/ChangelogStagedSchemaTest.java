@@ -9986,7 +9986,7 @@ class ChangelogStagedSchemaTest {
     }
 
     private enum ScanTail {
-        MISSING, REVOKED, LOST, REPEATED, DELAYED
+        MISSING, REVOKED, LOST, REPEATED, DELAYED, PARTIAL, PARTIAL_REVOKED, FIRST_LOST
     }
 
     @Test
@@ -10014,6 +10014,21 @@ class ChangelogStagedSchemaTest {
         verifyOvertakenFullScan(ScanTail.DELAYED);
     }
 
+    @Test
+    void keepOnlyTheVerifiedHeadAfterAnIncompleteSecondTransaction() throws Exception {
+        verifyOvertakenFullScan(ScanTail.PARTIAL);
+    }
+
+    @Test
+    void discardTheHeadRevokedDuringAnIncompleteSecondTransaction() throws Exception {
+        verifyOvertakenFullScan(ScanTail.PARTIAL_REVOKED);
+    }
+
+    @Test
+    void keepOnlyTheVerifiedHeadWhenTheFirstTransactionFails() throws Exception {
+        verifyOvertakenFullScan(ScanTail.FIRST_LOST);
+    }
+
     private void verifyOvertakenFullScan(ScanTail tail) throws Exception {
         EventPass pass = completedTwoPages();
         var manager = pass.env.getGlobalTransactionMgr();
@@ -10030,13 +10045,23 @@ class ChangelogStagedSchemaTest {
         pass.manifests.put(1172L, pass.published(1172, Map.of(4L, 172L), 630));
         commitBase(pass.table, 4, 172);
         pass.table.getPartition(4).setVisibleVersionAndTime(172, 123472);
+        boolean added = tail == ScanTail.PARTIAL || tail == ScanTail.PARTIAL_REVOKED || tail == ScanTail.FIRST_LOST;
         pass.change = reply -> {
+            if (tail == ScanTail.PARTIAL_REVOKED && pass.calls.size() == 266) {
+                Assertions.assertNotNull(pass.manifests.remove(73L));
+            }
             if (pass.calls.size() == 3 && changed.compareAndSet(false, true)) {
                 Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
                 try {
                     commitBase(pass.table, 4, 173);
                     if (tail != ScanTail.DELAYED) {
                         pass.table.getPartition(4).setVisibleVersionAndTime(173, 123473);
+                    }
+                    if (added) {
+                        commitBase(pass.table, 4, 174);
+                        pass.table.getPartition(4).setVisibleVersionAndTime(174, 123474);
+                        pass.manifests.put(1173L, pass.published(1173, Map.of(4L, 173L), 631));
+                        pass.manifests.put(1174L, pass.published(1174, Map.of(4L, 174L), 632));
                     }
                     if (tail == ScanTail.REVOKED) {
                         Assertions.assertNotNull(pass.manifests.remove(73L));
@@ -10048,32 +10073,37 @@ class ChangelogStagedSchemaTest {
         };
         if (tail == ScanTail.LOST) {
             pass.loseReplyAt = 264;
+        } else if (added) {
+            pass.loseReplyAt = tail == ScanTail.FIRST_LOST ? 266 : 268;
         }
         pass.run(0);
         var saved = pass.recovery.lastObservation(pass.job);
         Assertions.assertTrue(changed.get());
-        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertEquals(added ? pass.loseReplyAt : 264, pass.calls.size());
         Assertions.assertNull(saved.activation);
         Assertions.assertNull(saved.prepareActivation());
-        boolean keep = tail == ScanTail.MISSING || tail == ScanTail.DELAYED;
-        Assertions.assertEquals(keep ? 172L : 171L, saved.cursor.getAfter().get(4L));
+        boolean keep = tail == ScanTail.MISSING || tail == ScanTail.DELAYED
+                || tail == ScanTail.PARTIAL || tail == ScanTail.FIRST_LOST;
+        Assertions.assertEquals(keep ? 172L : 171L, saved.cursor.getAfter().get(4L),
+                "retain only a fully rechecked head after an interrupted extension");
         if (!keep) {
             return;
         }
         pass.change = reply -> {};
+        pass.loseReplyAt = 0;
         pass.starts.clear();
         pass.manifests.put(1173L, pass.published(1173, Map.of(4L, 173L), 631));
         if (tail == ScanTail.DELAYED) {
             pass.table.getPartition(4).setVisibleVersionAndTime(173, 123473);
         }
-        pass.run(1);
+        pass.run(added ? 2 : 1);
         Assertions.assertEquals(List.of(saved.cursor.getAfter()), pass.starts);
-        Assertions.assertEquals(2, pass.calls.size());
+        Assertions.assertEquals(added ? 4 : 2, pass.calls.size());
         Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
         pass.run(0);
-        Assertions.assertEquals(266, pass.calls.size());
+        Assertions.assertEquals(added ? 268 : 266, pass.calls.size());
         var result = pass.recovery.lastObservation(pass.job);
-        Assertions.assertEquals(Map.of(4L, 173L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, added ? 174L : 173L, 5L, 51L), result.activation.getCommitted());
         Assertions.assertNotNull(result.prepareActivation());
     }
 
