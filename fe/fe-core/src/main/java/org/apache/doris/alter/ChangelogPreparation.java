@@ -539,6 +539,31 @@ public final class ChangelogPreparation {
             return moved;
         }
 
+        // matchesIntent also returns false on a failed tryReadLock. Record that
+        // outcome at the probe itself, since the writer can finish before we return.
+        // Never retry here or treat a changed identity as lock contention.
+        private static boolean checkIntent(Env env, OlapTable table, ChangelogSwitchInfo job, AtomicBoolean missed) {
+            return ChangelogStagedSchema.isCurrentForCatchUp(env, table, job, () -> {
+                missed.set(true);
+                return false;
+            });
+        }
+
+        private boolean rememberCurrent(Env env, long epoch, ChangelogSwitchInfo hint,
+                OlapTable table, CatchUpPass pass) {
+            AtomicBoolean missed = new AtomicBoolean();
+            if (checkIntent(env, table, pass.job, missed)) {
+                observations.put(hint.getTableId(), pass);
+                return true;
+            }
+            if (missed.get() && canRetainPosition(env, epoch, hint, pass)) {
+                observations.put(hint.getTableId(), pass);
+            } else {
+                observations.remove(hint.getTableId());
+            }
+            return false;
+        }
+
         private void visit(Env env, long epoch, ChangelogSwitchInfo hint,
                 ChangelogStagedSchema.PairSender sender, long pageBudgetNanos) {
             if (!env.isMaster() || !env.isReady()) {
@@ -632,8 +657,10 @@ public final class ChangelogPreparation {
                     pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous, this,
                             emptyRefresh(previous) ? 0 : pages);
                 }
-                if (pass != null && ChangelogStagedSchema.isCurrent(env, table, pass.job)) {
-                    observations.put(hint.getTableId(), pass);
+                if (pass != null) {
+                    if (!rememberCurrent(env, epoch, hint, table, pass)) {
+                        return;
+                    }
                     // The next visit discovers the installed decision only after the flusher's
                     // durable receipt. Keep tracking the hint even when the offer wins.
                     Admission admission = admit(env, pass);
@@ -651,10 +678,9 @@ public final class ChangelogPreparation {
                         observations.remove(hint.getTableId());
                         pass = resumeAt(env, table, sender, System.currentTimeMillis(), pass, this);
                         if (pass == null || pass.job != expectedJob || pass.cut == null || pass.cut.epoch != epoch
-                                || !ChangelogStagedSchema.isCurrent(env, table, pass.job)) {
+                                || !rememberCurrent(env, epoch, hint, table, pass)) {
                             return;
                         }
-                        observations.put(hint.getTableId(), pass);
                         admission = admit(env, pass);
                         accepted = admission == null ? null : admission.offer();
                     }
@@ -662,13 +688,11 @@ public final class ChangelogPreparation {
                         observations.remove(hint.getTableId());
                     }
                 } else {
-                    // A writer can take the table between two pages or before the final identity
-                    // check. Keep only a private position, never an activation candidate.
-                    // resumeAt checks the exact intent and term again before using its cursor.
-                    CatchUpPass page = pass == null ? previous : pass;
+                    // A writer may still have the table between pages. A later resume
+                    // checks the exact intent and term before using the private cursor.
                     if ((table.isWriteLocked() || table.hasChangelogLockWaiters())
-                            && canRetainPosition(env, epoch, hint, page)) {
-                        observations.put(hint.getTableId(), page);
+                            && canRetainPosition(env, epoch, hint, previous)) {
+                        observations.put(hint.getTableId(), previous);
                     } else {
                         observations.remove(hint.getTableId());
                     }
@@ -3819,7 +3843,11 @@ public final class ChangelogPreparation {
             ChangelogStagedSchema.cleanup(env, table, job, sender);
             return null;
         }
-        if (!ChangelogStagedSchema.isCurrent(env, table, job)) {
+        AtomicBoolean missed = new AtomicBoolean();
+        if (!Recovery.checkIntent(env, table, job, missed)) {
+            if (missed.get()) {
+                return Recovery.deferredPage(env, epoch, job, prior);
+            }
             // Missing live metadata alone cannot authorize cancellation.
             if (env.isMaster() && env.isReady()
                     && env.getRecycleBin().getRecycledTable(job.getDbId(), job.getTableId()) == table) {

@@ -7943,7 +7943,61 @@ class ChangelogStagedSchemaTest {
         missCompletedRangeEntry("admission");
     }
 
+    @Test
+    void resumeIntentReadKeepsTheCompletedPosition() throws Exception {
+        missCompletedRangeEntry("retry", 3, 3);
+    }
+
+    @Test
+    void resumeIntentReadCannotReplaceTheLastReply() throws Exception {
+        missCompletedRangeEntry("lost", 3, 3);
+    }
+
+    @Test
+    void resumeIntentReadKeepsOnlyThePendingPosition() throws Exception {
+        missCompletedRangeEntry("pending", 3, 3);
+    }
+
+    @Test
+    void finalIntentReadKeepsTheCompletedPosition() throws Exception {
+        missCompletedRangeEntry("retry", 2, 3);
+    }
+
+    @Test
+    void resumeIntentReadRejectsAnotherTerm() throws Exception {
+        missCompletedRangeEntry("term", 3, 3);
+    }
+
+    @Test
+    void resumeIntentReadRejectsAMovedEndpoint() throws Exception {
+        missCompletedRangeEntry("endpoint", 3, 3);
+    }
+
+    @Test
+    void resumeIntentReadCannotKeepAnAdmissionProof() throws Exception {
+        missCompletedRangeEntry("admission", 3, 3);
+    }
+
+    @Test
+    void finalIntentReadCannotKeepAnInvalidEndpoint() throws Exception {
+        missCompletedRangeEntry("endpoint", 2, 3);
+    }
+
+    @Test
+    void finalIntentReadCannotKeepAnotherTerm() throws Exception {
+        missCompletedRangeEntry("term", 2, 3);
+    }
+
+    @Test
+    void finalIntentReadRejectsAChangedSourcePeriod() throws Exception {
+        missCompletedRangeEntry("period", 2, 2);
+    }
+
     private void missCompletedRangeEntry(String mode) throws Exception {
+        missCompletedRangeEntry(mode, 2, 2);
+    }
+
+    private void missCompletedRangeEntry(String mode, int first, int last) throws Exception {
         EventPass pass = completedPrivateRange();
         var table = pass.table;
         long epoch = pass.env.getEpoch();
@@ -7964,13 +8018,21 @@ class ChangelogStagedSchemaTest {
         AtomicLong probes = new AtomicLong();
         try (PendingWrite writer = new PendingWrite()) {
             Mockito.doAnswer(call -> {
-                // Interrupt the second read, after visit has identified this exact job.
-                // Release the writer before the scheduler can use the lock as a hint.
-                if (probes.incrementAndGet() == 2) {
+                // Visit checks the job first, then resume reads it. The next probe checks
+                // current ownership either in resume or after a deferred resume in visit.
+                long probe = probes.incrementAndGet();
+                if (probe == first) {
                     writer.begin(table);
-                    boolean acquired = (boolean) call.callRealMethod();
+                }
+                if (first <= probe && probe <= last) {
+                    Assertions.assertFalse((boolean) call.callRealMethod());
+                    if (probe < last) {
+                        return false;
+                    }
                     writer.close();
-                    Assertions.assertFalse(acquired);
+                    if (mode.equals("period")) {
+                        Mockito.doReturn(pass.job.getSourcePeriodId() + 1).when(table).getChangelogPeriodId();
+                    }
                     if (mode.equals("term")) {
                         Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
                     }
@@ -7983,7 +8045,7 @@ class ChangelogStagedSchemaTest {
             }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
             pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
         }
-        Assertions.assertTrue(probes.get() >= 2);
+        Assertions.assertTrue(probes.get() >= last);
         Assertions.assertFalse(table.isWriteLocked());
         Assertions.assertTrue(pass.calls.isEmpty());
         Assertions.assertEquals(0, pass.prefixes);
@@ -7991,7 +8053,8 @@ class ChangelogStagedSchemaTest {
         Assertions.assertFalse(table.hasChangelog());
         Assertions.assertEquals(3, pass.journal.size());
         var retained = pass.recovery.lastObservation(pass.job);
-        if (mode.equals("term") || mode.equals("endpoint") || mode.equals("admission")) {
+        if (mode.equals("term") || mode.equals("endpoint") || mode.equals("admission")
+                || mode.equals("period")) {
             Assertions.assertNull(retained);
             return;
         }
