@@ -2702,7 +2702,10 @@ public final class ChangelogPreparation {
                 if (!reads.current(env, table, job, epoch)) {
                     return reads.deferred(env, epoch, job, prior);
                 }
-                if ((complete || partial != null) && staged.checkRollingPlacement(table, job)
+                // A private page can yield before reading a partition, using only the time
+                // left in this pass. Keep the final placement and activation checks one-shot.
+                BooleanSupplier retryPlacement = privatePage ? reads : () -> false;
+                if ((complete || partial != null) && staged.checkRollingPlacement(table, job, retryPlacement)
                         && pins.values().stream().allMatch(BooleanSupplier::getAsBoolean)
                         && endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
                         && reads.sample(env, table, job, epoch, check)) {

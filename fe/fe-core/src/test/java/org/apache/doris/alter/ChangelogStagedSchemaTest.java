@@ -10458,6 +10458,58 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void privatePageRetainsCheckedPositionAfterAFlushAtPlacement() throws Exception {
+        checkPrivatePagePlacement(true, false);
+    }
+
+    @Test
+    void privatePagePlacementCannotKeepProgressAcrossTerms() throws Exception {
+        checkPrivatePagePlacement(true, true);
+    }
+
+    @Test
+    void privatePagePlacementCannotOutwaitAnOngoingWriter() throws Exception {
+        checkPrivatePagePlacement(false, false);
+    }
+
+    private void checkPrivatePagePlacement(boolean release, boolean stepDown) throws Exception {
+        EventPass pass = new EventPass(List.of(), false, false, Mockito.spy(existingTable()));
+        populateTwoPages(pass);
+        long epoch = pass.env.getEpoch();
+        var missed = new AtomicBoolean();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (!missed.get() && pass.calls.size() == 258 && StackWalker.getInstance().walk(frames ->
+                        frames.anyMatch(frame -> frame.getClassName().equals(ChangelogStagedSchema.class.getName())
+                                && frame.getMethodName().equals("scanPlacement")))) {
+                    writer.begin(pass.table);
+                    Assertions.assertFalse((boolean) call.callRealMethod());
+                    missed.set(true);
+                    if (release) {
+                        writer.close();
+                    }
+                    if (stepDown) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                    return false;
+                }
+                return call.callRealMethod();
+            }).when(pass.table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        }
+        Assertions.assertTrue(missed.get());
+        Assertions.assertEquals(258, pass.calls.size());
+        Assertions.assertEquals(258, new HashSet<>(pass.calls).size());
+        Assertions.assertEquals(3, pass.journal.size());
+        Assertions.assertFalse(pass.table.hasChangelog());
+        var last = pass.recovery.lastObservation(pass.job);
+        Assertions.assertTrue(last == null || last.activation == null);
+        long position = last == null || last.cursor == null ? 41L : last.cursor.getAfter().get(4L);
+        Assertions.assertEquals(release && !stepDown ? 169L : 41L, position,
+                "private placement must preserve only the verified page under the same leader");
+    }
+
+    @Test
     void visiblePagesProgressDuringCommitsAndRetryWithoutSkippingAnyLeg() throws Exception {
         EventPass pass = new EventPass();
         populateTwoPages(pass);
