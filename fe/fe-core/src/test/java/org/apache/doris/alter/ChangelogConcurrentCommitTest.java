@@ -968,6 +968,26 @@ class ChangelogConcurrentCommitTest {
     }
 
     @Test
+    void publishDuringFirstSourceReadIncludesBothPartitions() throws Exception {
+        handoff("journalPublishedDelayedReadFirst");
+    }
+
+    @Test
+    void publishDuringLastSourceReadIncludesBothPartitions() throws Exception {
+        handoff("journalPublishedDelayedReadLast");
+    }
+
+    @Test
+    void publishDuringSourceReadCannotHideALostTailReceipt() throws Exception {
+        handoff("journalPublishedDelayedReadLost");
+    }
+
+    @Test
+    void publishDuringSourceReadCannotAdmitACollectingWriter() throws Exception {
+        handoff("journalPublishedDelayedReadCollectingOpen");
+    }
+
+    @Test
     void delayedPublicationFinishingDuringDerivationCatchesBothWriters() throws Exception {
         handoff("journalPublishedDelayedFinish");
     }
@@ -1193,11 +1213,13 @@ class ChangelogConcurrentCommitTest {
         boolean missing = "journalPublishedDelayedPartialMissing".equals(mode);
         boolean pipeline = "journalPublishedDelayedPipeline".equals(mode);
         boolean lateFinish = pipeline || "journalPublishedDelayedPartialFinish".equals(mode);
-        boolean collecting = mode.startsWith("journalPublishedDelayedCollecting");
-        boolean collectingOpen = "journalPublishedDelayedCollectingOpen".equals(mode);
+        boolean duringRead = mode.startsWith("journalPublishedDelayedRead");
+        boolean collectingOpen = "journalPublishedDelayedCollectingOpen".equals(mode)
+                || "journalPublishedDelayedReadCollectingOpen".equals(mode);
+        boolean collecting = collectingOpen || mode.startsWith("journalPublishedDelayedCollecting");
         boolean overlap = collecting || mode.startsWith("journalPublishedDelayedJoining");
         boolean lostFinal = delayed && mode.endsWith("Lost");
-        boolean publishBoth = overlap || lostFinal || "journalPublishedDelayedFinish".equals(mode);
+        boolean publishBoth = duringRead || overlap || lostFinal || "journalPublishedDelayedFinish".equals(mode);
         long first = commitBase(global, db, table, "base_before_inspection");
         finishBase(global, db, table, first);
         long pending = delayed ? commitBase(global, db, table, "base_waiting_to_publish") : -1;
@@ -1263,6 +1285,8 @@ class ChangelogConcurrentCommitTest {
         var worker = Executors.newSingleThreadExecutor();
         try {
             var sender = new ChangelogStagedSchema.PairSender() {
+                private int inspections;
+
                 @Override
                 public java.util.function.BooleanSupplier pin(long backend, long path) {
                     return () -> {
@@ -1286,6 +1310,14 @@ class ChangelogConcurrentCommitTest {
                 @Override
                 public TChangelogInspectResult inspect(TChangelogInspectRequest request) {
                     long replica = request.getBaseReplicaId();
+                    if (duringRead && ++inspections == (mode.endsWith("First") ? 1 : 2)) {
+                        // Allow the previous commit and the next writer to finish before the
+                        // source reply. No private event or writer lock is needed to proceed.
+                        Assertions.assertTrue(derived.isEmpty());
+                        entered.release();
+                        Assertions.assertTrue(Assertions.assertDoesNotThrow(() -> release.tryAcquire(15,
+                                TimeUnit.SECONDS)));
+                    }
                     long txn = request.getPlan().getWriteTxnId();
                     return new TChangelogInspectResult().setStatus(new TStatus(TStatusCode.OK))
                             .setObserved(request.deepCopy()).setBaseUid(new TUniqueId(1, replica))
@@ -1299,7 +1331,7 @@ class ChangelogConcurrentCommitTest {
                     derived.add(txn);
                     attempts.add(request.deepCopy());
                     // Hold one replica response per transaction while the next stream publishes.
-                    if ((!finalPin && derived.size() <= 2 * arrivals && derived.size() % 2 == 1)
+                    if ((!duringRead && !finalPin && derived.size() <= 2 * arrivals && derived.size() % 2 == 1)
                             || (lateFinish && derived.size() == 2 * arrivals + 1)) {
                         entered.release();
                         Assertions.assertTrue(Assertions.assertDoesNotThrow(() -> release.tryAcquire(15,
@@ -1357,6 +1389,9 @@ class ChangelogConcurrentCommitTest {
                 release.release();
             }
             var pass = attempt.get(10, TimeUnit.SECONDS);
+            if (duringRead) {
+                Assertions.assertFalse(derived.isEmpty(), "visible head was discarded after publication");
+            }
             if (finalPin) {
                 Assertions.assertTrue(afterReread.get() >= 4);
                 Assertions.assertEquals(2, writers.stream().distinct().count());
