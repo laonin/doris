@@ -1698,6 +1698,7 @@ public final class ChangelogPreparation {
         // superseded before any later snapshot can supply evidence.
         private CatchUpReads publicationReads;
         private CommitCheck collecting;
+        private CommitCheck joining;
 
         private boolean followsCommitOf(CommitCheck prior) {
             for (var entry : prior.getPendingWrites().entrySet()) {
@@ -3429,6 +3430,35 @@ public final class ChangelogPreparation {
             return registered;
         }
 
+        // The same stream may register, commit and become visible in three distinct generations.
+        // All three observations share the first read budget. No observation proves visibility.
+        private static boolean registeredCommit(SealedStreams prior, CommitCheck fresh) {
+            var joining = prior.collecting;
+            var registered = prior.sample;
+            var pending = registered.getPendingWrites();
+            var current = fresh.getPendingWrites();
+            var sealed = registered.getPrecommitted();
+            if (prior.joining != null || joining == null || !followsRegistration(joining, registered)
+                    || !pending.keySet().equals(current.keySet()) || !sealed.equals(fresh.getPrecommitted())
+                    || fresh.getProbes().size() != sealed.size() + 1 || !canVerifyPrefix(fresh, true)) {
+                return false;
+            }
+            for (var entry : pending.entrySet()) {
+                long id = entry.getKey();
+                if (joining.getPendingWrites().get(id) != entry.getValue()) {
+                    // followsRegistration proved exactly one MAY_JOIN -> COLLECTING transition.
+                    if (current.get(id) != Status.BE_UNVERIFIED || fresh.getProbes().get(id) == null
+                            || fresh.isPrecommitted(id)) {
+                        return false;
+                    }
+                } else if (entry.getValue() != current.get(id)
+                        || (sealed.contains(id) && !sameProbe(registered, fresh, id))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         private static boolean samePendingTail(CommitCheck original, CommitCheck fresh, boolean delayed) {
             var pending = original.getPendingWrites();
             if (!pending.equals(fresh.getPendingWrites())
@@ -3494,8 +3524,8 @@ public final class ChangelogPreparation {
             // New writers may already be collecting while the previous tail becomes
             // visible. Derive that tail privately, never treating it as a stable cut.
             CommitCheck fresh = observed.sample;
-            if (fresh == original || (unpublished != null
-                    && (fresh == unpublished.sample || fresh == unpublished.collecting))) {
+            if (fresh == original || (unpublished != null && (fresh == unpublished.sample
+                    || fresh == unpublished.collecting || fresh == unpublished.joining))) {
                 return null;
             }
             // The source window is still private. A writer between sampling and the local
@@ -3537,6 +3567,8 @@ public final class ChangelogPreparation {
                     }
                     if ((unpublished != null && env.getGlobalTransactionMgr()
                                     .recheckChangelogCommits(table, unpublished.sample) != CommitStatus.CHANGED)
+                            || (unpublished != null && unpublished.joining != null && env.getGlobalTransactionMgr()
+                                    .recheckChangelogCommits(table, unpublished.joining) != CommitStatus.CHANGED)
                             || (unpublished != null && unpublished.collecting != null && env.getGlobalTransactionMgr()
                                     .recheckChangelogCommits(table, unpublished.collecting) != CommitStatus.CHANGED)
                             || (interrupted != null && env.getGlobalTransactionMgr()
@@ -3590,13 +3622,15 @@ public final class ChangelogPreparation {
                 // Only a newly visible suffix can replace the transient generation.
                 // A stale intent, a rollback or a generation change alone cannot.
                 if (unpublished != null) {
-                    // Registration or commit can precede publication. Follow at most one
-                    // such transition within the remaining budget. Neither is evidence
-                    // of a visible extension, and both samples must be superseded.
-                    if (unpublished.collecting == null && interrupted == null
-                            && ((delayed && newerCommit && observed.followsCommitOf(unpublished.sample))
-                                    || (!delayed && !newerCommit && followsRegistration(unpublished.sample, fresh)))
+                    // A separate registration and commit must refer to the same writer.
+                    // Only a later sample that supersedes every hint can supply a visible tail.
+                    boolean followingWriter = unpublished.collecting == null
+                            ? (delayed && newerCommit && observed.followsCommitOf(unpublished.sample))
+                                    || (!delayed && !newerCommit && followsRegistration(unpublished.sample, fresh))
+                            : delayed && newerCommit && registeredCommit(unpublished, fresh);
+                    if (interrupted == null && followingWriter
                             && publicationChanged(env, table, job, epoch, fresh, tailReads)) {
+                        observed.joining = unpublished.collecting;
                         observed.collecting = unpublished.sample;
                         observed.publicationReads = tailReads;
                     }

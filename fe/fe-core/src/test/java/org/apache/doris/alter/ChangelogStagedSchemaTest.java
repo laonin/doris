@@ -11404,6 +11404,137 @@ class ChangelogStagedSchemaTest {
         return pass;
     }
 
+    private EventPass registerCommitAndPublish(String mode) throws Exception {
+        EventPass pass = completedTwoPages();
+        var manager = pass.env.getGlobalTransactionMgr();
+        var joining = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var registered = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var assigned = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var visible = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        long id = mode.equals("substitute") ? 1173L : 1172L;
+        var extra = pass.published(id, Map.of(4L, 172L), 630);
+        var pending = ChangelogWritePlan.CommitStatus.PENDING_WRITES;
+        var changed = ChangelogWritePlan.CommitStatus.CHANGED;
+        var clear = ChangelogWritePlan.CommitStatus.BE_UNVERIFIED;
+        Mockito.when(joining.getPendingWrites()).thenReturn(Map.of(1172L, ChangelogWritePlan.Status.MAY_JOIN));
+        Mockito.when(registered.getPendingWrites()).thenReturn(Map.of(1172L, ChangelogWritePlan.Status.COLLECTING));
+        Mockito.when(assigned.getPendingWrites()).thenReturn(Map.of(id, ChangelogWritePlan.Status.BE_UNVERIFIED));
+        var probe = extra.getProbe();
+        Mockito.when(assigned.getProbes()).thenReturn(Map.of(id, probe));
+        Mockito.when(visible.getPublished()).thenReturn(Map.of(id, extra));
+        long epoch = pass.env.getEpoch();
+        int[] step = {0};
+        int[] checks = {0, 0, 0};
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenAnswer(call -> step[0] == 0 ? clear : changed);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, joining))
+                .thenAnswer(call -> step[0] == 5 && mode.equals("stale") ? pending
+                        : ++checks[0] >= 3 ? changed : pending);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, registered))
+                .thenAnswer(call -> ++checks[1] >= 3 ? changed : pending);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, assigned)).thenAnswer(call -> {
+            Assertions.assertTrue(++checks[2] <= 8);
+            if (mode.equals("leader") && checks[2] == 3) {
+                Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+            }
+            return !mode.equals("invisible") && checks[2] >= 3 ? changed : pending;
+        });
+        Mockito.when(manager.recheckChangelogCommits(pass.table, visible)).thenReturn(clear);
+        Mockito.when(manager.inspectChangelogCommits(pass.job)).thenAnswer(call -> {
+            if (step[0] == 0) {
+                return pass.check;
+            }
+            if (step[0] == 1) {
+                step[0]++;
+                return joining;
+            }
+            Assertions.assertTrue(checks[0] >= 3);
+            if (step[0] == 2) {
+                step[0]++;
+                return registered;
+            }
+            Assertions.assertTrue(checks[1] >= 3);
+            if (step[0] == 3) {
+                step[0]++;
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    commitBase(pass.table, 4, 172);
+                } finally {
+                    pass.table.writeUnlock();
+                }
+                return assigned;
+            }
+            Assertions.assertFalse(mode.equals("substitute") || mode.equals("invisible"));
+            Assertions.assertTrue(checks[2] >= 3);
+            if (step[0] == 4) {
+                step[0]++;
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    pass.manifests.put(id, extra);
+                    pass.table.getPartition(4).setVisibleVersionAndTime(172, 123465);
+                    if (mode.equals("revoke")) {
+                        pass.manifests.remove(73L);
+                    }
+                } finally {
+                    pass.table.writeUnlock();
+                }
+            }
+            return visible;
+        });
+        pass.change = reply -> {
+            if (pass.calls.size() == 3) {
+                step[0] = 1;
+            }
+        };
+        return pass;
+    }
+
+    @Test
+    void oneWriterRegistersCommitsAndPublishesWithinTheSameBudget() throws Exception {
+        EventPass pass = registerCommitAndPublish("normal");
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(result.activation, "lost registered commit before visibility");
+        Assertions.assertEquals(Map.of(4L, 172L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 630L, 5L, 500L), result.activation.getLastCommits());
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void registeredCommitStillChecksAllPriorSamplesAndHead() throws Exception {
+        for (String mode : List.of("substitute", "invisible", "stale", "revoke", "leader")) {
+            EventPass pass = registerCommitAndPublish(mode);
+            if (mode.equals("leader")) {
+                long term = pass.env.getEpoch();
+                pass.calls.clear();
+                pass.prefixes = 0;
+                pass.reads = 0;
+                pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+                Assertions.assertEquals(term + 1, pass.env.getEpoch(), "no term change after registration");
+                Assertions.assertEquals("", pass.recovery.lastPass(pass.job));
+                Assertions.assertNull(pass.recovery.lastObservation(pass.job));
+                Assertions.assertEquals(3, pass.journal.size());
+                Assertions.assertSame(pass.job, pass.table.getChangelogSwitchIntent());
+                Assertions.assertFalse(pass.table.hasChangelog());
+            } else {
+                pass.run(0);
+            }
+            var observation = pass.recovery.lastObservation(pass.job);
+            Assertions.assertTrue(observation == null || observation.activation == null, mode);
+            Assertions.assertEquals(262, pass.calls.size(), mode);
+        }
+    }
+
+    @Test
+    void registeredCommitWithLostReplyCannotRetryOrActivate() throws Exception {
+        EventPass pass = registerCommitAndPublish("normal");
+        pass.loseReplyAt = 264;
+        pass.run(0);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        Assertions.assertEquals(264, pass.calls.size(), "never inspected the registered tail");
+    }
+
     @Test
     void registeringWriterCanPublishWithinTheSameReadBudget() throws Exception {
         EventPass pass = publishInTwoSteps(ChangelogWritePlan.Status.MAY_JOIN, true, true, false, true);
