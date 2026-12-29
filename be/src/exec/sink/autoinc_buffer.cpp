@@ -92,9 +92,11 @@ void GlobalAutoIncBuffers::try_staged_lsns(int64_t db, int64_t table, int64_t jo
                     [&request, &result](FrontendServiceConnection& client) {
                         client->getAutoIncrementRange(result, request);
                     });
-            if (!status.ok() || (result.__isset.status &&
-                                 result.status.status_code == TStatusCode::ANALYSIS_ERROR)) {
-                return {0, 0, 0, true};
+            if (!status.ok()) {
+                return {0, 0, 0, StagedLsnReply::Retry::TRANSPORT};
+            }
+            if (result.__isset.status && result.status.status_code == TStatusCode::ANALYSIS_ERROR) {
+                return {0, 0, 0, StagedLsnReply::Retry::PREPARATION};
             }
             if (!result.__isset.status || result.status.status_code != TStatusCode::OK ||
                 !result.__isset.start || !result.__isset.length ||

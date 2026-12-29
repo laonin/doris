@@ -106,20 +106,28 @@ struct StagedLsnReply {
     int64_t job = 0;
     int64_t start = 0;
     int64_t length = 0;
-    bool retry = false;
+    enum class Retry { NONE, TRANSPORT, PREPARATION };
+    Retry retry = Retry::NONE;
 };
 
 template <typename Fetch, typename Pause>
 void fetch_staged_range(StagedChangelogLsns& pool, StagedChangelogLsns::Request request,
                         bool speculative, Fetch fetch, Pause pause) {
-    for (int delay = 8; request.ticket; delay *= 2) {
+    // A busy leader can still be persisting PREPARED after the transport retry window.
+    // Allow only the dedicated prefetch worker to bridge that gap. Bound both the number
+    // of lookups and the total sleep (2040 ms for FE refusals, 248 ms for RPC failures).
+    constexpr int preparation_retries = 19;
+    constexpr int transport_retries = 5;
+    for (int retries = 0, delay = 8; request.ticket; ++retries, delay = std::min(128, delay * 2)) {
         const auto result = fetch(request);
-        if (!result.retry) {
+        if (result.retry == StagedLsnReply::Retry::NONE) {
             pool.finish(request, result.job, result.start, result.length);
             return;
         }
         pool.finish(request, 0, 0, 0);
-        if (!speculative || delay > 128) {
+        const int limit = result.retry == StagedLsnReply::Retry::PREPARATION ? preparation_retries
+                                                                            : transport_retries;
+        if (!speculative || retries >= limit) {
             return;
         }
         pause(delay);

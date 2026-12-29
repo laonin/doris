@@ -1660,6 +1660,148 @@ TEST_F(StagedWriteSourceTest, DiskReopenAndConcurrentReplacementUseOneSnapshot) 
     EXPECT_TRUE(rocksdb::DestroyDB(path, options).ok());
 }
 
+TEST_F(StagedWriteSourceTest, SpeculativePrefetchReacquiresAfterEarlyRefusal) {
+    StagedChangelogLsns pool;
+    std::vector<int64_t> ids;
+    auto first = pool.take(11, 0, 8, &ids);
+    std::vector<int> pauses;
+    uint64_t last = 0;
+    auto fetch = [&](StagedChangelogLsns::Request req) -> StagedLsnReply {
+        EXPECT_GT(req.ticket, last);
+        EXPECT_EQ(req.job, 11);
+        EXPECT_EQ(req.length, 8);
+        last = req.ticket;
+        if (pauses.size() < 2) {
+            return {0, 0, 0, StagedLsnReply::Retry::TRANSPORT};
+        }
+        pool.finish(first, 11, 5, 8);
+        EXPECT_EQ(0, pool.take(11, 1, 8, &ids).ticket);
+        EXPECT_TRUE(ids.empty());
+        return {11, 90, 8};
+    };
+    fetch_staged_range(pool, first, true, fetch, [&](int ms) { pauses.push_back(ms); });
+    EXPECT_EQ((std::vector<int> {8, 16}), pauses);
+    pool.take(11, 2, 8, &ids);
+    EXPECT_EQ((std::vector<int64_t> {90, 91}), ids);
+}
+
+TEST_F(StagedWriteSourceTest, SpeculativePrefetchYieldsToFreshSenderAndReplacementJob) {
+    for (int64_t job : {11, 12}) {
+        StagedChangelogLsns pool;
+        std::vector<int64_t> ids;
+        auto first = pool.take(11, 0, 8, &ids);
+        int calls = 0;
+        auto reject = [&](auto) {
+            ++calls;
+            return StagedLsnReply {0, 0, 0, StagedLsnReply::Retry::TRANSPORT};
+        };
+        fetch_staged_range(pool, first, true, reject, [&](int) {
+            auto fresh = pool.take(job, 0, 8, &ids);
+            ASSERT_GT(fresh.ticket, first.ticket);
+            pool.finish(fresh, job, 80, 8);
+        });
+        EXPECT_EQ(calls, 1);
+        pool.take(job, 2, 8, &ids);
+        EXPECT_EQ((std::vector<int64_t> {80, 81}), ids);
+    }
+}
+
+TEST_F(StagedWriteSourceTest, FailedStagingPrefetchIsBoundedAndNeverRetriesPayload) {
+    for (bool speculative : {true, false}) {
+        StagedChangelogLsns pool;
+        std::vector<int64_t> ids;
+        int attempts = 0;
+        int elapsed = 0;
+        auto reject = [&](auto) {
+            ++attempts;
+            return StagedLsnReply {0, 0, 0, StagedLsnReply::Retry::TRANSPORT};
+        };
+        auto first = pool.take(11, speculative ? 0 : 1, 8, &ids);
+        fetch_staged_range(pool, first, speculative, reject, [&](int ms) { elapsed += ms; });
+        EXPECT_EQ(attempts, speculative ? 6 : 1);
+        EXPECT_EQ(elapsed, speculative ? 248 : 0);
+        auto next = pool.take(11, 2, 8, &ids);
+        EXPECT_TRUE(ids.empty());
+        EXPECT_GT(next.ticket, first.ticket);
+        fetch_staged_range(pool, next, true, [](auto) { return StagedLsnReply {12, 70, 8}; },
+                           [](int) { ADD_FAILURE(); });
+        EXPECT_GT(pool.take(11, 2, 8, &ids).ticket, next.ticket);
+        EXPECT_TRUE(ids.empty());
+    }
+}
+
+TEST_F(StagedWriteSourceTest, ColdRangeSurvivesSlowPreparationWithoutResendingRows) {
+    StagedChangelogLsns pool;
+    std::vector<int64_t> ids;
+    auto first = pool.take(11, 0, 8, &ids);
+    int elapsed = 0;
+    int calls = 0;
+    auto fetch = [&](auto request) -> StagedLsnReply {
+        EXPECT_EQ(11, request.job);
+        EXPECT_EQ(8, request.length);
+        ++calls;
+        if (elapsed < 1500) {
+            return {0, 0, 0, StagedLsnReply::Retry::PREPARATION};
+        }
+        return {11, 90, 8};
+    };
+    fetch_staged_range(pool, first, true, fetch, [&](int ms) {
+        EXPECT_LE(ms, 128);
+        elapsed += ms;
+    });
+    // The first sender opens after the leader installs its job. It must not retry its batch.
+    EXPECT_GT(calls, 6);
+    EXPECT_EQ(0, pool.take(11, 2, 8, &ids).ticket);
+    EXPECT_EQ((std::vector<int64_t> {90, 91}), ids);
+    pool.finish(first, 11, 200, 8);
+    pool.take(11, 2, 8, &ids);
+    EXPECT_EQ((std::vector<int64_t> {92, 93}), ids);
+}
+
+TEST_F(StagedWriteSourceTest, RefusedPreparationCannotBlockSendersOrRecycleOldTickets) {
+    for (bool speculative : {false, true}) {
+        StagedChangelogLsns pool;
+        std::vector<int64_t> ids;
+        auto first = pool.take(11, 0, 8, &ids);
+        int calls = 0;
+        int elapsed = 0;
+        auto refused = [&](auto) {
+            ++calls;
+            EXPECT_EQ(0, pool.take(11, 1, 8, &ids).ticket);
+            EXPECT_TRUE(ids.empty());
+            return StagedLsnReply {0, 0, 0, StagedLsnReply::Retry::PREPARATION};
+        };
+        fetch_staged_range(pool, first, speculative, refused, [&](int ms) { elapsed += ms; });
+        EXPECT_EQ(speculative ? 20 : 1, calls);
+        EXPECT_EQ(speculative ? 2040 : 0, elapsed);
+        auto next = pool.take(11, 2, 8, &ids);
+        EXPECT_GT(next.ticket, first.ticket);
+        EXPECT_TRUE(ids.empty());
+    }
+}
+
+TEST_F(StagedWriteSourceTest, ReplacementDuringExtendedPrefetchWinsImmediately) {
+    StagedChangelogLsns pool;
+    std::vector<int64_t> ids;
+    auto first = pool.take(11, 0, 8, &ids);
+    int attempts = 0;
+    auto refused = [&](auto) {
+        ++attempts;
+        return StagedLsnReply {0, 0, 0, StagedLsnReply::Retry::PREPARATION};
+    };
+    fetch_staged_range(pool, first, true, refused, [&](int) {
+        if (attempts == 7) {
+            auto fresh = pool.take(12, 0, 8, &ids);
+            ASSERT_GT(fresh.ticket, first.ticket);
+            pool.finish(fresh, 12, 100, 8);
+        }
+    });
+    EXPECT_EQ(7, attempts);
+    pool.finish(first, 11, 50, 8);
+    pool.take(12, 2, 8, &ids);
+    EXPECT_EQ((std::vector<int64_t> {100, 101}), ids);
+}
+
 TEST_F(StagedWriteSourceTest, FetchInFlightNeverBlocksOrReusesIssuedRows) {
     StagedChangelogLsns pool;
     std::vector<int64_t> ids {987};
