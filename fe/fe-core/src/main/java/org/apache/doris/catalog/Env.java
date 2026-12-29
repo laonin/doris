@@ -2919,6 +2919,8 @@ public class Env {
         EditLog.EditLogItem item;
         // An already committed entry must be installed, but before enqueue a busy
         // writer can simply win. Retry with new receipts on the next pass.
+        final int maxBackoffs = 8;
+        long remainingMillis = (1L << maxBackoffs) - 1;
         int attempts = 0;
         while (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
             if (receipts != null || writers != null) {
@@ -2926,19 +2928,28 @@ public class Env {
             }
             // The initial intent is still private. Yield without queuing a writer or
             // repeating serialization. Never retry a cancellation or an enqueue.
-            if (info.getState() != ChangelogSwitchInfo.State.PREPARING || attempts >= 8) {
+            if (info.getState() != ChangelogSwitchInfo.State.PREPARING
+                    || attempts >= maxBackoffs || remainingMillis == 0) {
                 throw new DdlException("Changelog preparation deferred while the table is busy");
             }
-            try {
-                TimeUnit.MILLISECONDS.sleep(1L << attempts++);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new DdlException("Interrupted before changelog submission");
-            }
-            if (!isMaster() || !isReady() || getEpoch() != term || editLog != journal
-                    || changelogTable(info) != table) {
-                throw new DdlException("Changelog leadership, journal or table changed before submission");
-            }
+            // A known owner cannot grant the lock. Sample its release without joining the
+            // queue or spending another acquisition attempt. A hint never authorizes enqueue.
+            long delay = 1L << attempts++;
+            do {
+                long pause = Math.min(remainingMillis, delay);
+                try {
+                    TimeUnit.MILLISECONDS.sleep(pause);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new DdlException("Interrupted before changelog submission");
+                }
+                remainingMillis -= pause;
+                if (!isMaster() || !isReady() || getEpoch() != term || editLog != journal
+                        || changelogTable(info) != table) {
+                    throw new DdlException("Changelog leadership, journal or table changed before submission");
+                }
+                delay = Math.min(8L, pause * 2);
+            } while (remainingMillis > 0 && table.isWriteLocked());
         }
         try {
             if (!isMaster() || !isReady() || changelogTable(info) != table

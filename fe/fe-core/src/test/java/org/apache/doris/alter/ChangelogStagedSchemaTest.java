@@ -2894,6 +2894,75 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void initialSubmissionDoesNotSpendReservationsAgainstAnActiveWriter() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<Thread> owner = new AtomicReference<>();
+        AtomicLong probes = new AtomicLong();
+        AtomicLong samples = new AtomicLong();
+        // The real owner releases on the fourth observation, independent of scheduler latency.
+        Runnable observe = () -> {
+            if (samples.incrementAndGet() == 4) {
+                release.countDown();
+                awaitWriter(done);
+            }
+        };
+        Mockito.doAnswer(call -> {
+            if (probes.incrementAndGet() == 1) {
+                start.countDown();
+                awaitWriter(locked);
+            }
+            observe.run();
+            return call.callRealMethod();
+        }).when(table).tryWriteLock(0, TimeUnit.MILLISECONDS);
+        Mockito.doAnswer(call -> {
+            if (locked.getCount() == 0 && done.getCount() != 0 && Thread.currentThread() != owner.get()) {
+                observe.run();
+            }
+            return call.callRealMethod();
+        }).when(table).isWriteLocked();
+        var writer = CompletableFuture.runAsync(() -> {
+            awaitWriter(start);
+            owner.set(Thread.currentThread());
+            table.writeLock();
+            try {
+                locked.countDown();
+                awaitWriter(release);
+            } finally {
+                table.writeUnlock();
+                done.countDown();
+            }
+        });
+        try {
+            ChangelogSwitchInfo intent = startCleanupJob(env, table);
+            Assertions.assertSame(intent, table.getChangelogSwitchIntent());
+            Assertions.assertEquals(1, journal.size());
+            Assertions.assertEquals(intent.getJobId(), journal.get(0).getJobId());
+            Assertions.assertFalse(table.hasPendingChangelogIntent());
+            Mockito.verify(env).getIdGeneratorBuffer(8L);
+            Assertions.assertEquals(2L, probes.get(), "repeated reservation while the writer still owns the lock");
+        } finally {
+            start.countDown();
+            release.countDown();
+            writer.get(15, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void awaitWriter(CountDownLatch latch) {
+        try {
+            Assertions.assertTrue(latch.await(15, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
     void initialSubmissionSurvivesWriterAtReservation() throws Exception {
         verifyInitialSubmission(1, false);
     }
