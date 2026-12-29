@@ -12146,6 +12146,165 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void queuedWriterAtFrozenLookupDoesNotConsumeEveryProbe() throws Exception {
+        queuedHistory(false, false, "ok");
+    }
+
+    @Test
+    void queuedWriterAtFrozenReadReplyKeepsOneDispatch() throws Exception {
+        queuedHistory(false, true, "ok");
+    }
+
+    @Test
+    void queuedWriterAtFrozenDerivationReplyKeepsOneDispatch() throws Exception {
+        queuedHistory(true, true, "ok");
+    }
+
+    @Test
+    void queuedWriterAtFrozenDerivationLookupKeepsOneDispatch() throws Exception {
+        queuedHistory(true, false, "ok");
+    }
+
+    @Test
+    void queuedHistoryCannotCrossTerms() throws Exception {
+        queuedHistory(false, false, "term");
+    }
+
+    @Test
+    void queuedHistoryCannotUseAReplacedBackend() throws Exception {
+        queuedHistory(true, true, "restart");
+    }
+
+    @Test
+    void queuedHistoryCannotOutwaitItsBudget() throws Exception {
+        queuedHistory(false, true, "stuck");
+    }
+
+    @Test
+    void queuedHistoryCannotResendALostReply() throws Exception {
+        queuedHistory(true, false, "lost");
+    }
+
+    @Test
+    void queuedHistoryCannotUseAnotherSourcePeriod() throws Exception {
+        queuedHistory(true, false, "period");
+    }
+
+    @SuppressWarnings("unchecked")
+    private void queuedHistory(boolean derive, boolean after, String mode) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(pass.env.getClusterInfo()).thenReturn(cluster);
+        Backend node = cleanupBackend(9L, 11L);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(node);
+        var peer = new TNetworkAddress(node.getHost(), 50233);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        var sender = ChangelogPreparation.client(pass.env, pool).bind(pass.table, pass.job);
+        var pair = pass.job.getPlacement().getPairs().get(409L);
+        var read = ChangelogInspection.request(pass.job, 73L, pass.first.getProbe().toThrift(), 409L, pair)
+                .setVisibleVersion(42).setBaseOnly(true);
+        var source = pass.inspect(read.deepCopy());
+        var command = new TChangelogDeriveRequest().setSource(source).setLowerBound(500)
+                .setPrefixVersion(41).setEventTso(500);
+        long epoch = pass.env.getEpoch();
+        long period = table.getChangelogPeriodId();
+        AtomicLong calls = new AtomicLong();
+        AtomicLong probes = new AtomicLong();
+        AtomicLong hints = new AtomicLong();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        CompletableFuture<Void> writer = new CompletableFuture<>();
+        AtomicReference<CompletableFuture<Void>> reader = new AtomicReference<>();
+        Runnable queue = () -> {
+            CompletableFuture<Void> held = new CompletableFuture<>();
+            reader.set(CompletableFuture.runAsync(() -> {
+                table.readLock();
+                try {
+                    held.complete(null);
+                    release.orTimeout(15, TimeUnit.SECONDS).join();
+                } finally {
+                    table.readUnlock();
+                }
+            }));
+            held.orTimeout(5, TimeUnit.SECONDS).join();
+            queueWriter(table, writer);
+        };
+        Mockito.doAnswer(call -> {
+            boolean ok = (boolean) call.callRealMethod();
+            if (!ok && reader.get() != null) {
+                probes.incrementAndGet();
+            }
+            return ok;
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        Mockito.doAnswer(call -> {
+            if (reader.get() != null && !release.isDone()) {
+                Assertions.assertFalse((boolean) call.callRealMethod());
+                Assertions.assertTrue(table.hasChangelogLockWaiters());
+                if (hints.incrementAndGet() == (mode.equals("ok") ? 9 : 3) && !mode.equals("stuck")) {
+                    release.complete(null);
+                    writer.get(5, TimeUnit.SECONDS);
+                    if (mode.equals("term")) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    } else if (mode.equals("period")) {
+                        Mockito.doReturn(period + 1).when(table).getChangelogPeriodId();
+                    } else if (mode.equals("restart")) {
+                        node.setLastStartTime(12L);
+                    }
+                }
+            }
+            return call.callRealMethod();
+        }).when(table).isWriteLocked();
+        org.mockito.stubbing.Answer<Object> respond = call -> {
+            calls.incrementAndGet();
+            TChangelogReplicaLookup ask = derive
+                    ? ((TChangelogDeriveRequest) call.getArgument(0)).getDispatch()
+                    : ((TChangelogInspectRequest) call.getArgument(0)).getDispatch();
+            if (!after) {
+                queue.run();
+            }
+            var grant = ChangelogPreparation.lookupEvidence(peer, ask);
+            if (!(derive ? grant.isSetDerivation() : grant.isSetInspection())) {
+                throw new TException("Deferred source");
+            }
+            Assertions.assertEquals(call.getArguments()[0],
+                    derive ? grant.getDerivation() : grant.getInspection());
+            if (mode.equals("lost")) {
+                throw new TException("Lost source reply");
+            }
+            if (after) {
+                queue.run();
+            }
+            return derive ? new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.OK))
+                    .setObserved(command.deepCopy()).setEventRowsetId("event").setEventRows(2) : source.deepCopy();
+        };
+        Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(respond);
+        Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(respond);
+        boolean confirmed;
+        try {
+            confirmed = derive ? ChangelogInspection.matches(command, sender.derive(command))
+                    : ChangelogInspection.matches(read, sender.inspect(read));
+        } catch (TException deferred) {
+            confirmed = false;
+        } finally {
+            release.complete(null);
+            if (reader.get() != null) {
+                reader.get().get(5, TimeUnit.SECONDS);
+                writer.get(5, TimeUnit.SECONDS);
+            }
+        }
+        Assertions.assertEquals(1, calls.get());
+        Assertions.assertFalse(table.hasChangelogLockWaiters());
+        Assertions.assertFalse(read.isSetDispatch() || command.isSetDispatch());
+        Assertions.assertTrue(hints.get() >= 3 && hints.get() <= 127);
+        Assertions.assertEquals(mode.equals("ok"), confirmed, "queued writer spent the lock probes before release");
+        if (confirmed) {
+            Assertions.assertEquals(1, probes.get());
+        }
+    }
+
+    @Test
     void frozenSourceUsesTheWriterGapWithoutRepeatingLookup() throws Exception {
         verifyHistoryWriterGap(false, false, false);
     }

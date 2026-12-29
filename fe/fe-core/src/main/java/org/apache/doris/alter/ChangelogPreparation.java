@@ -922,7 +922,7 @@ public final class ChangelogPreparation {
                     // Sealed reads get only the prefix budget of 1 + 2 + 4 ms.
                     retry = new CatchUpReads(sealed ? 4 : 64);
                 }
-                if (!(sealed ? retry.getAsBoolean() : retry.retryAfterWriter(table, 1))) {
+                if (!(sealed ? retry.getAsBoolean() : retry.retryFrozenSource(table))) {
                     return false;
                 }
             }
@@ -2360,10 +2360,22 @@ public final class ChangelogPreparation {
             return retryAfterWriter(table, firstDelay, false);
         }
 
+        private boolean retryFrozenSource(OlapTable table) {
+            return retryAfterWriter(table, 1, false, true);
+        }
+
         private boolean retryAfterWriter(OlapTable table, int firstDelay, boolean observedWriter) {
+            return retryAfterWriter(table, firstDelay, observedWriter, false);
+        }
+
+        private boolean retryAfterWriter(OlapTable table, int firstDelay, boolean observedWriter,
+                boolean includeWaiters) {
             if (delayMillis > lastDelayMillis || Thread.currentThread().isInterrupted()) {
                 return false;
             }
+            // A fair lock also refuses a new reader behind a queued writer. Only
+            // frozen evidence spends its existing wait budget on that queue. A
+            // quiet hint still requires a new lock and all source checks.
             int pause = firstDelay;
             do {
                 if (remainingMillis <= 0) {
@@ -2378,7 +2390,7 @@ public final class ChangelogPreparation {
                 }
                 remainingMillis -= sleep;
                 pause = Math.min(4, pause * 2);
-            } while (table.isWriteLocked());
+            } while (table.isWriteLocked() || (includeWaiters && table.hasChangelogLockWaiters()));
             // Distinct short flushes already spend the shared time budget. Escalate the
             // backoff only for unexplained misses, without resetting either budget.
             if (!observedWriter) {
