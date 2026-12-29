@@ -2286,6 +2286,10 @@ public final class ChangelogPreparation {
         // writer is known to hold the lock. No reader is queued. Only the normal
         // zero-timeout read and full ownership checks can authorize a receipt.
         private boolean retryAfterWriter(OlapTable table, int firstDelay) {
+            return retryAfterWriter(table, firstDelay, false);
+        }
+
+        private boolean retryAfterWriter(OlapTable table, int firstDelay, boolean observedWriter) {
             if (delayMillis > lastDelayMillis || Thread.currentThread().isInterrupted()) {
                 return false;
             }
@@ -2304,7 +2308,11 @@ public final class ChangelogPreparation {
                 remainingMillis -= sleep;
                 pause = Math.min(4, pause * 2);
             } while (table.isWriteLocked());
-            delayMillis *= 2;
+            // Distinct short flushes already spend the shared time budget. Escalate the
+            // backoff only for unexplained misses, without resetting either budget.
+            if (!observedWriter) {
+                delayMillis *= 2;
+            }
             return true;
         }
 
@@ -2314,7 +2322,8 @@ public final class ChangelogPreparation {
             // the whole private scan, polling outside the lock while a writer owns it.
             // The hint cannot authorize a read. Recheck the lock and source after yielding.
             if (backgroundTable != null) {
-                yielded = !retryAfterWriter(backgroundTable, backgroundTable.isWriteLocked() ? 1 : delayMillis);
+                boolean writer = backgroundTable.isWriteLocked();
+                yielded = !retryAfterWriter(backgroundTable, writer ? 1 : delayMillis, writer);
                 return !yielded;
             }
             if (delayMillis > lastDelayMillis || Thread.currentThread().isInterrupted()) {

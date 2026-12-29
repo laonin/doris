@@ -7568,6 +7568,82 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void briefIndependentFlushesShareTimeAcrossPublishedAndPrivateReads() throws Exception {
+        verifyIndependentFlushes(false, false);
+    }
+
+    @Test
+    void independentFlushesCannotReplaceAMissingFinalDerivation() throws Exception {
+        verifyIndependentFlushes(false, true);
+    }
+
+    @Test
+    void independentFlushesCannotFollowANewTerm() throws Exception {
+        verifyIndependentFlushes(true, false);
+    }
+
+    private void verifyIndependentFlushes(boolean stepDown, boolean lose) throws Exception {
+        EventPass pass = completedPrivateRange();
+        var count = new AtomicLong();
+        var owner = new AtomicReference<PendingWrite>();
+        var observer = Thread.currentThread();
+        long epoch = pass.env.getEpoch();
+        pass.calls.clear();
+        pass.prefixes = 0;
+        pass.reads = 0;
+        pass.loseReplyAt = lose ? 6 : 0;
+        // Five distinct writers during the independent reads, then one during derivation.
+        // Each one releases at the first positive lock hint, before the observer sleeps.
+        Mockito.doAnswer(call -> {
+            long stage = count.get();
+            if (Thread.currentThread() == observer && ((stage < 5 && pass.prefixes == 0
+                    && pass.reads == stage + 1) || (stage == 5 && pass.calls.size() == 1))) {
+                var writer = new PendingWrite();
+                Assertions.assertTrue(owner.compareAndSet(null, writer));
+                writer.begin(pass.table);
+                Assertions.assertFalse((boolean) call.callRealMethod());
+                return false;
+            }
+            return call.callRealMethod();
+        }).when(pass.table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        Mockito.doAnswer(call -> {
+            boolean held = (boolean) call.callRealMethod();
+            if (held && Thread.currentThread() == observer) {
+                PendingWrite writer = owner.getAndSet(null);
+                if (writer != null) {
+                    writer.close();
+                    if (count.incrementAndGet() == 6 && stepDown) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                }
+            }
+            return held;
+        }).when(pass.table).isWriteLocked();
+        try {
+            pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        } finally {
+            PendingWrite writer = owner.getAndSet(null);
+            if (writer != null) {
+                writer.close();
+            }
+        }
+        Assertions.assertEquals(6, count.get());
+        Assertions.assertFalse(pass.table.hasChangelog());
+        Assertions.assertEquals(3, pass.journal.size());
+        var last = pass.recovery.lastObservation(pass.job);
+        if (stepDown) {
+            Assertions.assertTrue(last == null || last.activation == null);
+            Assertions.assertEquals(1, pass.calls.size());
+            return;
+        }
+        Assertions.assertEquals(6, pass.calls.size(), "short independent flushes discarded the scan");
+        Assertions.assertEquals(6, new HashSet<>(pass.calls).size());
+        Assertions.assertEquals(12, pass.reads);
+        Assertions.assertNotNull(last);
+        Assertions.assertEquals(lose, last.activation == null);
+    }
+
+    @Test
     void publishedReadsAndPrivateDerivationShareOneBudget() throws Exception {
         EventPass pass = completedPrivateRange();
         AtomicLong misses = new AtomicLong();
