@@ -34,6 +34,7 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.journal.Journal;
 import org.apache.doris.journal.JournalBatch;
 import org.apache.doris.persist.BatchRemoveTransactionsOperationV2;
@@ -44,7 +45,9 @@ import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.GroupCommitBlockSink;
 import org.apache.doris.planner.OlapTableSink;
+import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.task.AgentBatchTask;
+import org.apache.doris.task.AgentTaskExecutor;
 import org.apache.doris.task.AgentTaskQueue;
 import org.apache.doris.task.PublishVersionTask;
 import org.apache.doris.thrift.TChangelogWriteColumnMapping;
@@ -66,6 +69,8 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
@@ -117,6 +122,44 @@ class ChangelogWritePlanTest {
         return new TransactionState(1, new ArrayList<>(List.of(tables)), id, "load_" + id, null,
                 source, new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localhost", 1),
                 -1, 60000);
+    }
+
+    @Test
+    void dispatchChangelogAbortWithoutFlushingOrdinaryAborts() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database db = Mockito.mock(Database.class);
+        SystemInfoService system = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getDbNullable(1L)).thenReturn(db);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table);
+        Mockito.when(table.hasChangelogSwitchHistory()).thenReturn(true);
+        Mockito.when(system.getAllBackendIds(false)).thenReturn(List.of(31L, 32L));
+        DatabaseTransactionMgr manager = new DatabaseTransactionMgr(1, env, null);
+        TransactionState ordinary = txn(19, LoadJobSourceType.BACKEND_STREAMING, 99L);
+        TransactionState staged = txn(20, LoadJobSourceType.BACKEND_STREAMING, 99L, 2L);
+        TransactionState second = txn(21, LoadJobSourceType.BACKEND_STREAMING, 99L);
+        TransactionState third = txn(22, LoadJobSourceType.BACKEND_STREAMING, 99L);
+        for (TransactionState state : List.of(ordinary, staged, second, third)) {
+            state.setTransactionStatus(TransactionStatus.ABORTED);
+        }
+        try (MockedStatic<Env> global = Mockito.mockStatic(Env.class);
+                MockedStatic<AgentTaskExecutor> executor = Mockito.mockStatic(AgentTaskExecutor.class)) {
+            global.when(Env::getCurrentSystemInfo).thenReturn(system);
+            Deencapsulation.invoke(manager, "clearBackendTransactions", ordinary);
+            executor.verifyNoInteractions();
+            Deencapsulation.invoke(manager, "clearBackendTransactions", staged);
+            ArgumentCaptor<AgentBatchTask> batch = ArgumentCaptor.forClass(AgentBatchTask.class);
+            executor.verify(() -> AgentTaskExecutor.submit(batch.capture()));
+            Assertions.assertEquals(2, batch.getValue().getTaskNum());
+            Assertions.assertTrue(batch.getValue().getAllTasks().stream().allMatch(task -> task.getSignature() == 20));
+            Deencapsulation.invoke(manager, "clearBackendTransactions", second);
+            executor.verifyNoMoreInteractions();
+            Deencapsulation.invoke(manager, "clearBackendTransactions", third);
+            executor.verify(() -> AgentTaskExecutor.submit(batch.capture()), Mockito.times(2));
+            Assertions.assertEquals(List.of(19L, 19L, 21L, 21L, 22L, 22L), batch.getValue().getAllTasks().stream()
+                    .map(task -> task.getSignature()).sorted().toList());
+        }
     }
 
     private TxnWriteSchemaSnapshot plan(long id) {

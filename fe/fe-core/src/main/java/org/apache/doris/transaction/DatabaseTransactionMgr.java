@@ -2471,34 +2471,57 @@ public class DatabaseTransactionMgr {
         return true;
     }
 
+    // Only a scheduling hint. The decision to clear a transaction still requires an abort.
+    private boolean needsPromptChangelogCleanup(TransactionState state) {
+        List<Long> tableIds = state.getTableIdList();
+        if (tableIds == null || tableIds.isEmpty()) {
+            return false;
+        }
+        var catalog = env.getInternalCatalog();
+        Database db = catalog == null ? null : catalog.getDbNullable(dbId);
+        if (db != null) {
+            for (Long id : tableIds) {
+                if (id != null && db.getTableNullable(id) instanceof OlapTable table
+                        && table.hasChangelogSwitchHistory()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private void clearBackendTransactions(TransactionState transactionState) {
         Preconditions.checkState(transactionState.getTransactionStatus() == TransactionStatus.ABORTED);
         // for aborted transaction, we don't know which backends are involved, so we have to send clear task
         // to all backends.
         List<Long> allBeIds = Env.getCurrentSystemInfo().getAllBackendIds(false);
+        // A pending rowset can block changelog publication even if no other transaction aborts.
+        // Dispatch this abort asynchronously without draining unrelated tasks from the shared queue.
+        boolean prompt = needsPromptChangelogCleanup(transactionState);
+        List<ClearTransactionTask> pending = prompt ? Lists.newArrayList() : clearTransactionTasks;
         AgentBatchTask batchTask = null;
         synchronized (clearTransactionTasks) {
             for (Long beId : allBeIds) {
                 ClearTransactionTask task = new ClearTransactionTask(
                         beId, transactionState.getTransactionId(), Lists.newArrayList());
-                clearTransactionTasks.add(task);
+                pending.add(task);
             }
             if (transactionState.getSubTxnIds() != null) {
                 for (long subTxnId : transactionState.getSubTxnIds()) {
                     for (Long beId : allBeIds) {
                         ClearTransactionTask task = new ClearTransactionTask(beId, subTxnId, Lists.newArrayList());
-                        clearTransactionTasks.add(task);
+                        pending.add(task);
                     }
                 }
             }
 
             // try to group send tasks, not sending every time a txn is aborted. to avoid too many task rpc.
-            if (clearTransactionTasks.size() > allBeIds.size() * 2) {
+            if ((prompt && !pending.isEmpty()) || pending.size() > allBeIds.size() * 2) {
                 batchTask = new AgentBatchTask();
-                for (ClearTransactionTask clearTransactionTask : clearTransactionTasks) {
+                for (ClearTransactionTask clearTransactionTask : pending) {
                     batchTask.addTask(clearTransactionTask);
                 }
-                clearTransactionTasks.clear();
+                pending.clear();
             }
         }
 
