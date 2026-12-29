@@ -79,6 +79,8 @@ struct TBackendInfo {
     15: optional bool supports_native_avro_reader
     // Set only when the complete online changelog switching protocol is available.
     16: optional bool supports_online_changelog
+    // The backend can separate a verified recording prefix from native TSO rows.
+    17: optional bool supports_recording_snapshot
     // For cloud
     1000: optional i64 fragment_executing_count
     1001: optional i64 fragment_last_active_time

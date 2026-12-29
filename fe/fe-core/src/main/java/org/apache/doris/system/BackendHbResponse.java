@@ -61,6 +61,8 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private int nativeFileEncryptionVersion;
     @SerializedName("supportsNativeAvroReader")
     private boolean supportsNativeAvroReader;
+    // Never infer reader support from a journal replay or a software version.
+    private transient boolean supportsRecordingSnapshot;
 
     public BackendHbResponse() {
         super(HeartbeatResponse.Type.BACKEND);
@@ -188,6 +190,14 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
 
     public void setNativeFileEncryptionVersion(int version) {
         nativeFileEncryptionVersion = version;
+    }
+
+    public boolean isRecordingSnapshotSupported() {
+        return supportsRecordingSnapshot;
+    }
+
+    public void setRecordingSnapshotSupported(boolean supported) {
+        supportsRecordingSnapshot = supported;
     }
 
     public boolean isNativeAvroReaderSupported() {

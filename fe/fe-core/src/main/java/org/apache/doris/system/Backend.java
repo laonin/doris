@@ -175,6 +175,7 @@ public class Backend implements Writable {
     private long nextForceEditlogHeartbeatTime = System.currentTimeMillis() + (new SecureRandom()).nextInt(60 * 1000);
 
     private transient volatile long onlineChangelogHeartbeatMs;
+    private transient volatile long recordingSnapshotEpoch;
 
     public Backend() {
         this.host = "";
@@ -586,6 +587,12 @@ public class Backend implements Writable {
         return lastStartTime;
     }
 
+    public boolean supportsRecordingSnapshot() {
+        long epoch = recordingSnapshotEpoch;
+        return epoch > 0 && epoch == getProcessEpoch() && supportsOnlineChangelog()
+                && epoch == recordingSnapshotEpoch;
+    }
+
     public boolean supportsOnlineChangelog() {
         long at = onlineChangelogHeartbeatMs;
         long now = System.currentTimeMillis();
@@ -932,7 +939,13 @@ public class Backend implements Writable {
      * return true if any port changed, or alive state is changed.
      */
     public boolean handleHbResponse(BackendHbResponse hbResponse, boolean isReplay) {
+        // Revoke before changing the heartbeat timestamp, including on a downgrade.
+        recordingSnapshotEpoch = 0;
         onlineChangelogHeartbeatMs = hbResponse.onlineChangelogHeartbeat(isReplay);
+        if (onlineChangelogHeartbeatMs > 0 && hbResponse.isRecordingSnapshotSupported()
+                && hbResponse.getBeId() == getId() && hbResponse.getBeStartTime() > 0) {
+            recordingSnapshotEpoch = hbResponse.getBeStartTime();
+        }
         long previousCapabilityTime = fileEncryptionHeartbeatTimeMs;
         fileEncryptionHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
                 && hbResponse.isNativeFileEncryptionSupported()

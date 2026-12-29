@@ -110,6 +110,50 @@ class ChangelogAdmissionTest {
     }
 
     @Test
+    void recordingReaderRequiresBothCapabilitiesOnOneLiveBackendProcess() {
+        Backend be = new Backend(1, "127.0.0.1", 9050);
+        long now = System.currentTimeMillis();
+        BackendHbResponse response = new BackendHbResponse(1, 9060, 8040, 8060, now, 11, "new", "mix",
+                0, 0, false, 0);
+        response.setRecordingSnapshotSupported(true);
+        be.handleHbResponse(response, false);
+        Assertions.assertFalse(be.supportsRecordingSnapshot());
+        response.setOnlineChangelogSupported(true);
+        be.handleHbResponse(response, false);
+        Assertions.assertTrue(be.supportsRecordingSnapshot());
+        be.handleHbResponse(response, true);
+        Assertions.assertFalse(be.supportsRecordingSnapshot());
+        be.handleHbResponse(response, false);
+        Assertions.assertTrue(be.supportsRecordingSnapshot());
+        BackendHbResponse old = new BackendHbResponse(1, 9060, 8040, 8060, now, 12, "old", "mix",
+                0, 0, false, 0);
+        old.setOnlineChangelogSupported(true);
+        be.handleHbResponse(old, false);
+        Assertions.assertTrue(be.supportsOnlineChangelog());
+        Assertions.assertFalse(be.supportsRecordingSnapshot());
+        old.setRecordingSnapshotSupported(true);
+        be.handleHbResponse(old, false);
+        Assertions.assertTrue(be.supportsRecordingSnapshot());
+        be.handleHbResponse(new BackendHbResponse(1, "127.0.0.1", now, "lost"), false);
+        Assertions.assertFalse(be.supportsRecordingSnapshot());
+    }
+
+    @Test
+    void recordingReaderRejectsStaleOrUnidentifiedHeartbeats() {
+        long now = System.currentTimeMillis();
+        long stale = now - 3_000L * Config.heartbeat_interval_second - 1;
+        for (long start : new long[] {0, 11}) {
+            Backend be = new Backend(1, "127.0.0.1", 9050);
+            BackendHbResponse response = new BackendHbResponse(1, 9060, 8040, 8060, start == 0 ? now : stale,
+                    start, "new", "mix", 0, 0, false, 0);
+            response.setOnlineChangelogSupported(true);
+            response.setRecordingSnapshotSupported(true);
+            be.handleHbResponse(response, false);
+            Assertions.assertFalse(be.supportsRecordingSnapshot());
+        }
+    }
+
+    @Test
     void leaderMustReceiveFreshCapabilities() {
         Frontend fe = new Frontend();
         fe.setIsAlive(true);
