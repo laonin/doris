@@ -2637,12 +2637,13 @@ public final class ChangelogPreparation {
         if (!reads.current(env, table, job, epoch)) {
             return reads.deferred(env, epoch, job, prior);
         }
-        // A private page can encounter another flush when placing its acknowledged
-        // prefixes. Retry only before reading a partition, using the existing budget.
-        // A partial scan or stale intent cannot preserve the previous position.
-        if ((requested > 0 || sources > 0) && !staged.checkRollingPlacement(table, job, privatePage
-                ? () -> env.getEpoch() == epoch && reads.getAsBoolean() : () -> false)) {
-            return privatePage ? reads.deferred(env, epoch, job, prior) : null;
+        // Both completed-window scans are still private until every source has
+        // been independently derived. Share the page budget across the commit sample.
+        // Only retry before reading a partition. Never replay a partial scan or an RPC.
+        boolean scanning = privatePage || verification != null;
+        BooleanSupplier retryPartition = () -> scanning && env.getEpoch() == epoch && reads.getAsBoolean();
+        if ((requested > 0 || sources > 0) && !staged.checkRollingPlacement(table, job, retryPartition)) {
+            return scanning ? reads.deferred(env, epoch, job, prior) : null;
         }
         CommitStatus status;
         Map<Long, CatchUpTarget> current;
@@ -2702,8 +2703,10 @@ public final class ChangelogPreparation {
             // Private work may finish its finite range during a commit. Only a fresh,
             // stable check can certify a later upper bound, never the old cursor.
             CommitCut head = new CommitCut(epoch, cut.lowerBound, targets, confirmed, sample, check, manifest);
-            if (candidate && head.completeOrder && head.prefixDebt.isEmpty() && requested == acknowledged
-                    && staged.checkRollingPlacement(table, job)) {
+            if (candidate && head.completeOrder && head.prefixDebt.isEmpty() && requested == acknowledged) {
+                if (!staged.checkRollingPlacement(table, job, retryPartition)) {
+                    return reads.deferred(env, epoch, job, prior);
+                }
                 BooleanSupplier currentCheck = () -> reads.sample(env, table, job, epoch, check);
                 if (chunked) {
                     if (Verification.deriveChunks(env, table, job, check, sample, sender, evidence, head,

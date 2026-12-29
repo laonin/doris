@@ -8793,6 +8793,110 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void verificationKeepsReceiptsAcrossAShortFirstPlacementMiss() throws Exception {
+        contendOnVerificationPlacement(0, "brief");
+    }
+
+    @Test
+    void verificationKeepsReceiptsAcrossAShortLastPlacementMiss() throws Exception {
+        contendOnVerificationPlacement(3, "brief");
+    }
+
+    @Test
+    void verificationDropsReceiptsOnAnExhaustedFirstScan() throws Exception {
+        contendOnVerificationPlacement(1, "exhaust");
+    }
+
+    @Test
+    void verificationDropsReceiptsOnAnExhaustedSecondScan() throws Exception {
+        contendOnVerificationPlacement(2, "exhaust");
+    }
+
+    @Test
+    void verificationAfterABusyPlacementRequiresEveryDerivation() throws Exception {
+        contendOnVerificationPlacement(2, "lost");
+    }
+
+    @Test
+    void verificationRejectsLeadershipChangeOnPlacementMiss() throws Exception {
+        contendOnVerificationPlacement(3, "leader");
+    }
+
+    @Test
+    void verificationRejectsEndpointChangeOnPlacementMiss() throws Exception {
+        contendOnVerificationPlacement(0, "moved");
+    }
+
+    private void contendOnVerificationPlacement(int partition, String mode) throws Exception {
+        EventPass pass = completedPrivateRange();
+        var previous = pass.recovery.lastObservation(pass.job);
+        long epoch = pass.env.getEpoch();
+        AtomicLong placed = new AtomicLong();
+        AtomicLong misses = new AtomicLong();
+        int limit = mode.equals("exhaust") ? 6 : 1;
+        pass.calls.clear();
+        pass.reads = 0;
+        pass.prefixes = 0;
+        pass.loseReplyAt = mode.equals("lost") ? 6 : 0;
+        // Two partitions before the commit sample and two before derivation.
+        // Only interrupt a probe before it reads any bucket of the target partition.
+        Mockito.doAnswer(call -> {
+            if (pass.prefixes == 2 && pass.reads == 6 && pass.calls.isEmpty()
+                    && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                            frame.getClassName().equals(ChangelogStagedSchema.class.getName())
+                                    && frame.getMethodName().equals("scanPlacement")))) {
+                if (placed.get() == partition && misses.get() < limit) {
+                    try (PendingWrite writer = new PendingWrite()) {
+                        writer.begin(pass.table);
+                        Assertions.assertFalse((boolean) call.callRealMethod());
+                        misses.incrementAndGet();
+                        if (mode.equals("leader")) {
+                            Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                        }
+                        if (mode.equals("moved")) {
+                            pass.endpoint = () -> false;
+                        }
+                        return false;
+                    }
+                }
+                placed.incrementAndGet();
+            }
+            return call.callRealMethod();
+        }).when(pass.table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        Assertions.assertTrue(misses.get() > 0);
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertEquals(3, pass.journal.size());
+        Assertions.assertFalse(pass.table.hasChangelog());
+        var saved = pass.recovery.lastObservation(pass.job);
+        if (mode.equals("leader") || mode.equals("moved")) {
+            Assertions.assertNull(saved);
+            Assertions.assertTrue(pass.calls.isEmpty());
+            return;
+        }
+        if (mode.equals("exhaust")) {
+            Assertions.assertSame(previous, saved, "verification placement lost the prior cursor");
+            Assertions.assertEquals(limit, misses.get());
+            Assertions.assertEquals(6, pass.reads);
+            Assertions.assertTrue(pass.calls.isEmpty());
+            Assertions.assertNull(saved.prepareActivation());
+            pass.run(0);
+        } else {
+            Assertions.assertEquals(6, pass.calls.size(), "short placement miss discarded the scan");
+            Assertions.assertEquals(12, pass.reads);
+            Assertions.assertEquals(1, misses.get());
+            if (mode.equals("lost")) {
+                Assertions.assertNull(saved.prepareActivation());
+                pass.loseReplyAt = 0;
+                pass.run(0);
+            }
+        }
+        Assertions.assertEquals(6, pass.calls.size());
+        Assertions.assertEquals(12, pass.reads);
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void writerBeforeFinalScanDoesNotRewindTheCompletedPages() throws Exception {
         deferCompletedRange(false, false);
     }
