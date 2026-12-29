@@ -32,10 +32,33 @@
 #include "storage/meta_snapshot.h"
 #include "storage/segment/staged_segment_lsns.h"
 #include "storage/tablet/changelog_activation_tail.h"
+#include "storage/tablet/recording_range.h"
 #include "storage/tablet/recording_snapshot.h"
 
 namespace doris::changelog_pair {
 namespace {
+TEST(RecordingGroupsTest, PreservesOriginalReaderPositionsAndDropsExcludedRows) {
+    using R = RecordingRoute;
+    auto groups = RecordingGroups::split(
+            {R::NATIVE, R::STAGED, R::EXCLUDED, R::BASELINE, R::NATIVE, R::EXCLUDED}, 6);
+    ASSERT_TRUE(groups);
+    EXPECT_EQ((std::vector<size_t> {1, 3}), groups->prefix);
+    EXPECT_EQ((std::vector<size_t> {0, 4}), groups->native);
+    auto early = RecordingGroups::split({R::EXCLUDED, R::BASELINE}, 2);
+    ASSERT_TRUE(early);
+    EXPECT_EQ((std::vector<size_t> {1}), early->prefix);
+    EXPECT_TRUE(early->native.empty());
+}
+
+TEST(RecordingGroupsTest, RejectsInconsistentOrIncompleteRoutes) {
+    using R = RecordingRoute;
+    EXPECT_FALSE(RecordingGroups::split({}, 0));
+    EXPECT_FALSE(RecordingGroups::split({R::BASELINE}, 2));
+    EXPECT_FALSE(RecordingGroups::split({R::BASELINE, R::NATIVE}, 1));
+    EXPECT_FALSE(RecordingGroups::split({R::NATIVE, R::STAGED}, 2));
+    EXPECT_FALSE(RecordingGroups::split({R::BASELINE, static_cast<R>(99)}, 2));
+}
+
 class StagedWriteSourceTest : public testing::Test {
 protected:
     PStagedChangelogWrite plan;

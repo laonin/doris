@@ -62,6 +62,10 @@ class Adder;
 
 namespace doris {
 
+namespace changelog_pair {
+struct RecordingBound;
+}
+
 class Tablet;
 class TabletManager;
 class CumulativeCompactionPolicy;
@@ -209,6 +213,12 @@ public:
     // If skip_missing_version is true, skip versions if they are missing.
     Status capture_rs_readers(const Version& spec_version, std::vector<RowSetSplits>* rs_splits,
                               const CaptureRowsetOps& opts) override;
+
+    // Split a complete pinned DUP source for a recording-period AS OF scan. Only
+    // the native group has a commit-TSO column. Never recapture an empty group.
+    Status split_recording_snapshot(const TabletReadSource& captured,
+                                    const changelog_pair::RecordingBound& bound,
+                                    TabletReadSource* prefix, TabletReadSource* native);
 
     // Find the missed versions until the spec_version.
     //

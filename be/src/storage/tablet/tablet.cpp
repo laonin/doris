@@ -79,6 +79,7 @@
 #include "io/fs/remote_file_system.h"
 #include "io/io_common.h"
 #include "load/memtable/memtable.h"
+#include "service/backend_options.h"
 #include "service/point_query_executor.h"
 #include "storage/binlog.h"
 #include "storage/changelog.h"
@@ -112,6 +113,7 @@
 #include "storage/storage_policy.h"
 #include "storage/tablet/base_tablet.h"
 #include "storage/tablet/changelog_pair.h"
+#include "storage/tablet/recording_range.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
@@ -1081,6 +1083,80 @@ Status Tablet::capture_rs_readers(const Version& spec_version, std::vector<RowSe
     std::vector<Version> version_path;
     *rs_splits = DORIS_TRY(capture_rs_readers_unlocked(
             spec_version, CaptureRowsetOps {.skip_missing_versions = opts.skip_missing_versions}));
+    return Status::OK();
+}
+
+Status Tablet::split_recording_snapshot(const TabletReadSource& captured,
+                                        const changelog_pair::RecordingBound& bound,
+                                        TabletReadSource* prefix, TabletReadSource* native) {
+    auto fresh = [](const TabletReadSource* source) {
+        return source && source->rs_splits.empty() && source->delete_predicates.empty() &&
+               !source->delete_bitmap;
+    };
+    if (!fresh(prefix) || !fresh(native) || prefix == native || prefix == &captured ||
+        native == &captured || captured.rs_splits.empty() || !captured.delete_predicates.empty() ||
+        captured.delete_bitmap) {
+        return Status::InvalidArgument("Expected a complete append-only recording source");
+    }
+
+    std::shared_lock migration(_migration_lock, std::try_to_lock);
+    if (!migration || !_data_dir || !_data_dir->get_meta()) {
+        return Status::Aborted("Recording snapshot storage unavailable");
+    }
+    // Copy the published decision while holding the header lock. No disk
+    // read, rowset serialization or scanner construction holds that lock.
+    auto current = [&]() -> std::optional<ChangelogPairPB> {
+        std::shared_lock lock(_meta_lock, std::try_to_lock);
+        if (!lock || !is_used() || tablet_state() != TabletState::TABLET_RUNNING ||
+            keys_type() != DUP_KEYS || _tablet_meta->in_restore_mode() ||
+            _tablet_meta->tablet_role() != TABLET_ROLE_DATA || bound.backend <= 0 ||
+            bound.backend != BackendOptions::get_backend_id()) {
+            return std::nullopt;
+        }
+        const auto& owner = _tablet_meta->changelog_pair();
+        if (!owner || owner->phase() != ChangelogPairPB::PUBLISHED || !owner->has_activation() ||
+            owner->base_tablet_id() != tablet_id() || owner->period_id() != bound.period ||
+            owner->base_replica_id() != _tablet_meta->replica_id() ||
+            owner->companion_tablet_id() != _tablet_meta->changelog_tablet_id()) {
+            return std::nullopt;
+        }
+        const auto& cut = owner->activation();
+        if (cut.table_id() != table_id() || cut.partition_id() != partition_id() ||
+            cut.base_schema_hash() != schema_hash() || cut.backend_id() != bound.backend ||
+            cut.start_tso() != bound.start_tso || cut.base_uid().hi() != tablet_uid().hi ||
+            cut.base_uid().lo() != tablet_uid().lo) {
+            return std::nullopt;
+        }
+        return owner;
+    };
+    auto owner = current();
+    if (!owner) {
+        return Status::Aborted("Recording snapshot does not match the active tablet");
+    }
+    std::vector<RowsetMetaPB> rows;
+    rows.reserve(captured.rs_splits.size());
+    for (const auto& split : captured.rs_splits) {
+        auto rowset = split.rs_reader ? split.rs_reader->rowset() : nullptr;
+        if (!rowset || !rowset->is_local() || !rowset->rowset_meta() ||
+            split.segment_offsets.first != 0 || split.segment_offsets.second != 0 ||
+            !split.segment_row_ranges.empty()) {
+            return Status::Aborted("Recording snapshot requires whole local rowsets");
+        }
+        rowset->rowset_meta()->to_rowset_pb(&rows.emplace_back());
+    }
+    std::vector<changelog_pair::RecordingRoute> routes;
+    RETURN_IF_ERROR(_data_dir->get_meta()->route_recording_snapshot(*owner, bound, rows, &routes));
+    auto groups = changelog_pair::RecordingGroups::split(routes, captured.rs_splits.size());
+    auto checked = current();
+    if (!groups || !checked || checked->SerializeAsString() != owner->SerializeAsString()) {
+        return Status::Aborted("Recording snapshot owner or reader coverage changed");
+    }
+    for (auto index : groups->prefix) {
+        prefix->rs_splits.push_back(captured.rs_splits[index]);
+    }
+    for (auto index : groups->native) {
+        native->rs_splits.push_back(captured.rs_splits[index]);
+    }
     return Status::OK();
 }
 
