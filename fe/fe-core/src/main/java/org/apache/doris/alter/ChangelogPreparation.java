@@ -2627,8 +2627,12 @@ public final class ChangelogPreparation {
         if (!reads.current(env, table, job, epoch)) {
             return reads.deferred(env, epoch, job, prior);
         }
-        if ((requested > 0 || sources > 0) && !staged.checkRollingPlacement(table, job)) {
-            return null;
+        // A private page can encounter another flush when placing its acknowledged
+        // prefixes. Retry only before reading a partition, using the existing budget.
+        // A partial scan or stale intent cannot preserve the previous position.
+        if ((requested > 0 || sources > 0) && !staged.checkRollingPlacement(table, job, privatePage
+                ? () -> env.getEpoch() == epoch && reads.getAsBoolean() : () -> false)) {
+            return privatePage ? reads.deferred(env, epoch, job, prior) : null;
         }
         CommitStatus status;
         Map<Long, CatchUpTarget> current;

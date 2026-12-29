@@ -8342,6 +8342,96 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void firstPostPrefixPartitionKeepsTheLastPrivatePage() throws Exception {
+        contendOnPostPrefixPartition(0, false, false, false);
+    }
+
+    @Test
+    void lastPostPrefixPartitionKeepsTheLastPrivatePage() throws Exception {
+        contendOnPostPrefixPartition(1, false, false, false);
+    }
+
+    @Test
+    void shortPostPrefixWriterCannotRepeatThePrefix() throws Exception {
+        contendOnPostPrefixPartition(1, true, false, false);
+    }
+
+    @Test
+    void postPrefixWriterCannotKeepAFormerLeadersPage() throws Exception {
+        contendOnPostPrefixPartition(1, false, true, false);
+    }
+
+    @Test
+    void postPrefixWriterCannotKeepAMovedEndpoint() throws Exception {
+        contendOnPostPrefixPartition(0, false, false, true);
+    }
+
+    private void contendOnPostPrefixPartition(int partition, boolean brief, boolean stepDown, boolean moved)
+            throws Exception {
+        var table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        populateTwoPages(pass);
+        pass.run(128);
+        var previous = pass.recovery.lastObservation(pass.job);
+        Assertions.assertFalse(previous.cursor.isComplete());
+        long epoch = pass.env.getEpoch();
+        pass.calls.clear();
+        pass.prefixes = 0;
+        pass.reads = 0;
+        AtomicLong probes = new AtomicLong();
+        AtomicLong misses = new AtomicLong();
+        // After two prefix replies the first probe checks the intent. The next
+        // two acquire the partitions in the rolling placement scan.
+        Mockito.doAnswer(call -> {
+            if (pass.prefixes == 2 && probes.getAndIncrement() >= 1 + partition
+                    && misses.get() < (brief ? 1 : 6)) {
+                try (PendingWrite writer = new PendingWrite()) {
+                    writer.begin(table);
+                    Assertions.assertFalse((boolean) call.callRealMethod());
+                    if (misses.incrementAndGet() == 1) {
+                        if (stepDown) {
+                            Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                        }
+                        if (moved) {
+                            pass.endpoint = () -> false;
+                        }
+                    }
+                    return false;
+                }
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertEquals(3, pass.journal.size());
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertTrue(misses.get() > 0);
+        if (stepDown || moved) {
+            Assertions.assertNull(saved);
+            Assertions.assertTrue(pass.calls.isEmpty());
+            return;
+        }
+        if (brief) {
+            Assertions.assertNotNull(saved, "a short post-prefix writer lost both replies");
+            Assertions.assertTrue(saved.cursor.isComplete());
+            Assertions.assertEquals(1, misses.get());
+        } else {
+            Assertions.assertSame(previous, saved, "post-prefix writer erased the saved private page");
+            Assertions.assertNull(saved.prepareActivation());
+            Assertions.assertTrue(pass.calls.isEmpty());
+            Assertions.assertEquals(6, misses.get());
+            pass.run(2);
+        }
+        Assertions.assertEquals(4, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertEquals(524, pass.reads);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void releasedWriterAtFinalIntentKeepsOnlyPriorPrivatePage() throws Exception {
         releaseAfterLastProbe(0, false, false);
     }
