@@ -1025,6 +1025,7 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
                                               : std::nullopt,
                                       // Each scanner reads the tablet's entire read source.
                                       nullptr,
+                                      recording && apply_end,
                               });
                 RETURN_IF_ERROR(scanner->init(state(), _conjuncts));
                 scanners->push_back(std::move(scanner));

@@ -70,6 +70,7 @@
 #ifndef NDEBUG
 #include "util/debug_points.h"
 #endif
+#include "util/defer_op.h"
 #include "util/json/path_in_data.h"
 #include "util/time.h"
 
@@ -110,6 +111,7 @@ OlapScanner::OlapScanner(ScanLocalStateBase* parent, OlapScanner::Params&& param
                                  .changelog_scan_type = params.changelog_scan_type}),
           _start_tso(params.start_tso),
           _end_tso(params.end_tso),
+          _recording_native(params.recording_native),
           _bucket_seq(params.bucket_seq),
           _bucket_num(params.bucket_num),
           _tablet_collection_statistics(std::move(params.tablet_collection_statistics)),
@@ -686,11 +688,36 @@ Status OlapScanner::_init_read_schema() {
         return Status::InternalError("failed to build storage scanner, no materialized slot!");
     }
 
-    // The FE physical scan tuple is the read-path schema. It already includes
-    // every storage key, sequence, TSO and changelog column required below.
+    // The FE tuple is shared with the baseline. Only native rowsets in a recording
+    // snapshot have a readable commit TSO. Keep that predicate column local to this
+    // reader so a pre-activation row never needs a synthetic timestamp.
+    const auto& scan_node = assert_cast<OlapScanLocalState*>(_local_state)->olap_scan_node();
+    if (_recording_native) {
+        const auto& schema = *_tablet_reader_params.tablet_schema;
+        const auto index = schema.commit_tso_col_idx();
+        if (_start_tso || !_end_tso || *_end_tso <= 0 || _tablet_reader_params.read_changelog ||
+            _tablet_reader_params.changelog_scan_type != TChangelogScanType::NONE ||
+            scan_node.__isset.changelog_column_mappings || index < 0 ||
+            static_cast<size_t>(index) >= schema.columns().size() ||
+            std::any_of(read_columns.begin(), read_columns.end(), [](const auto& col) {
+                return col->name() == COMMIT_TSO_COL;
+            })) {
+            return Status::InvalidArgument("Invalid native recording snapshot schema");
+        }
+        const auto& tso = schema.columns()[index];
+        const auto type = tso->get_vec_type();
+        if (tso->name() != COMMIT_TSO_COL || !type || type->get_primitive_type() != TYPE_BIGINT) {
+            return Status::InvalidArgument("Invalid recording snapshot commit timestamp");
+        }
+        read_columns.push_back(tso);
+        expected_types.push_back(type);
+    }
     _tablet_reader_params.read_schema =
             std::make_shared<ReadSchema>(std::move(read_columns), std::move(expected_types));
-    const auto& scan_node = assert_cast<OlapScanLocalState*>(_local_state)->olap_scan_node();
+    if (_recording_native) {
+        return _tablet_reader_params.read_schema->init_changelog_column_mappings(
+                *_tablet_reader_params.tablet_schema, {});
+    }
     return _init_changelog_read_mappings(
             scan_node, _output_tuple_desc->slots(), *_tablet_reader_params.tablet_schema,
             _tablet_reader_params.changelog_scan_type, *_tablet_reader_params.read_schema);
@@ -812,7 +839,20 @@ Status OlapScanner::_get_block_impl(RuntimeState* state, Block* block, bool* eof
     // Read one block from block reader
     // ATTN: Here we need to let the _get_block_impl method guarantee the semantics of the interface,
     // that is, eof can be set to true only when the returned block is empty.
-    RETURN_IF_ERROR(_tablet_reader->next_block_with_aggregation(block, eof));
+    if (_recording_native) {
+        const auto ordinal = block->columns();
+        const auto& schema = *_tablet_reader_params.read_schema;
+        if (ordinal + 1 != schema.num_block_columns() ||
+            schema.commit_tso_ordinal() != static_cast<int32_t>(ordinal)) {
+            return Status::InvalidArgument("Native recording snapshot block differs from scan tuple");
+        }
+        const auto type = schema.data_type(ordinal);
+        block->insert(ColumnWithTypeAndName(type->create_column(), type, COMMIT_TSO_COL));
+        Defer remove_private_column([&] { block->erase(ordinal); });
+        RETURN_IF_ERROR(_tablet_reader->next_block_with_aggregation(block, eof));
+    } else {
+        RETURN_IF_ERROR(_tablet_reader->next_block_with_aggregation(block, eof));
+    }
     if (block->rows() > 0) {
         _tablet_reader_params.tablet->read_block_count.fetch_add(1, std::memory_order_relaxed);
         *eof = false;

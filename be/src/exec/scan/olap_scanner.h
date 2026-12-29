@@ -91,6 +91,8 @@ public:
         // Set when the tablet is split across several scanners, so that they all score with
         // statistics of the entire tablet instead of only the rowsets each one reads.
         std::shared_ptr<TabletCollectionStatistics> tablet_collection_statistics;
+        // Only a verified post-activation source may read the private commit timestamp.
+        bool recording_native = false;
     };
 
     OlapScanner(ScanLocalStateBase* parent, Params&& params);
@@ -137,6 +139,7 @@ private:
     std::unique_ptr<TabletReader> _tablet_reader;
     std::optional<int64_t> _start_tso;
     std::optional<int64_t> _end_tso;
+    bool _recording_native;
     int32_t _bucket_seq;
     int32_t _bucket_num;
     std::shared_ptr<TabletCollectionStatistics> _tablet_collection_statistics;
