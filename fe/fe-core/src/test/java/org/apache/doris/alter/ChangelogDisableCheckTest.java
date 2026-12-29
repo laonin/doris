@@ -770,6 +770,61 @@ class ChangelogDisableCheckTest {
         return scan;
     }
 
+    private OlapChangelogTableWrapper.RecordingSnapshot recordingSnapshot() {
+        var snapshot = Mockito.mock(OlapChangelogTableWrapper.RecordingSnapshot.class);
+        long id = table.getId();
+        Mockito.when(snapshot.getId()).thenReturn(id);
+        return snapshot;
+    }
+
+    @Test
+    void recordingSnapshotVetoesDisableWithoutReadingCompanionIndex() throws Exception {
+        commit(4, 2, EXPIRED);
+        var query = new TUniqueId(9350L, 1L);
+        QeProcessorImpl.INSTANCE.registerQuery(query, scanQuery(recordingSnapshot()));
+        try {
+            Assertions.assertEquals(ExternalConsumers.ACTIVE,
+                    ChangelogDisableCheck.externalConsumers(env, db, table), "missing active snapshot");
+            var denied = Assertions.assertThrows(AnalysisException.class, this::check);
+            Assertions.assertTrue(denied.getMessage().contains(DebugUtil.printId(query)), denied.getMessage());
+        } finally {
+            QeProcessorImpl.INSTANCE.unregisterQuery(query);
+        }
+        Assertions.assertEquals(ExternalConsumers.UNKNOWN, ChangelogDisableCheck.externalConsumers(env, db, table));
+    }
+
+    @Test
+    void recordingSnapshotRetainsReaderEvidenceAfterPlanRelease() throws Exception {
+        commit(4, 2, EXPIRED);
+        var query = new TUniqueId(9350L, 2L);
+        var reader = scanQuery(recordingSnapshot());
+        QeProcessorImpl.INSTANCE.registerQuery(query, reader);
+        try {
+            Deencapsulation.setField(reader.getCoord().getCoordinatorContext(), "scanNodes", List.of());
+            Assertions.assertTrue(reader.mayHaveReadChangelog(table.getId()), "missing released snapshot");
+            var denied = Assertions.assertThrows(AnalysisException.class, this::check);
+            Assertions.assertTrue(denied.getMessage().contains(DebugUtil.printId(query)), denied.getMessage());
+        } finally {
+            QeProcessorImpl.INSTANCE.unregisterQuery(query);
+        }
+    }
+
+    @Test
+    void completedRecordingSnapshotInvalidatesEarlierConsumerObservation() throws Exception {
+        long id = table.getId();
+        long version = QeProcessorImpl.getChangelogReaderVersion(id);
+        finishReader(new TUniqueId(9350L, 3L), scanQuery(recordingSnapshot()));
+        Assertions.assertFalse(QeProcessorImpl.unchangedChangelogReaders(id, version), "missing completed snapshot");
+    }
+
+    @Test
+    void ordinaryBaseScanStillLeavesReaderGenerationAlone() throws Exception {
+        long id = table.getId();
+        long version = QeProcessorImpl.getChangelogReaderVersion(id);
+        finishReader(new TUniqueId(9350L, 4L), scanQuery(indexScan(3)));
+        Assertions.assertTrue(QeProcessorImpl.unchangedChangelogReaders(id, version));
+    }
+
     @Test
     void scanEvidenceCanProveActivityButNeverRetirement() throws Exception {
         commit(4, 2, EXPIRED);

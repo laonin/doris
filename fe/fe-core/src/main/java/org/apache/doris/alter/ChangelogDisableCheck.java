@@ -376,7 +376,9 @@ public final class ChangelogDisableCheck {
                     // Match the planner's read flag even when the tuple still names the base
                     // table. A selected companion index or INCR parameters also consume the log.
                     if (source.getId() == tableId
-                            && (source instanceof OlapChangelogTableWrapper || scan.isReadChangelog())) {
+                            && (source instanceof OlapChangelogTableWrapper
+                                    || source instanceof OlapChangelogTableWrapper.RecordingSnapshot
+                                    || scan.isReadChangelog())) {
                         return query.getKey();
                     }
                 }

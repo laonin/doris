@@ -173,7 +173,11 @@ public final class QeProcessorImpl implements QeProcessor {
                     if (source == null) {
                         return unknownReader();
                     }
-                    if (source instanceof OlapChangelogTableWrapper || scan.isReadChangelog()) {
+                    // An AS OF bootstrap reads the base index but still depends on this
+                    // recording period. Retain that fact after the scan plan is released.
+                    if (source instanceof OlapChangelogTableWrapper
+                            || source instanceof OlapChangelogTableWrapper.RecordingSnapshot
+                            || scan.isReadChangelog()) {
                         if (slots == null) {
                             slots = new BitSet(READER_SLOTS + 1);
                         }
