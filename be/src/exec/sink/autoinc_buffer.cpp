@@ -21,6 +21,7 @@
 
 #include <chrono>
 #include <mutex>
+#include <thread>
 
 #include "common/logging.h"
 #include "common/status.h"
@@ -58,26 +59,53 @@ void GlobalAutoIncBuffers::try_staged_lsns(int64_t db, int64_t table, int64_t jo
         return;
     }
 
-    // Never borrow the active allocator's queue token or wait for an RPC on a load thread.
-    auto queued = _fetch_autoinc_id_executor->submit_func([pool, db, table, next] {
-        TAutoIncrementRangeRequest request;
-        request.__set_db_id(db);
-        request.__set_table_id(table);
-        request.__set_column_id(kChangelogLsnAutoIncId);
-        request.__set_length(next.length);
-        request.__set_staged_changelog_job_id(next.job);
-        TAutoIncrementRangeResult result;
-        auto master = ExecEnv::GetInstance()->cluster_info()->master_fe_addr;
-        auto status = ThriftRpcHelper::rpc<FrontendServiceClient>(
-                master.hostname, master.port, [&request, &result](FrontendServiceConnection& client) {
-                    client->getAutoIncrementRange(result, request);
-                });
-        if (!status.ok() || !result.__isset.status || result.status.status_code != TStatusCode::OK ||
-            !result.__isset.start || !result.__isset.length || !result.__isset.staged_changelog_job_id) {
-            pool->finish(next, 0, 0, 0);
-            return;
+    // Initial prefetch may race the PREPARED journal entry. Isolate its
+    // bounded backoff from the executor used for active auto-increment IDs.
+    auto* executor = _fetch_autoinc_id_executor.get();
+    if (count == 0) {
+        static const auto speculative = [] {
+            std::unique_ptr<ThreadPool> workers;
+            static_cast<void>(ThreadPoolBuilder("StagedLsnPrefetch")
+                                      .set_min_threads(0)
+                                      .set_max_threads(2)
+                                      .set_max_queue_size(32)
+                                      .build(&workers));
+            return workers;
+        }();
+        if (speculative) {
+            executor = speculative.get();
         }
-        pool->finish(next, result.staged_changelog_job_id, result.start, result.length);
+    }
+    const bool backoff = executor != _fetch_autoinc_id_executor.get();
+    auto queued = executor->submit_func([pool, db, table, next, backoff] {
+        auto fetch = [db, table](StagedChangelogLsns::Request pending) -> StagedLsnReply {
+            TAutoIncrementRangeRequest request;
+            request.__set_db_id(db);
+            request.__set_table_id(table);
+            request.__set_column_id(kChangelogLsnAutoIncId);
+            request.__set_length(pending.length);
+            request.__set_staged_changelog_job_id(pending.job);
+            TAutoIncrementRangeResult result;
+            auto master = ExecEnv::GetInstance()->cluster_info()->master_fe_addr;
+            auto status = ThriftRpcHelper::rpc<FrontendServiceClient>(
+                    master.hostname, master.port,
+                    [&request, &result](FrontendServiceConnection& client) {
+                        client->getAutoIncrementRange(result, request);
+                    });
+            if (!status.ok() || (result.__isset.status &&
+                                 result.status.status_code == TStatusCode::ANALYSIS_ERROR)) {
+                return {0, 0, 0, true};
+            }
+            if (!result.__isset.status || result.status.status_code != TStatusCode::OK ||
+                !result.__isset.start || !result.__isset.length ||
+                !result.__isset.staged_changelog_job_id) {
+                return {};
+            }
+            return {result.staged_changelog_job_id, result.start, result.length};
+        };
+        fetch_staged_range(*pool, next, backoff, fetch, [](int millis) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(millis));
+        });
     });
     if (!queued.ok()) {
         pool->finish(next, 0, 0, 0);

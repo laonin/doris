@@ -98,4 +98,34 @@ private:
     Request _pending;
 };
 
+// A replica can acknowledge PREPARE before the FE has journaled PREPARED.
+// Only the speculative fetch worker retries. A load never waits for a grant.
+// Retire a rejected ticket before yielding so a fresh sender or newer job can
+// win. Each retry must acquire a new ticket for the original job.
+struct StagedLsnReply {
+    int64_t job = 0;
+    int64_t start = 0;
+    int64_t length = 0;
+    bool retry = false;
+};
+
+template <typename Fetch, typename Pause>
+void fetch_staged_range(StagedChangelogLsns& pool, StagedChangelogLsns::Request request,
+                        bool speculative, Fetch fetch, Pause pause) {
+    for (int delay = 8; request.ticket; delay *= 2) {
+        const auto result = fetch(request);
+        if (!result.retry) {
+            pool.finish(request, result.job, result.start, result.length);
+            return;
+        }
+        pool.finish(request, 0, 0, 0);
+        if (!speculative || delay > 128) {
+            return;
+        }
+        pause(delay);
+        std::vector<int64_t> unused;
+        request = pool.take(request.job, 0, request.length, &unused);
+    }
+}
+
 } // namespace doris
