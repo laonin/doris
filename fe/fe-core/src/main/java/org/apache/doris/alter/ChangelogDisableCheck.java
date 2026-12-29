@@ -26,7 +26,9 @@ import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.cloud.catalog.CloudPartition;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
@@ -46,6 +48,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
@@ -100,6 +103,7 @@ public final class ChangelogDisableCheck {
     private final int schemaVersion;
     private final long referenceTso;
     private final ChangelogConfig config;
+    private final String expiredThrough;
     // These are local identity guards, never persisted or compared by mutable value.
     private final Map<Long, Partition> partitions = new HashMap<>();
     private final Map<Long, MaterializedIndex> bases = new HashMap<>();
@@ -175,8 +179,19 @@ public final class ChangelogDisableCheck {
             throw new AnalysisException("Cannot verify the changelog index for table " + tableId);
         }
         companionId = meta.getIndexId();
+        expiredThrough = expirationBoundary(table);
         verifyRetention(table);
-        long cutoff = TSOTimestamp.calculateCutoff(referenceTso, config.getTtlSeconds());
+        // Extending retention cannot make an expired offset readable again. Use the
+        // same persisted boundary on the leader and when checking the closed period on replay.
+        long cutoff;
+        try {
+            cutoff = ChangelogUtils.retentionCutoff(table, referenceTso);
+        } catch (RuntimeException invalid) {
+            throw new AnalysisException("Cannot verify changelog expiration boundary for table " + tableId, invalid);
+        }
+        if (cutoff >= referenceTso) {
+            throw new AnalysisException("Invalid changelog expiration boundary for table " + tableId);
+        }
         for (Partition partition : table.getPartitions()) {
             // A partial scan cannot prove expiry. Journal replay must depend only on persisted state.
             checkScanAvailable(table, replay);
@@ -727,7 +742,15 @@ public final class ChangelogDisableCheck {
         }
     }
 
+    private String expirationBoundary(OlapTable table) {
+        var property = periodId == 0 ? null : table.getTableProperty();
+        return property == null ? null : property.getProperties().get(TableProperty.CHANGELOG_EXPIRED_THROUGH);
+    }
+
     private void verifyRetention(OlapTable table) throws AnalysisException {
+        if (!Objects.equals(expiredThrough, expirationBoundary(table))) {
+            throw new AnalysisException("Changelog expiration boundary changed during disable for table " + tableId);
+        }
         if (!config.equals(table.getChangelogConfig())) {
             throw new AnalysisException("Changelog retention changed during disable for table " + tableId);
         }
@@ -752,6 +775,7 @@ public final class ChangelogDisableCheck {
                 || sourceTable != current.sourceTable || nextTableVersion != current.nextTableVersion
                 || baseIndexId != current.baseIndexId || companionId != current.companionId
                 || schemaVersion != current.schemaVersion || !config.equals(current.config)
+                || !Objects.equals(expiredThrough, current.expiredThrough)
                 || current.referenceTso < referenceTso || !versions.equals(current.versions)
                 || !lastCommits.equals(current.lastCommits) || !emptyTimestamps.equals(current.emptyTimestamps)
                 || versions.keySet().stream().anyMatch(id -> partitions.get(id) != current.partitions.get(id)

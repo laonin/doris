@@ -463,6 +463,28 @@ class ChangelogPeriodTest {
     }
 
     @Test
+    void reopenRejectsASecondBucketUsingARetiredTabletAfterImage() throws Exception {
+        OlapTable table = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(closed()), OlapTable.class);
+        var retired = table.getRetiredChangelogTabletIds(101, 4);
+        Assertions.assertTrue(retired.contains(301L));
+        var bases = table.getPartition(4).getBaseIndex().getTablets();
+        for (var base : bases) {
+            var replica = base.getReplicas().get(0);
+            replica.setPathHash(309);
+            replica.setSchemaHash(42);
+        }
+        // Allocate 299 and 301 with one intervening replica ID. The first bucket is fresh.
+        Assertions.assertFalse(activateAt(table, Map.of(4L, 40L), Map.of(204L, 40L, 205L, 40L),
+                REOPEN, 103, 21, 298));
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertNull(table.getPartition(4).getIndex(21));
+        Assertions.assertEquals(retired, table.getRetiredChangelogTabletIds(101, 4));
+        for (var base : bases) {
+            Assertions.assertFalse(base.hasChangelogTabletId());
+        }
+    }
+
+    @Test
     void reopenOriginalBucketsAfterImageAndIgnoreLateDisable() throws Exception {
         OlapTable table = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(closed()), OlapTable.class);
         var archived = table.getRetiredChangelogPeriod(101);

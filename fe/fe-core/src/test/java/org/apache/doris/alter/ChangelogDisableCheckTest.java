@@ -37,6 +37,7 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.TabletBinlogConfig;
 import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
@@ -1885,6 +1886,114 @@ class ChangelogDisableCheckTest {
         Assertions.assertFalse(partition.hasEmptyChangelogPeriod(0));
         Assertions.assertThrows(AnalysisException.class, this::check);
         Assertions.assertTrue(table.hasChangelog());
+    }
+
+    private OlapTable restoredAfterExtension(String boundary) {
+        table.setChangelogConfig(new ChangelogConfig(true, 20, false));
+        commit(4, 8, EXPIRED);
+        commit(5, 5, EXPIRED);
+        JsonObject image = GsonUtils.GSON.toJsonTree(table).getAsJsonObject();
+        image.addProperty("changelogPeriodId", 27);
+        image.addProperty("changelogPeriodStartTso", EXPIRED - 1);
+        image.getAsJsonObject("tp").getAsJsonObject("properties")
+                .addProperty(TableProperty.CHANGELOG_EXPIRED_THROUGH, boundary);
+        return GsonUtils.GSON.fromJson(image, OlapTable.class);
+    }
+
+    @Test
+    void restoredLongerRetentionCannotReviveExpiredRecordsDuringDisable() throws Exception {
+        OlapTable restored = restoredAfterExtension(Long.toString(EXPIRED));
+        Assertions.assertDoesNotThrow(() -> ChangelogDisableCheck.inspect(1, restored, NOW));
+        Mockito.when(db.getTableNullable(2L)).thenReturn(restored);
+        Mockito.when(db.getTables()).thenReturn(List.of(restored));
+        var failure = Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogDisableCheck.check(env, db, restored, ExternalConsumers.UNKNOWN));
+        Assertions.assertTrue(failure.getMessage().contains("external changelog consumers"), failure.getMessage());
+        Assertions.assertTrue(restored.hasChangelog());
+    }
+
+    @Test
+    void restoredExpirationCannotHideANewerCommit() {
+        OlapTable restored = restoredAfterExtension(Long.toString(EXPIRED));
+        restored.getPartition(5).setVisibleVersionAndTime(6, 123457, LIVE);
+        restored.getPartition(5).setNextVersion(7);
+        var failure = Assertions.assertThrows(AnalysisException.class,
+                () -> ChangelogDisableCheck.inspect(1, restored, NOW));
+        Assertions.assertTrue(failure.getMessage().contains("still retained for partition 5"), failure.getMessage());
+    }
+
+    @Test
+    void invalidRestoredExpirationIsNotAnExpiryProof() {
+        OlapTable restored = restoredAfterExtension(Long.toString(EXPIRED));
+        for (String invalid : List.of("x", "-1", Long.toString(NOW), Long.toString(NOW + 1))) {
+            restored.getTableProperty().getProperties().put(TableProperty.CHANGELOG_EXPIRED_THROUGH, invalid);
+            var error = Assertions.assertThrows(AnalysisException.class,
+                    () -> ChangelogDisableCheck.inspect(1, restored, NOW));
+            Assertions.assertTrue(error.getMessage().contains("expiration boundary"), error.getMessage());
+        }
+    }
+
+    private void restoreBeforeExpiryReplay() throws Exception {
+        table = restoredAfterExtension(Long.toString(EXPIRED));
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table);
+        Mockito.when(db.getTables()).thenReturn(List.of(table));
+    }
+
+    @Test
+    void encodedExpiryProofCannotSurviveABoundaryChangeWithTheSameTtl() throws Exception {
+        restoreBeforeExpiryReplay();
+        long advanced = TSOTimestamp.composeTimestamp(81000L, TSOTimestamp.MAX_LOGICAL_COUNTER);
+        // Either cutoff would be sufficient on its own. Mixing the two observations is not.
+        rejectDuringEncoding(() -> table.getTableProperty().getProperties().put(
+                TableProperty.CHANGELOG_EXPIRED_THROUGH, Long.toString(advanced)),
+                ExternalConsumers.DETACHED, "expiration boundary changed");
+        Assertions.assertNull(table.getRetiredChangelogPeriod(27));
+        Assertions.assertEquals(20, table.getChangelogConfig().getTtlSeconds());
+    }
+
+    @Test
+    void replayChecksThePersistedExpiryFrontierWithoutConsultingTheClock() throws Exception {
+        restoreBeforeExpiryReplay();
+        ChangelogSwitchInfo decision = simulatedClose();
+        Assertions.assertEquals(Map.of(4L, EXPIRED, 5L, EXPIRED), decision.getClosedPeriod().getLastCommits());
+        ChangelogSwitchInfo durable = GsonUtils.GSON.fromJson(
+                GsonUtils.GSON.toJson(decision), ChangelogSwitchInfo.class);
+        Mockito.clearInvocations(clock);
+        env.replayChangelogSwitchIntent(durable);
+        long epoch = table.getChangelogPlanEpoch();
+        env.replayChangelogSwitchIntent(durable);
+        Mockito.verifyNoInteractions(clock);
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertEquals(epoch, table.getChangelogPlanEpoch());
+        Assertions.assertEquals(20, table.getChangelogConfig().getTtlSeconds());
+        Assertions.assertNotNull(table.getRetiredChangelogPeriod(27));
+        Assertions.assertNull(table.getPartition(4).getIndex(16));
+        Assertions.assertNotNull(table.getPartition(4).getIndex(3));
+    }
+
+    @Test
+    void replayCannotRetireWhenTheOnlyExpiryProofIsMissing() throws Exception {
+        restoreBeforeExpiryReplay();
+        ChangelogSwitchInfo decision = simulatedClose();
+        table.getTableProperty().getProperties().remove(TableProperty.CHANGELOG_EXPIRED_THROUGH);
+        env.replayChangelogSwitchIntent(decision);
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertNull(table.getRetiredChangelogPeriod(27));
+        Assertions.assertNotNull(table.getPartition(4).getIndex(16));
+        Assertions.assertNotNull(table.getPartition(5).getIndex(16));
+    }
+
+    @Test
+    void replayCannotRetireWhenThePersistedExpiryFrontierIsInTheFuture() throws Exception {
+        restoreBeforeExpiryReplay();
+        ChangelogSwitchInfo decision = simulatedClose();
+        table.getTableProperty().getProperties().put(TableProperty.CHANGELOG_EXPIRED_THROUGH,
+                Long.toString(TSOTimestamp.nextTso(decision.getClosedPeriod().getEndTso())));
+        env.replayChangelogSwitchIntent(decision);
+        Assertions.assertTrue(table.hasChangelog());
+        Assertions.assertNull(table.getRetiredChangelogPeriod(27));
+        Assertions.assertNotNull(table.getPartition(4).getIndex(16));
+        Assertions.assertNotNull(table.getPartition(5).getIndex(16));
     }
 
     @Test
