@@ -9195,6 +9195,63 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void firstPageResumesBeforeScanningTheFirstPartition() throws Exception {
+        firstPageAfterPrefix(0, 1, false);
+    }
+
+    @Test
+    void firstPageResumesBeforeScanningTheLastPartition() throws Exception {
+        firstPageAfterPrefix(1, 1, false);
+    }
+
+    @Test
+    void firstPagePlacementCannotFollowANewTerm() throws Exception {
+        firstPageAfterPrefix(1, 1, true);
+    }
+
+    @Test
+    void firstPageSharesThePrefixBudgetWithPlacement() throws Exception {
+        firstPageAfterPrefix(0, 6, false);
+    }
+
+    private void firstPageAfterPrefix(int partition, int busy, boolean stepDown) throws Exception {
+        var table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        long epoch = pass.env.getEpoch();
+        AtomicLong probes = new AtomicLong();
+        AtomicLong misses = new AtomicLong();
+        // After both prefix replies, the first read checks ownership. Interrupt
+        // a partition boundary before the first page has any saved position.
+        Mockito.doAnswer(call -> {
+            if (pass.prefixes == 2 && probes.getAndIncrement() >= 1 + partition && misses.get() < busy) {
+                try (PendingWrite writer = new PendingWrite()) {
+                    writer.begin(table);
+                    Assertions.assertFalse((boolean) call.callRealMethod());
+                    misses.incrementAndGet();
+                    if (stepDown) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                    return false;
+                }
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        var page = pass.observe();
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertEquals(3, pass.journal.size());
+        Assertions.assertFalse(table.hasChangelog());
+        if (stepDown || busy > 1) {
+            Assertions.assertNull(page);
+            Assertions.assertTrue(pass.calls.isEmpty());
+        } else {
+            Assertions.assertNotNull(page, "lost the first page before reading the partition");
+            Assertions.assertEquals(2, page.derivedTransactions);
+            Assertions.assertNotNull(page.activation);
+        }
+        Assertions.assertEquals(busy, misses.get(), "wrong first page placement budget");
+    }
+
+    @Test
     void firstPostPrefixPartitionKeepsTheLastPrivatePage() throws Exception {
         contendOnPostPrefixPartition(0, false, false, false);
     }

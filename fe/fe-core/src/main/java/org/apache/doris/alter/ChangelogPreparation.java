@@ -2673,10 +2673,11 @@ public final class ChangelogPreparation {
         if (!reads.current(env, table, job, epoch)) {
             return reads.deferred(env, epoch, job, prior);
         }
-        // Both completed-window scans are still private until every source has
-        // been independently derived. Share the page budget across the commit sample.
-        // Only retry before reading a partition. Never replay a partial scan or an RPC.
-        boolean scanning = privatePage || verification != null;
+        // Even a single first page still needs a commit sample and independent
+        // derivation. A lock miss before entering a partition can spend what remains
+        // of the prefix budget. Never repeat a partial partition or a replica RPC.
+        boolean scanning = privatePage || verification != null
+                || (candidate && !quiet && requested > 0 && requested == acknowledged);
         BooleanSupplier retryPartition = () -> scanning && env.getEpoch() == epoch && reads.getAsBoolean();
         if ((requested > 0 || sources > 0) && !staged.checkRollingPlacement(table, job, retryPartition)) {
             return scanning ? reads.deferred(env, epoch, job, prior) : null;
