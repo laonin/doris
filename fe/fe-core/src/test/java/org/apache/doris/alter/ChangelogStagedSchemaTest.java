@@ -7255,6 +7255,86 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void stalledPrivatePageSavesOnlyTheFullyReadTransaction() throws Exception {
+        retryStalledGroup("lost");
+    }
+
+    @Test
+    void stalledPrivatePageStillNeedsEveryPartitionOfTheFirstTransaction() throws Exception {
+        retryStalledGroup("first");
+    }
+
+    @Test
+    void stalledPrivatePageRejectsARevokedSourceBeforeSaving() throws Exception {
+        retryStalledGroup("revoke");
+    }
+
+    @Test
+    void stalledPrivatePageSharesCollisionChecksAcrossTransactions() throws Exception {
+        retryStalledGroup("duplicate");
+    }
+
+    @Test
+    void stalledPrivatePageDoesNotSupplyTheLastVerificationReceipt() throws Exception {
+        retryStalledGroup("verification");
+    }
+
+    private void retryStalledGroup(String fault) throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        pass.loseReplyAt = 6;
+        pass.run(0);
+        var previous = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(6, pass.calls.size());
+        Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), previous.cursor.getAfter());
+        // The first transaction spans both partitions and has four replicas. A
+        // fresh attempt can complete it even when the next transaction fails.
+        pass.calls.clear();
+        pass.reads = 0;
+        pass.prefixes = 0;
+        pass.loseReplyAt = fault.equals("first") ? 4 : 6;
+        pass.change = reply -> {
+            if (pass.calls.size() == 5) {
+                if (fault.equals("revoke")) {
+                    pass.manifests.remove(73L);
+                } else if (fault.equals("duplicate")) {
+                    reply.setEventRowsetId("event-1");
+                }
+            }
+        };
+        pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(saved);
+        Assertions.assertNull(saved.activation);
+        Assertions.assertNull(saved.prepareActivation());
+        Assertions.assertFalse(pass.table.hasChangelog());
+        Assertions.assertEquals(3, pass.journal.size());
+        Assertions.assertEquals(fault.equals("duplicate") ? 5 : pass.loseReplyAt, pass.calls.size());
+        Assertions.assertEquals(previous.cursor.getUpper(), saved.cursor.getUpper());
+        if (fault.equals("first") || fault.equals("revoke")) {
+            Assertions.assertEquals(0, saved.derivedTransactions);
+            Assertions.assertEquals(previous.cursor.getAfter(), saved.cursor.getAfter());
+            return;
+        }
+        Assertions.assertEquals(1, saved.derivedTransactions, "stalled page discarded a complete transaction");
+        Assertions.assertEquals(Map.of(4L, 42L, 5L, 51L), saved.cursor.getAfter());
+        pass.starts.clear();
+        pass.loseReplyAt = 0;
+        pass.change = reply -> {};
+        pass.run(128);
+        Assertions.assertEquals(saved.cursor.getAfter(), pass.starts.get(0));
+        Assertions.assertEquals(256, pass.calls.size());
+        pass.run(1);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.loseReplyAt = fault.equals("verification") ? 262 : 0;
+        pass.run(0);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertEquals(524, pass.reads);
+        Assertions.assertEquals(fault.equals("verification"),
+                pass.recovery.lastObservation(pass.job).activation == null);
+    }
+
+    @Test
     void interruptedPrivatePageResumesAtACompleteTransaction() throws Exception {
         EventPass pass = new EventPass();
         populateTwoPages(pass);

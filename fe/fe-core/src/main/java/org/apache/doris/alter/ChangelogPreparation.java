@@ -2744,9 +2744,15 @@ public final class ChangelogPreparation {
                 // Keep its original bounds and stop only at a complete group. No partial
                 // group, missing reply or visibility-limited read can certify this window.
                 boolean segmented = cursor == readable && page.getOrdered().size() > 1;
+                // A private scan can revisit the same page without completing a group.
+                // Use transaction boundaries on that retry. The cursor is a scheduling
+                // hint only. All replicas, the source and placement still need fresh checks.
+                boolean stalled = privatePage && prior != null && cursor == prior.cursor
+                        && prior.derivedTransactions == 0 && prior.requested > 0
+                        && prior.requested == prior.acknowledged;
                 int completed = derivePage(job, cut, page.getOrdered(), sender, endpoints,
                         () -> reads.sample(env, table, job, epoch, check), evidence,
-                        segmented ? reads : null);
+                        segmented ? reads : null, stalled);
                 boolean complete = completed == page.getOrdered().size();
                 ChangelogSourceWindow partial = !complete && completed > 0 && (privatePage || reads.pausedAtGroup)
                         ? checkedPosition(env, job, cursor, page, completed) : null;
@@ -3572,17 +3578,18 @@ public final class ChangelogPreparation {
     // contributes no position. Keep a single collision set across all replies in this visit.
     private static int derivePage(ChangelogSwitchInfo job, CommitCut cut, Map<Long, Published> ordered,
             ChangelogStagedSchema.PairSender sender, Map<Long, BooleanSupplier> endpoints,
-            BooleanSupplier current, ChangelogInspection.Evidence evidence, CatchUpReads background)
-            throws AnalysisException {
+            BooleanSupplier current, ChangelogInspection.Evidence evidence, CatchUpReads background,
+            boolean stalled) throws AnalysisException {
         if (background == null) {
             return ChangelogInspection.derive(job, cut, ordered, sender, endpoints, current, evidence)
                     ? ordered.size() : 0;
         }
         int completed = 0;
+        int groupSize = stalled ? 1 : Verification.PRIVATE_GROUP_SIZE;
         Map<Long, Published> group = new LinkedHashMap<>();
         for (var entry : ordered.entrySet()) {
             group.put(entry.getKey(), entry.getValue());
-            if (group.size() == Verification.PRIVATE_GROUP_SIZE || completed + group.size() == ordered.size()) {
+            if (group.size() == groupSize || completed + group.size() == ordered.size()) {
                 int confirmed = ChangelogInspection.deriveGroup(job, cut, group, sender, endpoints, current,
                         evidence, background::pauseAfterWriter);
                 if (confirmed <= 0) {
