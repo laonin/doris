@@ -2795,12 +2795,12 @@ public final class ChangelogPreparation {
                 // Keep its original bounds and stop only at a complete group. No partial
                 // group, missing reply or visibility-limited read can certify this window.
                 boolean segmented = cursor == readable && page.getOrdered().size() > 1;
-                // A private scan can revisit the same page without completing a group.
-                // Use transaction boundaries on that retry. The cursor is a scheduling
-                // hint only. All replicas, the source and placement still need fresh checks.
+                // A short, interrupted private group can stall again on the next transaction.
+                // Keep using single transactions for scheduling only. Recheck every receipt.
                 boolean stalled = privatePage && prior != null && cursor == prior.cursor
-                        && prior.derivedTransactions == 0 && prior.requested > 0
-                        && prior.requested == prior.acknowledged;
+                        && prior.derivedTransactions < Verification.PRIVATE_GROUP_SIZE
+                        && (prior.derivedTransactions == 0 || !prior.resumePrivatePage)
+                        && prior.requested > 0 && prior.requested == prior.acknowledged;
                 int completed = derivePage(job, cut, page.getOrdered(), sender, endpoints,
                         () -> reads.sample(env, table, job, epoch, check), evidence,
                         segmented ? reads : null, stalled);
