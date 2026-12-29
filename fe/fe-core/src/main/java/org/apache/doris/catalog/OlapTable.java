@@ -837,7 +837,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         if (info.getState() == ChangelogSwitchInfo.State.PREPARED && info.getPlacement() != null
                 && info.getPlacement().getMapping() != null && info.getTargetPeriodId() > 0
                 && autoIncrementGenerator == null && stagedChangelogLsns == null) {
-            stagedChangelogLsns = new AutoIncrementGenerator(info.getDbId(), id, Column.CHANGELOG_LSN_AUTO_INC_ID, 1L);
+            // A prior period or cancelled attempt keeps its own allocator. Never rewind it.
+            stagedChangelogLsns = AutoIncrementGenerator.staged(info.getDbId(), id,
+                    Column.CHANGELOG_LSN_AUTO_INC_ID, info.initialStagedLsnEnd(), checked == null);
         }
         changelogSwitchIntent = info;
         changelogPlanEpoch++;

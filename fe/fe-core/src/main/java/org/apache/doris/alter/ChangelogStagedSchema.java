@@ -967,7 +967,7 @@ public final class ChangelogStagedSchema {
 
         public ChangelogSwitchInfo next() {
             if (previous.getState() == ChangelogSwitchInfo.State.PREPARING) {
-                return previous.prepared();
+                return previous.preparedForReplicas();
             }
             if (previous.getState() == ChangelogSwitchInfo.State.CANCELLED) {
                 return previous.cleaned();

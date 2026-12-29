@@ -2236,7 +2236,39 @@ class ChangelogStagedSchemaTest {
                     .getStatus().getStatusCode());
             Assertions.assertTrue(replayActivation(quiet.table, pass.activation));
             Assertions.assertEquals(first + 40640L, api.getAutoIncrementRange(active).getStart());
+            if (first < 500000L) {
+                Mockito.verify(log, Mockito.never()).logUpdateAutoIncrementId(Mockito.any());
+                // Activation retains the durable PREPARED interval. Crossing its end still
+                // requires exactly one separate allocation record.
+                active.setLength(500000L);
+                Assertions.assertEquals(first + 81280L, api.getAutoIncrementRange(active).getStart());
+            }
             Mockito.verify(log, Mockito.times(1)).logUpdateAutoIncrementId(Mockito.any());
+        }
+    }
+
+    @Test
+    void prefetchedInitialRangeStillChecksAuthorityWithoutAnotherLog() throws Exception {
+        QuietPass quiet = new QuietPass();
+        var pass = quiet.observe();
+        var env = quiet.env;
+        var log = Mockito.mock(EditLog.class);
+        var epoch = new AtomicLong(8);
+        Mockito.when(env.getEpoch()).thenAnswer(call -> epoch.get());
+        // The generator attaches the log after checking the epoch, before returning the grant.
+        Mockito.when(env.getEditLog()).thenAnswer(call -> {
+            epoch.incrementAndGet();
+            return log;
+        }).thenReturn(log);
+        var request = stagedLsnRequest(pass.job.getJobId());
+        var api = new FrontendServiceImpl(null);
+        try (var current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            var stale = api.getAutoIncrementRange(request);
+            Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, stale.getStatus().getStatusCode());
+            Assertions.assertFalse(stale.isSetStart());
+            Assertions.assertEquals(4L, api.getAutoIncrementRange(request).getStart());
+            Mockito.verify(log, Mockito.never()).logUpdateAutoIncrementId(Mockito.any());
         }
     }
 
@@ -2263,11 +2295,16 @@ class ChangelogStagedSchemaTest {
             Mockito.when(env.isReady()).thenReturn(false, true);
             Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, api.getAutoIncrementRange(request)
                     .getStatus().getStatusCode());
-            // The first allocation changes the epoch while logging. Its range must be discarded.
+            // Exhaust the durable interval before injecting loss of authority in the logging path.
+            var initial = api.getAutoIncrementRange(request.deepCopy().setLength(499999L));
+            Assertions.assertEquals(1L, initial.getStart());
+            Assertions.assertEquals(499999L, initial.getLength());
+            Mockito.verify(log, Mockito.never()).logUpdateAutoIncrementId(Mockito.any());
             var stale = api.getAutoIncrementRange(request);
             Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, stale.getStatus().getStatusCode());
             Assertions.assertFalse(stale.isSetStart());
-            Assertions.assertEquals(4L, api.getAutoIncrementRange(request).getStart());
+            Mockito.verify(log).logUpdateAutoIncrementId(Mockito.any());
+            Assertions.assertEquals(500003L, api.getAutoIncrementRange(request).getStart());
             Assertions.assertTrue(replayActivation(quiet.table, pass.activation));
             Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, api.getAutoIncrementRange(request)
                     .getStatus().getStatusCode());

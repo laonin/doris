@@ -17,7 +17,9 @@
 
 package org.apache.doris.persist;
 
+import org.apache.doris.alter.ChangelogStagedSchema.ReplicaReceipts;
 import org.apache.doris.alter.SchemaChangeHandler;
+import org.apache.doris.catalog.AutoIncrementGenerator;
 import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
@@ -82,6 +84,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 class ChangelogSwitchInfoTest {
     private static final long START = TSOTimestamp.composeRealTso(10000, 1);
@@ -157,6 +160,147 @@ class ChangelogSwitchInfoTest {
         Assertions.assertTrue(placement.matchesReplicaCount());
         Assertions.assertFalse(cancelled.hasCompleteCleanupPlacement());
         Assertions.assertThrows(IllegalStateException.class, cancelled::cleaned);
+    }
+
+    private ChangelogSwitchInfo installReplicaResult(long jobId) throws Exception {
+        Mockito.when(env.getEditLog()).thenReturn(log);
+        Mockito.when(env.getInternalCatalog().getDbNullable(1L)).thenReturn(db);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(table);
+        Mockito.doCallRealMethod().when(env).recordChangelogReplicaResult(Mockito.any());
+        ChangelogSwitchInfo job = mapped(jobId);
+        env.replayChangelogSwitchIntent(job);
+        EditLog.EditLogItem item = Mockito.mock(EditLog.EditLogItem.class);
+        Mockito.when(log.prepareChangelogSwitchIntent(Mockito.any())).thenReturn(() -> item);
+        Mockito.when(item.await()).thenAnswer(invocation -> {
+            Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+            Assertions.assertTrue(table.hasPendingChangelogIntent());
+            Assertions.assertNull(table.reserveStagedChangelogLsns(env, job, 2));
+            return 43L;
+        });
+        var receipts = Deencapsulation.newInstance(ReplicaReceipts.class, table, job, env.getEpoch(),
+                List.<BooleanSupplier>of(() -> true));
+        Assertions.assertTrue(env.recordChangelogReplicaResult(receipts));
+        return table.getChangelogSwitchIntent();
+    }
+
+    @Test
+    void firstStagedBatchUsesTheDurablePreparation() throws Exception {
+        ChangelogSwitchInfo ready = installReplicaResult(80);
+        Assertions.assertTrue(ready.isAwaitingCut());
+        Assertions.assertEquals(1L, table.reserveStagedChangelogLsns(env, ready, 40640).first);
+        Assertions.assertEquals(40641L, table.reserveStagedChangelogLsns(env, ready, 40640).first);
+        Mockito.verify(log, Mockito.never()).logUpdateAutoIncrementId(Mockito.any());
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertNull(table.getAutoIncrementGenerator());
+    }
+
+    @Test
+    void replaySkipsTheEntireInitialStagedBatchEvenWithoutASeparateRangeLog() throws Exception {
+        OlapTable follower = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+        ChangelogSwitchInfo ready = installReplicaResult(81);
+        Assertions.assertEquals(1L, table.reserveStagedChangelogLsns(env, ready, 40640).first);
+        var journal = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(ready), ChangelogSwitchInfo.class);
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(follower);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(follower);
+        var initial = ArgumentCaptor.forClass(ChangelogSwitchInfo.class);
+        Mockito.verify(env).replayChangelogSwitchIntent(initial.capture());
+        env.replayChangelogSwitchIntent(initial.getValue());
+        env.replayChangelogSwitchIntent(journal);
+        Assertions.assertSame(journal, follower.getChangelogSwitchIntent());
+        Assertions.assertEquals(500000L, follower.reserveStagedChangelogLsns(env, journal, 2).first,
+                "replay must skip the prepared range");
+        follower.replayAutoIncrementRange(Column.CHANGELOG_LSN_AUTO_INC_ID, 500000L);
+        Assertions.assertEquals(500002L, follower.reserveStagedChangelogLsns(env, journal, 1).first);
+    }
+
+    @Test
+    void replayAtReservedLimitDoesNotRewindOrInvalidateRegularAutoIncrement() throws Exception {
+        ChangelogSwitchInfo ready = installReplicaResult(86);
+        Assertions.assertEquals(1L, table.reserveStagedChangelogLsns(env, ready, 3).first);
+        long column = Column.CHANGELOG_LSN_AUTO_INC_ID;
+        table.replayAutoIncrementRange(column, 499999L);
+        // No ordinary auto-increment column exists. A replay for it must fail closed.
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> table.replayAutoIncrementRange(99L, 500000L));
+        Assertions.assertEquals(4L, table.reserveStagedChangelogLsns(env, ready, 2).first);
+        table.replayAutoIncrementRange(column, 500000L);
+        table.replayAutoIncrementRange(column, 500000L);
+        Assertions.assertEquals(500000L, table.reserveStagedChangelogLsns(env, ready, 2).first);
+        table.replayAutoIncrementRange(column, 500000L);
+        Assertions.assertEquals(500002L, table.reserveStagedChangelogLsns(env, ready, 1).first);
+        var regular = new AutoIncrementGenerator(1, 2, 99, 1);
+        regular.setEditLog(log);
+        Assertions.assertEquals(1L, regular.getAutoIncrementRange(99, 2, -1).first);
+        regular.applyChange(99, 500000L);
+        Assertions.assertEquals(3L, regular.getAutoIncrementRange(99, 2, -1).first);
+    }
+
+    @Test
+    void firstBatchRolloverStillJournalsAndRestartSkipsIt() throws Exception {
+        ChangelogSwitchInfo ready = installReplicaResult(82);
+        Assertions.assertEquals(1L, table.reserveStagedChangelogLsns(env, ready, 499999).first);
+        Mockito.verify(log, Mockito.never()).logUpdateAutoIncrementId(Mockito.any());
+        Assertions.assertEquals(500000L, table.reserveStagedChangelogLsns(env, ready, 2).first);
+        ArgumentCaptor<AutoIncrementIdUpdateLog> written =
+                ArgumentCaptor.forClass(AutoIncrementIdUpdateLog.class);
+        Mockito.verify(log).logUpdateAutoIncrementId(written.capture());
+        long limit = written.getValue().getBatchEndId();
+        Assertions.assertTrue(limit > 500002L);
+        OlapTable image = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(image);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(image);
+        Assertions.assertEquals(limit,
+                image.reserveStagedChangelogLsns(env, image.getChangelogSwitchIntent(), 1).first);
+    }
+
+    @Test
+    void cancelledJobCannotRestartAnExistingStagedAllocator() throws Exception {
+        ChangelogSwitchInfo first = installReplicaResult(83);
+        Assertions.assertEquals(1L, table.reserveStagedChangelogLsns(env, first, 2).first);
+        var cancel = first.cancelled();
+        env.replayChangelogSwitchIntent(cancel);
+        env.replayChangelogSwitchIntent(cancel.cleaned());
+        ChangelogSwitchInfo second = installReplicaResult(84);
+        Assertions.assertNull(table.reserveStagedChangelogLsns(env, first, 1));
+        Assertions.assertEquals(3L, table.reserveStagedChangelogLsns(env, second, 1).first);
+        Mockito.verify(log, Mockito.never()).logUpdateAutoIncrementId(Mockito.any());
+    }
+
+    @Test
+    void stagedBatchRequiresTheMappedPreparationAndExactEnd() throws Exception {
+        var job = mapped(85);
+        var marker = job.preparedForReplicas();
+        var json = GsonUtils.GSON.toJsonTree(marker).getAsJsonObject();
+        Assertions.assertTrue(marker.follows(job));
+        Assertions.assertEquals(500000L, json.get("initialLsnEnd").getAsLong());
+        for (long invalid : List.of(-1L, 0L, 1L, 499999L, 500001L, Long.MAX_VALUE)) {
+            json.addProperty("initialLsnEnd", invalid);
+            Assertions.assertFalse(GsonUtils.GSON.fromJson(json, ChangelogSwitchInfo.class).follows(job));
+        }
+        json.remove("initialLsnEnd");
+        var legacy = GsonUtils.GSON.fromJson(json, ChangelogSwitchInfo.class);
+        Assertions.assertTrue(legacy.follows(job));
+        Assertions.assertEquals(1L, legacy.initialStagedLsnEnd());
+        for (var other : List.of(job, marker.cancelled(), marker.withFrozenCut(START, Map.of(4L, 10L)))) {
+            var damaged = GsonUtils.GSON.toJsonTree(other).getAsJsonObject();
+            damaged.addProperty("initialLsnEnd", 500000L);
+            var previous = other == job ? null : marker;
+            Assertions.assertTrue(other.follows(previous));
+            Assertions.assertFalse(GsonUtils.GSON.fromJson(damaged, ChangelogSwitchInfo.class).follows(previous));
+        }
+    }
+
+    @Test
+    void imageOfPartialFirstBatchCannotReissueUnspentIds() throws Exception {
+        ChangelogSwitchInfo ready = installReplicaResult(86);
+        Assertions.assertEquals(1L, table.reserveStagedChangelogLsns(env, ready, 3).first);
+        Mockito.verify(log, Mockito.never()).logUpdateAutoIncrementId(Mockito.any());
+        OlapTable image = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(image);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(image);
+        Assertions.assertEquals(500000L,
+                image.reserveStagedChangelogLsns(env, image.getChangelogSwitchIntent(), 1).first);
+        Mockito.verify(log).logUpdateAutoIncrementId(Mockito.any());
     }
 
     @Test

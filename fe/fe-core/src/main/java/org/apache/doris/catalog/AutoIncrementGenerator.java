@@ -59,6 +59,15 @@ public class AutoIncrementGenerator implements GsonPostProcessable {
         this.batchEndId = nextId;
     }
 
+    // Only the original durable installation may consume this interval. After replay or
+    // image recovery, start beyond every ID the original leader could have handed out.
+    static AutoIncrementGenerator staged(long dbId, long tableId, long columnId, long end, boolean replay) {
+        Preconditions.checkArgument(end >= 1);
+        AutoIncrementGenerator generator = new AutoIncrementGenerator(dbId, tableId, columnId, replay ? end : 1L);
+        generator.batchEndId = end;
+        return generator;
+    }
+
     public void setEditLog(EditLog editLog) {
         this.editLog = editLog;
     }
@@ -68,7 +77,11 @@ public class AutoIncrementGenerator implements GsonPostProcessable {
     }
 
     public synchronized void applyChange(long columnId, long batchNextId) {
-        if (this.columnId == columnId && batchEndId < batchNextId) {
+        // PREPARED may have reserved exactly the end carried by a replayed LSN update.
+        // That edit fences all earlier grants, even when it does not extend the reservation.
+        boolean replayedReservation = columnId == Column.CHANGELOG_LSN_AUTO_INC_ID
+                && batchEndId == batchNextId && nextId < batchNextId;
+        if (this.columnId == columnId && (batchEndId < batchNextId || replayedReservation)) {
             LOG.info("[auto-inc] AutoIncrementGenerator applyChange, db_id={}, table_id={}, column_id={}, "
                     + "batchNextId={}", dbId, tableId, columnId, batchNextId);
             nextId = batchNextId;

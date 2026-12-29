@@ -510,6 +510,12 @@ public final class ChangelogSwitchInfo implements Writable {
     @SerializedName("frozenCut")
     private final FrozenCut frozenCut;
 
+    // Exclusive high-water mark for a newly created allocator only. Older preparations
+    // have no reservation and still journal the first allocation separately.
+    private static final long FIRST_STAGED_LSN_END = 500000L;
+    @SerializedName("initialLsnEnd")
+    private final Long initialLsnEnd;
+
     @SerializedName("placement")
     @Getter
     private final Placement placement;
@@ -563,6 +569,16 @@ public final class ChangelogSwitchInfo implements Writable {
             Map<Long, Long> partitionVersions, ChangelogConfig source, ChangelogConfig target, State state,
             Placement placement, long createTimeMs, long finishTimeMs, int timeoutSeconds, CancelReason cancelReason,
             ClosedPeriod closedPeriod, boolean awaitingCut, FrozenCut frozenCut) {
+        this(dbId, tableId, jobId, sourcePeriodId, schemaVersion, partitionVersions, source, target, state,
+                placement, createTimeMs, finishTimeMs, timeoutSeconds, cancelReason, closedPeriod, awaitingCut,
+                frozenCut, null);
+    }
+
+    private ChangelogSwitchInfo(long dbId, long tableId, long jobId, long sourcePeriodId, int schemaVersion,
+            Map<Long, Long> partitionVersions, ChangelogConfig source, ChangelogConfig target, State state,
+            Placement placement, long createTimeMs, long finishTimeMs, int timeoutSeconds, CancelReason cancelReason,
+            ClosedPeriod closedPeriod, boolean awaitingCut, FrozenCut frozenCut, Long initialLsnEnd) {
+        this.initialLsnEnd = initialLsnEnd;
         this.closedPeriod = closedPeriod;
         this.awaitingCut = awaitingCut;
         this.frozenCut = frozenCut;
@@ -624,10 +640,24 @@ public final class ChangelogSwitchInfo implements Writable {
     }
 
     public ChangelogSwitchInfo prepared() {
+        return prepared(null);
+    }
+
+    // Submit the initial allocation in the same edit as the complete replica receipts.
+    // Its presence in a pending edit does not authorize any lookup before installation.
+    public ChangelogSwitchInfo preparedForReplicas() {
+        return prepared(placement != null && placement.getMapping() != null ? FIRST_STAGED_LSN_END : null);
+    }
+
+    public long initialStagedLsnEnd() {
+        return initialLsnEnd == null ? 1L : initialLsnEnd;
+    }
+
+    private ChangelogSwitchInfo prepared(Long end) {
         Preconditions.checkState(state == State.PREPARING && placement != null && target.isEnable());
         return new ChangelogSwitchInfo(dbId, tableId, jobId, sourcePeriodId, schemaVersion,
                 partitionVersions, source, target, State.PREPARED, placement, createTimeMs, -1,
-                timeoutSeconds, null, null, true, null);
+                timeoutSeconds, null, null, true, null, end);
     }
 
     public boolean isAwaitingCut() {
@@ -736,6 +766,10 @@ public final class ChangelogSwitchInfo implements Writable {
 
     /** Idempotent replay must not replace a newer intent or revive a cancelled job. */
     public boolean follows(ChangelogSwitchInfo previous) {
+        if (initialLsnEnd != null && (initialLsnEnd != FIRST_STAGED_LSN_END || !isAwaitingCut()
+                || placement == null || placement.getMapping() == null)) {
+            return false;
+        }
         if (jobId <= 0 || state == null || hasStalePreparationId()
                 || (state == State.DISABLED ? !validDisable() : closedPeriod != null)) {
             return false;
