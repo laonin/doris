@@ -970,6 +970,7 @@ Status TxnManager::_build_staged_changelog_events(
 struct TxnManager::PrivateHeader {
     TabletMetaPB& decoded;
     std::string encoded;
+    std::shared_ptr<const TabletMetaPB> observed;
 };
 
 // Every call supplies freshly read bytes. After append, SerializeToString replaces
@@ -986,10 +987,27 @@ static bool decode_staged_header(std::string data, TabletMetaPB* disk, std::stri
     return true;
 }
 
+// An observation may already have decoded a complete private history. A
+// duplicate can borrow that immutable view only if a second, locked read is
+// identical. A miss restores the local decode path, including invalid input.
+static const TabletMetaPB* select_staged_header(std::string data, TabletMetaPB* local,
+                                                std::string* encoded,
+                                                std::shared_ptr<const TabletMetaPB>* observed) {
+    if (observed && *observed) {
+        if (!encoded->empty() && data == *encoded) {
+            return observed->get();
+        }
+        observed->reset();
+        encoded->clear();
+    }
+    return decode_staged_header(std::move(data), local, encoded) ? local : nullptr;
+}
+
 // Only the unpublished destination header is locked here. Read back the exact
 // persisted header, including on retry after a lost reply or process restart.
 static Status staged_event_header(Tablet* tablet, const ChangelogPairPB& pair,
-                                  TabletMetaPB* disk, std::string* encoded) {
+                                  TabletMetaPB* local, std::string* encoded,
+                                  std::shared_ptr<const TabletMetaPB>* observed = nullptr) {
     const auto& tag = tablet->tablet_meta()->changelog_pair();
     if (!tablet->is_used() || !tag || tag->phase() != ChangelogPairPB::PREPARED ||
         !changelog_pair::matches(*tag, pair) || !tablet->is_changelog_tablet() ||
@@ -1001,7 +1019,8 @@ static Status staged_event_header(Tablet* tablet, const ChangelogPairPB& pair,
     auto key = fmt::format("{}{}_{}", HEADER_PREFIX, tablet->tablet_id(), tablet->schema_hash());
     RETURN_IF_ERROR(tablet->data_dir()->get_meta()->get(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX,
                                                        key, &data));
-    if (!decode_staged_header(std::move(data), disk, encoded) || !disk->has_changelog_pair() ||
+    const auto* disk = select_staged_header(std::move(data), local, encoded, observed);
+    if (!disk || !disk->has_changelog_pair() ||
         disk->changelog_pair().phase() != ChangelogPairPB::PREPARED ||
         !changelog_pair::matches(disk->changelog_pair(), pair) ||
         !(tablet->tablet_uid() == disk->tablet_uid()) || disk->tablet_id() != tablet->tablet_id() ||
@@ -1116,7 +1135,7 @@ Status TxnManager::install_staged_changelog_events(
     RowsetSharedPtr source;
     google::protobuf::Arena header_arena;
     auto& disk = *google::protobuf::Arena::CreateMessage<TabletMetaPB>(&header_arena);
-    PrivateHeader header_image {disk, {}};
+    PrivateHeader header_image {disk, {}, {}};
     RETURN_IF_ERROR(_inspect_staged_write(plan, pair, order.partition_id, order.version,
                                          order.event_tso, &current, &source, nullptr, &order, false,
                                          0, nullptr, nullptr, nullptr, &header_image));
@@ -1134,8 +1153,8 @@ Status TxnManager::install_staged_changelog_events(
     wanted.set_version(order.version);
     wanted.set_event_rows(source->num_rows());
     std::unique_ptr<PendingChangelogEvents> draft;
-    // Still check the full prefix and live rowsets on every visit. Do not retain
-    // pointers into the header across a read or share it between installs.
+    // Still check the full prefix and live rowsets on every visit. Only the
+    // immutable view can be shared. A draft always owns its mutable header.
     for (;;) {
         {
             std::unique_lock migration(tablet->get_migration_lock(), std::try_to_lock);
@@ -1146,12 +1165,20 @@ Status TxnManager::install_staged_changelog_events(
             if (!header) {
                 return Status::Aborted("Private destination busy");
             }
-            RETURN_IF_ERROR(staged_event_header(tablet.get(), pair, &disk, &header_image.encoded));
+            RETURN_IF_ERROR(staged_event_header(tablet.get(), pair, &disk, &header_image.encoded,
+                                                &header_image.observed));
             PStagedEventReceipt found;
-            RETURN_IF_ERROR(verify_event_prefix(tablet.get(), disk, pair, order, wanted, &found));
+            const auto& view = header_image.observed ? *header_image.observed : disk;
+            RETURN_IF_ERROR(verify_event_prefix(tablet.get(), view, pair, order, wanted, &found));
             if (found.has_event_rowset_id()) {
                 *receipt = std::move(found);
                 return Status::OK();
+            }
+            if (header_image.observed) {
+                // A borrowed image never seeds an append. Reset both halves so the
+                // draft must independently decode the destination from its snapshot.
+                header_image.observed.reset();
+                header_image.encoded.clear();
             }
             if (draft) {
                 auto rows = draft->events;
@@ -1423,9 +1450,10 @@ Status TxnManager::install_published_changelog_events(const PStagedChangelogWrit
 // Base-only history scans repeatedly inspect different rowsets against the same
 // large private tablet header. Reuse only an immutable protobuf decode of those
 // exact bytes. No transaction, placement, source, or authorization is cached.
-// Writers, private installs, replay and activation never enter this path.
-static std::shared_ptr<const TabletMetaPB> read_history_header(int64_t id,
-                                                               const std::string& bytes) {
+// Only the history scan populates the slots. A private duplicate may look
+// up an exact match. The write path, replay and activation never populate them.
+static std::shared_ptr<const TabletMetaPB> read_history_header(int64_t id, const std::string& bytes,
+                                                               bool lookup_only = false) {
     struct Image {
         google::protobuf::Arena arena;
         TabletMetaPB* header = google::protobuf::Arena::CreateMessage<TabletMetaPB>(&arena);
@@ -1449,6 +1477,9 @@ static std::shared_ptr<const TabletMetaPB> read_history_header(int64_t id,
     }
     if (previous && previous->encoded == bytes) {
         return {previous, previous->header};
+    }
+    if (lookup_only) {
+        return {};
     }
     auto image = std::make_shared<Image>();
     auto* header = image->header;
@@ -1590,8 +1621,8 @@ Status TxnManager::_inspect_staged_write(
     RETURN_IF_ERROR(meta->get_snapshot(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, keys, partial,
                                        &values, pinned != nullptr, pinned ? &decision : nullptr,
                                        &preparation));
-    // Re-read every key at one snapshot. Only an observational, base-only scan
-    // can share an immutable decode. The source and rowset are always local.
+    // Re-read every key at one snapshot. Only the private destination can use
+    // an exact immutable decode. The source and rowset are always local.
     google::protobuf::Arena arena;
     TabletMetaPB owner;
     TabletMetaPB prefix;
@@ -1610,9 +1641,23 @@ Status TxnManager::_inspect_staged_write(
         if (!history) {
             return Status::Aborted("Unreadable staged changelog headers");
         }
-    } else if (!(private_header ? decode_staged_header(std::move(values[1]), &local,
-                                                       &private_header->encoded)
-                                : local.ParseFromString(values[1]))) {
+    } else if (private_header && !draft && pinned && order && !handoff && !installed &&
+               !pending_manifest && !verify_pending_lsns && values[1].size() >= 64 * 1024 &&
+               values[1].size() <= 2 * 1024 * 1024) {
+        // Only an already covered version can be a duplicate. An unsorted last
+        // entry may miss this optimization, never authorize an event.
+        history = read_history_header(pair.companion_tablet_id(), values[1], true);
+        if (history && history->rs_metas_size() > 0 &&
+            history->rs_metas(history->rs_metas_size() - 1).end_version() >= version) {
+            private_header->observed = history;
+            private_header->encoded = std::move(values[1]);
+        } else {
+            history.reset();
+        }
+    }
+    if (!history && !(private_header ? decode_staged_header(std::move(values[1]), &local,
+                                                             &private_header->encoded)
+                                      : local.ParseFromString(values[1]))) {
         return Status::Aborted("Unreadable staged changelog headers");
     }
     const auto& destination = history ? *history : local;
