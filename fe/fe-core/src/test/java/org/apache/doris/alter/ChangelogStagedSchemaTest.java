@@ -6782,6 +6782,61 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void resumeCheckedGroupInTheSameVisitAfterWriterContention() throws Exception {
+        exerciseGroupContinuation(1, false, 262);
+    }
+
+    @Test
+    void groupContinuationSharesTheFourPageVisitLimit() throws Exception {
+        exerciseGroupContinuation(4, false, 130);
+    }
+
+    @Test
+    void lostReplicaAfterResumingACheckedGroupEndsTheVisit() throws Exception {
+        exerciseGroupContinuation(1, true, 36);
+    }
+
+    private void exerciseGroupContinuation(int groups, boolean lose, int expectedCalls) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        populateTwoPages(pass);
+        AtomicLong collisions = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            long at = collisions.get() / 5;
+            if (at < groups && pass.calls.size() == (at == 0 ? 1 : 3 + 32 * at)) {
+                collisions.incrementAndGet();
+                return false;
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        if (lose) {
+            pass.loseReplyAt = 36;
+        }
+        pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+        Assertions.assertEquals(expectedCalls, pass.calls.size(), "checked group did not resume within visit");
+        Assertions.assertEquals(5L * groups, collisions.get());
+        var progress = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(progress);
+        Assertions.assertEquals(lose ? 57L : groups == 4 ? 105L : 171L, progress.cursor.getAfter().get(4L));
+        Assertions.assertEquals(51L, progress.cursor.getAfter().get(5L));
+        Assertions.assertEquals(171L, progress.cursor.getUpper().get(4L));
+        Assertions.assertNull(progress.activation);
+        Assertions.assertNull(progress.prepareActivation());
+        Assertions.assertFalse(table.hasChangelog());
+        if (lose || groups == 4) {
+            pass.loseReplyAt = 0;
+            pass.starts.clear();
+            pass.run(lose ? 114 : 66);
+            Assertions.assertEquals(progress.cursor.getAfter(), pass.starts.get(0));
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        }
+        pass.run(0);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertEquals(524, pass.reads);
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void interruptedPrivatePageResumesAtACompleteTransaction() throws Exception {
         EventPass pass = new EventPass();
         populateTwoPages(pass);

@@ -456,7 +456,7 @@ public final class ChangelogPreparation {
         }
 
         private static boolean hasPrivatePage(Env env, long epoch, ChangelogSwitchInfo hint, CatchUpPass pass) {
-            return pass != null && (pass.derivedTransactions == Verification.PAGE_SIZE || pass.headPublished)
+            return pass != null && (pass.derivedTransactions == Verification.PAGE_SIZE || pass.resumePrivatePage)
                     && hasPrivatePosition(env, epoch, hint, pass) && !pass.cursor.isComplete();
         }
 
@@ -586,7 +586,9 @@ public final class ChangelogPreparation {
                 CatchUpPass pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous, this);
                 // Make progress on a finite range without waiting for another scheduler tick.
                 // A probe-only visit can observe the last missing head becoming visible.
-                // Resume the saved page with a fresh check, under the same time and page limits.
+                // A deliberate pause after a verified group may also resume from its checked
+                // position. A lost reply never sets this hint. Each continuation, even a short
+                // group, consumes a full visit slot and takes a fresh sample of the same range.
                 // Do not extend the private range or retry a lost reply. Only a new
                 // observation below can verify a later upper bound.
                 int pages = 1;
@@ -1977,7 +1979,7 @@ public final class ChangelogPreparation {
         final Map<Long, Long> confirmedVersions;
         final CommitStatus commitStatus;
         final boolean prefixAdvanced;
-        private final boolean headPublished;
+        private final boolean resumePrivatePage;
         final int unverifiedTransactions;
         final int observedSources;
         final int publishedSources;
@@ -1995,14 +1997,14 @@ public final class ChangelogPreparation {
                 CommitStatus commitStatus, boolean prefixAdvanced, int unverifiedTransactions,
                 int observedSources, int publishedSources, int derivedTransactions, CommitCut cut,
                 ChangelogSourceWindow cursor, Map<Long, BooleanSupplier> pinned, ActivationDecision activation,
-                ActivationProof proof, boolean headPublished) {
+                ActivationProof proof, boolean resumePrivatePage) {
             this.job = job;
             this.requested = requested;
             this.acknowledged = acknowledged;
             this.confirmedVersions = Map.copyOf(confirmedVersions);
             this.commitStatus = commitStatus;
             this.prefixAdvanced = prefixAdvanced;
-            this.headPublished = headPublished;
+            this.resumePrivatePage = resumePrivatePage;
             this.unverifiedTransactions = unverifiedTransactions;
             this.observedSources = observedSources;
             this.publishedSources = publishedSources;
@@ -2260,6 +2262,7 @@ public final class ChangelogPreparation {
         private int delayMillis = 1;
         private int remainingMillis;
         private boolean yielded;
+        private boolean pausedAtGroup;
 
         private final OlapTable backgroundTable;
 
@@ -2330,7 +2333,8 @@ public final class ChangelogPreparation {
         // This is a scheduling hint only. No retry budget is renewed and a failed recheck
         // still discards all new work. A final verification never uses this shortcut.
         boolean pausePrivatePage() {
-            return remainingMillis < lastDelayMillis || delayMillis > lastDelayMillis;
+            pausedAtGroup = remainingMillis < lastDelayMillis || delayMillis > lastDelayMillis;
+            return pausedAtGroup;
         }
 
         boolean current(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch) {
@@ -2894,7 +2898,8 @@ public final class ChangelogPreparation {
                 status == CommitStatus.PENDING_WRITES ? sources : 0, published, derived, cut, cursor,
                 activation == null ? pins : endpoints, activation, activation == null ? null
                         : new ActivationProof(env, table, staged, verifiedBy, sealed),
-                awaitingHead && advanced && status == CommitStatus.CHANGED && !awaitingPublication(cursor, current));
+                (awaitingHead && advanced && status == CommitStatus.CHANGED && !awaitingPublication(cursor, current))
+                        || (derived > 0 && reads.pausedAtGroup));
     }
 
     // A separate, bounded verification pass. No page, receipt or endpoint from an earlier
