@@ -2711,27 +2711,31 @@ public final class ChangelogPreparation {
             ChangelogSourceWindow.Batch page = readable == null ? null : readWindow(env, job, readable);
             if (page != null && !page.getOrdered().isEmpty()
                     && page.getOrdered().keySet().stream().noneMatch(check.getPendingWrites()::containsKey)) {
-                boolean segmented = privatePage && cursor == readable
+                // A first window can fit in one page but still outlast a foreground flush.
+                // Keep its original bounds and stop only at a complete group. No partial
+                // group, missing reply or visibility-limited read can certify this window.
+                boolean segmented = cursor == readable
                         && page.getOrdered().size() > Verification.PRIVATE_GROUP_SIZE;
                 int completed = derivePage(job, cut, page.getOrdered(), sender, endpoints,
                         () -> reads.sample(env, table, job, epoch, check), evidence,
                         segmented ? reads::pausePrivatePage : null);
                 boolean complete = completed == page.getOrdered().size();
-                ChangelogSourceWindow partial = !complete && completed > 0
+                ChangelogSourceWindow partial = !complete && completed > 0 && (privatePage || reads.pausedAtGroup)
                         ? checkedPosition(env, job, cursor, page, completed) : null;
                 if (!reads.current(env, table, job, epoch)) {
                     return reads.deferred(env, epoch, job, prior);
                 }
                 // A private page can yield before reading a partition, using only the time
                 // left in this pass. Keep the final placement and activation checks one-shot.
-                BooleanSupplier retryPlacement = privatePage ? reads : () -> false;
+                BooleanSupplier retryPlacement = privatePage || partial != null ? reads : () -> false;
                 if ((complete || partial != null) && staged.checkRollingPlacement(table, job, retryPlacement)
                         && pins.values().stream().allMatch(BooleanSupplier::getAsBoolean)
                         && endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
                         && reads.sample(env, table, job, epoch, check)) {
                     // The cursor schedules private work. Only a full set of current, independently
                     // checked receipts can form a candidate, even when the last page completed.
-                    if (!privatePage && canVerifyPrefix && (status == CommitStatus.CHANGED || !advanced)
+                    if (complete && !privatePage && canVerifyPrefix
+                            && (status == CommitStatus.CHANGED || !advanced)
                             && page.getNext().isComplete()
                             && cursor.getAfter().equals(job.getFrozenCut().getCommitted())) {
                         // The first RPC can already overlap a commit. Validate the original
@@ -2742,7 +2746,7 @@ public final class ChangelogPreparation {
                         if (head.completeOrder && head.prefixDebt.isEmpty()) {
                             ready = Verification.completePage(job, cursor, page, head, upper, published);
                         }
-                    } else if (!page.getNext().isComplete() && !visibleThrough(cursor, sample)
+                    } else if (complete && !page.getNext().isComplete() && !visibleThrough(cursor, sample)
                             && cursor.getAfter().equals(job.getFrozenCut().getCommitted())
                             && !check.getPendingWrites().isEmpty()
                             && (status == CommitStatus.PENDING_WRITES || status == CommitStatus.CHANGED)) {

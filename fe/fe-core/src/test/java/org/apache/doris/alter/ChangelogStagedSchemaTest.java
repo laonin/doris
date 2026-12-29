@@ -6742,6 +6742,88 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void singleBusyPageYieldsBeforeTheNextGroup() throws Exception {
+        checkFirstGroup("save");
+    }
+
+    @Test
+    void singleBusyPageRechecksTheSourceBeforeSavingProgress() throws Exception {
+        checkFirstGroup("revoke");
+    }
+
+    @Test
+    void singleBusyPageLosesItsGroupOnMissingReply() throws Exception {
+        checkFirstGroup("lose");
+    }
+
+    @Test
+    void singleBusyPageStillNeedsAllFinalReceipts() throws Exception {
+        checkFirstGroup("verify");
+    }
+
+    @Test
+    void singleBusyPageCannotAdvanceOnAnUnconfirmedLaterGroup() throws Exception {
+        checkFirstGroup("later");
+    }
+
+    private void checkFirstGroup(String mode) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        for (long version = 44; version <= 73; version++) {
+            long txn = version + 1000;
+            pass.manifests.put(txn, pass.published(txn, Map.of(4L, version), version + 458));
+        }
+        commitBase(table, 4, 73);
+        table.getPartition(4).setVisibleVersionAndTime(73, 123460);
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.of());
+        var misses = new AtomicLong();
+        boolean later = mode.equals("later");
+        Mockito.doAnswer(call -> {
+            if (!later && pass.calls.size() == 1 && misses.get() < 5) {
+                misses.incrementAndGet();
+                return false;
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        if (mode.equals("lose") || later) {
+            pass.loseReplyAt = later ? 36 : 34;
+        } else if (mode.equals("revoke")) {
+            pass.change = reply -> {
+                if (pass.calls.size() == 33) {
+                    pass.manifests.remove(73L);
+                }
+            };
+        }
+        pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        Assertions.assertEquals(later ? 0 : 5, misses.get());
+        Assertions.assertEquals(later ? 36 : 34, pass.calls.size(), "busy first page passed a verified group");
+        var progress = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(progress);
+        Assertions.assertNull(progress.activation);
+        Assertions.assertNull(progress.prepareActivation());
+        Assertions.assertFalse(table.hasChangelog());
+        if (mode.equals("revoke") || mode.equals("lose") || later) {
+            Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), progress.cursor.getAfter());
+            Assertions.assertEquals(0, progress.derivedTransactions);
+            return;
+        }
+        Assertions.assertEquals(16, progress.derivedTransactions);
+        Assertions.assertEquals(57L, progress.cursor.getAfter().get(4L));
+        Assertions.assertEquals(51L, progress.cursor.getAfter().get(5L));
+        Assertions.assertEquals(73L, progress.cursor.getUpper().get(4L));
+        pass.starts.clear();
+        pass.run(16);
+        Assertions.assertEquals(progress.cursor.getAfter(), pass.starts.get(0));
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        boolean lose = mode.equals("verify");
+        pass.loseReplyAt = lose ? 66 : 0;
+        pass.run(0);
+        Assertions.assertEquals(66, pass.calls.size());
+        Assertions.assertEquals(lose, pass.recovery.lastObservation(pass.job).activation == null);
+    }
+
+    @Test
     void busyPrivatePageChecksItsCompletedGroupBeforeAnotherRpc() throws Exception {
         verifyPrivateGroupBudget("save");
     }
