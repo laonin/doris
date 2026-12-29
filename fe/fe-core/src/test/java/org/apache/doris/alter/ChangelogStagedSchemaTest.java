@@ -11532,6 +11532,56 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void assignedSuffixIsReadAfterPublication() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.BE_UNVERIFIED, "visible");
+    }
+
+    @Test
+    void assignedSuffixStillRequiresEveryReceipt() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.BE_UNVERIFIED, "lost");
+    }
+
+    @Test
+    void assignedSuffixMustRetainTheOriginalSources() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.BE_UNVERIFIED, "revoke");
+    }
+
+    @Test
+    void assignedSuffixMayNotWaitForAStalledPublication() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.BE_UNVERIFIED, "stuck");
+    }
+
+    @Test
+    void assignedSuffixMayNotUseAnUnchangedGeneration() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.BE_UNVERIFIED, "earlier");
+    }
+
+    @Test
+    void assignedSuffixMayNotFollowAChangedPlan() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.BE_UNVERIFIED, "changedPlan");
+    }
+
+    @Test
+    void assignedSuffixMayNotFollowAChangedTarget() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.BE_UNVERIFIED, "changedTarget");
+    }
+
+    @Test
+    void assignedSuffixMayNotUseAStaleObservation() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.BE_UNVERIFIED, "stale");
+    }
+
+    @Test
+    void assignedSuffixMayNotSubstituteAnUnversionedStream() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.BE_UNVERIFIED, "sealed");
+    }
+
+    @Test
+    void assignedSuffixMayNotInferPublicationFromALaterGeneration() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.BE_UNVERIFIED, "invisible");
+    }
+
+    @Test
     void completedSuffixMayBeFollowedByACollectingWriter() throws Exception {
         checkFollowingWriter(ChangelogWritePlan.Status.COLLECTING, "visible");
     }
@@ -11578,6 +11628,18 @@ class ChangelogStagedSchemaTest {
         var again = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
         var last = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
         var extra = pass.published(1173, Map.of(4L, 173L), 631);
+        boolean assigned = state == ChangelogWritePlan.Status.BE_UNVERIFIED;
+        if (assigned) {
+            var original = extra.getProbe();
+            var next = pass.published(mode.equals("changedPlan") ? 1174 : 1173,
+                    Map.of(mode.equals("changedTarget") ? 5L : 4L, 173L), 631).getProbe();
+            Mockito.when(first.getProbes()).thenReturn(Map.of(1173L, original));
+            Mockito.when(again.getProbes()).thenReturn(Map.of(1173L, next));
+            if (mode.equals("sealed")) {
+                Mockito.when(again.getPrecommitted()).thenReturn(Set.of(1173L));
+                Mockito.when(again.isPrecommitted(1173L)).thenReturn(true);
+            }
+        }
         Mockito.when(first.getPendingWrites()).thenReturn(Map.of(1173L, state));
         Mockito.when(again.getPendingWrites()).thenReturn(Map.of(mode.equals("other") ? 1174L : 1173L, state));
         Mockito.when(last.getPublished()).thenReturn(Map.of(1173L, extra));
@@ -11611,7 +11673,11 @@ class ChangelogStagedSchemaTest {
                 return again;
             }
             Assertions.assertEquals(3, generation[0]++);
-            Assertions.assertFalse(Set.of("other", "stale", "stuck").contains(mode));
+            if (mode.equals("invisible")) {
+                return last;
+            }
+            Assertions.assertFalse(Set.of("other", "stale", "stuck", "changedPlan", "changedTarget", "sealed")
+                    .contains(mode));
             Assertions.assertTrue(probes[0] >= 3);
             Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
             try {
@@ -11631,7 +11697,7 @@ class ChangelogStagedSchemaTest {
                 Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
                 try {
                     pass.manifests.put(1172L, pass.published(1172, Map.of(4L, 172L), 630));
-                    commitBase(pass.table, 4, 172);
+                    commitBase(pass.table, 4, assigned ? 173 : 172);
                     pass.table.getPartition(4).setVisibleVersionAndTime(172, 123465);
                     generation[0] = 1;
                 } finally {

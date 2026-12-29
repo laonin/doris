@@ -3354,12 +3354,38 @@ public final class ChangelogPreparation {
             return check.getPendingWrites().isEmpty() ? CommitStatus.BE_UNVERIFIED : CommitStatus.PENDING_WRITES;
         }
 
-        private static boolean sameCollectors(CommitCheck original, CommitCheck fresh) {
+        private static boolean samePendingTail(CommitCheck original, CommitCheck fresh, boolean delayed) {
             var pending = original.getPendingWrites();
-            return (pending.containsValue(Status.COLLECTING) || pending.containsValue(Status.MAY_JOIN))
-                    && pending.equals(fresh.getPendingWrites())
-                    && original.getPrecommitted().equals(fresh.getPrecommitted())
-                    && canVerifyPrefix(original) && canVerifyPrefix(fresh);
+            if (!pending.equals(fresh.getPendingWrites())
+                    || !original.getPrecommitted().equals(fresh.getPrecommitted())
+                    || !canVerifyPrefix(original, delayed) || !canVerifyPrefix(fresh, delayed)) {
+                return false;
+            }
+            if (!delayed) {
+                return pending.containsValue(Status.COLLECTING) || pending.containsValue(Status.MAY_JOIN);
+            }
+            // A visible extension can end just before an assigned version. Only follow
+            // the same committed writers. A precommit by itself has no assigned version.
+            var probes = original.getProbes();
+            if (!probes.keySet().equals(fresh.getProbes().keySet())) {
+                return false;
+            }
+            boolean assigned = false;
+            for (var entry : probes.entrySet()) {
+                long id = entry.getKey();
+                var before = entry.getValue();
+                var after = fresh.getProbes().get(id);
+                if (pending.get(id) != Status.BE_UNVERIFIED || before == null || after == null
+                        || before.getTargets().isEmpty() || !before.getTargets().equals(after.getTargets())) {
+                    return false;
+                }
+                var plan = before.toThrift();
+                if (plan.getWriteTxnId() != id || !plan.equals(after.toThrift())) {
+                    return false;
+                }
+                assigned |= !original.isPrecommitted(id) && !fresh.isPrecommitted(id);
+            }
+            return assigned;
         }
 
         // Only the private worker yields, before it reads any tail receipts. No table or
@@ -3412,8 +3438,8 @@ public final class ChangelogPreparation {
                     ? new CatchUpReads(table) : unpublished.publicationReads;
             // Compare the immutable pending sets before taking the table lock.
             boolean following = canYield && unpublished == null && interrupted == null
-                    && extendedEvidence != null && delayedCursor == null && streams == null
-                    && sameCollectors(original, fresh);
+                    && extendedEvidence != null && streams == null
+                    && samePendingTail(original, fresh, delayedCursor != null);
             Map<Long, CatchUpTarget> latest;
             while (true) {
                 if (!tailReads.sample(env, table, job, epoch, fresh)) {
@@ -3431,9 +3457,9 @@ public final class ChangelogPreparation {
                     }
                     var priorStatus = env.getGlobalTransactionMgr().recheckChangelogCommits(table, original);
                     if (priorStatus != CommitStatus.CHANGED) {
-                        // The previous extension can finish before the next collector commits.
-                        // Only an unchanged, still collecting tail can spend the single publication
-                        // allowance. Do not walk a partition or trust either sample as evidence.
+                        // The previous extension can finish before the next writer commits
+                        // or publishes. Only the same pending tail can spend the single
+                        // publication allowance. Neither observation constitutes evidence.
                         if (priorStatus != CommitStatus.PENDING_WRITES || !following
                                 || env.getGlobalTransactionMgr().recheckChangelogCommits(table, fresh)
                                         != CommitStatus.PENDING_WRITES) {
