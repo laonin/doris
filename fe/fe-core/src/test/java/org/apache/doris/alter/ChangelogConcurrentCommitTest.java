@@ -2603,6 +2603,11 @@ class ChangelogConcurrentCommitTest {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
+            // FE service tests can leave connection metrics initialized in this JVM.
+            // Auth reads the serving catalog before createTestCatalog installs its own.
+            if (Env.getServingEnv() == null) {
+                FakeEnv.setEnv(Mockito.mock(Env.class));
+            }
             Env env = CatalogTestUtil.createTestCatalog();
             GlobalTransactionMgr global = (GlobalTransactionMgr) env.getGlobalTransactionMgr();
             global.setEditLog(env.getEditLog());
