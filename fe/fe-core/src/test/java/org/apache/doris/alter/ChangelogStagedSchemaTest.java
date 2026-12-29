@@ -8551,16 +8551,58 @@ class ChangelogStagedSchemaTest {
         releaseAfterLastProbe(2, false, true, true);
     }
 
+    @Test
+    void rejectedPrefixThenBusyIntentKeepsOnlyThePreviousPosition() throws Exception {
+        releaseAfterLastProbe(0, false, false, false, true);
+    }
+
+    @Test
+    void rejectedPrefixThenBusyCommitKeepsOnlyThePreviousPosition() throws Exception {
+        releaseAfterLastProbe(2, false, false, true, true);
+    }
+
+    @Test
+    void rejectedPrefixThenBusyReplicaStillRequiresTheFinalReply() throws Exception {
+        releaseAfterLastProbe(1, false, false, false, true);
+    }
+
+    @Test
+    void rejectedPrefixThenBusyIntentCannotCrossTerms() throws Exception {
+        releaseAfterLastProbe(0, true, false, false, true);
+    }
+
+    @Test
+    void rejectedPrefixThenBusyCommitCannotKeepAMovedEndpoint() throws Exception {
+        releaseAfterLastProbe(2, false, true, true, true);
+    }
+
     private void releaseAfterLastProbe(int prefixes, boolean newTerm, boolean moved) throws Exception {
         releaseAfterLastProbe(prefixes, newTerm, moved, false);
     }
 
     private void releaseAfterLastProbe(int prefixes, boolean newTerm, boolean moved, boolean atCommit)
             throws Exception {
+        releaseAfterLastProbe(prefixes, newTerm, moved, atCommit, false);
+    }
+
+    private void releaseAfterLastProbe(int prefixes, boolean newTerm, boolean moved, boolean atCommit,
+            boolean rejectFirst) throws Exception {
         var table = Mockito.spy(existingTable());
         EventPass pass = new EventPass(List.of(), false, false, table);
         populateTwoPages(pass);
         pass.run(128);
+        if (rejectFirst) {
+            var first = pass.recovery.lastObservation(pass.job);
+            pass.rejectPrefix = true;
+            pass.run(0);
+            pass.rejectPrefix = false;
+            var missing = pass.recovery.lastObservation(pass.job);
+            Assertions.assertSame(first.cursor, missing.cursor);
+            Assertions.assertEquals(2, missing.requested);
+            Assertions.assertEquals(1, missing.acknowledged);
+            Assertions.assertNull(missing.prepareActivation());
+            Assertions.assertTrue(pass.calls.isEmpty());
+        }
         var previous = pass.recovery.lastObservation(pass.job);
         Assertions.assertFalse(previous.cursor.isComplete());
         pass.calls.clear();
@@ -8609,6 +8651,13 @@ class ChangelogStagedSchemaTest {
         pass.run(2);
         Assertions.assertEquals(4, pass.calls.size());
         Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        if (rejectFirst && prefixes == 1) {
+            pass.loseReplyAt = 262;
+            pass.run(0);
+            Assertions.assertEquals(262, pass.calls.size());
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+            pass.loseReplyAt = 0;
+        }
         pass.run(0);
         Assertions.assertEquals(524, pass.reads);
         Assertions.assertEquals(262, pass.calls.size());

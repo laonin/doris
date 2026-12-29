@@ -467,6 +467,13 @@ public final class ChangelogPreparation {
         // frozen cut, even when just the last replica reply was missing.
         // Never retain an admission proof or continue beyond a complete window.
         private static boolean hasPrivatePosition(Env env, long epoch, ChangelogSwitchInfo hint, CatchUpPass pass) {
+            return pass != null && pass.requested == pass.acknowledged && canRetainPosition(env, epoch, hint, pass);
+        }
+
+        // A missed prefix reply advances nothing. If the next visit yields to a writer,
+        // it may retain the old pinned cursor, but cannot continue within that visit
+        // or reuse a replica reply. A fresh sample must check both prefixes again.
+        private static boolean canRetainPosition(Env env, long epoch, ChangelogSwitchInfo hint, CatchUpPass pass) {
             return pass != null && pass.cut != null && pass.cut.epoch == epoch && pass.activation == null
                     && pass.cursor != null && !pass.pinned.isEmpty()
                     && !pass.cursor.getAfter().equals(pass.job.getFrozenCut().getCommitted())
@@ -474,7 +481,10 @@ public final class ChangelogPreparation {
                     && (!pass.cursor.isComplete() || pass.derivedTransactions > 0
                             || (mayRefreshFinalPage(pass)
                                     && pass.pinned.keySet().equals(pass.job.getPlacement().getPairs().keySet())))
-                    && pass.requested == pass.acknowledged
+                    && (pass.requested == pass.acknowledged
+                            || (pass.requested > pass.acknowledged && !pass.cursor.isComplete()
+                                    && pass.derivedTransactions == 0 && !pass.resumePrivatePage
+                                    && pass.pinned.keySet().equals(pass.job.getPlacement().getPairs().keySet())))
                     && !Thread.currentThread().isInterrupted() && env.isReady() && env.isMaster()
                     && env.getEpoch() == epoch && pass.job.getJobId() == hint.getJobId()
                     && !pass.job.expiredAt(System.currentTimeMillis())
@@ -485,7 +495,7 @@ public final class ChangelogPreparation {
         // Preserve only a private position from this exact intent. Returning the same
         // object also stops this visit from immediately retrying a page that yielded.
         private static CatchUpPass deferredPage(Env env, long epoch, ChangelogSwitchInfo job, CatchUpPass prior) {
-            return prior != null && prior.job == job && hasPrivatePosition(env, epoch, job, prior) ? prior : null;
+            return prior != null && prior.job == job && canRetainPosition(env, epoch, job, prior) ? prior : null;
         }
 
         private static boolean emptyRefresh(CatchUpPass pass) {
@@ -657,7 +667,7 @@ public final class ChangelogPreparation {
                     // resumeAt checks the exact intent and term again before using its cursor.
                     CatchUpPass page = pass == null ? previous : pass;
                     if ((table.isWriteLocked() || table.hasChangelogLockWaiters())
-                            && hasPrivatePosition(env, epoch, hint, page)) {
+                            && canRetainPosition(env, epoch, hint, page)) {
                         observations.put(hint.getTableId(), page);
                     } else {
                         observations.remove(hint.getTableId());
@@ -3786,7 +3796,7 @@ public final class ChangelogPreparation {
             // A writer can finish between this missed read and the scheduler's lock check.
             // The visit already matched the intent under the table lock. Keep only an
             // unfinished private position. The next visit must recheck the range and pins.
-            return prior != null && Recovery.hasPrivatePosition(env, epoch, prior.job, prior)
+            return prior != null && Recovery.canRetainPosition(env, epoch, prior.job, prior)
                     && !prior.cursor.isComplete() ? prior : null;
         }
         try {
