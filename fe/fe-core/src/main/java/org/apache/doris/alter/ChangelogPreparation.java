@@ -3354,6 +3354,14 @@ public final class ChangelogPreparation {
             return check.getPendingWrites().isEmpty() ? CommitStatus.BE_UNVERIFIED : CommitStatus.PENDING_WRITES;
         }
 
+        private static boolean sameCollectors(CommitCheck original, CommitCheck fresh) {
+            var pending = original.getPendingWrites();
+            return (pending.containsValue(Status.COLLECTING) || pending.containsValue(Status.MAY_JOIN))
+                    && pending.equals(fresh.getPendingWrites())
+                    && original.getPrecommitted().equals(fresh.getPrecommitted())
+                    && canVerifyPrefix(original) && canVerifyPrefix(fresh);
+        }
+
         // Only the private worker yields, before it reads any tail receipts. No table or
         // transaction lock is held while sleeping. Use the remaining local read budget.
         private static boolean publicationChanged(Env env, OlapTable table, ChangelogSwitchInfo job,
@@ -3402,6 +3410,10 @@ public final class ChangelogPreparation {
             // or the final admission. No lock is held during backoff.
             CatchUpReads tailReads = unpublished == null
                     ? new CatchUpReads(table) : unpublished.publicationReads;
+            // Compare the immutable pending sets before taking the table lock.
+            boolean following = canYield && unpublished == null && interrupted == null
+                    && extendedEvidence != null && delayedCursor == null && streams == null
+                    && sameCollectors(original, fresh);
             Map<Long, CatchUpTarget> latest;
             while (true) {
                 if (!tailReads.sample(env, table, job, epoch, fresh)) {
@@ -3414,10 +3426,23 @@ public final class ChangelogPreparation {
                     continue;
                 }
                 try {
-                    if (env.getEpoch() != epoch || job.expiredAt(System.currentTimeMillis())
-                            || env.getGlobalTransactionMgr().recheckChangelogCommits(table, original)
-                                    != CommitStatus.CHANGED
-                            || (unpublished != null && env.getGlobalTransactionMgr()
+                    if (env.getEpoch() != epoch || job.expiredAt(System.currentTimeMillis())) {
+                        return null;
+                    }
+                    var priorStatus = env.getGlobalTransactionMgr().recheckChangelogCommits(table, original);
+                    if (priorStatus != CommitStatus.CHANGED) {
+                        // The previous extension can finish before the next collector commits.
+                        // Only an unchanged, still collecting tail can spend the single publication
+                        // allowance. Do not walk a partition or trust either sample as evidence.
+                        if (priorStatus != CommitStatus.PENDING_WRITES || !following
+                                || env.getGlobalTransactionMgr().recheckChangelogCommits(table, fresh)
+                                        != CommitStatus.PENDING_WRITES) {
+                            return null;
+                        }
+                        latest = null;
+                        break;
+                    }
+                    if ((unpublished != null && env.getGlobalTransactionMgr()
                                     .recheckChangelogCommits(table, unpublished.sample) != CommitStatus.CHANGED)
                             || (unpublished != null && unpublished.collecting != null && env.getGlobalTransactionMgr()
                                     .recheckChangelogCommits(table, unpublished.collecting) != CommitStatus.CHANGED)
@@ -3447,6 +3472,14 @@ public final class ChangelogPreparation {
                 if (!tailReads.getAsBoolean()) {
                     return null;
                 }
+            }
+            if (latest == null) {
+                // Back off outside the lock. A later refresh must independently prove
+                // that both observations were superseded and read the entire extension.
+                if (publicationChanged(env, table, job, epoch, fresh, tailReads)) {
+                    observed.publicationReads = tailReads;
+                }
+                return null;
             }
             // Only a distinct, rechecked generation with a later committed version
             // may preserve the position reached by an overtaken full scan.

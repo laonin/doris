@@ -11532,6 +11532,132 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void completedSuffixMayBeFollowedByACollectingWriter() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.COLLECTING, "visible");
+    }
+
+    @Test
+    void completedSuffixMayBeFollowedByAJoiningWriter() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.MAY_JOIN, "visible");
+    }
+
+    @Test
+    void completedSuffixStillNeedsTheLastReplicaOfTheFollowingWriter() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.COLLECTING, "lost");
+    }
+
+    @Test
+    void completedSuffixCannotFollowAPersistentCollector() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.COLLECTING, "stuck");
+    }
+
+    @Test
+    void completedSuffixMustRevalidateTheOriginalHeadAfterPublication() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.COLLECTING, "revoke");
+    }
+
+    @Test
+    void completedSuffixCannotReuseAStaleCollector() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.COLLECTING, "stale");
+    }
+
+    @Test
+    void completedSuffixCannotSubstituteAnotherPendingWriter() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.COLLECTING, "other");
+    }
+
+    @Test
+    void completedSuffixCannotFollowAnUnchangedEarlierGeneration() throws Exception {
+        checkFollowingWriter(ChangelogWritePlan.Status.COLLECTING, "earlier");
+    }
+
+    private void checkFollowingWriter(ChangelogWritePlan.Status state, String mode) throws Exception {
+        EventPass pass = completedTwoPages();
+        var manager = pass.env.getGlobalTransactionMgr();
+        var first = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var again = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var last = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var extra = pass.published(1173, Map.of(4L, 173L), 631);
+        Mockito.when(first.getPendingWrites()).thenReturn(Map.of(1173L, state));
+        Mockito.when(again.getPendingWrites()).thenReturn(Map.of(mode.equals("other") ? 1174L : 1173L, state));
+        Mockito.when(last.getPublished()).thenReturn(Map.of(1173L, extra));
+        int[] generation = {0};
+        int[] probes = {0};
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check)).thenAnswer(call -> generation[0] == 0
+                ? ChangelogWritePlan.CommitStatus.BE_UNVERIFIED : ChangelogWritePlan.CommitStatus.CHANGED);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, first)).thenAnswer(call ->
+                generation[0] == 4 && !mode.equals("earlier")
+                        ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, again)).thenAnswer(call -> {
+            Assertions.assertTrue(++probes[0] <= 8);
+            if (mode.equals("stale")) {
+                return ChangelogWritePlan.CommitStatus.STALE_JOB;
+            }
+            return !mode.equals("stuck") && probes[0] >= 3
+                    ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.PENDING_WRITES;
+        });
+        Mockito.when(manager.recheckChangelogCommits(pass.table, last))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Mockito.when(manager.inspectChangelogCommits(pass.job)).thenAnswer(call -> {
+            if (generation[0] == 0) {
+                return pass.check;
+            }
+            if (generation[0] == 1) {
+                generation[0] = 2;
+                return first;
+            }
+            if (generation[0] == 2) {
+                generation[0] = 3;
+                return again;
+            }
+            Assertions.assertEquals(3, generation[0]++);
+            Assertions.assertFalse(Set.of("other", "stale", "stuck").contains(mode));
+            Assertions.assertTrue(probes[0] >= 3);
+            Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                pass.manifests.put(1173L, extra);
+                commitBase(pass.table, 4, 173);
+                pass.table.getPartition(4).setVisibleVersionAndTime(173, 123466);
+                if (mode.equals("revoke")) {
+                    pass.manifests.remove(73L);
+                }
+            } finally {
+                pass.table.writeUnlock();
+            }
+            return last;
+        });
+        pass.change = reply -> {
+            if (pass.calls.size() == 3) {
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    pass.manifests.put(1172L, pass.published(1172, Map.of(4L, 172L), 630));
+                    commitBase(pass.table, 4, 172);
+                    pass.table.getPartition(4).setVisibleVersionAndTime(172, 123465);
+                    generation[0] = 1;
+                } finally {
+                    pass.table.writeUnlock();
+                }
+            }
+        };
+        pass.loseReplyAt = mode.equals("lost") ? 266 : 0;
+        pass.calls.clear();
+        pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertFalse(pass.table.hasChangelog());
+        Assertions.assertEquals(3, pass.journal.size());
+        Assertions.assertEquals(mode.equals("visible") || mode.equals("lost") ? 266 : 264,
+                pass.calls.size(), "following writer receipt count");
+        if (mode.equals("visible")) {
+            Assertions.assertNotNull(result.activation);
+            Assertions.assertEquals(Map.of(4L, 173L, 5L, 51L), result.activation.getCommitted());
+            Assertions.assertNotNull(result.prepareActivation());
+        } else {
+            Assertions.assertNull(result.activation);
+            Assertions.assertNull(result.prepareActivation());
+        }
+    }
+
+    @Test
     void overlappingCollectingWritersVerifyEachTailBeforeTheFinalStableCut() throws Exception {
         EventPass pass = movingHead(3, 3);
         pass.run(0);
