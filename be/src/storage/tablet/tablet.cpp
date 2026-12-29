@@ -147,6 +147,26 @@ using io::FileSystemSPtr;
 
 namespace {
 
+// A native writer may publish without a group binding after cutover.
+// The transaction and physical base identity must both survive restart.
+// Never use the absence of a group as evidence for a delayed staged write.
+bool native_after_publication(const ChangelogPairPB& owner, int64_t tablet_id,
+                              const RowsetMetaPB& row) {
+    const auto& cut = owner.activation();
+    return owner.phase() == ChangelogPairPB::PUBLISHED && owner.base_tablet_id() == tablet_id &&
+           cut.has_base_uid() && cut.partition_id() > 0 && row.IsInitialized() &&
+           row.tablet_id() == tablet_id && row.partition_id() == cut.partition_id() &&
+           row.has_tablet_uid() && row.tablet_uid().hi() == cut.base_uid().hi() &&
+           row.tablet_uid().lo() == cut.base_uid().lo() && row.txn_id() > 0 && row.has_load_id() &&
+           row.rowset_state() == VISIBLE && !row.rowset_id_v2().empty() && !row.is_recycled() &&
+           !row.is_changelog() && !row.delete_flag() && !row.has_delete_predicate() &&
+           !row.has_source_tablet_id() && !row.has_source_rowset_id() && !row.has_staged_changelog() &&
+           !row.has_staged_publish() && !row.has_staged_event() && row.has_commit_tso() &&
+           row.has_start_version() && row.start_version() == row.end_version() &&
+           row.start_version() > cut.committed() && row.commit_tso().start_tso() > 0 &&
+           row.commit_tso().start_tso() == row.commit_tso().end_tso();
+}
+
 // The base schema acquires a hidden commit-TSO column at publication. The
 // pre-cut versions have no native TSO. Their event timestamps are separate
 // receipts, and a later staged singleton can still be needed for recovery.
@@ -178,8 +198,14 @@ bool pins_compaction_input(const std::optional<ChangelogPairPB>& owner, int64_t 
     }
     const auto& meta = rowset->rowset_meta();
     const auto tso = meta->commit_tso();
-    return pins_activation_source(owner, tablet_id, rowset->start_version(), rowset->end_version(),
-                                  tso.start_tso(), tso.end_tso(), meta->changelog_group() != nullptr);
+    const auto first = rowset->start_version();
+    const auto last = rowset->end_version();
+    if (pins_activation_source(owner, tablet_id, first, last, tso.start_tso(), tso.end_tso(), true)) {
+        return true;
+    }
+    return owner->phase() == ChangelogPairPB::PUBLISHED && owner->base_tablet_id() == tablet_id &&
+           first == last && !meta->changelog_group() &&
+           !native_after_publication(*owner, tablet_id, meta->get_rowset_pb(true));
 }
 
 bvar::Adder<uint64_t> exceed_version_limit_counter;
