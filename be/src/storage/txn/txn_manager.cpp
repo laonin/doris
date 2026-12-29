@@ -892,6 +892,17 @@ Status TxnManager::build_staged_changelog_events(
         const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
         int64_t version, int64_t commit_tso, std::unique_ptr<PendingChangelogEvents>* result,
         const StagedCommitOrder* order, const InstalledSource* handoff) {
+    return _build_staged_changelog_events(plan, pair, partition_id, version, commit_tso, result,
+                                          order, handoff, nullptr);
+}
+
+Status TxnManager::_build_staged_changelog_events(
+        const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
+        int64_t version, int64_t commit_tso, std::unique_ptr<PendingChangelogEvents>* result,
+        const StagedCommitOrder* order, const InstalledSource* handoff, PrivateHeader* header) {
+    if (header && (!order || handoff || !result || *result)) {
+        return Status::InvalidArgument("Unexpected header for a private event draft");
+    }
     const int64_t backend = handoff ? BackendOptions::get_backend_id() : 0;
     if (handoff &&
         (order || backend <= 0 || handoff->owner.phase() != ChangelogPairPB::PUBLISHED ||
@@ -939,7 +950,7 @@ Status TxnManager::build_staged_changelog_events(
     auto draft = std::make_unique<PendingChangelogEvents>(_engine);
     RETURN_IF_ERROR(_inspect_staged_write(plan, pair, partition_id, version, commit_tso,
                                           &draft->identity, &draft->source, draft.get(), order,
-                                          false, backend, handoff));
+                                          false, backend, handoff, nullptr, nullptr, header));
     draft->installed_owner = owner;
     if (order) {
         draft->prefix = order->prefix;
@@ -1179,8 +1190,11 @@ Status TxnManager::install_staged_changelog_events(
                 return Status::OK();
             }
         }
-        RETURN_IF_ERROR(build_staged_changelog_events(plan, pair, order.partition_id, order.version,
-                                                      order.event_tso, &draft, &order));
+        // Re-read the source and destination for the draft. Only the decoding of
+        // identical private bytes can be shared with the just-checked prefix.
+        RETURN_IF_ERROR(_build_staged_changelog_events(plan, pair, order.partition_id, order.version,
+                                                       order.event_tso, &draft, &order, nullptr,
+                                                       &header_image));
         if (!draft->identity || *draft->identity != observed || draft->source != source) {
             return Status::Aborted("Private event input changed during build");
         }
@@ -1411,7 +1425,7 @@ Status TxnManager::_inspect_staged_write(
         int64_t inspection_backend, const InstalledSource* handoff, InstalledSnapshot* installed,
         std::string* pending_manifest, PrivateHeader* private_header) {
     result->reset();
-    if (private_header && (!order || !pinned || draft || handoff || installed || pending_manifest)) {
+    if (private_header && (!order || !pinned || handoff || installed || pending_manifest)) {
         return Status::InvalidArgument("Unexpected private changelog header");
     }
     const auto txn_id = plan.write_txn_id();
@@ -1532,11 +1546,10 @@ Status TxnManager::_inspect_staged_write(
                                                    : *google::protobuf::Arena::CreateMessage<TabletMetaPB>(&arena);
     RowsetMetaPB rows;
     if (values.size() < 2 || !source.ParseFromString(values[0]) ||
-        !destination.ParseFromString(values[1])) {
+        !(private_header ? decode_staged_header(std::move(values[1]), &destination,
+                                                &private_header->encoded)
+                         : destination.ParseFromString(values[1]))) {
         return Status::Aborted("Unreadable staged changelog headers");
-    }
-    if (private_header) {
-        private_header->encoded = std::move(values[1]);
     }
     if (!changelog_pair::project_inspection_preparation(preparation.value, pair, &source)) {
         return Status::Aborted("Conflicting staged changelog preparation");

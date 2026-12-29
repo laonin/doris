@@ -374,6 +374,11 @@ public:
 private:
     struct InstalledSnapshot;
     struct PrivateHeader;
+    Status _build_staged_changelog_events(
+            const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
+            TPartitionId partition_id, int64_t version, int64_t commit_tso,
+            std::unique_ptr<PendingChangelogEvents>* result, const StagedCommitOrder* order,
+            const InstalledSource* handoff, PrivateHeader* header);
     Status _inspect_staged_write(const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
                                  TPartitionId partition_id, int64_t version, int64_t commit_tso,
                                  std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
