@@ -66,6 +66,7 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/changelog_activation_tail.h"
+#include "storage/tablet/changelog_compacted_prefix.h"
 #include "storage/tablet/changelog_pair.h"
 #include "storage/tablet/changelog_visible_publish.h"
 #include "storage/tablet/staged_changelog_write.h"
@@ -645,6 +646,8 @@ static void collect_checkpointed_publications(DataDir* dir, const std::string& i
     const auto mapping = cut.mapping().SerializeAsString();
     Rows originals;
     TabletMetaPB prefix;
+    // The ownership check compares each checkpointed row with its physical tablet.
+    prefix.set_tablet_id(child.tablet_id());
     prefix.set_table_id(child.table_id());
     prefix.set_partition_id(child.partition_id());
     *prefix.mutable_tablet_uid() = child.tablet_uid();
@@ -1829,6 +1832,7 @@ static Status read_publish_base_rows(Tablet* base, const TabletMetaPB& owner, in
     if (owner.inc_rs_metas_size()) {
         return Status::Aborted("Ambiguous changelog base history");
     }
+    const changelog_pair::CompactedPrefix prefix_history(owner);
     auto add = [&](const RowsetMetaPB& row, bool standalone) {
         if (row.end_version() > through ||
             (standalone && row.has_rowset_state() && row.rowset_state() == COMMITTED)) {
@@ -1847,6 +1851,11 @@ static Status read_publish_base_rows(Tablet* base, const TabletMetaPB& owner, in
             (row.has_partition_id() && row.partition_id() != base->partition_id()) ||
             (row.has_tablet_uid() && !(base->tablet_uid() == row.tablet_uid()))) {
             return false;
+        }
+        // Preserve all pending and post-cut evidence checks above. A retired input is
+        // never itself a source for the prefix or a substitute for its live replacement.
+        if (standalone && prefix_history.retired(row)) {
+            return true;
         }
         PublishBaseRow ref {row.end_version(), row.rowset_id_v2(),
                             row.staged_changelog().SerializeAsString(),
@@ -2109,12 +2118,13 @@ Status TabletManager::_apply_changelog_publish(const TChangelogPairRequest& op,
         changelog_pair::ActivationTail tail(published.activation().committed());
         if (!replay) {
             changelog_pair::ActivationPending::Groups registered;
+            changelog_pair::PendingStagedSources sources;
             auto snapshot = [&]() {
                 return _engine.txn_manager()->try_get_pending_changelog_groups(
-                        base.get(), child.get(), published, &registered);
+                        base.get(), child.get(), published, &registered, &sources);
             };
             RETURN_IF_ERROR(snapshot());
-            if (!tail.pending().begin(std::move(registered), published)) {
+            if (!tail.pending().begin(std::move(registered), published, std::move(sources))) {
                 return Status::Aborted("Foreign in-flight changelog transaction");
             }
             bool pending = false;
@@ -2138,7 +2148,7 @@ Status TabletManager::_apply_changelog_publish(const TChangelogPairRequest& op,
             RETURN_IF_ERROR(read_activation_tail(child.get(), &disk, published, &tail));
             registered.clear();
             RETURN_IF_ERROR(snapshot());
-            if (!tail.pending().confirm(registered)) {
+            if (!tail.pending().confirm(registered, sources)) {
                 return Status::Aborted("Changed or incomplete in-flight changelog group");
             }
         }
