@@ -709,6 +709,7 @@ public final class ChangelogPreparation {
         // A client bound before activation must never follow a different owner during an RPC.
         ActivationDecision installed = job == null || table == null || job.getJobId() != table.getChangelogPeriodId()
                 ? null : table.captureChangelogActivation(job.getJobId());
+        var templates = new ChangelogInspection.Templates(job);
         return new HandoffInspector() {
             @Override
             public ChangelogStagedSchema.PairSender bind(OlapTable subject, ChangelogSwitchInfo intent) {
@@ -781,7 +782,7 @@ public final class ChangelogPreparation {
                         throw new TException("Expired changelog source transaction");
                     }
                 }
-                return evidence(env, pool, table, job, epoch, grant, installed, retained, writers,
+                return evidence(env, pool, table, job, epoch, grant, installed, retained, writers, templates,
                         (client, wire) -> client.inspectChangelogWrite(wire.getInspection()));
             }
 
@@ -795,7 +796,7 @@ public final class ChangelogPreparation {
                 if (installed != null) {
                     throw new TException("Cannot derive private events after activation");
                 }
-                return evidence(env, pool, table, job, epoch, grant, null, null, null,
+                return evidence(env, pool, table, job, epoch, grant, null, null, null, templates,
                         (client, wire) -> client.deriveChangelogEvents(wire.getDerivation()));
             }
 
@@ -946,17 +947,19 @@ public final class ChangelogPreparation {
             TChangelogDeriveRequest command, TChangelogReplicaActivation replica) throws TException {
         var grant = new TChangelogEvidenceGrant().setDerivation(command.deepCopy()).setInstalled(replica);
         return evidence(env, pool, table, installed.getPrepared(), replica.getLeaderEpoch(), grant,
-                installed, retained, null, (client, wire) -> client.deriveChangelogEvents(wire.getDerivation()));
+                installed, retained, null, new ChangelogInspection.Templates(installed.getPrepared()),
+                (client, wire) -> client.deriveChangelogEvents(wire.getDerivation()));
     }
 
     private static boolean validSource(ChangelogSwitchInfo job, TChangelogInspectRequest read,
-            TChangelogDeriveRequest derive, ActivationDecision installed) throws AnalysisException {
+            TChangelogDeriveRequest derive, ActivationDecision installed, ChangelogInspection.Templates templates)
+            throws AnalysisException {
         if (job == null || job.getPlacement() == null || !read.isSetPlan() || read.isSetDispatch()) {
             return false;
         }
         var pair = job.getPlacement().getPairs().get(read.getBaseReplicaId());
         var expected = pair == null ? null : ChangelogInspection.request(job, read.getPlan().getWriteTxnId(),
-                read.getPlan(), read.getBaseReplicaId(), pair);
+                read.getPlan(), read.getBaseReplicaId(), pair, templates);
         if (expected == null) {
             return false;
         }
@@ -1008,12 +1011,14 @@ public final class ChangelogPreparation {
 
     private static <T> T evidence(Env env, GenericPool<BackendService.Client> pool, OlapTable table,
             ChangelogSwitchInfo job, long epoch, TChangelogEvidenceGrant grant, ActivationDecision installed,
-            TransactionState retained, CommitCheck writers, EvidenceCall<T> call)
+            TransactionState retained, CommitCheck writers, ChangelogInspection.Templates templates,
+            EvidenceCall<T> call)
             throws TException {
         TChangelogDeriveRequest derive = grant.getDerivation();
         var read = derive == null ? grant.getInspection() : derive.getSource().getObserved();
         try {
-            if (table == null || env.getEpoch() != epoch || !validSource(job, read, derive, installed)) {
+            if (table == null || env.getEpoch() != epoch
+                    || !validSource(job, read, derive, installed, templates)) {
                 throw new TException("Unbound or inconsistent changelog evidence");
             }
         } catch (AnalysisException e) {

@@ -53,6 +53,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -120,6 +121,7 @@ public final class ChangelogInspection {
     // reads until their transaction is checked, including zero-row events.
     static final class Evidence {
         private final ChangelogSwitchInfo owner;
+        private final Templates templates;
         private final Map<Long, Map<Long, TChangelogInspectResult>> reads = new HashMap<>();
         private final Map<Long, Map<Long, TChangelogDeriveRequest>> receipts = new HashMap<>();
         private final Map<Long, Long> prefixes = new HashMap<>();
@@ -138,7 +140,12 @@ public final class ChangelogInspection {
         private long lastTso;
 
         Evidence(ChangelogSwitchInfo owner) {
+            this(owner, new Templates(owner));
+        }
+
+        private Evidence(ChangelogSwitchInfo owner, Templates templates) {
             this.owner = owner;
+            this.templates = templates;
         }
 
         // Pending streams cannot reuse a rowset in the prefix or change the identity of a
@@ -243,7 +250,7 @@ public final class ChangelogInspection {
             if (!fold(cut) || !reads.isEmpty() || !receipts.isEmpty()) {
                 return null;
             }
-            Evidence next = new Evidence(owner);
+            Evidence next = new Evidence(owner, templates);
             next.prefixes.putAll(prefixes);
             next.order.addAll(order);
             next.baseUids.putAll(baseUids);
@@ -414,7 +421,8 @@ public final class ChangelogInspection {
                 if (range == null || version <= range.start || version > range.visible) {
                     continue;
                 }
-                TChangelogInspectRequest request = request(job, txnId, plan, target.getKey(), target.getValue());
+                TChangelogInspectRequest request = request(job, txnId, plan, target.getKey(), target.getValue(),
+                        evidence.templates);
                 if (request == null) {
                     continue;
                 }
@@ -578,7 +586,8 @@ public final class ChangelogInspection {
             List<TChangelogDeriveRequest> requests = new ArrayList<>();
             List<TChangelogInspectRequest> checks = new ArrayList<>();
             for (Map.Entry<Long, ReplicaPair> target : probe.getTargets().entrySet()) {
-                TChangelogInspectRequest read = request(job, entry.getKey(), plan, target.getKey(), target.getValue());
+                TChangelogInspectRequest read = request(job, entry.getKey(), plan, target.getKey(),
+                        target.getValue(), evidence.templates);
                 if (read == null) {
                     return false;
                 }
@@ -822,8 +831,51 @@ public final class ChangelogInspection {
                 && receipt.isSetEventRows() && receipt.getEventRows() >= 0;
     }
 
+    // Decode only the immutable tablet descriptor, never a transaction, endpoint,
+    // grant, or observation. Each visit and each bound sender has its own instance.
+    static final class Templates {
+        private final ChangelogSwitchInfo owner;
+        private final Map<Long, Schema> schemas = new ConcurrentHashMap<>();
+
+        Templates(ChangelogSwitchInfo owner) {
+            this.owner = owner;
+        }
+
+        Schema resolve(ChangelogSwitchInfo job, long replica, ReplicaPair pair) throws AnalysisException {
+            if (owner != job || job == null || job.getPlacement() == null
+                    || !pair.equals(job.getPlacement().getPairs().get(replica))) {
+                return null;
+            }
+            String encoded = job.getPlacement().getTemplate(pair.getPartitionId());
+            Schema schema = schemas.get(replica);
+            if (schema == null) {
+                TCreateTabletReq create = ChangelogStagedSchema.readCompanion(job, replica);
+                if (!create.isSetBaseSchemaHash()) {
+                    return null;
+                }
+                var decoded = new Schema(encoded, pair, create.getVersion(), create.getBaseSchemaHash(),
+                        create.getTabletSchema().getSchemaHash());
+                Schema previous = schemas.putIfAbsent(replica, decoded);
+                schema = previous == null ? decoded : previous;
+            }
+            if (encoded == null || !encoded.equals(schema.encoded()) || !pair.equals(schema.pair())
+                    || schema.start() != job.getPartitionVersions().getOrDefault(pair.getPartitionId(), -1L)) {
+                return null;
+            }
+            return schema;
+        }
+
+        record Schema(String encoded, ReplicaPair pair, long start, int baseHash, int schemaHash) {
+        }
+    }
+
     static TChangelogInspectRequest request(ChangelogSwitchInfo job, long txnId, TStagedChangelogWrite plan,
             long replica, ReplicaPair pair) throws AnalysisException {
+        return request(job, txnId, plan, replica, pair, new Templates(job));
+    }
+
+    static TChangelogInspectRequest request(ChangelogSwitchInfo job, long txnId, TStagedChangelogWrite plan,
+            long replica, ReplicaPair pair, Templates templates) throws AnalysisException {
         ChangelogSwitchInfo.Placement placement = job.getPlacement();
         if (job.getState() != ChangelogSwitchInfo.State.PREPARED || placement == null || placement.getMapping() == null
                 || !pair.equals(placement.getPairs().get(replica)) || plan.getDbId() != job.getDbId()
@@ -837,16 +889,16 @@ public final class ChangelogInspection {
                 || !placement.getMapping().toThrift().equals(plan.getMapping())) {
             return null;
         }
-        TCreateTabletReq create = ChangelogStagedSchema.readCompanion(job, replica);
-        if (!create.isSetBaseSchemaHash()) {
+        var schema = templates.resolve(job, replica, pair);
+        if (schema == null) {
             return null;
         }
         return new TChangelogInspectRequest().setPlan(plan).setBackendId(pair.getBackendId())
                 .setPartitionId(pair.getPartitionId()).setBaseTabletId(pair.getBaseTabletId())
                 .setBaseReplicaId(replica).setCompanionTabletId(pair.getCompanionId())
                 .setCompanionReplicaId(pair.getReplicaId()).setPathHash(pair.getPathHash())
-                .setSchemaHash(create.getTabletSchema().getSchemaHash()).setStartVersion(create.getVersion())
-                .setBaseSchemaHash(create.getBaseSchemaHash());
+                .setSchemaHash(schema.schemaHash()).setStartVersion(schema.start())
+                .setBaseSchemaHash(schema.baseHash());
     }
 
     private static boolean present(TUniqueId id) {

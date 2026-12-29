@@ -4788,6 +4788,43 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void decodedInspectionSchemaIsLocalToTheExactPreparedOwner() throws Exception {
+        var pass = new EventPass();
+        var templates = new ChangelogInspection.Templates(pass.job);
+        var pair = pass.job.getPlacement().getPairs().get(409L);
+        var first = templates.resolve(pass.job, 409L, pair);
+        Assertions.assertNotNull(first);
+        Assertions.assertSame(first, templates.resolve(pass.job, 409L, pair));
+        Assertions.assertNull(templates.resolve(pass.job, 410L, pair));
+        var replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(pass.job), ChangelogSwitchInfo.class);
+        Assertions.assertNull(templates.resolve(replay, 409L, pair));
+        var another = new ChangelogInspection.Templates(pass.job);
+        Assertions.assertNotSame(first, another.resolve(pass.job, 409L, pair));
+    }
+
+    @Test
+    void reusedInspectionSchemaStillBuildsIndependentRequestsAndChecksEveryPlan() throws Exception {
+        var pass = new EventPass();
+        var templates = new ChangelogInspection.Templates(pass.job);
+        var pair = pass.job.getPlacement().getPairs().get(409L);
+        var plan = pass.first.getProbe().toThrift();
+        var original = ChangelogInspection.request(pass.job, 73L, plan, 409L, pair);
+        Assertions.assertNotNull(original);
+        var request = ChangelogInspection.request(pass.job, 73L, plan.deepCopy(), 409L, pair, templates);
+        Assertions.assertEquals(original, request);
+        request.setVisibleVersion(42).setBaseOnly(true).setSchemaHash(-1);
+        request.getPlan().setWriteTxnId(99L);
+        Assertions.assertEquals(original, ChangelogInspection.request(pass.job, 73L, plan, 409L, pair, templates));
+        Assertions.assertNull(ChangelogInspection.request(pass.job, 74L, plan, 409L, pair, templates));
+        Assertions.assertNull(ChangelogInspection.request(pass.job, 73L, request.getPlan(), 409L, pair, templates));
+        var changed = plan.deepCopy().setTargetPeriodId(plan.getTargetPeriodId() + 1);
+        Assertions.assertNull(ChangelogInspection.request(pass.job, 73L, changed, 409L, pair, templates));
+        var next = plan.deepCopy().setWriteTxnId(74L);
+        Assertions.assertEquals(ChangelogInspection.request(pass.job, 74L, next, 409L, pair),
+                ChangelogInspection.request(pass.job, 74L, next, 409L, pair, templates));
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void installedSourceReadRequiresFreshBindingAndTheRetainedOldSink() throws Exception {
         var events = new EventPass();
