@@ -98,6 +98,7 @@ import org.apache.doris.thrift.TPartitionBoundary;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TPrimitiveType;
+import org.apache.doris.thrift.TRecordingSnapshot;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocation;
 import org.apache.doris.thrift.TScanRangeLocations;
@@ -287,6 +288,12 @@ public class OlapScanNode extends ScanNode {
         }
         if (olapTable instanceof OlapChangelogTableWrapper wrapper) {
             changelogBinding = wrapper.getScanBinding();
+        } else if (olapTable instanceof OlapChangelogTableWrapper.RecordingSnapshot snapshot) {
+            if (readsCommitTso) {
+                throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                        "A recording snapshot cannot project a pre-activation commit TSO");
+            }
+            changelogBinding = snapshot.getScanBinding();
         } else if (olapTable instanceof OlapTableWrapper snapshot && snapshot.getOriginTable().hasChangelog()) {
             changelogBinding = new OlapChangelogTableWrapper.ScanBinding(snapshot.getOriginTable());
         } else if (readsCommitTso && olapTable.hasChangelog()) {
@@ -555,8 +562,9 @@ public class OlapScanNode extends ScanNode {
         maxVersion = Math.max(maxVersion, visibleVersion);
         sqlCachePartitionVersions.put(partition.getId(), visibleVersion);
 
-        boolean recordedChangelog = olapTable instanceof OlapChangelogTableWrapper
-                && changelogBinding.hasRecordingPeriod();
+        boolean snapshotRead = olapTable instanceof OlapChangelogTableWrapper.RecordingSnapshot;
+        boolean recordedChangelog = snapshotRead || (olapTable instanceof OlapChangelogTableWrapper
+                && changelogBinding.hasRecordingPeriod());
         int useFixReplica = -1;
         boolean skipMissingVersion = false;
         ConnectContext context = ConnectContext.get();
@@ -623,7 +631,14 @@ public class OlapScanNode extends ScanNode {
             );
             paloRange.setVersionHash("");
             paloRange.setTabletId(tabletId);
-            if (olapTable instanceof OlapTableWrapper) {
+            if (olapTable instanceof OlapChangelogTableWrapper.RecordingSnapshot snapshot) {
+                if (scanParams != null || Config.isCloudMode()) {
+                    throw new UserException("Unsupported recording snapshot scan");
+                }
+                paloRange.setEndTso(snapshot.getEndTso(partition.getId(), selectedIndexId));
+                paloRange.setRecordingSnapshot(new TRecordingSnapshot(
+                        snapshot.getRecordingId(), snapshot.getRecordingStart()));
+            } else if (olapTable instanceof OlapTableWrapper) {
                 TChangelogScanType changelogScanType =
                         parseChangelogScanType(scanParams, ((OlapTableWrapper) olapTable).getOriginTable());
                 Pair<Long, Long> update = getPartitionOffset(partition.getId());
@@ -803,6 +818,9 @@ public class OlapScanNode extends ScanNode {
                     }
                     errs.add(err);
                     continue;
+                }
+                if (snapshotRead && !backend.supportsRecordingSnapshot()) {
+                    throw new UserException("Backend cannot read recording snapshots: " + backendId);
                 }
                 if (recordedChangelog) {
                     // A restore can rewind this replica, and a report can change its disk in place.
@@ -1191,14 +1209,16 @@ public class OlapScanNode extends ScanNode {
 
         // Replay can leave retired tablets registered. Check the selected buckets against the
         // live partition after the registry lookups, without holding a table lock across them.
-        OlapTable origin = ((OlapChangelogTableWrapper) olapTable).getOriginTable();
+        OlapTable origin = ((OlapTableWrapper) olapTable).getOriginTable();
+        boolean snapshotRead = olapTable instanceof OlapChangelogTableWrapper.RecordingSnapshot;
         // A disk report can retire a path before the replica report changes its hash.
         // Refresh once per selected backend on each dispatch, before taking the table lock.
         Map<Long, Map<Long, Boolean>> availability = Maps.newHashMap();
         for (var route : changelogReplicas) {
             var paths = availability.computeIfAbsent(route.backendId(), id -> {
                 Backend backend = Env.getCurrentSystemInfo().getBackend(id);
-                if (backend == null || !backend.isQueryAvailable()) {
+                if (backend == null || !backend.isQueryAvailable()
+                        || (snapshotRead && !backend.supportsRecordingSnapshot())) {
                     return null;
                 }
                 // Two disks claiming one path hash cannot identify the selected replica,
@@ -1252,8 +1272,9 @@ public class OlapScanNode extends ScanNode {
                     partition = origin.getPartition(route.partitionId());
                     index = partition == null ? null : olapTable.getPartitionIndex(partition, selectedIndexId);
                 }
-                if (index == null || !index.isChangelog() || index.getTablet(tablet.getId()) != tablet
-                        || !matchesChangelogBase(origin, partition, tablet)) {
+                if (index == null || index.isChangelog() == snapshotRead || index.getTablet(tablet.getId()) != tablet
+                        || !(snapshotRead ? matchesSnapshotBase(origin, partition, index, tablet)
+                                : matchesChangelogBase(origin, partition, tablet))) {
                     throw new org.apache.doris.nereids.exceptions.AnalysisException(
                             "Stale changelog scan. Re-snapshot the table before resuming: table_id="
                             + origin.getId() + ", period_id=" + origin.getChangelogPeriodId()
@@ -1263,6 +1284,21 @@ public class OlapScanNode extends ScanNode {
         } finally {
             origin.readUnlock();
         }
+    }
+
+    private static boolean matchesSnapshotBase(OlapTable origin, Partition partition,
+            MaterializedIndex index, Tablet tablet) {
+        if (index != partition.getBaseIndex() || !tablet.hasChangelogTabletId() || tablet.hasChangelogBaseTabletId()
+                || origin.getChangelogIndexMeta() == null) {
+            return false;
+        }
+        MaterializedIndex changes = partition.getIndex(origin.getChangelogIndexMeta().getIndexId());
+        if (changes == null || !changes.isChangelog()) {
+            return false;
+        }
+        Tablet companion = changes.getTablet(tablet.getChangelogTabletId());
+        return companion != null && companion.hasChangelogBaseTabletId()
+                && companion.getChangelogBaseTabletId() == tablet.getId();
     }
 
     private static boolean matchesChangelogBase(OlapTable origin, Partition partition, Tablet tablet) {

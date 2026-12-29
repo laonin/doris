@@ -323,6 +323,16 @@ public class BindRelation extends OneAnalysisRuleFactory {
         } else if (unboundRelation.getScanParams() != null) {
             unboundRelation.getScanParams().validateOlapTable();
         }
+        if (changeScanType == null && unboundRelation.getTableSnapshot().isPresent()
+                && table instanceof OlapTable origin && origin.getKeysType() == KeysType.DUP_KEYS
+                && origin.getChangelogPeriodId() > 0) {
+            validateTimeTravel(origin);
+            long end = resolveSnapshotTso(unboundRelation.getTableSnapshot().get());
+            // The BE applies the bound only to rowsets with a native commit TSO. A predicate
+            // on the entire base table would also read that column from pre-activation data.
+            table = new OlapChangelogTableWrapper.RecordingSnapshot(origin,
+                    CollectionUtils.isEmpty(partIds) ? origin.getPartitionIds() : partIds, end);
+        }
         if (!CollectionUtils.isEmpty(partIds) && !unboundRelation.getIndexName().isPresent()) {
             scan = new LogicalOlapScan(unboundRelation.getRelationId(),
                     (OlapTable) table, qualifier, partIds,
@@ -375,6 +385,9 @@ public class BindRelation extends OneAnalysisRuleFactory {
                         "PREAGGOPEN hint is not supported on @incr (change-read) scans.");
             }
             return checkAndAddChangeScanFilter(scan, changeScanType, false);
+        }
+        if (table instanceof OlapChangelogTableWrapper.RecordingSnapshot) {
+            return scan;
         }
         // Time-travel (FOR VERSION/TIME AS OF): wrap the scan with a __DORIS_COMMIT_TSO_COL__
         // predicate (dup) or a base/changelog union (mow).

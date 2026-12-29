@@ -69,8 +69,10 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.system.Backend;
+import org.apache.doris.system.BackendHbResponse;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TPlanNode;
+import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TTabletInfo;
 import org.apache.doris.tso.TSOService;
 import org.apache.doris.tso.TSOTimestamp;
@@ -843,6 +845,102 @@ class ChangelogPeriodTest {
             assertStaleDispatch(resumed);
             live.updateVersion(41);
             Assertions.assertEquals(2, resumed.getScanRangeLocations(0).size());
+        });
+    }
+
+    private static OlapChangelogTableWrapper.RecordingSnapshot bindSnapshot(OlapTable table, long point) {
+        var relation = parseRelation("SELECT k, v FROM t FOR VERSION AS OF " + point);
+        return (OlapChangelogTableWrapper.RecordingSnapshot) bindScan(table, relation, FOLLOWING).getTable();
+    }
+
+    private static void advertiseReader(boolean supported) {
+        Backend be = Env.getCurrentSystemInfo().getBackend(9);
+        BackendHbResponse reply = new BackendHbResponse(9, 9060, 8040, 8060, System.currentTimeMillis(),
+                11, "new", "mix", 0, 0, false, 0);
+        reply.setOnlineChangelogSupported(true);
+        reply.setRecordingSnapshotSupported(supported);
+        be.handleHbResponse(reply, false);
+        Assertions.assertEquals(supported, be.supportsRecordingSnapshot());
+    }
+
+    private static OlapScanNode snapshotNode(OlapTable table, LocalTabletInvertedIndex registry) {
+        for (Tablet base : table.getPartition(4).getBaseIndex().getTablets()) {
+            registry.addTablet(base.getId(), new TabletMeta(1, 2, 4, 3, 42, TStorageMedium.SSD, false));
+            registry.addReplica(base.getId(), base.getReplicaByBackendId(9));
+        }
+        var tuple = new TupleDescriptor(new TupleId(1));
+        tuple.setTable(bindSnapshot(table, REOPEN));
+        var scan = new OlapScanNode(new PlanNodeId(1), tuple, "snapshot", ScanContext.EMPTY);
+        scan.setSelectedPartitionIds(List.of(4L));
+        scan.setSelectedIndexInfo(3, false, "DETAIL");
+        return scan;
+    }
+
+    @Test
+    void bindRecordedSnapshotKeepsExclusiveBoundsAndBaseIdentity() throws Exception {
+        withReopenedScan((table, registry, previous, current, flink) -> {
+            var snapshot = bindSnapshot(table, REOPEN);
+            Assertions.assertEquals(103L, snapshot.getRecordingId());
+            Assertions.assertEquals(REOPEN, snapshot.getRecordingStart());
+            Assertions.assertEquals(REOPEN + 1, snapshot.getEndTso(4, 3));
+            Assertions.assertEquals(Long.MAX_VALUE, bindSnapshot(table, Long.MAX_VALUE).getEndTso(4, 3));
+            Assertions.assertNotEquals(snapshot, bindSnapshot(table, FOLLOWING));
+            Assertions.assertThrows(AnalysisException.class, () -> bindSnapshot(table, REOPEN - 1));
+            assertStale(() -> snapshot.getEndTso(4, 21));
+            assertStale(() -> snapshot.getEndTso(5, 3));
+        });
+    }
+
+    @Test
+    void sendRecordedSnapshotToEveryBucketAndRecheckCapabilityOnDispatch() throws Exception {
+        withReopenedScan((table, registry, previous, current, flink) -> {
+            advertiseReader(true);
+            var scan = snapshotNode(table, registry);
+            Assertions.assertDoesNotThrow(scan::init);
+            scan.finalizeForNereids();
+            var ranges = scan.getScanRangeLocations(0);
+            Assertions.assertEquals(2, ranges.size());
+            for (var locations : ranges) {
+                var range = locations.getScanRange().getPaloScanRange();
+                Assertions.assertTrue(range.isSetRecordingSnapshot());
+                Assertions.assertEquals(REOPEN, range.getRecordingSnapshot().getStartTso());
+                Assertions.assertEquals(103L, range.getRecordingSnapshot().getPeriodId());
+                Assertions.assertEquals(REOPEN + 1, range.getEndTso());
+                Assertions.assertFalse(range.isSetStartTso());
+            }
+            TPlanNode plan = new TPlanNode();
+            Deencapsulation.invoke(scan, "toThrift", plan);
+            Assertions.assertFalse(plan.getOlapScanNode().isReadChangelog());
+            advertiseReader(false);
+            assertStaleDispatch(scan);
+            Assertions.assertEquals(2, flink.getScanRangeLocations(0).size());
+        });
+    }
+
+    @Test
+    void rejectRecordedSnapshotOnLegacyBackendBeforeDispatch() throws Exception {
+        withReopenedScan((table, registry, previous, current, flink) -> {
+            var scan = snapshotNode(table, registry);
+            var failure = Assertions.assertThrows(Exception.class, () -> {
+                scan.init();
+                scan.finalizeForNereids();
+                scan.getScanRangeLocations(0);
+            });
+            Assertions.assertTrue(failure.getMessage().contains("cannot read recording snapshots"),
+                    failure.getMessage());
+        });
+    }
+
+    @Test
+    void rejectRecordedSnapshotAfterRewiringBaseBucket() throws Exception {
+        withReopenedScan((table, registry, previous, current, flink) -> {
+            advertiseReader(true);
+            var scan = snapshotNode(table, registry);
+            Assertions.assertDoesNotThrow(scan::init);
+            scan.finalizeForNereids();
+            Assertions.assertEquals(2, scan.getScanRangeLocations(0).size());
+            table.getPartition(4).getBaseIndex().getTablets().get(1).setChangelogTabletId(previous.getId());
+            assertStaleDispatch(scan);
         });
     }
 

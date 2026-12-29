@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -52,6 +53,61 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             long pathHash) {
     }
 
+    /** A base scan. Rows written before activation do not have a commit TSO to filter on. */
+    public static final class RecordingSnapshot extends OlapTableWrapper {
+        private final ScanBinding snapshotBinding;
+        private final Set<Long> partitions;
+        private final long end;
+
+        public RecordingSnapshot(OlapTable origin, List<Long> selected, long end) {
+            super(origin);
+            snapshotBinding = new ScanBinding(origin, false, true);
+            if (origin.getKeysType() != KeysType.DUP_KEYS || !snapshotBinding.hasRecordingPeriod()) {
+                throw snapshotBinding.staleScan();
+            }
+            ChangelogUtils.validatePeriodBounds(null, end, snapshotBinding.period, snapshotBinding.start);
+            this.partitions = Set.copyOf(selected);
+            this.end = end;
+        }
+
+        @Override
+        public Long getIndexIdByName(String indexName) {
+            return originTable.getIndexIdByName(indexName);
+        }
+
+        public ScanBinding getScanBinding() {
+            return snapshotBinding;
+        }
+
+        public long getEndTso(long partition, long index) {
+            snapshotBinding.validateLocal();
+            if (index != snapshotBinding.baseIndex || !partitions.contains(partition)) {
+                throw snapshotBinding.staleScan();
+            }
+            return end;
+        }
+
+        public long getRecordingId() {
+            return snapshotBinding.period;
+        }
+
+        public long getRecordingStart() {
+            return snapshotBinding.start;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            return obj instanceof RecordingSnapshot other && super.equals(other)
+                    && getRecordingId() == other.getRecordingId() && getRecordingStart() == other.getRecordingStart()
+                    && end == other.end && partitions.equals(other.partitions);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(super.hashCode(), getRecordingId(), getRecordingStart(), end, partitions);
+        }
+    }
+
     /** Shared by changelog scans and the base-table branch of a time-travel or stream snapshot. */
     public static final class ScanBinding {
         private final OlapTable origin;
@@ -62,7 +118,8 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
         private final long start;
         private final long baseIndex;
         private final long companionId;
-        private final int companionSchemaHash;
+        private final boolean baseSnapshot;
+        private final int scanSchemaHash;
         private final ChangelogConfig retention;
         private final String expiredThrough;
 
@@ -71,7 +128,12 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
         }
 
         private ScanBinding(OlapTable origin, boolean readsChangelog) {
+            this(origin, readsChangelog, false);
+        }
+
+        private ScanBinding(OlapTable origin, boolean readsChangelog, boolean baseSnapshot) {
             ChangelogUtils.validateReadPeriod(origin);
+            this.baseSnapshot = baseSnapshot;
             this.origin = origin;
             tableId = origin.getId();
             database = origin.getQualifiedDbName();
@@ -94,7 +156,7 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
                 throw staleScan();
             }
             companionId = meta.getIndexId();
-            companionSchemaHash = meta.getSchemaHash();
+            scanSchemaHash = baseSnapshot ? origin.getSchemaHashByIndexId(baseIndex) : meta.getSchemaHash();
         }
 
         // The persisted cutoff can move independently of the effective TTL
@@ -127,7 +189,8 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             }
             // A light schema change can replace the metadata while preserving the physical index.
             MaterializedIndexMeta current = origin.getChangelogIndexMeta();
-            if (current == null || current.getIndexId() != companionId) {
+            if (current == null || current.getIndexId() != companionId
+                    || (baseSnapshot && origin.getSchemaHashByIndexId(baseIndex) != scanSchemaHash)) {
                 throw staleScan();
             }
         }
@@ -157,10 +220,12 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
                 // Restored images can lack a reported schema or path (-1). A path known at
                 // planning must still match, even if the same replica object was re-registered.
                 int replicaSchemaHash = route.replica().getSchemaHash();
-                if (meta == null || !meta.isChangelog() || meta.getDbId() != dbId || meta.getTableId() != tableId
-                        || meta.getPartitionId() != route.partitionId() || meta.getIndexId() != companionId
-                        || meta.getOldSchemaHash() != companionSchemaHash
-                        || (replicaSchemaHash != -1 && replicaSchemaHash != companionSchemaHash)
+                if (meta == null || meta.isChangelog() == baseSnapshot
+                        || meta.getDbId() != dbId || meta.getTableId() != tableId
+                        || meta.getPartitionId() != route.partitionId()
+                        || meta.getIndexId() != (baseSnapshot ? baseIndex : companionId)
+                        || meta.getOldSchemaHash() != scanSchemaHash
+                        || (replicaSchemaHash != -1 && replicaSchemaHash != scanSchemaHash)
                         || (route.pathHash() != -1 && route.replica().getPathHash() != route.pathHash())
                         || route.tablet().getReplicaByBackendId(route.backendId()) != route.replica()
                         || route.replica().isBad()
