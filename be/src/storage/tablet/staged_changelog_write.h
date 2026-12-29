@@ -359,6 +359,41 @@ public:
                        .has_value();
     }
 
+    // During preparation, ordinary writes can already carry a plan and
+    // a publish stamp. Prove that both belong to this cut, and that the write
+    // was published before its lower bound. It cannot generate an event.
+    static bool matches_frozen_write(const TabletMetaPB& base, const TabletMetaPB& child,
+                                     const RowsetMetaPB& row) {
+        const auto& owner = base.changelog_pair();
+        const auto& pair = child.changelog_pair();
+        const auto& cut = owner.activation();
+        const auto& plan = row.staged_changelog().plan();
+        const auto& stamp = row.staged_publish();
+        const auto& tso = row.commit_tso();
+        return owner.phase() == ChangelogPairPB::PUBLISHED && owner.has_activation() &&
+               matches(owner, pair) && suffix_detail::valid_cut(pair, cut) &&
+               row.IsInitialized() && row.has_staged_changelog() && row.has_staged_publish() &&
+               !row.has_changelog_group() && !row.has_staged_event() && !row.is_changelog() &&
+               !row.has_source_tablet_id() && !row.has_source_rowset_id() &&
+               !row.has_delete_predicate() && !row.delete_flag() && row.has_rowset_state() &&
+               row.rowset_state() == VISIBLE && row.has_start_version() && row.has_end_version() &&
+               pair.has_start_version() && row.start_version() > pair.start_version() &&
+               row.start_version() == row.end_version() && row.end_version() <= cut.frozen() &&
+               stamp.version() == row.start_version() && stamp.event_tso() > 0 &&
+               stamp.event_tso() < cut.start_tso() && tso.has_start_tso() && tso.has_end_tso() &&
+               tso.start_tso() == -1 && tso.end_tso() == -1 &&
+               cut.db_id() == plan.db_id() && cut.table_id() == plan.table_id() &&
+               cut.source_period_id() == plan.source_period_id() &&
+               cut.base_index_id() == plan.source_index_id() &&
+               cut.companion_index_id() == plan.companion_index_id() &&
+               cut.base_schema_hash() == base.schema_hash() &&
+               same_id(cut.base_uid(), base.tablet_uid()) &&
+               same_id(cut.companion_uid(), child.tablet_uid()) &&
+               cut.mapping().SerializeAsString() == plan.mapping().SerializeAsString() &&
+               verify(plan, pair, cut.partition_id(), owner.path_hash(), base, child, row, true)
+                       .has_value();
+    }
+
     // A base publish can outrun the preparation worker. Only a single original
     // version at the independently recorded commit TSO can extend the same proof.
     static std::optional<StagedWriteSource> capture_visible(

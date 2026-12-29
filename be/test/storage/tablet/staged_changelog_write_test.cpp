@@ -32,6 +32,7 @@
 #include "storage/meta_snapshot.h"
 #include "storage/segment/staged_segment_lsns.h"
 #include "storage/tablet/changelog_activation_tail.h"
+#include "storage/tablet/recording_snapshot.h"
 
 namespace doris::changelog_pair {
 namespace {
@@ -1197,6 +1198,121 @@ TEST_F(StagedWriteSourceTest, PublishedOrDetachedPairCannotSupplyCandidate) {
     base.clear_changelog_pair();
     EXPECT_FALSE(capture());
 }
+TEST_F(StagedWriteSourceTest, FrozenPreparationNeedsAnExactPlanAndEarlierStamp) {
+    auto published = installed_owner();
+    published.mutable_activation()->set_frozen(11);
+    published.mutable_activation()->set_committed(11);
+    *base.mutable_changelog_pair() = published;
+    base.set_changelog_tablet_id(companion.tablet_id());
+    rows.mutable_staged_changelog()->mutable_plan()->set_source_period_id(0);
+    rows.set_start_version(11);
+    rows.set_end_version(11);
+    rows.set_rowset_state(VISIBLE);
+    rows.mutable_commit_tso()->set_start_tso(-1);
+    rows.mutable_commit_tso()->set_end_tso(-1);
+    rows.mutable_staged_publish()->set_version(11);
+    rows.mutable_staged_publish()->set_event_tso(499);
+    const auto accepts = [&](const RowsetMetaPB& row) {
+        return StagedWriteSource::matches_frozen_write(base, companion, row);
+    };
+    ASSERT_TRUE(accepts(rows));
+    EXPECT_FALSE(before_recording_period(base, companion, rows, 40, 501));
+    auto reject = [&](auto mutate) {
+        auto other = rows;
+        mutate(other);
+        EXPECT_FALSE(accepts(other));
+    };
+    reject([](auto& r) { r.mutable_staged_publish()->set_event_tso(500); });
+    reject([](auto& r) { r.mutable_staged_publish()->set_version(10); });
+    reject([](auto& r) { r.clear_staged_publish(); });
+    reject([](auto& r) { r.mutable_commit_tso()->set_start_tso(1); });
+    reject([](auto& r) { r.mutable_staged_changelog()->mutable_plan()->set_source_period_id(7); });
+    reject([](auto& r) { r.set_txn_id(21); });
+    reject([](auto& r) { r.mutable_tablet_uid()->set_lo(34); });
+    reject([](auto& r) { r.mutable_staged_changelog()->mutable_plan()->clear_mapping(); });
+    *base.mutable_changelog_pair() = installed_owner();
+    EXPECT_FALSE(accepts(rows));
+}
+
+TEST_F(StagedWriteSourceTest, SnapshotRequiresTheInstalledRangeAndKeepsNativePredicate) {
+    auto published = installed_owner();
+    *base.mutable_changelog_pair() = published;
+    base.set_changelog_tablet_id(companion.tablet_id());
+    auto old = rows;
+    old.clear_staged_changelog();
+    old.clear_load_id();
+    old.clear_txn_id();
+    old.set_rowset_state(VISIBLE);
+    old.set_rowset_type(BETA_ROWSET);
+    old.set_segments_overlap_pb(NONOVERLAPPING);
+    old.set_db_id(-1);
+    old.set_table_id(-1);
+    old.set_index_id(0);
+    old.set_start_version(0);
+    old.set_end_version(10);
+    old.set_num_segments(1);
+    old.set_num_rows(4);
+    old.mutable_commit_tso()->set_start_tso(-1);
+    old.mutable_commit_tso()->set_end_tso(-1);
+    *base.add_rs_metas() = old;
+    auto fresh = rows;
+    fresh.clear_staged_changelog();
+    fresh.set_rowset_id_v2("0200000000000001000000000000000200000000000000030000000000000005");
+    fresh.set_rowset_state(VISIBLE);
+    fresh.set_start_version(11);
+    fresh.set_end_version(11);
+    fresh.mutable_commit_tso()->set_start_tso(505);
+    fresh.mutable_commit_tso()->set_end_tso(505);
+    *base.add_rs_metas() = fresh;
+    auto* merged = companion.add_rs_metas();
+    *merged = old;
+    merged->set_tablet_id(companion.tablet_id());
+    *merged->mutable_tablet_uid() = companion.tablet_uid();
+    merged->set_rowset_id_v2("0200000000000001000000000000000200000000000000030000000000000006");
+    merged->set_end_version(11);
+    merged->set_is_changelog(true);
+
+    std::string path = testing::TempDir() + "snapshot-frozen-XXXXXX";
+    ASSERT_NE(nullptr, mkdtemp(path.data()));
+    rocksdb::Options options;
+    options.create_if_missing = true;
+    options.max_background_jobs = 1;
+    rocksdb::DB* raw = nullptr;
+    ASSERT_TRUE(rocksdb::DB::Open(options, path, &raw).ok());
+    std::unique_ptr<rocksdb::DB> db(raw);
+    ASSERT_TRUE(db->Put({}, "tabletmeta_12_17", base.SerializeAsString()).ok());
+    ASSERT_TRUE(db->Put({}, "tabletmeta_15_0", companion.SerializeAsString()).ok());
+    RecordingPrefix::Bound bound {9, 40, 500, 501, 11};
+    std::vector<RowsetMetaPB> captured {fresh, old};
+    auto read = [&] {
+        return RecordingPrefix::route(*db, db->DefaultColumnFamily(), published, bound, captured, {});
+    };
+    const auto seq = db->GetLatestSequenceNumber();
+    auto result = read();
+    ASSERT_TRUE(result);
+    ASSERT_EQ(2, result->size());
+    EXPECT_EQ(RecordingPrefix::Route::NATIVE, result->at(0));
+    EXPECT_EQ(RecordingPrefix::Route::BASELINE, result->at(1));
+    bound.exclusive = 500;
+    EXPECT_FALSE(read());
+    bound.exclusive = 506;
+    EXPECT_EQ(result, read());
+    captured[1].set_num_rows(5);
+    EXPECT_FALSE(read());
+    captured[1] = old;
+    captured[0].clear_commit_tso();
+    EXPECT_FALSE(read());
+    captured[0] = fresh;
+    captured.push_back(old);
+    EXPECT_FALSE(read());
+    captured.pop_back();
+    bound.period = 41;
+    EXPECT_FALSE(read());
+    EXPECT_EQ(seq, db->GetLatestSequenceNumber());
+    db.reset();
+    ASSERT_TRUE(rocksdb::DestroyDB(path, options).ok());
+}
+
 TEST_F(StagedWriteSourceTest, SnapshotIncludesOnlyTheInstalledPrePeriodCompaction) {
     *base.mutable_changelog_pair() = installed_owner();
     base.set_changelog_tablet_id(companion.tablet_id());
