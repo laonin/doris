@@ -1197,6 +1197,69 @@ TEST_F(StagedWriteSourceTest, PublishedOrDetachedPairCannotSupplyCandidate) {
     base.clear_changelog_pair();
     EXPECT_FALSE(capture());
 }
+TEST_F(StagedWriteSourceTest, SnapshotIncludesOnlyTheInstalledPrePeriodCompaction) {
+    *base.mutable_changelog_pair() = installed_owner();
+    base.set_changelog_tablet_id(companion.tablet_id());
+    RowsetMetaPB range = rows;
+    range.clear_staged_changelog();
+    range.clear_load_id();
+    range.clear_txn_id();
+    range.set_start_version(0);
+    range.set_end_version(10);
+    range.set_rowset_type(BETA_ROWSET);
+    range.set_rowset_state(VISIBLE);
+    range.set_num_segments(1);
+    range.set_num_rows(4);
+    range.set_segments_overlap_pb(NONOVERLAPPING);
+    range.set_db_id(-1);
+    range.set_table_id(-1);
+    range.set_index_id(0);
+    range.mutable_commit_tso()->set_start_tso(-1);
+    range.mutable_commit_tso()->set_end_tso(-1);
+    const auto accepts = [&](const TabletMetaPB& current, const RowsetMetaPB& row) {
+        return before_recording_period(current, companion, row, 40, 501);
+    };
+    EXPECT_FALSE(accepts(base, range));
+    *base.add_rs_metas() = range;
+    ASSERT_TRUE(accepts(base, range));
+    EXPECT_FALSE(before_recording_period(base, companion, range, 41, 501));
+    EXPECT_FALSE(before_recording_period(base, companion, range, 40, 500));
+    auto changed = range;
+    changed.set_num_rows(3);
+    EXPECT_FALSE(accepts(base, changed));
+    auto header = base;
+    *header.add_stale_rs_metas() = range;
+    EXPECT_FALSE(accepts(header, range));
+    header = base;
+    *header.add_rs_metas() = range;
+    EXPECT_FALSE(accepts(header, range));
+    header.mutable_rs_metas(1)->set_rowset_id_v2("overlap");
+    EXPECT_FALSE(accepts(header, range));
+    header.mutable_rs_metas(1)->set_start_version(11);
+    header.mutable_rs_metas(1)->set_end_version(12);
+    EXPECT_TRUE(accepts(header, range));
+    const auto rejects = [&](const auto& mutate) {
+        auto copy = base;
+        auto* row = copy.mutable_rs_metas(0);
+        mutate(row);
+        EXPECT_FALSE(accepts(copy, *row));
+    };
+    rejects([](auto* r) { r->set_end_version(11); });
+    rejects([](auto* r) { r->set_start_version(-1); });
+    rejects([](auto* r) { r->set_table_id(7); });
+    rejects([](auto* r) { r->set_index_id(3); });
+    rejects([](auto* r) { r->set_db_id(1); });
+    rejects([](auto* r) { r->set_tablet_id(4); });
+    rejects([](auto* r) { r->mutable_tablet_uid()->set_hi(42); });
+    rejects([](auto* r) { r->set_txn_id(5); });
+    rejects([](auto* r) { r->set_is_recycled(true); });
+    rejects([](auto* r) { r->clear_commit_tso(); });
+    rejects([](auto* r) { r->mutable_commit_tso()->set_end_tso(503); });
+    rejects([](auto* r) { r->mutable_staged_publish(); });
+    rejects([](auto* r) { r->mutable_changelog_group(); });
+    EXPECT_EQ(-1, range.commit_tso().start_tso());
+}
+
 TEST_F(StagedWriteSourceTest, BaselineRequiresExplicitNativeMarkerAndCannotSupplyEvent) {
     auto pending = capture();
     ASSERT_TRUE(pending);

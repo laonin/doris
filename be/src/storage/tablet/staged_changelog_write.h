@@ -103,6 +103,44 @@ inline bool project_inspection_owner(const std::optional<std::string>& decision,
     return true;
 }
 
+// A pre-period compaction can start at zero and carries the compactor's
+// sentinel db/table/index ids. A range alone proves nothing. Require the
+// exact current header entry and reject replaced, overlapping or stale input.
+inline bool recorded_base_compaction(const TabletMetaPB& base, const RowsetMetaPB& row) {
+    if (!row.has_start_version() || !row.has_end_version() || row.start_version() < 0 ||
+        row.start_version() >= row.end_version() || !row.has_db_id() || row.db_id() != -1 ||
+        !row.has_table_id() || row.table_id() != -1 || !row.has_index_id() || row.index_id() != 0 ||
+        !row.has_rowset_type() || row.rowset_type() != BETA_ROWSET || row.has_txn_id() ||
+        row.has_load_id() || !row.has_segments_overlap_pb() ||
+        row.segments_overlap_pb() != NONOVERLAPPING || !row.has_num_segments() ||
+        row.num_segments() <= 0 || row.num_rows() <= 0 || !row.IsInitialized()) {
+        return false;
+    }
+    bool installed = false;
+    for (const auto& current : base.rs_metas()) {
+        if (!current.has_start_version() || !current.has_end_version() ||
+            current.start_version() < 0 || current.end_version() < current.start_version()) {
+            return false;
+        }
+        if (current.rowset_id_v2() == row.rowset_id_v2()) {
+            if (installed || !current.IsInitialized() ||
+                current.SerializeAsString() != row.SerializeAsString()) {
+                return false;
+            }
+            installed = true;
+        } else if (current.start_version() <= row.end_version() &&
+                   current.end_version() >= row.start_version()) {
+            return false;
+        }
+    }
+    for (const auto& old : base.stale_rs_metas()) {
+        if (old.rowset_id_v2() == row.rowset_id_v2()) {
+            return false;
+        }
+    }
+    return installed;
+}
+
 // A DUP AS OF scan may need only the truth of commit_tso < exclusive_end.
 // Bind that fact to the current physical activation, never manufacture a TSO.
 // This does not cover the privately derived interval (frozen, committed].
@@ -126,12 +164,13 @@ inline bool before_recording_period(const TabletMetaPB& base, const TabletMetaPB
            same_id(base.tablet_uid(), cut.base_uid()) && same_id(companion.tablet_uid(), cut.companion_uid()) &&
            base.schema_hash() == cut.base_schema_hash() && companion.schema_hash() == pair.schema_hash() &&
            row.IsInitialized() && row.has_rowset_state() && row.rowset_state() == VISIBLE &&
-           row.has_start_version() && row.has_end_version() && row.start_version() > 0 &&
-           row.end_version() == row.start_version() && row.end_version() <= cut.frozen() &&
+           row.has_start_version() && row.has_end_version() && row.end_version() <= cut.frozen() &&
            row.has_tablet_uid() && same_id(row.tablet_uid(), base.tablet_uid()) &&
            row.tablet_id() == base.tablet_id() && row.partition_id() == cut.partition_id() &&
-           (!row.has_table_id() || row.table_id() == cut.table_id()) &&
-           (!row.has_index_id() || row.index_id() == cut.base_index_id()) &&
+           ((row.start_version() > 0 && row.end_version() == row.start_version() &&
+             (!row.has_table_id() || row.table_id() == cut.table_id()) &&
+             (!row.has_index_id() || row.index_id() == cut.base_index_id())) ||
+            recorded_base_compaction(base, row)) &&
            row.has_tablet_schema_hash() && row.tablet_schema_hash() == cut.base_schema_hash() &&
            row.has_commit_tso() && row.commit_tso().has_start_tso() && row.commit_tso().has_end_tso() &&
            row.commit_tso().start_tso() == -1 && row.commit_tso().end_tso() == -1 &&
