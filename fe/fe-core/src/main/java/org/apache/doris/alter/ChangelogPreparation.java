@@ -621,7 +621,7 @@ public final class ChangelogPreparation {
                 // Never wait for a writer or loop if the second sample also changes.
                 // The extra prefix check and admission retry share one visit budget.
                 // An expired visit leaves the next sample to the ordinary scheduler.
-                boolean refreshed = pass != null && pass.activation == null
+                boolean refreshed = pass != null && pass != previous && pass.activation == null
                         && System.nanoTime() - start < pageBudgetNanos
                         && pass.requested == pass.acknowledged && pass.cursor.isComplete()
                         && (emptyRefresh(pass) || (finishedRange(previous, pass, pages)
@@ -3798,9 +3798,10 @@ public final class ChangelogPreparation {
         if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
             // A writer can finish between this missed read and the scheduler's lock check.
             // The visit already matched the intent under the table lock. Keep only an
-            // unfinished private position. The next visit must recheck the range and pins.
-            return prior != null && Recovery.canRetainPosition(env, epoch, prior.job, prior)
-                    && !prior.cursor.isComplete() ? prior : null;
+            // existing private position, even if its last page is complete. Returning
+            // the same object stops this visit. The next one must verify the full range
+            // and all endpoints again. An old admission is never eligible.
+            return prior != null && Recovery.canRetainPosition(env, epoch, prior.job, prior) ? prior : null;
         }
         try {
             job = table.getChangelogSwitchIntent();

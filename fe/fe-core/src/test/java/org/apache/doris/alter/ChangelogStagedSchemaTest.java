@@ -7914,6 +7914,109 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void completedPrivateRangeSurvivesTransientEntryWriter() throws Exception {
+        missCompletedRangeEntry("retry");
+    }
+
+    @Test
+    void entryWriterCannotReplaceTheLastDerivationReceipt() throws Exception {
+        missCompletedRangeEntry("lost");
+    }
+
+    @Test
+    void writerAtEntryKeepsOnlyThePositionOfAPendingScan() throws Exception {
+        missCompletedRangeEntry("pending");
+    }
+
+    @Test
+    void entryWriterCannotRetainACompletedRangeAcrossTerms() throws Exception {
+        missCompletedRangeEntry("term");
+    }
+
+    @Test
+    void entryWriterCannotRetainCompletedWorkAfterEndpointChange() throws Exception {
+        missCompletedRangeEntry("endpoint");
+    }
+
+    @Test
+    void entryWriterNeverRestoresAPriorAdmissionProof() throws Exception {
+        missCompletedRangeEntry("admission");
+    }
+
+    private void missCompletedRangeEntry(String mode) throws Exception {
+        EventPass pass = completedPrivateRange();
+        var table = pass.table;
+        long epoch = pass.env.getEpoch();
+        if (mode.equals("pending")) {
+            collectingWriter(pass);
+            pass.run(0, ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+            pass.run(0, ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+            Assertions.assertTrue(pass.calls.isEmpty());
+        } else if (mode.equals("admission")) {
+            pass.run(0);
+            Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+        }
+        var previous = pass.recovery.lastObservation(pass.job);
+        Assertions.assertTrue(previous.cursor.isComplete());
+        pass.calls.clear();
+        pass.prefixes = 0;
+        pass.reads = 0;
+        AtomicLong probes = new AtomicLong();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                // Interrupt the second read, after visit has identified this exact job.
+                // Release the writer before the scheduler can use the lock as a hint.
+                if (probes.incrementAndGet() == 2) {
+                    writer.begin(table);
+                    boolean acquired = (boolean) call.callRealMethod();
+                    writer.close();
+                    Assertions.assertFalse(acquired);
+                    if (mode.equals("term")) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                    if (mode.equals("endpoint")) {
+                        pass.endpoint = () -> false;
+                    }
+                    return false;
+                }
+                return call.callRealMethod();
+            }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+        }
+        Assertions.assertTrue(probes.get() >= 2);
+        Assertions.assertFalse(table.isWriteLocked());
+        Assertions.assertTrue(pass.calls.isEmpty());
+        Assertions.assertEquals(0, pass.prefixes);
+        Assertions.assertEquals(0, pass.reads);
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertEquals(3, pass.journal.size());
+        var retained = pass.recovery.lastObservation(pass.job);
+        if (mode.equals("term") || mode.equals("endpoint") || mode.equals("admission")) {
+            Assertions.assertNull(retained);
+            return;
+        }
+        Assertions.assertSame(previous, retained, "transient entry writer lost completed position");
+        Assertions.assertNull(retained.prepareActivation());
+        if (mode.equals("pending")) {
+            pass.run(0, ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+            Assertions.assertTrue(pass.calls.isEmpty());
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+            return;
+        }
+        if (mode.equals("lost")) {
+            pass.loseReplyAt = 6;
+            pass.run(0);
+            Assertions.assertEquals(6, pass.calls.size());
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+            pass.loseReplyAt = 0;
+        }
+        pass.run(0);
+        Assertions.assertEquals(6, pass.calls.size());
+        Assertions.assertEquals(12, pass.reads);
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void shortWriterBetweenPublishedReadsKeepsTheBoundedScan() throws Exception {
         checkWriterDuringPublishedScan(1, false);
     }
