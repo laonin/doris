@@ -951,31 +951,31 @@ Status TxnManager::build_staged_changelog_events(
     return Status::OK();
 }
 
-// The first read and the check after building a draft must see fresh bytes. Within
-// this single install the parsed message is read-only between those two reads.
-// Reuse a decoded header only when the fresh bytes equal its exact encoding.
-// After append the comparison must use the newly serialized header, never the
-// pre-append bytes. A stale or changed readback is parsed and checked afresh.
-static bool decode_staged_header(std::string data, TabletMetaPB* disk, std::string* first) {
-    if (first == nullptr) {
-        return disk->ParseFromString(data);
-    }
-    if (!first->empty()) {
-        std::string original;
-        first->swap(original);
-        return original == data || disk->ParseFromString(data);
+// The source snapshot and the locked destination reads belong to one install.
+// Keep only the private header decoded, never the validation or the receipt.
+struct TxnManager::PrivateHeader {
+    TabletMetaPB& decoded;
+    std::string encoded;
+};
+
+// Every call supplies freshly read bytes. After append, SerializeToString replaces
+// the comparison bytes before readback, so an old prefix can never match the draft.
+static bool decode_staged_header(std::string data, TabletMetaPB* disk, std::string* encoded) {
+    if (!encoded->empty() && *encoded == data) {
+        return true;
     }
     if (!disk->ParseFromString(data)) {
+        encoded->clear();
         return false;
     }
-    *first = std::move(data);
+    *encoded = std::move(data);
     return true;
 }
 
 // Only the unpublished destination header is locked here. Read back the exact
 // persisted header, including on retry after a lost reply or process restart.
 static Status staged_event_header(Tablet* tablet, const ChangelogPairPB& pair,
-                                  TabletMetaPB* disk, std::string* first) {
+                                  TabletMetaPB* disk, std::string* encoded) {
     const auto& tag = tablet->tablet_meta()->changelog_pair();
     if (!tablet->is_used() || !tag || tag->phase() != ChangelogPairPB::PREPARED ||
         !changelog_pair::matches(*tag, pair) || !tablet->is_changelog_tablet() ||
@@ -987,7 +987,7 @@ static Status staged_event_header(Tablet* tablet, const ChangelogPairPB& pair,
     auto key = fmt::format("{}{}_{}", HEADER_PREFIX, tablet->tablet_id(), tablet->schema_hash());
     RETURN_IF_ERROR(tablet->data_dir()->get_meta()->get(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX,
                                                        key, &data));
-    if (!decode_staged_header(std::move(data), disk, first) || !disk->has_changelog_pair() ||
+    if (!decode_staged_header(std::move(data), disk, encoded) || !disk->has_changelog_pair() ||
         disk->changelog_pair().phase() != ChangelogPairPB::PREPARED ||
         !changelog_pair::matches(disk->changelog_pair(), pair) ||
         !(tablet->tablet_uid() == disk->tablet_uid()) || disk->tablet_id() != tablet->tablet_id() ||
@@ -1100,8 +1100,12 @@ Status TxnManager::install_staged_changelog_events(
     }
     std::shared_ptr<const changelog_pair::StagedWriteSource> current;
     RowsetSharedPtr source;
+    google::protobuf::Arena header_arena;
+    auto& disk = *google::protobuf::Arena::CreateMessage<TabletMetaPB>(&header_arena);
+    PrivateHeader header_image {disk, {}};
     RETURN_IF_ERROR(_inspect_staged_write(plan, pair, order.partition_id, order.version,
-                                         order.event_tso, &current, &source, nullptr, &order));
+                                         order.event_tso, &current, &source, nullptr, &order, false,
+                                         0, nullptr, nullptr, nullptr, &header_image));
     if (!current || *current != observed || !source) {
         return Status::Aborted("Staged event source replaced");
     }
@@ -1118,9 +1122,6 @@ Status TxnManager::install_staged_changelog_events(
     std::unique_ptr<PendingChangelogEvents> draft;
     // Still check the full prefix and live rowsets on every visit. Do not retain
     // pointers into the header across a read or share it between installs.
-    std::string first_header;
-    google::protobuf::Arena header_arena;
-    auto& disk = *google::protobuf::Arena::CreateMessage<TabletMetaPB>(&header_arena);
     for (;;) {
         {
             std::unique_lock migration(tablet->get_migration_lock(), std::try_to_lock);
@@ -1131,7 +1132,7 @@ Status TxnManager::install_staged_changelog_events(
             if (!header) {
                 return Status::Aborted("Private destination busy");
             }
-            RETURN_IF_ERROR(staged_event_header(tablet.get(), pair, &disk, &first_header));
+            RETURN_IF_ERROR(staged_event_header(tablet.get(), pair, &disk, &header_image.encoded));
             PStagedEventReceipt found;
             RETURN_IF_ERROR(verify_event_prefix(tablet.get(), disk, pair, order, wanted, &found));
             if (found.has_event_rowset_id()) {
@@ -1151,7 +1152,7 @@ Status TxnManager::install_staged_changelog_events(
                     !rows->check_rowset_segment()) {
                     return Status::Aborted("Derived event lost binding or files");
                 }
-                std::string bytes;
+                auto& bytes = header_image.encoded;
                 if (!disk.SerializeToString(&bytes)) {
                     return Status::InternalError("Cannot serialize private event");
                 }
@@ -1408,8 +1409,11 @@ Status TxnManager::_inspect_staged_write(
         std::shared_ptr<const changelog_pair::StagedWriteSource>* result, RowsetSharedPtr* pinned,
         PendingChangelogEvents* draft, const StagedCommitOrder* order, bool verify_pending_lsns,
         int64_t inspection_backend, const InstalledSource* handoff, InstalledSnapshot* installed,
-        std::string* pending_manifest) {
+        std::string* pending_manifest, PrivateHeader* private_header) {
     result->reset();
+    if (private_header && (!order || !pinned || draft || handoff || installed || pending_manifest)) {
+        return Status::InvalidArgument("Unexpected private changelog header");
+    }
     const auto txn_id = plan.write_txn_id();
     if (txn_id <= 0 || partition_id <= 0 || !changelog_pair::valid(pair) ||
         pair.phase() != ChangelogPairPB::PREPARED || pair.job_id() != plan.job_id() ||
@@ -1523,12 +1527,16 @@ Status TxnManager::_inspect_staged_write(
     TabletMetaPB owner;
     TabletMetaPB prefix;
     auto& source = installed ? owner : *google::protobuf::Arena::CreateMessage<TabletMetaPB>(&arena);
-    auto& destination =
-            installed ? prefix : *google::protobuf::Arena::CreateMessage<TabletMetaPB>(&arena);
+    auto& destination = private_header ? private_header->decoded
+                                       : installed ? prefix
+                                                   : *google::protobuf::Arena::CreateMessage<TabletMetaPB>(&arena);
     RowsetMetaPB rows;
     if (values.size() < 2 || !source.ParseFromString(values[0]) ||
         !destination.ParseFromString(values[1])) {
         return Status::Aborted("Unreadable staged changelog headers");
+    }
+    if (private_header) {
+        private_header->encoded = std::move(values[1]);
     }
     if (!changelog_pair::project_inspection_preparation(preparation.value, pair, &source)) {
         return Status::Aborted("Conflicting staged changelog preparation");

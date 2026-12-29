@@ -373,6 +373,7 @@ public:
 
 private:
     struct InstalledSnapshot;
+    struct PrivateHeader;
     Status _inspect_staged_write(const PStagedChangelogWrite& plan, const ChangelogPairPB& pair,
                                  TPartitionId partition_id, int64_t version, int64_t commit_tso,
                                  std::shared_ptr<const changelog_pair::StagedWriteSource>* result,
@@ -381,7 +382,8 @@ private:
                                  bool verify_pending_lsns = false, int64_t inspection_backend = 0,
                                  const InstalledSource* handoff = nullptr,
                                  InstalledSnapshot* snapshot = nullptr,
-                                 std::string* pending_manifest = nullptr);
+                                 std::string* pending_manifest = nullptr,
+                                 PrivateHeader* private_header = nullptr);
 
     using TxnKey = std::pair<int64_t, int64_t>; // partition_id, transaction_id;
 
