@@ -76,7 +76,7 @@ private:
             return std::nullopt;
         }
 
-        Rows baseline;
+        Rows base_rows;
         Rows sources;
         std::map<int64_t, int64_t> versions;
         std::unordered_set<std::string_view> identities;
@@ -93,9 +93,11 @@ private:
                 !versions.emplace(row.start_version(), row.end_version()).second) {
                 return std::nullopt;
             }
-            if (row.end_version() <= cut.frozen()) {
-                baseline.emplace(row.start_version(), &row);
-            } else if (row.start_version() <= cut.committed()) {
+            // Both sides of the private interval must match a durable
+            // rowset. Only private sources have a matching event receipt.
+            if (row.end_version() <= cut.frozen() || row.start_version() > cut.committed()) {
+                base_rows.emplace(row.start_version(), &row);
+            } else {
                 if (row.start_version() != row.end_version()) {
                     return std::nullopt;
                 }
@@ -112,7 +114,7 @@ private:
         if (next != bound.version + 1) {
             return std::nullopt;
         }
-        auto prefix = read_checked(db, family, decision, bound.backend, sources, events, &baseline,
+        auto prefix = read_checked(db, family, decision, bound.backend, sources, events, &base_rows,
                                    bound.exclusive);
         if (!prefix) {
             return std::nullopt;
@@ -153,7 +155,7 @@ public:
 private:
     static std::optional<RecordingPrefix> read_checked(
             rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family, const ChangelogPairPB& decision,
-            int64_t backend, const Rows& sources, const Rows* supplied, const Rows* baseline,
+            int64_t backend, const Rows& sources, const Rows* supplied, const Rows* base_rows,
             int64_t exclusive) {
         if (!family || !decision.IsInitialized() || !decision.has_activation() ||
             decision.phase() != ChangelogPairPB::PUBLISHED || !valid(decision)) {
@@ -239,15 +241,25 @@ private:
         verified._decision = decision.SerializeAsString();
         // The complete reader list must be backed by this exact snapshot. An
         // installed singleton can live outside the tablet header until checkpoint.
-        std::unordered_set<std::string_view> old_ids;
-        std::unordered_set<int64_t> old_seen;
-        if (baseline) {
-            for (const auto& [first, record] : *baseline) {
-                if (!record || first != record->start_version() || record->end_version() > cut.frozen() ||
-                    !old_ids.insert(record->rowset_id_v2()).second) {
+        std::unordered_set<std::string_view> base_ids;
+        std::unordered_set<int64_t> base_seen;
+        int64_t captured_end = cut.committed();
+        if (base_rows) {
+            for (const auto& [first, record] : *base_rows) {
+                if (!record || first != record->start_version() ||
+                    !base_ids.insert(record->rowset_id_v2()).second) {
                     return std::nullopt;
                 }
                 const auto& row = *record;
+                if (first > cut.committed()) {
+                    // The timestamp range is checked separately during routing.
+                    // Neither endpoint alone proves this is the captured rowset.
+                    captured_end = row.end_version();
+                    continue;
+                }
+                if (row.end_version() > cut.frozen()) {
+                    return std::nullopt;
+                }
                 // The bootstrap has no timestamp and no data. A nonempty
                 // interval must always have an explicit historical marker.
                 const bool bootstrap = first == 0 && row.end_version() == 1 && row.empty() &&
@@ -271,7 +283,7 @@ private:
                 }
             }
         }
-        if (sources.empty() && !baseline) {
+        if (sources.empty() && !base_rows) {
             return verified;
         }
         std::unordered_set<std::string_view> ids;
@@ -308,12 +320,14 @@ private:
                     row.start_version() > row.end_version() || row.is_recycled()) {
                     return false;
                 }
-                if (baseline && &h == &base && row.end_version() <= cut.frozen()) {
+                if (base_rows && &h == &base &&
+                    (row.end_version() <= cut.frozen() ||
+                     (row.start_version() > cut.committed() && row.start_version() <= captured_end))) {
                     if (ids.contains(row.rowset_id_v2()) || txns.contains(row.txn_id())) {
                         return false;
                     }
-                    auto expected = baseline->upper_bound(row.start_version());
-                    if (expected == baseline->begin()) {
+                    auto expected = base_rows->upper_bound(row.start_version());
+                    if (expected == base_rows->begin()) {
                         return false;
                     }
                     const auto& pinned_row = *std::prev(expected)->second;
@@ -323,7 +337,7 @@ private:
                         folded.contains(pinned_row.start_version()) &&
                         row.start_version() == row.end_version() &&
                         row.end_version() <= pinned_row.end_version() &&
-                        !old_ids.contains(row.rowset_id_v2())) {
+                        !base_ids.contains(row.rowset_id_v2())) {
                         return true;
                     }
                     if (row.SerializeAsString() != pinned_row.SerializeAsString() ||
@@ -332,10 +346,10 @@ private:
                          !folded.contains(row.start_version()))) {
                         return false;
                     }
-                    old_seen.insert(row.start_version());
+                    base_seen.insert(row.start_version());
                     return true;
                 }
-                if (old_ids.contains(row.rowset_id_v2())) {
+                if (base_ids.contains(row.rowset_id_v2())) {
                     return false;
                 }
                 // With no private versions the companion may compact the empty
@@ -357,7 +371,7 @@ private:
             };
             for (const auto& row : h.stale_rs_metas()) {
                 if (ids.contains(row.rowset_id_v2()) || txns.contains(row.txn_id()) ||
-                    old_ids.contains(row.rowset_id_v2())) {
+                    base_ids.contains(row.rowset_id_v2())) {
                     return false;
                 }
             }
@@ -378,7 +392,8 @@ private:
                 }
                 // An unrelated, non-visible writer is outside this immutable interval.
                 if (row.has_rowset_state() && row.rowset_state() == COMMITTED &&
-                    !ids.contains(row.rowset_id_v2()) && !txns.contains(row.txn_id())) {
+                    !ids.contains(row.rowset_id_v2()) && !txns.contains(row.txn_id()) &&
+                    !base_ids.contains(row.rowset_id_v2())) {
                     continue;
                 }
                 if (!check(row, false)) {
@@ -388,7 +403,7 @@ private:
             return it->status().ok() && present.size() == rows.size();
         };
         if ((!sources.empty() && previous != cut.last_event_tso()) || !verify(base, sources) ||
-            (baseline && old_seen.size() != baseline->size()) || !verify(child, events)) {
+            (base_rows && base_seen.size() != base_rows->size()) || !verify(child, events)) {
             return std::nullopt;
         }
         return verified;
