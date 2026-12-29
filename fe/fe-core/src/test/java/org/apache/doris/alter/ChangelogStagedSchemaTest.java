@@ -6837,6 +6837,75 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void writerReleasedAtResumeEntryKeepsOnlyTheCheckedPage() throws Exception {
+        missResumeEntry(false, false);
+    }
+
+    @Test
+    void writerReleasedAtResumeEntryCannotPreserveAnotherTerm() throws Exception {
+        missResumeEntry(true, false);
+    }
+
+    @Test
+    void writerReleasedAtResumeEntryCannotPreserveAMovedEndpoint() throws Exception {
+        missResumeEntry(false, true);
+    }
+
+    private void missResumeEntry(boolean newTerm, boolean moved) throws Exception {
+        var table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        populateTwoPages(pass);
+        pass.run(128);
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertFalse(saved.cursor.isComplete());
+        pass.calls.clear();
+        pass.starts.clear();
+        pass.prefixes = 0;
+        var probes = new AtomicLong();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                // visit just identified the exact intent. Release the real writer before
+                // resumeAt returns its first failed read, leaving no later lock hint.
+                if (probes.incrementAndGet() == 2) {
+                    writer.begin(table);
+                    boolean acquired = (boolean) call.callRealMethod();
+                    writer.close();
+                    Assertions.assertFalse(acquired);
+                    if (newTerm) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(4L);
+                    }
+                    if (moved) {
+                        pass.endpoint = () -> false;
+                    }
+                    return false;
+                }
+                return call.callRealMethod();
+            }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+        }
+        Assertions.assertTrue(probes.get() >= 2);
+        Assertions.assertFalse(table.isWriteLocked());
+        Assertions.assertTrue(pass.calls.isEmpty());
+        Assertions.assertEquals(0, pass.prefixes);
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertEquals(3, pass.journal.size());
+        if (newTerm || moved) {
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job));
+            return;
+        }
+        Assertions.assertSame(saved, pass.recovery.lastObservation(pass.job), "missed entry lost private page");
+        Assertions.assertNull(saved.prepareActivation());
+        pass.run(2);
+        Assertions.assertEquals(saved.cursor.getAfter(), pass.starts.get(0));
+        Assertions.assertEquals(4, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertEquals(524, pass.reads);
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void interruptedPrivatePageResumesAtACompleteTransaction() throws Exception {
         EventPass pass = new EventPass();
         populateTwoPages(pass);

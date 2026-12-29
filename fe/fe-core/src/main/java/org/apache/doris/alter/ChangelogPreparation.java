@@ -551,6 +551,7 @@ public final class ChangelogPreparation {
                 observations.remove(hint.getTableId());
                 return;
             }
+            CatchUpPass previous;
             OlapTable table = (OlapTable) entry;
             if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
                 return;
@@ -577,11 +578,11 @@ public final class ChangelogPreparation {
                     trackInstalled(table);
                     return;
                 }
+                previous = lastObservation(current);
             } finally {
                 table.readUnlock();
             }
             try {
-                CatchUpPass previous = observations.get(hint.getTableId());
                 long start = System.nanoTime();
                 CatchUpPass pass = resumeAt(env, table, sender, System.currentTimeMillis(), previous, this);
                 // Make progress on a finite range without waiting for another scheduler tick.
@@ -3676,7 +3677,11 @@ public final class ChangelogPreparation {
         long epoch = env.getEpoch();
         ChangelogSwitchInfo job;
         if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-            return null;
+            // A writer can finish between this missed read and the scheduler's lock check.
+            // The visit already matched the intent under the table lock. Keep only an
+            // unfinished private position. The next visit must recheck the range and pins.
+            return prior != null && Recovery.hasPrivatePosition(env, epoch, prior.job, prior)
+                    && !prior.cursor.isComplete() ? prior : null;
         }
         try {
             job = table.getChangelogSwitchIntent();
