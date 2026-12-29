@@ -2920,9 +2920,7 @@ public final class ChangelogPreparation {
                     exhausted = ++refreshes > Verification.MAX_REFRESHES
                             && (!shrinking || refreshes > Verification.MAX_SHRINKING_REFRESHES);
                     fresh = exhausted ? null : env.getGlobalTransactionMgr().inspectChangelogCommits(job);
-                    if (fresh == null || (interrupted != null && (fresh == interrupted
-                            || !fresh.getPrecommitted().equals(interrupted.getPrecommitted())
-                            || !fresh.getPendingWrites().equals(interrupted.getPendingWrites())))) {
+                    if (fresh == null || (interrupted != null && !Verification.canResumeTail(interrupted, fresh))) {
                         extension = null;
                         break;
                     }
@@ -3354,6 +3352,45 @@ public final class ChangelogPreparation {
             return check.getPendingWrites().isEmpty() ? CommitStatus.BE_UNVERIFIED : CommitStatus.PENDING_WRITES;
         }
 
+        private static boolean sameProbe(CommitCheck original, CommitCheck fresh, long id) {
+            var before = original.getProbes().get(id);
+            var after = fresh.getProbes().get(id);
+            if (before == null || after == null || before.getTargets().isEmpty()
+                    || !before.getTargets().equals(after.getTargets())) {
+                return false;
+            }
+            var plan = before.toThrift();
+            return plan.getWriteTxnId() == id && plan.equals(after.toThrift());
+        }
+
+        private static boolean canResumeTail(CommitCheck interrupted, CommitCheck fresh) {
+            var sealed = interrupted.getPrecommitted();
+            if (fresh == interrupted || !sealed.equals(fresh.getPrecommitted())) {
+                return false;
+            }
+            var pending = interrupted.getPendingWrites();
+            var current = fresh.getPendingWrites();
+            if (pending.equals(current)) {
+                return true;
+            }
+            // An arriving writer without a version cannot change the already visible suffix.
+            // Preserve only private work, and only if every interrupted stream is still sealed
+            // with exactly the same plan. No receipt from the interrupted read is reusable.
+            if (sealed.isEmpty() || !sealed.equals(pending.keySet()) || current.size() <= pending.size()
+                    || !sealed.equals(interrupted.getProbes().keySet()) || !sealed.equals(fresh.getProbes().keySet())
+                    || !canVerifyPrefix(interrupted) || !canVerifyPrefix(fresh)) {
+                return false;
+            }
+            for (long id : sealed) {
+                if (pending.get(id) != Status.BE_UNVERIFIED || current.get(id) != Status.BE_UNVERIFIED
+                        || !sameProbe(interrupted, fresh, id)) {
+                    return false;
+                }
+            }
+            // canVerifyPrefix permits BE_UNVERIFIED only for the exact probe set above.
+            return true;
+        }
+
         private static boolean samePendingTail(CommitCheck original, CommitCheck fresh, boolean delayed) {
             var pending = original.getPendingWrites();
             if (!pending.equals(fresh.getPendingWrites())
@@ -3371,16 +3408,8 @@ public final class ChangelogPreparation {
                 return false;
             }
             boolean assigned = false;
-            for (var entry : probes.entrySet()) {
-                long id = entry.getKey();
-                var before = entry.getValue();
-                var after = fresh.getProbes().get(id);
-                if (pending.get(id) != Status.BE_UNVERIFIED || before == null || after == null
-                        || before.getTargets().isEmpty() || !before.getTargets().equals(after.getTargets())) {
-                    return false;
-                }
-                var plan = before.toThrift();
-                if (plan.getWriteTxnId() != id || !plan.equals(after.toThrift())) {
+            for (long id : probes.keySet()) {
+                if (pending.get(id) != Status.BE_UNVERIFIED || !sameProbe(original, fresh, id)) {
                     return false;
                 }
                 assigned |= !original.isPrecommitted(id) && !fresh.isPrecommitted(id);
@@ -3512,7 +3541,9 @@ public final class ChangelogPreparation {
             newerCommit = latest.entrySet().stream()
                     .anyMatch(e -> e.getValue().committed > end.getUpper().get(e.getKey()));
             boolean delayed = latest.values().stream().anyMatch(p -> p.committed != p.visible);
-            if (!canVerifyPrefix(fresh, delayed)) {
+            boolean privateTail = interrupted != null
+                    && fresh.getPendingWrites().size() > interrupted.getPendingWrites().size();
+            if (!canVerifyPrefix(fresh, delayed) || (privateTail && (delayed || !newerCommit))) {
                 return null;
             }
             Map<Long, Long> upper = new HashMap<>();
@@ -3622,7 +3653,7 @@ public final class ChangelogPreparation {
             }
             // Only a complete visible extension can enter handoff. Observe the fresh
             // generation before deriving the tail, with no table or transaction lock.
-            if (!delayed && sender instanceof HandoffInspector
+            if (!privateTail && !delayed && sender instanceof HandoffInspector
                     && fresh.canInspectSealed(job, env.getGlobalTransactionMgr())) {
                 if (!verifyPendingLsns(env, table, job, epoch, fresh, sender, observed)) {
                     return null;

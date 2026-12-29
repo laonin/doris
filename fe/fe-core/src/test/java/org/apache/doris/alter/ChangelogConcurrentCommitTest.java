@@ -2526,7 +2526,37 @@ class ChangelogConcurrentCommitTest {
     }
 
     private enum TailRace {
-        NONE, FIRST, LAST, LOST, CHURN
+        NONE, FIRST, LAST, LOST, CHURN, ARRIVAL_FIRST, ARRIVAL_LAST, ARRIVAL_HELD
+    }
+
+    @Test
+    void collectorDuringSealedTailFirstRead() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 1, 0, 0, null,
+                PeerRollback.NONE, 0, TailRace.ARRIVAL_FIRST);
+    }
+
+    @Test
+    void collectorDuringSealedTailLastRead() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 1, 0, 0, null,
+                PeerRollback.NONE, 0, TailRace.ARRIVAL_LAST);
+    }
+
+    @Test
+    void collectorDuringSealedTailStillPending() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 1, 0, 0, null,
+                PeerRollback.NONE, 0, TailRace.ARRIVAL_HELD);
+    }
+
+    @Test
+    void collectorDuringSealedTailChangedRowset() throws Exception {
+        checkStreamHandoff(true, false, null, Set.of(), 1, 0, 0, null,
+                PeerRollback.NONE, 0, TailRace.ARRIVAL_FIRST);
+    }
+
+    @Test
+    void collectorDuringSealedTailWriterAtOffer() throws Exception {
+        checkStreamHandoff(false, true, null, Set.of(), 1, 0, 0, null,
+                PeerRollback.NONE, 0, TailRace.ARRIVAL_LAST);
     }
 
     @Test
@@ -2610,8 +2640,11 @@ class ChangelogConcurrentCommitTest {
             var inspected = new ArrayList<Long>();
             int publishedPair = ((publishAtRead + 1) / 2) * 2;
             int normalReads = overlapAt == 0 && rollbackAt == 0 ? publishedPair + 4 : 6;
+            boolean arrival = race == TailRace.ARRIVAL_FIRST || race == TailRace.ARRIVAL_LAST
+                    || race == TailRace.ARRIVAL_HELD;
             int interruptedAt = race == TailRace.FIRST ? 3 : race == TailRace.LAST ? 4 : 0;
-            int expectedReads = interruptedAt > 0 ? 8 : newcomerAt == 0 ? normalReads : 10;
+            int arrivesAt = race == TailRace.ARRIVAL_LAST ? 4 : 3;
+            int expectedReads = interruptedAt > 0 || arrival ? 8 : newcomerAt == 0 ? normalReads : 10;
             var history = new ArrayList<Long>();
             Env leader = Mockito.mock(Env.class);
             Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
@@ -2651,6 +2684,17 @@ class ChangelogConcurrentCommitTest {
             var arrived = new CyclicBarrier(2);
             StreamTransition onInspection = streamTransition(env, step -> {
                 int ordinal = Math.toIntExact(step);
+                if (arrival && ordinal == arrivesAt) {
+                    Assertions.assertTrue(history.isEmpty());
+                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                    long next = beginStream(global, db, table, "collect_during_sealed_tail");
+                    newcomer.set(next);
+                    registerBase(global, db, table, next);
+                    var writers = global.inspectChangelogCommits(job);
+                    Assertions.assertEquals(Set.of(id), writers.getPrecommitted());
+                    Assertions.assertEquals(ChangelogWritePlan.Status.COLLECTING, writers.getPendingWrites().get(next));
+                    Assertions.assertFalse(writers.canInspectSealed(job, global));
+                }
                 if (ordinal == 3 && race == TailRace.LOST) {
                     throw new TException("lost reply without an overlapping writer");
                 }
@@ -2706,6 +2750,13 @@ class ChangelogConcurrentCommitTest {
             });
             StreamTransition onDerived = streamTransition(env, replica -> {
                 history.add(replica);
+                if (arrival && history.size() == 1 && race != TailRace.ARRIVAL_HELD) {
+                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                    Assertions.assertEquals(4, reads.size(), "no pending RPC during collection");
+                    global.abortTransaction(db.getId(), newcomer.get(), "collector rolled back during derivation");
+                    Assertions.assertEquals(TransactionStatus.ABORTED,
+                            global.getTransactionState(db.getId(), newcomer.get()).getTransactionStatus());
+                }
                 if (history.size() == newcomerAt) {
                     Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
                     Assertions.assertEquals(List.of(id, id), inspected);
@@ -2773,6 +2824,21 @@ class ChangelogConcurrentCommitTest {
             });
             var pass = ChangelogPreparation.resume(leader, table, ChangelogPreparation.client(leader, pool));
             Assertions.assertNotNull(pass);
+            if (arrival) {
+                Assertions.assertTrue(newcomer.get() > 0);
+                Assertions.assertEquals(2, history.size(), "missing visible suffix during collection");
+                Assertions.assertEquals(job.getPlacement().getPairs().keySet(), Set.copyOf(history));
+                if (race == TailRace.ARRIVAL_HELD) {
+                    Assertions.assertEquals(4, reads.size());
+                    Assertions.assertNull(pass.prepareActivation());
+                    Assertions.assertFalse(table.hasChangelog());
+                    global.abortTransaction(db.getId(), newcomer.get(), "end held collector");
+                    commitSealed(env, global, db, table, id);
+                    finishBase(global, db, table, id);
+                    verifySealedSource(job, global.getTransactionState(db.getId(), id), table, false, 2);
+                    return;
+                }
+            }
             if (race == TailRace.LOST || race == TailRace.CHURN) {
                 // One initial pair. A lost reply exhausts its pair without a new attempt.
                 // Repeated rollbacks consume exactly four refresh attempts, two distinct legs each.
