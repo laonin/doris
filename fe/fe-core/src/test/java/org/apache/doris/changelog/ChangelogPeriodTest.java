@@ -18,10 +18,13 @@
 package org.apache.doris.changelog;
 
 import org.apache.doris.alter.ChangelogStagedSchema;
+import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.Env;
@@ -31,6 +34,7 @@ import org.apache.doris.catalog.LocalTabletInvertedIndex;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.OlapTableWrapper.PartitionScanState;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.RandomDistributionInfo;
@@ -51,6 +55,7 @@ import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.rules.analysis.BindRelation;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -83,6 +88,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -874,6 +880,65 @@ class ChangelogPeriodTest {
         scan.setSelectedPartitionIds(List.of(4L));
         scan.setSelectedIndexInfo(3, false, "DETAIL");
         return scan;
+    }
+
+    @Test
+    void recordingSnapshotProjectsBaseColumnsWithoutCommitTso() throws Exception {
+        withReopenedScan((table, registry, previous, current, flink) -> {
+            var relation = parseRelation("SELECT k, v FROM t FOR VERSION AS OF " + REOPEN);
+            var logical = bindScan(table, relation, FOLLOWING);
+            var schema = table.getBaseSchema(true);
+            Assertions.assertTrue(schema.stream().anyMatch(Column::isCommitTsoColumn));
+            var expected = schema.stream().filter(c -> !c.isCommitTsoColumn()).map(Column::getName).toList();
+            Assertions.assertTrue(expected.containsAll(List.of("k", "v")));
+            var tuple = new TupleDescriptor(new TupleId(1));
+            tuple.setTable(logical.getTable());
+            for (var output : logical.getOutput()) {
+                var slot = new SlotDescriptor(new SlotId(tuple.getSlots().size()), tuple.getId());
+                slot.setColumn(schema.stream().filter(c -> c.getName().equals(output.getName()))
+                        .findFirst().orElseThrow());
+                tuple.addSlot(slot);
+            }
+            new OlapScanNode(new PlanNodeId(1), tuple, "snapshot", ScanContext.EMPTY);
+            Assertions.assertEquals(expected, logical.getOutput().stream().map(s -> s.getName()).toList());
+            Assertions.assertEquals(expected, logical.getOutputByIndex(table.getBaseIndexId()).stream()
+                    .map(s -> s.getName()).toList());
+            Assertions.assertTrue(table.getBaseSchema(true).stream().anyMatch(Column::isCommitTsoColumn));
+        });
+    }
+
+    @Test
+    void recordingSnapshotDoesNotNeedStorageCommitTso() throws Exception {
+        withReopenedScan((table, registry, previous, current, flink) -> {
+            var scan = snapshotNode(table, registry);
+            for (boolean lazy : List.of(false, true)) {
+                var required = new HashSet<SlotId>();
+                Deencapsulation.invoke(new PhysicalPlanTranslator(), "preserveStorageSemanticSlots",
+                        scan, required, lazy);
+                Assertions.assertTrue(required.isEmpty());
+            }
+        });
+    }
+
+    @Test
+    void recordingSnapshotRejectsExplicitCommitTsoAndStreamStillRequiresIt() throws Exception {
+        withReopenedScan((table, registry, previous, current, flink) -> {
+            var tuple = new TupleDescriptor(new TupleId(1));
+            tuple.setTable(bindSnapshot(table, REOPEN));
+            var slot = new SlotDescriptor(new SlotId(2), tuple.getId());
+            slot.setColumn(table.getBaseSchema(true).stream().filter(Column::isCommitTsoColumn)
+                    .findFirst().orElseThrow());
+            tuple.addSlot(slot);
+            var error = Assertions.assertThrows(AnalysisException.class,
+                    () -> new OlapScanNode(new PlanNodeId(1), tuple, "snapshot", ScanContext.EMPTY));
+            Assertions.assertTrue(error.getMessage().contains("pre-activation commit TSO"));
+            tuple.setTable(new OlapTableWrapper(table, Map.of()));
+            var stream = new OlapScanNode(new PlanNodeId(2), tuple, "stream", ScanContext.EMPTY);
+            var required = new HashSet<SlotId>();
+            Deencapsulation.invoke(new PhysicalPlanTranslator(), "preserveStorageSemanticSlots",
+                    stream, required, false);
+            Assertions.assertEquals(List.of(slot.getId()), List.copyOf(required));
+        });
     }
 
     @Test

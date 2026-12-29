@@ -3229,7 +3229,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             return;
         }
         if (scanNode.getOlapTable() instanceof OlapTableWrapper
-                && !(scanNode.getOlapTable() instanceof OlapChangelogTableWrapper)) {
+                && !(scanNode.getOlapTable() instanceof OlapChangelogTableWrapper)
+                && !(scanNode.getOlapTable() instanceof OlapChangelogTableWrapper.RecordingSnapshot)) {
             preserveSnapshotCommitTsoSlot(scanNode, requiredSlotIds);
         }
         preserveMergeSequenceSlots(scanNode, requiredSlotIds, requireSequenceForLazyMaterialization);

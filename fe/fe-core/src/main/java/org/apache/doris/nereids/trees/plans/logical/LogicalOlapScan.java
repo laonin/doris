@@ -826,6 +826,9 @@ public class LogicalOlapScan extends LogicalCatalogRelation
         for (int i = 0; i < baseSchema.size(); i++) {
             final int index = i;
             Column col = baseSchema.get(i);
+            if (unavailableInRecordingSnapshot(col)) {
+                continue;
+            }
             Pair<Long, String> key = Pair.of(selectedIndexId, col.getName());
             Slot slot = cacheSlotWithSlotName.computeIfAbsent(key, k -> slotFromColumn.get(index));
             slots.add(slot);
@@ -863,6 +866,9 @@ public class LogicalOlapScan extends LogicalCatalogRelation
         List<Slot> slots = Lists.newArrayListWithCapacity(schema.size());
         IdGenerator<ExprId> exprIdGenerator = StatementScopeIdGenerator.getExprIdGenerator();
         for (Column c : schema) {
+            if (unavailableInRecordingSnapshot(c)) {
+                continue;
+            }
             slots.addAll(generateUniqueSlot(
                     olapTable, c, indexId == ((OlapTable) table).getBaseIndexId(), indexId, exprIdGenerator
             ));
@@ -872,6 +878,13 @@ public class LogicalOlapScan extends LogicalCatalogRelation
             slots.add(virtualColumn.toSlot());
         }
         return slots;
+    }
+
+    // Pre-activation rows have no commit TSO. Keep it out of both binding and index outputs;
+    // the snapshot cutoff travels separately in the tablet scan range.
+    private boolean unavailableInRecordingSnapshot(Column column) {
+        return table instanceof OlapChangelogTableWrapper.RecordingSnapshot
+                && Column.COMMIT_TSO_COL.equals(column.getName());
     }
 
     protected List<Slot> generateUniqueSlot(OlapTable table, Column column, boolean isBaseIndex, long indexId,
