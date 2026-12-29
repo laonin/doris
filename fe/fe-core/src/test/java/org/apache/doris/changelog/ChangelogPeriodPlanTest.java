@@ -18,10 +18,12 @@
 
 package org.apache.doris.changelog;
 
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.common.Config;
@@ -30,6 +32,10 @@ import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.rewrite.NormalizeOlapTableStreamScan;
+import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -480,6 +486,41 @@ public class ChangelogPeriodPlanTest extends TestWithFeService {
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                 () -> planAt(sql, expiredAt));
         Assertions.assertTrue(error.getMessage().contains(ChangelogUtils.CHANGELOG_OFFSET_EXPIRED), error.getMessage());
+    }
+
+    @Test
+    void changelogFunctionHonorsCurrentPeriodAndPriorExpiration() throws Exception {
+        createTable("create table period_test.tvf_ttl (k int) duplicate key(k) "
+                + "distributed by hash(k) buckets 1 properties('replication_num'='1', 'changelog.enable'='true')");
+        OlapTable source = table("tvf_ttl");
+        String sql = "select k from changelog('db'='period_test', 'table'='tvf_ttl')";
+        var original = plan(sql).getCascadesContext().getRewritePlan();
+        Assertions.assertFalse(original.anyMatch(node -> node instanceof LogicalFilter));
+        reopen(source, START);
+        assertChangelogFunctionStart(sql, MILLIS + 1000, START);
+        source.writeLock();
+        try {
+            source.getTableProperty().getProperties().put(
+                    TableProperty.CHANGELOG_EXPIRED_THROUGH, Long.toString(START + 6));
+        } finally {
+            source.writeUnlock();
+        }
+        assertChangelogFunctionStart(sql, MILLIS + 1000, START + 7);
+        long now = MILLIS + source.getChangelogConfig().getTtlSeconds() * 1000L + 5000L;
+        long cutoff = ChangelogUtils.retentionCutoff(source, TSOTimestamp.composePhysicalTimestamp(now));
+        Assertions.assertTrue(cutoff > START + 7);
+        assertChangelogFunctionStart(sql, now, TSOTimestamp.nextTso(cutoff));
+    }
+
+    private void assertChangelogFunctionStart(String sql, long reference, long expected) {
+        var filters = planAt(sql, reference).getCascadesContext().getRewritePlan()
+                .<LogicalFilter<?>>collect(node -> node instanceof LogicalFilter);
+        Assertions.assertEquals(1, filters.size(), "changelog TVF retention predicate");
+        var terms = filters.iterator().next().getConjuncts();
+        Assertions.assertEquals(1, terms.size());
+        var bound = Assertions.assertInstanceOf(GreaterThanEqual.class, terms.iterator().next());
+        Assertions.assertEquals(Column.CHANGELOG_TSO_COL, ((Slot) bound.child(0)).getName());
+        Assertions.assertEquals(new BigIntLiteral(expected), bound.child(1));
     }
 
     private static long dupRowsExpiryMillis() throws Exception {

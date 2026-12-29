@@ -56,6 +56,7 @@ import org.apache.doris.nereids.trees.expressions.DefaultValueSlot;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.Properties;
@@ -74,9 +75,11 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.TableGener
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.table.Changelog;
 import org.apache.doris.nereids.trees.expressions.functions.table.ExternalSearch;
 import org.apache.doris.nereids.trees.expressions.functions.table.PluginMetadataTable;
 import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
@@ -128,6 +131,7 @@ import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
+import org.apache.doris.tablefunction.TableChangelogFunction;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
@@ -1992,6 +1996,18 @@ public class BindExpression implements AnalysisRuleFactory {
             sqlCacheContext.get().setCannotProcessExpression(true);
         }
         TableValuedFunction tableValuedFunction = (TableValuedFunction) bound;
+        if (tableValuedFunction instanceof Changelog changelog) {
+            LogicalTVFRelation scan = new LogicalTVFRelation(
+                    unboundTVFRelation.getRelationId(), changelog, ImmutableList.of());
+            TableChangelogFunction function = (TableChangelogFunction) changelog.getCatalogFunction();
+            long start = function.firstReadableTso(statementContext);
+            if (start == 0) {
+                return scan;
+            }
+            Slot tso = scan.getOutput().stream().filter(slot -> Column.CHANGELOG_TSO_COL.equals(slot.getName()))
+                    .findFirst().orElseThrow(() -> new AnalysisException("Missing changelog TSO column"));
+            return new LogicalFilter<>(ImmutableSet.of(new GreaterThanEqual(tso, new BigIntLiteral(start))), scan);
+        }
         if (!(tableValuedFunction instanceof ExternalSearch)) {
             return new LogicalTVFRelation(unboundTVFRelation.getRelationId(), tableValuedFunction, ImmutableList.of());
         }

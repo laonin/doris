@@ -28,13 +28,16 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.info.PartitionNamesInfo;
+import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.MetaNotFoundException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
@@ -128,6 +131,21 @@ public class TableChangelogFunction extends TableValuedFunctionIf {
                 throw new AnalysisException("changelog is not enabled for table=" + originTable.getName());
             }
             this.changelogTableWrapper = new OlapChangelogTableWrapper(originTable);
+        } finally {
+            originTable.readUnlock();
+        }
+    }
+
+    /** Exclude retired rows even if physical collection lags behind the TTL change. */
+    public long firstReadableTso(StatementContext statement) {
+        originTable.readLock();
+        try {
+            if (originTable.getChangelogPeriodId() == 0) {
+                return 0;
+            }
+            long cutoff = ChangelogUtils.retentionCutoff(originTable, statement.getChangelogReferenceTso());
+            return ChangelogUtils.resolveScanRange(Pair.of(null, null), originTable.getChangelogPeriodId(),
+                    originTable.getChangelogPeriodStartTso(), cutoff, false).first;
         } finally {
             originTable.readUnlock();
         }
