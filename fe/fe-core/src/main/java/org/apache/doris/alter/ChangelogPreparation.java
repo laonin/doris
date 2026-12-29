@@ -2284,6 +2284,7 @@ public final class ChangelogPreparation {
         private int remainingMillis;
         private boolean yielded;
         private boolean pausedAtGroup;
+        private boolean sawWriter;
 
         private final OlapTable backgroundTable;
 
@@ -2343,6 +2344,7 @@ public final class ChangelogPreparation {
             // The hint cannot authorize a read. Recheck the lock and source after yielding.
             if (backgroundTable != null) {
                 boolean writer = backgroundTable.isWriteLocked();
+                sawWriter |= writer;
                 yielded = !retryAfterWriter(backgroundTable, writer ? 1 : delayMillis, writer);
                 return !yielded;
             }
@@ -2362,6 +2364,13 @@ public final class ChangelogPreparation {
         // Reserve time for the independent source and endpoint checks at a group boundary.
         // This is a scheduling hint only. No retry budget is renewed and a failed recheck
         // still discards all new work. A final verification never uses this shortcut.
+        // A confirmed writer can consume most of the budget before the first group ends.
+        // Stop only after all legs of one transaction. Misses without a writer continue
+        // to use the group boundary, and never extend the shared retry budget.
+        boolean pauseAfterWriter() {
+            return sawWriter && pausePrivatePage();
+        }
+
         boolean pausePrivatePage() {
             pausedAtGroup = remainingMillis < lastDelayMillis || delayMillis > lastDelayMillis;
             return pausedAtGroup;
@@ -2714,11 +2723,10 @@ public final class ChangelogPreparation {
                 // A first window can fit in one page but still outlast a foreground flush.
                 // Keep its original bounds and stop only at a complete group. No partial
                 // group, missing reply or visibility-limited read can certify this window.
-                boolean segmented = cursor == readable
-                        && page.getOrdered().size() > Verification.PRIVATE_GROUP_SIZE;
+                boolean segmented = cursor == readable && page.getOrdered().size() > 1;
                 int completed = derivePage(job, cut, page.getOrdered(), sender, endpoints,
                         () -> reads.sample(env, table, job, epoch, check), evidence,
-                        segmented ? reads::pausePrivatePage : null);
+                        segmented ? reads : null);
                 boolean complete = completed == page.getOrdered().size();
                 ChangelogSourceWindow partial = !complete && completed > 0 && (privatePage || reads.pausedAtGroup)
                         ? checkedPosition(env, job, cursor, page, completed) : null;
@@ -3544,9 +3552,9 @@ public final class ChangelogPreparation {
     // contributes no position. Keep a single collision set across all replies in this visit.
     private static int derivePage(ChangelogSwitchInfo job, CommitCut cut, Map<Long, Published> ordered,
             ChangelogStagedSchema.PairSender sender, Map<Long, BooleanSupplier> endpoints,
-            BooleanSupplier current, ChangelogInspection.Evidence evidence, BooleanSupplier pauseAtBoundary)
+            BooleanSupplier current, ChangelogInspection.Evidence evidence, CatchUpReads background)
             throws AnalysisException {
-        if (pauseAtBoundary == null) {
+        if (background == null) {
             return ChangelogInspection.derive(job, cut, ordered, sender, endpoints, current, evidence)
                     ? ordered.size() : 0;
         }
@@ -3555,11 +3563,13 @@ public final class ChangelogPreparation {
         for (var entry : ordered.entrySet()) {
             group.put(entry.getKey(), entry.getValue());
             if (group.size() == Verification.PRIVATE_GROUP_SIZE || completed + group.size() == ordered.size()) {
-                if (!ChangelogInspection.derive(job, cut, group, sender, endpoints, current, evidence)) {
+                int confirmed = ChangelogInspection.deriveGroup(job, cut, group, sender, endpoints, current,
+                        evidence, background::pauseAfterWriter);
+                if (confirmed <= 0) {
                     break;
                 }
-                completed += group.size();
-                if (completed < ordered.size() && pauseAtBoundary.getAsBoolean()) {
+                completed += confirmed;
+                if (confirmed < group.size() || (completed < ordered.size() && background.pausePrivatePage())) {
                     break;
                 }
                 group.clear();

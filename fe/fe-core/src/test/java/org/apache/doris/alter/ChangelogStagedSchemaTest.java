@@ -6742,6 +6742,121 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void longFlushStopsAtACompleteTransactionBeforeTheGroupFills() throws Exception {
+        checkFlushBoundary("save");
+    }
+
+    @Test
+    void savedShortGroupStillRequiresEveryFinalReceipt() throws Exception {
+        checkFlushBoundary("verify");
+    }
+
+    @Test
+    void incompleteTransactionDuringFlushDoesNotAdvance() throws Exception {
+        checkFlushBoundary("lose");
+    }
+
+    @Test
+    void revokedSourceDuringFlushCannotLeaveAShortGroup() throws Exception {
+        checkFlushBoundary("revoke");
+    }
+
+    @Test
+    void lostLeadershipDuringFlushCannotLeaveAShortGroup() throws Exception {
+        checkFlushBoundary("epoch");
+    }
+
+    @Test
+    void briefFlushDoesNotSplitAPrivateGroup() throws Exception {
+        checkFlushBoundary("brief");
+    }
+
+    @Test
+    void firstSmallPageYieldsAfterACompleteTransaction() throws Exception {
+        checkFlushBoundary("short");
+    }
+
+    private void checkFlushBoundary(String mode) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        boolean small = mode.equals("short");
+        boolean brief = mode.equals("brief");
+        if (small) {
+            pass.manifests = new HashMap<>(pass.check.getPublished());
+            for (long version = 44; version <= 48; version++) {
+                long txn = version + 1000;
+                pass.manifests.put(txn, pass.published(txn, Map.of(4L, version), version + 458));
+            }
+            commitBase(table, 4, 48);
+            table.getPartition(4).setVisibleVersionAndTime(48, 123460);
+            Mockito.when(pass.check.getPublished()).thenReturn(Map.of());
+        } else {
+            populateTwoPages(pass);
+        }
+        if (mode.equals("lose")) {
+            pass.loseReplyAt = 8;
+        } else if (mode.equals("revoke")) {
+            pass.change = reply -> {
+                if (pass.calls.size() == 8) {
+                    pass.manifests.remove(73L);
+                }
+            };
+        }
+        AtomicBoolean armed = new AtomicBoolean();
+        AtomicLong probes = new AtomicLong();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (pass.calls.size() == 7 && armed.compareAndSet(false, true)) {
+                    writer.begin(table);
+                }
+                return call.callRealMethod();
+            }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            Mockito.doAnswer(call -> {
+                boolean held = (boolean) call.callRealMethod();
+                if (held && armed.get() && probes.incrementAndGet() == (brief ? 1 : 7)) {
+                    writer.close();
+                    if (mode.equals("epoch")) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(4L);
+                    }
+                }
+                return held;
+            }).when(table).isWriteLocked();
+            pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        }
+        Assertions.assertEquals(brief ? 1 : 7, probes.get());
+        Assertions.assertFalse(table.hasChangelog());
+        var observation = pass.recovery.lastObservation(pass.job);
+        if (mode.equals("epoch")) {
+            Assertions.assertNull(observation);
+            Assertions.assertEquals(7, pass.calls.size());
+            return;
+        }
+        Assertions.assertEquals(brief ? 258 : 8, pass.calls.size(), "long flush crossed a transaction boundary");
+        Assertions.assertNotNull(observation);
+        Assertions.assertNull(observation.prepareActivation());
+        Assertions.assertNull(observation.activation);
+        if (mode.equals("lose") || mode.equals("revoke")) {
+            Assertions.assertEquals(0, observation.derivedTransactions);
+            Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), observation.cursor.getAfter());
+            return;
+        }
+        Assertions.assertEquals(brief ? 128 : 3, observation.derivedTransactions);
+        Assertions.assertEquals(brief ? 169L : 44L, observation.cursor.getAfter().get(4L));
+        Assertions.assertEquals(51L, observation.cursor.getAfter().get(5L));
+        Assertions.assertEquals(small ? 48L : 171L, observation.cursor.getUpper().get(4L));
+        pass.starts.clear();
+        pass.run(small ? 4 : (brief ? 2 : 127));
+        Assertions.assertEquals(observation.cursor.getAfter(), pass.starts.get(0));
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        int legs = small ? 16 : 262;
+        boolean lose = mode.equals("verify");
+        pass.loseReplyAt = lose ? legs : 0;
+        pass.run(0);
+        Assertions.assertEquals(legs, pass.calls.size());
+        Assertions.assertEquals(lose, pass.recovery.lastObservation(pass.job).activation == null);
+    }
+
+    @Test
     void singleBusyPageYieldsBeforeTheNextGroup() throws Exception {
         checkFirstGroup("save");
     }

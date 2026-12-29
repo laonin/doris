@@ -571,14 +571,25 @@ public final class ChangelogInspection {
             Map<Long, Published> ordered,
             ChangelogStagedSchema.PairSender sender, Map<Long, BooleanSupplier> endpoints,
             BooleanSupplier current, Evidence evidence) throws AnalysisException {
+        return deriveGroup(job, cut, ordered, sender, endpoints, current, evidence, () -> false) == ordered.size();
+    }
+
+    // A failed or missing response invalidates the entire group. Only an intentional
+    // pause at a transaction boundary may return a positive, incomplete count.
+    static int deriveGroup(ChangelogSwitchInfo job, ChangelogPreparation.CommitCut cut,
+            Map<Long, Published> ordered,
+            ChangelogStagedSchema.PairSender sender, Map<Long, BooleanSupplier> endpoints,
+            BooleanSupplier current, Evidence evidence, BooleanSupplier pause)
+            throws AnalysisException {
         Map<Long, Integer> counts = new HashMap<>();
         job.getPlacement().getPairs().values().forEach(pair -> counts.merge(pair.getPartitionId(), 1, Integer::sum));
         if (!endpoints.keySet().equals(job.getPlacement().getPairs().keySet())
                 || !endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
                 || !ordered.values().stream().allMatch(source -> source.isBaseOnly()
                         && coversReplicas(job, source, counts))) {
-            return false;
+            return -1;
         }
+        int completed = 0;
         for (Map.Entry<Long, Published> entry : ordered.entrySet()) {
             Published source = entry.getValue();
             Probe probe = source.getProbe();
@@ -589,18 +600,24 @@ public final class ChangelogInspection {
                 TChangelogInspectRequest read = request(job, entry.getKey(), plan, target.getKey(),
                         target.getValue(), evidence.templates);
                 if (read == null) {
-                    return false;
+                    return -1;
                 }
                 checks.add(read.setVisibleVersion(source.getVersions().get(read.getPartitionId())).setBaseOnly(true));
             }
             // No mutation before every leg of this transaction has been independently re-read.
             if (!reinspect(source, checks, requests, sender, endpoints, current, evidence, cut)
                     || !deriveTransaction(entry.getKey(), requests, sender, endpoints, current, evidence)) {
-                return false;
+                return -1;
             }
             evidence.order.add(entry.getKey());
+            completed++;
+            // Avoid another full visit for one remaining transaction. It still needs
+            // all its receipts and must fit the original shared read budget.
+            if (ordered.size() - completed > 1 && pause.getAsBoolean()) {
+                break;
+            }
         }
-        return true;
+        return completed;
     }
 
     private static TChangelogInspectResult inspectOne(ChangelogStagedSchema.PairSender sender,
