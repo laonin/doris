@@ -896,6 +896,121 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void frozenPrefixLookupSurvivesOneLongFlush() throws Exception {
+        holdPrefixWriter(false, false, false, false, false);
+    }
+
+    @Test
+    void frozenPrefixReplySurvivesOneLongFlush() throws Exception {
+        holdPrefixWriter(true, false, false, false, false);
+    }
+
+    @Test
+    void frozenPrefixDoesNotRestartTheFlushBudgetAfterLookup() throws Exception {
+        holdPrefixWriter(false, true, false, false, false);
+    }
+
+    @Test
+    void frozenPrefixDropsAReplyAfterLeaderChangeDuringFlush() throws Exception {
+        holdPrefixWriter(true, false, true, false, false);
+    }
+
+    @Test
+    void frozenPrefixLookupDoesNotOutwaitAContinuousWriter() throws Exception {
+        holdPrefixWriter(false, false, false, true, false);
+    }
+
+    @Test
+    void frozenPrefixStillRejectsLostReplyAfterFlush() throws Exception {
+        holdPrefixWriter(false, false, false, false, true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void holdPrefixWriter(boolean reply, boolean both, boolean stepDown, boolean persistent, boolean lost)
+            throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        Env env = journalLeader(table, new ArrayList<>());
+        var original = startCleanupJob(env, table);
+        var request = ChangelogStagedSchema.requestFor(original, 409L);
+        var prepared = confirmPreparation(env, table, original);
+        Assertions.assertTrue(env.recordChangelogCut(prepared.withFrozenCut(500L, original.getPartitionVersions()),
+                env.getGlobalTransactionMgr().inspectChangelogCommits(prepared)));
+        request.setAction(TChangelogPairAction.CATCH_UP).setCatchUpVersion(request.getCompanion().getVersion());
+        Backend node = cleanupBackend(9, 11);
+        var cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(node);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        var client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any())).thenReturn(client);
+        var sender = ChangelogPreparation.client(env, pool).bind(table, table.getChangelogSwitchIntent());
+        long epoch = env.getEpoch();
+        AtomicBoolean inLookup = new AtomicBoolean();
+        AtomicBoolean inReply = new AtomicBoolean();
+        AtomicBoolean granted = new AtomicBoolean();
+        AtomicLong lookupMisses = new AtomicLong();
+        AtomicLong replyMisses = new AtomicLong();
+        try (PendingWrite first = new PendingWrite(); PendingWrite second = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (inLookup.get() || inReply.get()) {
+                    PendingWrite writer = inLookup.get() ? first : second;
+                    AtomicLong misses = inLookup.get() ? lookupMisses : replyMisses;
+                    if (!persistent && misses.get() == (both ? 6 : 4)) {
+                        writer.close();
+                    }
+                    boolean acquired = (boolean) call.callRealMethod();
+                    if (!acquired && misses.incrementAndGet() == 3 && stepDown) {
+                        Mockito.when(env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                    return acquired;
+                }
+                return call.callRealMethod();
+            }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
+                TChangelogPairRequest wire = call.getArgument(0);
+                var ask = lookupFor(node, wire);
+                var peer = new TNetworkAddress(node.getHost(), 45000);
+                if (!reply) {
+                    first.begin(table);
+                    inLookup.set(true);
+                }
+                var grant = ChangelogPreparation.lookupPreparation(peer, ask);
+                inLookup.set(false);
+                granted.set(grant.isSetDispatchId());
+                if (granted.get()) {
+                    Assertions.assertEquals(ask.getDispatchId(), grant.getDispatchId());
+                    Assertions.assertFalse(ChangelogPreparation.lookupPreparation(peer, ask).isSetDispatchId());
+                    if (reply || both) {
+                        second.begin(table);
+                        inReply.set(true);
+                    }
+                }
+                return new TStatus(lost ? TStatusCode.TIMEOUT : TStatusCode.OK);
+            });
+            boolean accepted;
+            try {
+                accepted = sender.send(9L, request).getStatusCode() == TStatusCode.OK;
+            } catch (TException deferred) {
+                Assertions.assertEquals("Unconfirmed changelog dispatch", deferred.getMessage());
+                accepted = false;
+            }
+            Mockito.verify(client).switchChangelogPair(Mockito.any());
+            Assertions.assertFalse(request.isSetDispatchId());
+            Assertions.assertEquals(!persistent, granted.get(), "frozen prefix lookup during one flush");
+            Assertions.assertEquals(!(both || stepDown || persistent || lost), accepted, "prefix readback after flush");
+            Assertions.assertTrue(lookupMisses.get() + replyMisses.get() <= 12);
+            if (both) {
+                Assertions.assertEquals(6, lookupMisses.get());
+                Assertions.assertTrue(replyMisses.get() > 0 && replyMisses.get() < 6);
+            }
+            if (stepDown) {
+                Assertions.assertEquals(3, replyMisses.get());
+            }
+        }
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
     void frozenPrefixLookupSurvivesAShortWriterWithoutRepeatingTheRpc() throws Exception {
         contendOnFrozenPair(true, false, 1, false);
     }

@@ -89,6 +89,7 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -1072,12 +1073,14 @@ public final class ChangelogPreparation {
 
     private record PendingPair(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
             long backend, long process, String host, TChangelogPairRequest request,
-            BooleanSupplier endpoint, AtomicBoolean answered) {
+            BooleanSupplier endpoint, AtomicBoolean answered, AtomicInteger remainingMillis) {
+        // One dispatch has four checks: before sending, twice at lookup, then on reply.
+        // A single writer may span several probes at one check. Share the original
+        // four backoff allowances across the dispatch without repeating any RPC.
+        private static final int TOTAL_DELAY_MILLIS = 4 * (1 + 2 + 4);
+
         private boolean tryLockPair() {
-            // A frozen prefix cannot move while a writer advances a later version.
-            // Retry only the local read, never the RPC. At most 1 + 2 + 4 ms per
-            // check, outside the lock. Preparation and cleanup still yield at once.
-            CatchUpReads retry = null;
+            int delay = 1;
             while (env.getEpoch() == epoch && endpoint.getAsBoolean()) {
                 if (table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
                     return true;
@@ -1086,12 +1089,24 @@ public final class ChangelogPreparation {
                         || job.expiredAt(System.currentTimeMillis())) {
                     return false;
                 }
-                if (retry == null) {
-                    retry = new CatchUpReads(4);
-                }
-                if (!retry.getAsBoolean()) {
+                // Unexplained misses still stop after three backoffs. A writer hint
+                // can only permit another zero-timeout probe, never confirm a prefix.
+                int remaining = remainingMillis.get();
+                if (remaining <= 0 || Thread.currentThread().isInterrupted()
+                        || (delay > 4 && !table.isWriteLocked())) {
                     return false;
                 }
+                int pause = Math.min(remaining, Math.min(delay, 4));
+                if (!remainingMillis.compareAndSet(remaining, remaining - pause)) {
+                    return false;
+                }
+                try {
+                    TimeUnit.MILLISECONDS.sleep(pause);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+                delay = Math.min(delay * 2, 8);
             }
             return false;
         }
@@ -1202,7 +1217,8 @@ public final class ChangelogPreparation {
             throw new TException("Lost changelog endpoint");
         }
         PendingPair pending = new PendingPair(env, table, job, epoch, backendId, node.getProcessEpoch(),
-                node.getHost(), expected, current, new AtomicBoolean());
+                node.getHost(), expected, current, new AtomicBoolean(),
+                new AtomicInteger(PendingPair.TOTAL_DELAY_MILLIS));
         UUID id = UUID.randomUUID();
         var wire = expected.deepCopy().setLeaderEpoch(epoch).setDispatchDbId(job.getDbId())
                 .setDispatchId(new TUniqueId(id.getMostSignificantBits(), id.getLeastSignificantBits()));
