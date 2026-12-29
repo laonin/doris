@@ -25,6 +25,9 @@ import com.google.gson.annotations.SerializedName;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
 public class LocalReplica extends Replica {
     private static final Logger LOG = LogManager.getLogger(LocalReplica.class);
 
@@ -109,6 +112,28 @@ public class LocalReplica extends Replica {
 
     private TUniqueId cooldownMetaId;
     private long cooldownTerm = -1;
+
+    // Only a newly built live companion can overlap a full report collected during PREPARE.
+    // Never persist this one-report allowance or rearm it during replay or repair.
+    record FirstCompanionReport(long baseTablet, long baseReplica, long path, long startNanos) {
+    }
+
+    private transient AtomicReference<FirstCompanionReport> firstCompanionReport;
+
+    public void expectFirstCompanionReport(long baseTablet, long baseReplica) {
+        firstCompanionReport = new AtomicReference<>(
+                new FirstCompanionReport(baseTablet, baseReplica, getPathHash(), System.nanoTime()));
+    }
+
+    FirstCompanionReport takeFirstCompanionReport() {
+        var pending = firstCompanionReport;
+        if (pending == null || pending.get() == null) {
+            return null;
+        }
+        var first = pending.getAndSet(null);
+        return first != null && System.nanoTime() - first.startNanos()
+                < TimeUnit.SECONDS.toNanos(Config.tablet_changelog_missing_timeout_second) ? first : null;
+    }
 
     public LocalReplica() {
         super();

@@ -242,6 +242,17 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
                 "tablet " + tabletId + " not exists, backend " + backendId);
         TabletMeta tabletMeta = tabletMetaMap.get(tabletId);
 
+        // Consume the allowance even on a positive report or a mismatched base. The next
+        // omission must take the normal recovery path, including for a single replica.
+        if (tabletMeta.isChangelog() && replica instanceof LocalReplica local) {
+            var first = local.takeFirstCompanionReport();
+            if (first != null && !backendTablets.containsKey(tabletId)
+                    && matchesReportedBase(first, local, tabletMeta, backendTablets.get(first.baseTablet()))) {
+                LOG.info("Rechecking first omitted changelog companion {} on backend {} next report",
+                        tabletId, backendId);
+                return;
+            }
+        }
         if (backendTablets.containsKey(tabletId)) {
             // Tablet exists in both FE and BE
             TTablet backendTablet = backendTablets.get(tabletId);
@@ -256,6 +267,20 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
             // Tablet exists in FE but not in BE - may need deletion
             processDeletedTablet(backendId, tabletId, tabletMeta, tabletDeleteFromMeta);
         }
+    }
+
+    private static boolean matchesReportedBase(LocalReplica.FirstCompanionReport first, LocalReplica replica,
+            TabletMeta meta, TTablet base) {
+        if (base == null || base.getTabletInfosSize() != 1 || first.path() <= 0
+                || replica.getPathHash() != first.path() || replica.isBad()
+                || replica.getState() != Replica.ReplicaState.NORMAL) {
+            return false;
+        }
+        TTabletInfo info = base.getTabletInfos().get(0);
+        return info != null && info.getTabletId() == first.baseTablet() && info.isSetReplicaId()
+                && info.getReplicaId() == first.baseReplica() && info.isSetPartitionId()
+                && info.getPartitionId() == meta.getPartitionId() && info.isSetPathHash()
+                && info.getPathHash() == first.path() && (!info.isSetUsed() || info.isUsed());
     }
 
     /**
