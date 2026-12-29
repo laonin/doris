@@ -147,6 +147,41 @@ using io::FileSystemSPtr;
 
 namespace {
 
+// The base schema acquires a hidden commit-TSO column at publication. The
+// pre-cut versions have no native TSO. Their event timestamps are separate
+// receipts, and a later staged singleton can still be needed for recovery.
+// Preserve these identities, including when a compaction was picked before
+// publication. A native suffix remains eligible for ordinary compaction.
+bool pins_activation_source(const std::optional<ChangelogPairPB>& owner, int64_t tablet_id,
+                            int64_t first, int64_t last, int64_t start_tso, int64_t end_tso,
+                            bool native_group) {
+    if (changelog_pair::protects_prepared_source(owner, tablet_id, last)) {
+        return true;
+    }
+    if (!owner || owner->phase() != ChangelogPairPB::PUBLISHED ||
+        owner->base_tablet_id() != tablet_id) {
+        return false;
+    }
+    const auto& cut = owner->activation();
+    return !owner->has_activation() || cut.version() != 2 || !cut.has_committed() ||
+           cut.committed() < cut.frozen() || cut.frozen() < owner->start_version() ||
+           cut.start_tso() <= 0 || first <= cut.committed() || first > last ||
+           start_tso < cut.start_tso() || end_tso < start_tso ||
+           end_tso == std::numeric_limits<int64_t>::max() ||
+           (first == last && (!native_group || start_tso != end_tso));
+}
+
+bool pins_compaction_input(const std::optional<ChangelogPairPB>& owner, int64_t tablet_id,
+                           const RowsetSharedPtr& rowset) {
+    if (!owner) {
+        return false;
+    }
+    const auto& meta = rowset->rowset_meta();
+    const auto tso = meta->commit_tso();
+    return pins_activation_source(owner, tablet_id, rowset->start_version(), rowset->end_version(),
+                                  tso.start_tso(), tso.end_tso(), meta->changelog_group() != nullptr);
+}
+
 bvar::Adder<uint64_t> exceed_version_limit_counter;
 bvar::Window<bvar::Adder<uint64_t>> exceed_version_limit_counter_minute(
         &exceed_version_limit_counter, 60);
@@ -596,9 +631,8 @@ Status Tablet::modify_rowsets(std::vector<RowsetSharedPtr>& to_add,
         for (auto&& rs : to_delete) {
             // PREPARE may have arrived after compaction picked its input. Recheck
             // under the same header lock, before replacing even a single rowset.
-            if (changelog_pair::protects_prepared_source(_tablet_meta->changelog_pair(),
-                                                         tablet_id(), rs->end_version())) {
-                return Status::Aborted("Compaction would replace a prepared changelog source");
+            if (pins_compaction_input(_tablet_meta->changelog_pair(), tablet_id(), rs)) {
+                return Status::Aborted("Compaction would replace a protected changelog source");
             }
             if (auto it = _rs_version_map.find(rs->version()); it == _rs_version_map.end()) {
                 return Status::Error<DELETE_VERSION_ERROR>(
@@ -1349,13 +1383,19 @@ std::vector<RowsetSharedPtr> Tablet::_pick_visible_rowsets_to_compaction_unlocke
     // Caller MUST hold shared `_meta_lock`; do not re-acquire it here (the lock
     // is writer-preferring, recursive shared acquisition self-deadlocks).
     std::vector<RowsetSharedPtr> candidate_rowsets;
+    const auto& owner = _tablet_meta->changelog_pair();
+    int64_t pinned_through = -1;
     for (const auto& [version, rs] : _rs_version_map) {
+        if (pins_compaction_input(owner, tablet_id(), rs)) {
+            if (owner->phase() == ChangelogPairPB::PUBLISHED) {
+                pinned_through = std::max(pinned_through, version.second);
+            }
+            continue;
+        }
         int64_t version_start = version.first;
         // rowset is remote or rowset is not in given range
         if (!rs->is_local() || version_start < min_start_version ||
-            version_start > max_start_version ||
-            changelog_pair::protects_prepared_source(_tablet_meta->changelog_pair(), tablet_id(),
-                                                      version.second)) {
+            version_start > max_start_version) {
             continue;
         }
 
@@ -1368,6 +1408,13 @@ std::vector<RowsetSharedPtr> Tablet::_pick_visible_rowsets_to_compaction_unlocke
             candidate_rowsets.push_back(rs);
         }
     }
+    // Never expose a hole to the missing-version clone scheduler. A protected
+    // source can arrive after a native commit, and map traversal is unordered.
+    if (pinned_through >= 0) {
+        std::erase_if(candidate_rowsets, [pinned_through](const auto& rowset) {
+            return rowset->start_version() <= pinned_through;
+        });
+    }
     std::sort(candidate_rowsets.begin(), candidate_rowsets.end(), Rowset::comparator);
     return candidate_rowsets;
 }
@@ -1377,8 +1424,7 @@ std::vector<RowsetSharedPtr> Tablet::pick_candidate_rowsets_to_full_compaction()
     bool protected_source = false;
     traverse_rowsets([&](const auto& rs) {
         if (rs->is_local()) {
-            protected_source |= changelog_pair::protects_prepared_source(
-                    _tablet_meta->changelog_pair(), tablet_id(), rs->end_version());
+            protected_source |= pins_compaction_input(_tablet_meta->changelog_pair(), tablet_id(), rs);
             candidate_rowsets.emplace_back(rs);
         }
     });
