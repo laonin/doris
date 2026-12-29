@@ -11280,6 +11280,11 @@ class ChangelogStagedSchemaTest {
 
     private EventPass publishInTwoSteps(ChangelogWritePlan.Status state, boolean sameWriter,
             boolean publish, boolean revoke) throws Exception {
+        return publishInTwoSteps(state, sameWriter, publish, revoke, false);
+    }
+
+    private EventPass publishInTwoSteps(ChangelogWritePlan.Status state, boolean sameWriter,
+            boolean publish, boolean revoke, boolean registering) throws Exception {
         EventPass pass = completedTwoPages();
         var manager = pass.env.getGlobalTransactionMgr();
         var collecting = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
@@ -11288,9 +11293,14 @@ class ChangelogStagedSchemaTest {
         long id = sameWriter ? 1172L : 1173L;
         var extra = pass.published(id, Map.of(4L, 172L), 630);
         Mockito.when(collecting.getPendingWrites()).thenReturn(Map.of(1172L, state));
-        Mockito.when(committing.getPendingWrites()).thenReturn(Map.of(id, ChangelogWritePlan.Status.BE_UNVERIFIED));
-        var probe = extra.getProbe();
-        Mockito.when(committing.getProbes()).thenReturn(Map.of(id, probe));
+        if (registering) {
+            Mockito.when(committing.getPendingWrites()).thenReturn(Map.of(id, ChangelogWritePlan.Status.COLLECTING));
+        } else {
+            var status = ChangelogWritePlan.Status.BE_UNVERIFIED;
+            Mockito.when(committing.getPendingWrites()).thenReturn(Map.of(id, status));
+            var probe = extra.getProbe();
+            Mockito.when(committing.getProbes()).thenReturn(Map.of(id, probe));
+        }
         Mockito.when(visible.getPublished()).thenReturn(Map.of(id, extra));
         int[] generation = {0};
         int[] checks = {0, 0};
@@ -11318,6 +11328,9 @@ class ChangelogStagedSchemaTest {
             Assertions.assertTrue(checks[0] >= 3);
             if (generation[0] == 2) {
                 generation[0] = 3;
+                if (registering) {
+                    return committing;
+                }
                 Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
                 try {
                     commitBase(pass.table, 4, 172);
@@ -11332,6 +11345,9 @@ class ChangelogStagedSchemaTest {
                 generation[0] = 4;
                 Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
                 try {
+                    if (registering) {
+                        commitBase(pass.table, 4, 172);
+                    }
                     pass.manifests.put(id, extra);
                     pass.table.getPartition(4).setVisibleVersionAndTime(172, 123465);
                     if (revoke) {
@@ -11349,6 +11365,42 @@ class ChangelogStagedSchemaTest {
             }
         };
         return pass;
+    }
+
+    @Test
+    void registeringWriterCanPublishWithinTheSameReadBudget() throws Exception {
+        EventPass pass = publishInTwoSteps(ChangelogWritePlan.Status.MAY_JOIN, true, true, false, true);
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(result.activation, "registration dropped the visible suffix");
+        Assertions.assertEquals(Map.of(4L, 172L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 630L, 5L, 500L), result.activation.getLastCommits());
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void unrelatedOrUnchangedRegistrationCannotExtendTheReadBudget() throws Exception {
+        EventPass different = publishInTwoSteps(ChangelogWritePlan.Status.MAY_JOIN, false, true, false, true);
+        EventPass unchanged = publishInTwoSteps(ChangelogWritePlan.Status.COLLECTING, true, true, false, true);
+        EventPass pending = publishInTwoSteps(ChangelogWritePlan.Status.MAY_JOIN, true, false, false, true);
+        for (var pass : List.of(different, unchanged, pending)) {
+            pass.run(0);
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+            Assertions.assertEquals(262, pass.calls.size());
+        }
+    }
+
+    @Test
+    void registeredWriterStillNeedsTheOriginalHeadAndLastReceipt() throws Exception {
+        EventPass changed = publishInTwoSteps(ChangelogWritePlan.Status.MAY_JOIN, true, true, true, true);
+        changed.run(0);
+        Assertions.assertNull(changed.recovery.lastObservation(changed.job).activation);
+        EventPass lost = publishInTwoSteps(ChangelogWritePlan.Status.MAY_JOIN, true, true, false, true);
+        lost.loseReplyAt = 264;
+        lost.run(0);
+        Assertions.assertNull(lost.recovery.lastObservation(lost.job).activation);
+        Assertions.assertEquals(264, lost.calls.size(), "registration dropped the last receipt");
     }
 
     @Test

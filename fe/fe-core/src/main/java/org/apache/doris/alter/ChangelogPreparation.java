@@ -3400,6 +3400,35 @@ public final class ChangelogPreparation {
             return true;
         }
 
+        // A streaming writer can attach its schema before assigning a version. This
+        // transition may consume the remaining read budget, never certify a receipt.
+        private static boolean followsRegistration(CommitCheck original, CommitCheck fresh) {
+            var pending = original.getPendingWrites();
+            var current = fresh.getPendingWrites();
+            var sealed = original.getPrecommitted();
+            if (!pending.keySet().equals(current.keySet()) || !sealed.equals(fresh.getPrecommitted())
+                    || !sealed.equals(original.getProbes().keySet()) || !sealed.equals(fresh.getProbes().keySet())
+                    || !canVerifyPrefix(original) || !canVerifyPrefix(fresh)) {
+                return false;
+            }
+            for (long id : sealed) {
+                if (pending.get(id) != Status.BE_UNVERIFIED || !sameProbe(original, fresh, id)) {
+                    return false;
+                }
+            }
+            boolean registered = false;
+            for (var entry : pending.entrySet()) {
+                Status next = current.get(entry.getKey());
+                if (entry.getValue() != next) {
+                    if (registered || entry.getValue() != Status.MAY_JOIN || next != Status.COLLECTING) {
+                        return false;
+                    }
+                    registered = true;
+                }
+            }
+            return registered;
+        }
+
         private static boolean samePendingTail(CommitCheck original, CommitCheck fresh, boolean delayed) {
             var pending = original.getPendingWrites();
             if (!pending.equals(fresh.getPendingWrites())
@@ -3561,11 +3590,12 @@ public final class ChangelogPreparation {
                 // Only a newly visible suffix can replace the transient generation.
                 // A stale intent, a rollback or a generation change alone cannot.
                 if (unpublished != null) {
-                    // Commit and publication are different generations. When the collecting
-                    // writer acquired a version, spend only the remainder of the same wait
-                    // budget. Do not read a receipt or count this as a visible extension.
-                    if (unpublished.collecting == null && interrupted == null && delayed && newerCommit
-                            && observed.followsCommitOf(unpublished.sample)
+                    // Registration or commit can precede publication. Follow at most one
+                    // such transition within the remaining budget. Neither is evidence
+                    // of a visible extension, and both samples must be superseded.
+                    if (unpublished.collecting == null && interrupted == null
+                            && ((delayed && newerCommit && observed.followsCommitOf(unpublished.sample))
+                                    || (!delayed && !newerCommit && followsRegistration(unpublished.sample, fresh)))
                             && publicationChanged(env, table, job, epoch, fresh, tailReads)) {
                         observed.collecting = unpublished.sample;
                         observed.publicationReads = tailReads;
