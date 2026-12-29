@@ -1644,7 +1644,22 @@ public final class ChangelogPreparation {
         private final Set<String> rowsets = new HashSet<>();
         private boolean rereading;
         private boolean interrupted;
-        private boolean publicationChanged;
+        // Only a hint for the private tail. Both generations must be
+        // superseded before any later snapshot can supply evidence.
+        private CatchUpReads publicationReads;
+        private CommitCheck collecting;
+
+        private boolean followsCommitOf(CommitCheck prior) {
+            for (var entry : prior.getPendingWrites().entrySet()) {
+                long id = entry.getKey();
+                if ((entry.getValue() == Status.COLLECTING || entry.getValue() == Status.MAY_JOIN)
+                        && sample.getPendingWrites().get(id) == Status.BE_UNVERIFIED
+                        && !sample.isPrecommitted(id) && sample.getProbes().containsKey(id)) {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         private SealedStreams(CommitCheck sample) {
             this.sample = sample;
@@ -2808,7 +2823,7 @@ public final class ChangelogPreparation {
                 CommitCheck fresh;
                 Verification extension;
                 CommitCheck interrupted = null;
-                CommitCheck unpublished = null;
+                SealedStreams unpublished = null;
                 while (true) {
                     // When confirmed suffixes converge, the last one or two
                     // writers can overtake a long scan even as it converges. Keep the original
@@ -2826,9 +2841,9 @@ public final class ChangelogPreparation {
                     extension = ready.extend(env, table, job, epoch, finalCheck, observed, interrupted,
                             unpublished, !yieldedForPublication, inspectedThrough, targets, confirmed, evidence,
                             endpoints, sender);
-                    if (observed.publicationChanged) {
+                    if (observed.publicationReads != null) {
                         // Spend a refresh, never a second visit or a repeated inspection of a receipt.
-                        unpublished = fresh;
+                        unpublished = observed;
                         yieldedForPublication = true;
                         continue;
                     }
@@ -3281,20 +3296,23 @@ public final class ChangelogPreparation {
 
         private Verification extend(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
                 CommitCheck original, SealedStreams observed, CommitCheck interrupted,
-                CommitCheck unpublished, boolean canYield, Map<Long, Long> previous, Map<Long, CatchUpTarget> targets,
+                SealedStreams unpublished, boolean canYield, Map<Long, Long> previous,
+                Map<Long, CatchUpTarget> targets,
                 Map<Long, Long> confirmed, ChangelogInspection.Evidence evidence,
                 Map<Long, BooleanSupplier> endpoints, ChangelogStagedSchema.PairSender sender)
                 throws AnalysisException {
             // New writers may already be collecting while the previous tail becomes
             // visible. Derive that tail privately, never treating it as a stable cut.
             CommitCheck fresh = observed.sample;
-            if (fresh == original || fresh == unpublished) {
+            if (fresh == original || (unpublished != null
+                    && (fresh == unpublished.sample || fresh == unpublished.collecting))) {
                 return null;
             }
             // The source window is still private. A writer between sampling and the local
             // snapshot shares the tail's existing read budget. Never retry an RPC
             // or the final admission. No lock is held during backoff.
-            CatchUpReads tailReads = new CatchUpReads(table);
+            CatchUpReads tailReads = unpublished == null
+                    ? new CatchUpReads(table) : unpublished.publicationReads;
             Map<Long, CatchUpTarget> latest;
             while (true) {
                 if (!tailReads.sample(env, table, job, epoch, fresh)) {
@@ -3311,7 +3329,9 @@ public final class ChangelogPreparation {
                             || env.getGlobalTransactionMgr().recheckChangelogCommits(table, original)
                                     != CommitStatus.CHANGED
                             || (unpublished != null && env.getGlobalTransactionMgr()
-                                    .recheckChangelogCommits(table, unpublished) != CommitStatus.CHANGED)
+                                    .recheckChangelogCommits(table, unpublished.sample) != CommitStatus.CHANGED)
+                            || (unpublished != null && unpublished.collecting != null && env.getGlobalTransactionMgr()
+                                    .recheckChangelogCommits(table, unpublished.collecting) != CommitStatus.CHANGED)
                             || (interrupted != null && env.getGlobalTransactionMgr()
                                     .recheckChangelogCommits(table, interrupted) != CommitStatus.CHANGED)) {
                         return null;
@@ -3353,12 +3373,23 @@ public final class ChangelogPreparation {
                 // Only a newly visible suffix can replace the transient generation.
                 // A stale intent, a rollback or a generation change alone cannot.
                 if (unpublished != null) {
+                    // Commit and publication are different generations. When the collecting
+                    // writer acquired a version, spend only the remainder of the same wait
+                    // budget. Do not read a receipt or count this as a visible extension.
+                    if (unpublished.collecting == null && interrupted == null && delayed && newerCommit
+                            && observed.followsCommitOf(unpublished.sample)
+                            && publicationChanged(env, table, job, epoch, fresh, tailReads)) {
+                        observed.collecting = unpublished.sample;
+                        observed.publicationReads = tailReads;
+                    }
                     return null;
                 }
                 if (canYield && interrupted == null && !ordered.isEmpty()
                         && (delayed || fresh.getPendingWrites().containsValue(Status.COLLECTING)
                                 || fresh.getPendingWrites().containsValue(Status.MAY_JOIN))) {
-                    observed.publicationChanged = publicationChanged(env, table, job, epoch, fresh, tailReads);
+                    if (publicationChanged(env, table, job, epoch, fresh, tailReads)) {
+                        observed.publicationReads = tailReads;
+                    }
                     return null;
                 }
             }

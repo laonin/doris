@@ -9698,6 +9698,121 @@ class ChangelogStagedSchemaTest {
         verifyPublishedWriter(ChangelogWritePlan.Status.COLLECTING);
     }
 
+    private EventPass publishInTwoSteps(ChangelogWritePlan.Status state, boolean sameWriter,
+            boolean publish, boolean revoke) throws Exception {
+        EventPass pass = completedTwoPages();
+        var manager = pass.env.getGlobalTransactionMgr();
+        var collecting = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var committing = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var visible = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        long id = sameWriter ? 1172L : 1173L;
+        var extra = pass.published(id, Map.of(4L, 172L), 630);
+        Mockito.when(collecting.getPendingWrites()).thenReturn(Map.of(1172L, state));
+        Mockito.when(committing.getPendingWrites()).thenReturn(Map.of(id, ChangelogWritePlan.Status.BE_UNVERIFIED));
+        var probe = extra.getProbe();
+        Mockito.when(committing.getProbes()).thenReturn(Map.of(id, probe));
+        Mockito.when(visible.getPublished()).thenReturn(Map.of(id, extra));
+        int[] generation = {0};
+        int[] checks = {0, 0};
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenAnswer(call -> generation[0] == 0 ? ChangelogWritePlan.CommitStatus.BE_UNVERIFIED
+                        : ChangelogWritePlan.CommitStatus.CHANGED);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, collecting))
+                .thenAnswer(call -> ++checks[0] >= 3 ? ChangelogWritePlan.CommitStatus.CHANGED
+                        : ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, committing)).thenAnswer(call -> {
+            Assertions.assertTrue(++checks[1] <= 8);
+            return publish && checks[1] >= 3 ? ChangelogWritePlan.CommitStatus.CHANGED
+                    : ChangelogWritePlan.CommitStatus.PENDING_WRITES;
+        });
+        Mockito.when(manager.recheckChangelogCommits(pass.table, visible))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Mockito.when(manager.inspectChangelogCommits(pass.job)).thenAnswer(call -> {
+            if (generation[0] == 0) {
+                return pass.check;
+            }
+            if (generation[0] == 1) {
+                generation[0] = 2;
+                return collecting;
+            }
+            Assertions.assertTrue(checks[0] >= 3);
+            if (generation[0] == 2) {
+                generation[0] = 3;
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    commitBase(pass.table, 4, 172);
+                } finally {
+                    pass.table.writeUnlock();
+                }
+                return committing;
+            }
+            Assertions.assertTrue(sameWriter && publish && checks[1] >= 3,
+                    "unrelated or unpublished writer cannot spend another refresh");
+            if (generation[0] == 3) {
+                generation[0] = 4;
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    pass.manifests.put(id, extra);
+                    pass.table.getPartition(4).setVisibleVersionAndTime(172, 123465);
+                    if (revoke) {
+                        pass.manifests.remove(73L);
+                    }
+                } finally {
+                    pass.table.writeUnlock();
+                }
+            }
+            return visible;
+        });
+        pass.change = reply -> {
+            if (pass.calls.size() == 3) {
+                generation[0] = 1;
+            }
+        };
+        return pass;
+    }
+
+    @Test
+    void followCollectingWriterThroughCommitAndPublication() throws Exception {
+        for (var status : List.of(ChangelogWritePlan.Status.MAY_JOIN, ChangelogWritePlan.Status.COLLECTING)) {
+            EventPass pass = publishInTwoSteps(status, true, true, false);
+            pass.run(0);
+            var result = pass.recovery.lastObservation(pass.job);
+            Assertions.assertNotNull(result.activation, "lost the committed writer before visibility");
+            Assertions.assertEquals(Map.of(4L, 172L, 5L, 51L), result.activation.getCommitted());
+            Assertions.assertEquals(Map.of(4L, 630L, 5L, 500L), result.activation.getLastCommits());
+            Assertions.assertEquals(264, pass.calls.size());
+            Assertions.assertNotNull(result.prepareActivation());
+        }
+    }
+
+    @Test
+    void unrelatedPendingCommitCannotExtendThePublicationWait() throws Exception {
+        EventPass pass = publishInTwoSteps(ChangelogWritePlan.Status.COLLECTING, false, true, false);
+        pass.run(0);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        Assertions.assertEquals(262, pass.calls.size());
+    }
+
+    @Test
+    void publicationWaitCannotCertifyAnInvisibleVersion() throws Exception {
+        EventPass pass = publishInTwoSteps(ChangelogWritePlan.Status.MAY_JOIN, true, false, false);
+        pass.run(0);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        Assertions.assertEquals(262, pass.calls.size());
+    }
+
+    @Test
+    void twoStepPublicationMustRevalidateHeadAndEveryTailReceipt() throws Exception {
+        EventPass changed = publishInTwoSteps(ChangelogWritePlan.Status.COLLECTING, true, true, true);
+        changed.run(0);
+        Assertions.assertNull(changed.recovery.lastObservation(changed.job).activation);
+        EventPass lost = publishInTwoSteps(ChangelogWritePlan.Status.MAY_JOIN, true, true, false);
+        lost.loseReplyAt = 264;
+        lost.run(0);
+        Assertions.assertNull(lost.recovery.lastObservation(lost.job).activation);
+        Assertions.assertEquals(264, lost.calls.size(), "tail never reached the lost reply");
+    }
+
     @Test
     void publicationHintAloneCannotProveAnUnchangedTail() throws Exception {
         EventPass pass = transientWriter(ChangelogWritePlan.Status.COLLECTING, true, false, false);
