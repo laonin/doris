@@ -343,6 +343,9 @@ public final class ChangelogPublish {
         private final ActivationDecision installed;
         private final ChangelogPublish projection;
         private final Map<Long, Location> confirmed = new HashMap<>();
+        // A negative, authenticated response may prompt source inspection, never delivery.
+        // Discard the pins on the next attempt, even if nobody consumed them.
+        private final Map<Long, Location> declined = new HashMap<>();
         private boolean stale;
 
         private Retry(Env env, long epoch, Database db, OlapTable table, ActivationDecision installed,
@@ -405,6 +408,10 @@ public final class ChangelogPublish {
         // Sample only the next missing version on each partition. Replica versions
         // bound the search. They cannot certify that a staged rowset was materialized.
         private ChangelogSourceWindow nextHandoff() throws AnalysisException {
+            return nextHandoff(false);
+        }
+
+        private ChangelogSourceWindow nextHandoff(boolean fromDecision) throws AnalysisException {
             Map<Long, Long> after = new HashMap<>();
             Map<Long, Long> visible = new HashMap<>();
             for (Replica replica : projection.baseReplicas.values()) {
@@ -458,13 +465,24 @@ public final class ChangelogPublish {
                     // Bound it to this snapshot: never consume the invisible leg, or let a
                     // busy partition stall unrelated visible events merely by reporting early.
                     visible.put(id, high);
-                    after.merge(id, Math.min(version, high), Math::min);
+                    if (fromDecision) {
+                        long cut = installed.getCommitted().getOrDefault(id, -1L);
+                        if (cut < 0 || high < cut || replica.continuousThrough != cut) {
+                            return null;
+                        }
+                        after.put(id, cut);
+                    } else {
+                        after.merge(id, Math.min(version, high), Math::min);
+                    }
                 } finally {
                     table.readUnlock();
                 }
             }
             if (after.equals(visible)) {
                 return null;
+            }
+            if (fromDecision) {
+                return ChangelogSourceWindow.forPendingInspection(installed, visible);
             }
             // A later native dual write is not in the staged-source index. Do not
             // scan across it or mistake its success for a receipt for the gap.
@@ -553,6 +571,119 @@ public final class ChangelogPublish {
                 }
             }
             return pending;
+        }
+
+        private boolean pinnedForInspection(Map<Long, Location> pins) {
+            return current() && pins.keySet().equals(projection.baseReplicas.keySet())
+                    && pins.entrySet().stream().allMatch(entry ->
+                            entry.getValue().matches(location(projection.baseReplicas.get(entry.getKey()))));
+        }
+
+        private void offerFirstEvent(GenericPool<BackendService.Client> pool, TransactionState state,
+                Published source, Map<Long, TChangelogInspectResult> reads, Map<Long, Location> pins,
+                ChangelogSourceWindow window, ChangelogSourceWindow.Batch observed)
+                throws AnalysisException, TException {
+            var job = installed.getPrepared();
+            var txns = env.getGlobalTransactionMgr();
+            long txn = state.getTransactionId();
+            var ids = new HashSet<String>();
+            reads.values().forEach(read -> ids.add(read.getRowsetId()));
+            for (var entry : reads.entrySet()) {
+                long id = entry.getKey();
+                if (confirmed.containsKey(id)) {
+                    continue;
+                }
+                // Transactions can expire and a prior replica may restart during an RPC.
+                // Rebuild both partition bounds without holding a lock across the callback.
+                var current = nextHandoff(true);
+                if (current == null || !window.getAfter().equals(current.getAfter())) {
+                    return;
+                }
+                var next = txns.readChangelogWindow(job, current);
+                if (!sameSource(next, txn, source) || !observed.samePredecessors(next)
+                        || txns.getTransactionState(projection.dbId, txn) != state
+                        || !ChangelogInspection.sameHandoff(source, state.getPublishedChangelogSource(job))
+                        || !pins.containsKey(id) || !pinnedForInspection(pins)) {
+                    return;
+                }
+                Replica replica = projection.baseReplicas.get(id);
+                var local = projectReplica(projection, replica, pins.get(id).endpoint(), epoch, id);
+                var expected = new TChangelogDeriveRequest().setSource(entry.getValue())
+                        .setPrefixVersion(local.getCommitted()).setLowerBound(local.getStartTso())
+                        .setEventTso(entry.getValue().getObserved().getCommitTso());
+                var result = ChangelogPreparation.deliverInstalled(env, pool, table, installed,
+                        state, expected, local);
+                if (!ChangelogInspection.matches(expected, result) || !ids.add(result.getEventRowsetId())) {
+                    return;
+                }
+            }
+        }
+
+        // The first staged transaction may already be visible on the base while the BE
+        // cannot publish a continuous pair yet. Read strictly from the journal cut. A
+        // later native write or a report ahead of the cut cannot supply a missing leg.
+        Handoff inspectBeforePublish(GenericPool<BackendService.Client> pool, long revisit) {
+            if (pool == null || declined.isEmpty()) {
+                return null;
+            }
+            Map<Long, Location> pins = new HashMap<>(confirmed);
+            pins.putAll(declined);
+            declined.clear();
+            if (!pinnedForInspection(pins)) {
+                return null;
+            }
+            try {
+                var window = nextHandoff(true);
+                if (window == null) {
+                    return null;
+                }
+                var txns = env.getGlobalTransactionMgr();
+                var job = installed.getPrepared();
+                var batch = txns.readChangelogWindow(job, window);
+                if (batch == null || batch.getOrdered().size() != 1) {
+                    return null;
+                }
+                var entry = batch.getOrdered().entrySet().iterator().next();
+                long txn = entry.getKey();
+                var source = entry.getValue();
+                var state = txns.getTransactionState(projection.dbId, txn);
+                if (state == null || source == null || source.isBaseOnly() || source.getProbe() == null
+                        || source.getCommitTso() < installed.getStartTso()
+                        || !ChangelogInspection.sameHandoff(source, state.getPublishedChangelogSource(job))
+                        || source.getProbe().getTargets().keySet().stream().allMatch(confirmed::containsKey)) {
+                    return null;
+                }
+                for (var leg : source.getVersions().entrySet()) {
+                    long id = leg.getKey();
+                    long cut = installed.getCommitted().getOrDefault(id, -1L);
+                    if (cut < 0 || !batch.follows(id, leg.getValue(), cut, source.getCommitTso())
+                            || leg.getValue() > window.getUpper().getOrDefault(id, -1L)
+                            || source.getCommitTso() <= installed.getLastCommits().getOrDefault(id, 0L)) {
+                        return null;
+                    }
+                }
+                var sender = ChangelogPreparation.client(env, pool).bind(table, job);
+                var reads = ChangelogInspection.inspectHandoff(job, txn, source, sender,
+                        () -> pinnedForInspection(pins) && txns.getTransactionState(projection.dbId, txn) == state);
+                var latest = reads == null ? null : nextHandoff(true);
+                var again = latest == null ? null : txns.readChangelogWindow(job, latest);
+                if (latest == null || !window.getAfter().equals(latest.getAfter())
+                        || !sameSource(again, txn, source) || !batch.samePredecessors(again)
+                        || txns.getTransactionState(projection.dbId, txn) != state
+                        || !ChangelogInspection.sameHandoff(source, state.getPublishedChangelogSource(job))
+                        || !pinnedForInspection(pins)) {
+                    return null;
+                }
+                // No negative PUBLISH response can authorize a write. A repeat observation
+                // schedules a separate derivation for the exact installed journal decision.
+                // Only a later PUBLISH and a continuous report can confirm the pair.
+                if (revisit == txn) {
+                    offerFirstEvent(pool, state, source, reads, pins, window, batch);
+                }
+                return new Handoff(job, txn, reads, false);
+            } catch (AnalysisException | TException unavailable) {
+                return null;
+            }
         }
 
         // A complete set of inspections is local to this visit. Never cache a source
@@ -689,6 +820,7 @@ public final class ChangelogPublish {
         }
 
         private Progress attempt(VerifiedTransport transport, RpcPublisher sender) {
+            declined.clear();
             if (!current()) {
                 return Progress.STALE;
             }
@@ -731,9 +863,12 @@ public final class ChangelogPublish {
                             : dispatch(sender, pin, outgoing);
                     if (reply != null && reply.epoch() == epoch && target.equals(reply.endpoint())
                             && expected.equals(reply.pair()) && reply.status() != null
-                            && reply.status().getStatusCode() == TStatusCode.OK
                             && pin.matches(location(replica)) && current()) {
-                        confirmed.put(id, pin);
+                        if (reply.status().getStatusCode() == TStatusCode.OK) {
+                            confirmed.put(id, pin);
+                        } else if (sender != null && reply.status().getStatusCode() == TStatusCode.ABORTED) {
+                            declined.put(id, pin);
+                        }
                     }
                 } catch (TException lost) {
                     // A timed out request may already be durable. Retry this same pair.

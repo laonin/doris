@@ -57,8 +57,11 @@ import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TStorageType;
+import org.apache.doris.thrift.TTablet;
 import org.apache.doris.thrift.TTabletInfo;
 
+import com.google.common.collect.ArrayListMultimap;
+import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.gson.JsonElement;
 import org.junit.jupiter.api.Assertions;
@@ -69,6 +72,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.util.AbstractList;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -206,6 +211,100 @@ class ChangelogTabletRegistryTest {
         Assertions.assertSame(job, table.getChangelogSwitchIntent());
         Assertions.assertFalse(table.hasChangelog());
         Assertions.assertNull(table.getPartition(4).getIndex(20));
+    }
+
+    private Tablet registerLiveCompanion() throws Exception {
+        var indexes = staged.buildCompanions(preparedTable, activation.getPrepared(), activation);
+        Tablet tablet = indexes.get(4L).getTablets().get(0);
+        registry.addTablet(tablet.getId(), new TabletMeta(1, 2, 4, 20, 1234, TStorageMedium.SSD, true));
+        registry.addReplica(tablet.getId(), tablet.getReplicaByBackendId(9));
+        return tablet;
+    }
+
+    private TTablet fullReport(long id, long replica, long path) {
+        TTablet report = new TTablet();
+        report.addToTabletInfos(new TTabletInfo().setTabletId(id).setReplicaId(replica).setPathHash(path)
+                .setPartitionId(4).setVersion(40).setSchemaHash(1234).setUsed(true));
+        return report;
+    }
+
+    private Set<Long> missingFromReport(Map<Long, TTablet> report) {
+        var missing = ArrayListMultimap.<Long, Long>create();
+        registry.tabletReport(9, report, Map.of(), new HashMap<>(), ArrayListMultimap.create(), missing,
+                new HashSet<>(), ArrayListMultimap.create(), new HashMap<>(), new HashMap<>(), HashMultimap.create(),
+                ArrayListMultimap.create(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+        return Set.copyOf(missing.values());
+    }
+
+    @Test
+    void reportCollectedDuringPreparationDoesNotImmediatelyLoseTheOnlyReplica() throws Exception {
+        Tablet companion = registerLiveCompanion();
+        var base = Map.of(104L, fullReport(104, 204, 309));
+        Assertions.assertTrue(missingFromReport(base).isEmpty(), "first full report omitted the staged companion");
+        Assertions.assertEquals(Set.of(companion.getId()), missingFromReport(base));
+    }
+
+    @Test
+    void firstPositiveReportMakesSubsequentLossActionable() throws Exception {
+        Tablet tablet = registerLiveCompanion();
+        var base = fullReport(104, 204, 309);
+        long id = tablet.getId();
+        Assertions.assertTrue(missingFromReport(Map.of(104L, base, id,
+                fullReport(id, tablet.getReplicaByBackendId(9).getId(), 309))).isEmpty());
+        Assertions.assertEquals(Set.of(id), missingFromReport(Map.of(104L, base)));
+    }
+
+    @Test
+    void missingBaseCannotDelayCompanionRecovery() throws Exception {
+        Tablet tablet = registerLiveCompanion();
+        Assertions.assertEquals(Set.of(tablet.getId()), missingFromReport(Map.of()));
+    }
+
+    @Test
+    void differentReplicaOnTheSamePathCannotDelayCompanionRecovery() throws Exception {
+        Tablet tablet = registerLiveCompanion();
+        var expected = Set.of(tablet.getId());
+        Assertions.assertEquals(expected, missingFromReport(Map.of(104L, fullReport(104, 999, 309))));
+        Assertions.assertEquals(expected, missingFromReport(Map.of(104L, fullReport(104, 204, 309))));
+    }
+
+    @Test
+    void differentDiskCannotDelayCompanionRecovery() throws Exception {
+        Tablet tablet = registerLiveCompanion();
+        Assertions.assertEquals(Set.of(tablet.getId()), missingFromReport(Map.of(104L, fullReport(104, 204, 310))));
+    }
+
+    @Test
+    void omittedCompanionCanReappearButCannotHideALaterLoss() throws Exception {
+        Tablet tablet = registerLiveCompanion();
+        long id = tablet.getId();
+        var base = fullReport(104, 204, 309);
+        Assertions.assertTrue(missingFromReport(Map.of(104L, base)).isEmpty());
+        Assertions.assertTrue(missingFromReport(Map.of(104L, base, id,
+                fullReport(id, tablet.getReplicaByBackendId(9).getId(), 309))).isEmpty());
+        Assertions.assertSame(tablet.getReplicaByBackendId(9), registry.getReplica(id, 9L));
+        Assertions.assertEquals(Set.of(id), missingFromReport(Map.of(104L, base)));
+    }
+
+    @Test
+    void unhealthyBaseCannotDelayRecovery() throws Exception {
+        Tablet tablet = registerLiveCompanion();
+        var base = fullReport(104, 204, 309);
+        base.getTabletInfos().get(0).setUsed(false);
+        Assertions.assertEquals(Set.of(tablet.getId()), missingFromReport(Map.of(104L, base)));
+    }
+
+    @Test
+    void replayedCompanionsRequireTheirFirstReport() throws Exception {
+        restored.writeLock();
+        try {
+            replay();
+        } finally {
+            restored.writeUnlock();
+        }
+        register();
+        Assertions.assertEquals(Set.of(companion(0).getId(), companion(1).getId()), missingFromReport(
+                Map.of(104L, fullReport(104, 204, 309), 105L, fullReport(105, 205, 309))));
     }
 
     @Test
@@ -682,6 +781,46 @@ class ChangelogTabletRegistryTest {
         Assertions.assertThrows(AnalysisException.class, this::register);
         Assertions.assertTrue(registry.getTabletMetaMap().isEmpty());
         Assertions.assertEquals(0, registry.getTabletNumByBackendId(9));
+    }
+
+    @Test
+    void delayedActivationCannotOverwriteReopenedBuckets() throws Exception {
+        reopenOriginalBuckets(false);
+        verifyDelayedActivation();
+    }
+
+    @Test
+    void delayedActivationCannotOverwriteReopenedBucketsAfterTwoImages() throws Exception {
+        reopenOriginalBuckets();
+        restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(restored), OlapTable.class);
+        verifyDelayedActivation();
+    }
+
+    private void verifyDelayedActivation() throws Exception {
+        ActivationDecision current = restored.captureChangelogActivation(103);
+        Assertions.assertNotNull(current);
+        Assertions.assertEquals(101, activation.getPeriodId());
+        Partition partition = restored.getPartition(4);
+        MaterializedIndex live = partition.getIndex(21);
+        List<Tablet> buckets = List.copyOf(live.getTablets());
+        Assertions.assertEquals(2, buckets.size());
+        restored.writeLock();
+        try {
+            Assertions.assertFalse((boolean) Deencapsulation.invoke(restored, "replayChangelogActivation", activation));
+            Assertions.assertTrue((boolean) Deencapsulation.invoke(restored, "replayChangelogActivation", current));
+        } finally {
+            restored.writeUnlock();
+        }
+        Assertions.assertSame(current, restored.captureChangelogActivation(103));
+        Assertions.assertNull(restored.captureChangelogActivation(101));
+        Assertions.assertEquals(103, restored.getChangelogPeriodId());
+        Assertions.assertSame(live, restored.getPartition(4).getIndex(21));
+        Assertions.assertNull(restored.getPartition(4).getIndex(20));
+        for (int i = 0; i < buckets.size(); i++) {
+            Assertions.assertSame(buckets.get(i), live.getTablets().get(i));
+            Assertions.assertEquals(buckets.get(i).getId(),
+                    partition.getBaseIndex().getTablets().get(i).getChangelogTabletId());
+        }
     }
 
     @Test

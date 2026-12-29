@@ -49,6 +49,7 @@ public final class ChangelogSourceWindow {
     private final long lastTso;
     private final Map<Long, Long> visibilityLimits;
     private final Map<Long, Long> installedCut;
+    private final boolean pendingInspection;
 
     private ChangelogSourceWindow(ChangelogSwitchInfo job, Map<Long, Long> after, Map<Long, Long> upper,
             long lastTso) {
@@ -57,6 +58,12 @@ public final class ChangelogSourceWindow {
 
     private ChangelogSourceWindow(ChangelogSwitchInfo job, Map<Long, Long> after, Map<Long, Long> upper,
             long lastTso, Map<Long, Long> visibilityLimits, Map<Long, Long> installedCut) {
+        this(job, after, upper, lastTso, visibilityLimits, installedCut, false);
+    }
+
+    private ChangelogSourceWindow(ChangelogSwitchInfo job, Map<Long, Long> after, Map<Long, Long> upper,
+            long lastTso, Map<Long, Long> visibilityLimits, Map<Long, Long> installedCut, boolean pendingInspection) {
+        this.pendingInspection = pendingInspection;
         this.installedCut = Map.copyOf(installedCut);
         this.visibilityLimits = Map.copyOf(visibilityLimits);
         this.job = job;
@@ -101,6 +108,27 @@ public final class ChangelogSourceWindow {
             }
         }
         return new ChangelogSourceWindow(window.job, window.after, window.upper, window.lastTso, Map.of(), cut);
+    }
+
+    // Inspect at most one ordinary mapped commit before the first delayed event.
+    // Keep the original journal frontier. An observation cannot advance a reader.
+    public static ChangelogSourceWindow forPendingInspection(ChangelogSwitchInfo.ActivationDecision decision,
+            Map<Long, Long> visible) throws AnalysisException {
+        var cut = decision.getCommitted();
+        var anchor = forHandoff(decision, cut, cut);
+        Map<Long, Long> high = new HashMap<>();
+        if (!cut.keySet().equals(visible.keySet())) {
+            throw new AnalysisException("Missing pending publication partition");
+        }
+        for (var leg : cut.entrySet()) {
+            long from = leg.getValue();
+            long current = visible.get(leg.getKey());
+            if (current < from) {
+                throw new AnalysisException("Pending publication precedes installed cut");
+            }
+            high.put(leg.getKey(), current - from > 2 ? from + 2 : current);
+        }
+        return new ChangelogSourceWindow(anchor.job, cut, high, anchor.lastTso, Map.of(), cut, true);
     }
 
     /** Extend a fully acknowledged range without moving the lower cut or resetting event order. */
@@ -153,14 +181,35 @@ public final class ChangelogSourceWindow {
     public static final class Batch {
         private final Map<Long, Published> ordered;
         private final ChangelogSourceWindow next;
+        private final Map<Long, Predecessor> preceding;
 
         private Batch(Map<Long, Published> ordered, ChangelogSourceWindow next) {
+            this(ordered, next, Map.of());
+        }
+
+        private Batch(Map<Long, Published> ordered, ChangelogSourceWindow next, Map<Long, Predecessor> preceding) {
+            this.preceding = Map.copyOf(preceding);
             this.ordered = Collections.unmodifiableMap(ordered);
             this.next = next;
         }
 
         public Map<Long, Published> getOrdered() {
             return ordered;
+        }
+
+        public boolean samePredecessors(Batch other) {
+            return other != null && preceding.keySet().equals(other.preceding.keySet())
+                    && preceding.entrySet().stream().allMatch(e -> {
+                        var old = e.getValue();
+                        var now = other.preceding.get(e.getKey());
+                        return old.state == now.state && old.txn == now.txn && old.tso == now.tso;
+                    });
+        }
+
+        public boolean follows(long partition, long version, long cut, long tso) {
+            var candidate = preceding.get(partition);
+            return version > cut && (candidate == null ? version - cut == 1
+                    : version - cut == 2 && candidate.tso < tso);
         }
 
         public ChangelogSourceWindow getNext() {
@@ -826,10 +875,89 @@ public final class ChangelogSourceWindow {
         return true;
     }
 
+    private record Predecessor(long txn, long tso, TransactionState state) {
+    }
+
+    // A native full-row sink has no staged slot. Inspect retained final states
+    // off the write path. Never infer an ordinary write from an empty index.
+    private Map<Long, Predecessor> predecessors(Index index, Map<Long, TransactionState> retained)
+            throws AnalysisException {
+        Set<Long> missing = new HashSet<>();
+        for (var e : after.entrySet()) {
+            long id = e.getKey();
+            if (upper.get(id) > e.getValue()
+                    && !index.slots.containsKey(new Key(job.getTableId(), id, e.getValue() + 1))) {
+                missing.add(id);
+            }
+        }
+        if (missing.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, Predecessor> result = new HashMap<>();
+        int budget = PAGE_SIZE * 32;
+        for (var entry : retained.entrySet()) {
+            if (--budget < 0) {
+                throw new AnalysisException("Pending native observation exceeded its bounded sample");
+            }
+            TransactionState state = entry.getValue();
+            var info = state.getIdToTableCommitInfos().get(job.getTableId());
+            if (info == null) {
+                continue;
+            }
+            for (var part : info.getIdToPartitionCommitInfo().entrySet()) {
+                long id = part.getKey();
+                var leg = part.getValue();
+                if (!missing.contains(id) || leg.getVersion() != after.get(id) + 1) {
+                    continue;
+                }
+                long tso = state.getCommitTSO();
+                long txn = state.getTransactionId();
+                if (txn <= 0 || entry.getKey() != txn || !state.matchesHandoffSink(job, TransactionStatus.VISIBLE)
+                        || state.hasDeferredChangelog() || state.hasStagedSource(job.getTableId())
+                        || state.getErrorReplicas() == null || !state.getErrorReplicas().isEmpty()
+                        || info.getTableId() != job.getTableId() || info.getCommitTSO() != tso
+                        || leg.isTempPartition() || leg.getPartitionId() != id || leg.getTso() != tso
+                        || tso <= lastTso || tso > TSOTimestamp.MAX_REAL_TSO || retained.get(txn) != state
+                        || result.putIfAbsent(id, new Predecessor(txn, tso, state)) != null) {
+                    throw new AnalysisException("Incomplete or ambiguous native predecessor");
+                }
+            }
+        }
+        if (!result.keySet().equals(missing)) {
+            throw new AnalysisException("Missing native predecessor");
+        }
+        return result;
+    }
+
+    private Batch inspectPending(Index index, Map<Long, TransactionState> retained) throws AnalysisException {
+        var preceding = predecessors(index, retained);
+        Map<Long, Long> head = new HashMap<>(after);
+        Map<Long, Long> limits = new HashMap<>(upper);
+        preceding.forEach((id, value) -> head.put(id, after.get(id) + 1));
+        limits.replaceAll((id, high) -> high.equals(head.get(id)) ? high : head.get(id) + 1);
+        var probe = new ChangelogSourceWindow(job, head, limits, lastTso, Map.of(), installedCut);
+        var result = probe.read(job, index, retained);
+        if (result.ordered.size() != 1) {
+            throw new AnalysisException("No unique delayed source");
+        }
+        var source = result.ordered.values().iterator().next();
+        for (var e : preceding.entrySet()) {
+            var prior = e.getValue();
+            if (prior.tso >= source.getCommitTso() || retained.get(prior.txn) != prior.state
+                    || index.slots.containsKey(new Key(job.getTableId(), e.getKey(), head.get(e.getKey())))) {
+                throw new AnalysisException("Native predecessor changed during inspection");
+            }
+        }
+        return new Batch(result.ordered, this, preceding);
+    }
+
     Batch read(ChangelogSwitchInfo current, Index index, Map<Long, TransactionState> retained)
             throws AnalysisException {
         if (current != job) {
             throw new AnalysisException("Stale changelog source window");
+        }
+        if (pendingInspection) {
+            return inspectPending(index, retained);
         }
         Map<Long, Long> through = new HashMap<>(after);
         TreeMap<Long, Set<Long>> heads = new TreeMap<>();

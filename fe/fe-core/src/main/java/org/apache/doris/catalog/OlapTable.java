@@ -862,13 +862,33 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         ChangelogSwitchInfo job = changelogSwitchIntent;
         ChangelogStagedSchema schema = ChangelogStagedSchema.restoreDescriptor(this, job);
         Map<Long, MaterializedIndex> indexes = schema.replayCompanions(this, job, decision);
-        if (!versionsMatchActivation(decision)) {
+        if (!versionsMatchActivation(decision)
+                || indexes.values().stream().anyMatch(this::reusesRetiredChangelogTablet)) {
             return false;
         }
         String snapshot = GsonUtils.GSON.toJson(getBaseIndexMeta());
         MaterializedIndexMeta base = newActivationBase(schema, snapshot);
         installChangelog(decision, schema, indexes, base, new ActivationColumns(base));
         return true;
+    }
+
+    // A delayed cleanup still names the previous tablets. Compare all retained
+    // periods, even after changing the partition layout or reloading an image.
+    private boolean reusesRetiredChangelogTablet(MaterializedIndex index) {
+        if (retiredChangelogs == null || retiredChangelogs.isEmpty()) {
+            return false;
+        }
+        for (var retired : retiredChangelogs.values()) {
+            if (retired == null || retired.replicas == null) {
+                return true;
+            }
+            for (Tablet tablet : index.getTablets()) {
+                if (retired.replicas.containsKey(tablet.getId())) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private boolean canInstallChangelog(ActivationDecision decision) {
@@ -1100,6 +1120,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                         || original != getBaseIndexMeta()
                         || !matchesActivationVersion(part, decision.getCommitted().get(entry.getKey()),
                                 decision.getStartTso())
+                        || reusesRetiredChangelogTablet(entry.getValue())
                         || !draft.registration.capture(job.getDbId(), this, part, entry.getValue(),
                                 schema.getChangelogIndex().getSchemaHash(), property.getStorageMedium(), remaining)) {
                     return null;
@@ -4480,25 +4501,114 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public ChangelogSwitchInfo captureStagedLsnIntent() {
-        if (!tryReadLock(0, TimeUnit.MILLISECONDS)) {
+        if (isWriteLockHeldByCurrentThread() || rwLock.getReadHoldCount() != 0) {
             return null;
         }
+        Env env = Env.getCurrentEnv();
+        long epoch = env.getEpoch();
+        ChangelogSwitchInfo installing = null;
+        // The BE can prime its first batch while PREPARED is being journaled. The reservation
+        // is never a grant. Only this background lookup may wait for the exact installed object.
+        // Never spend all six read probes on a single writer flush. Only the background
+        // allocator polls the ownership hint, outside the lock. Cap extra sleep at 96 ms
+        // per lookup (127 ms total). A hint cannot establish the job or authorize a range.
+        int pollsLeft = 24;
+        for (int delay = 1; !Thread.currentThread().isInterrupted(); delay *= 2) {
+            if (tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                try {
+                    if (!env.isMaster() || !env.isReady() || env.getEpoch() != epoch) {
+                        return null;
+                    }
+                    ChangelogSwitchInfo ready = stagedLsnIntentLocked();
+                    if (ready != null) {
+                        return installing == null || ready == installing ? ready : null;
+                    }
+                    ChangelogSwitchInfo pending = pendingChangelogIntent;
+                    if (pending == null || !pending.isAwaitingCut() || (installing != null && pending != installing)
+                            || changelogSwitchIntent == null
+                            || changelogSwitchIntent.getState() != ChangelogSwitchInfo.State.PREPARING) {
+                        return null;
+                    }
+                    installing = pending;
+                } finally {
+                    readUnlock();
+                }
+            } else {
+                while (pollsLeft > 0 && isWriteLocked()) {
+                    if (!env.isMaster() || !env.isReady() || env.getEpoch() != epoch
+                            || !pauseStagedLookup(4, 4)) {
+                        return null;
+                    }
+                    pollsLeft--;
+                }
+            }
+            if (!pauseStagedLookup(delay, 16)) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    // Only the prefetch RPC may back off, without a table lock or allocator monitor.
+    // A zero budget makes exactly one nonblocking attempt.
+    private boolean tryStagedSourceLock(int maxDelayMillis) {
+        for (int delay = 1; !Thread.currentThread().isInterrupted(); delay *= 2) {
+            if (tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                return true;
+            }
+            if (delay > maxDelayMillis) {
+                return false;
+            }
+            // The journal is already durable. Sleeping through a release here can
+            // leave the first unversioned stream without its range. Keep the same
+            // total delay budget, with at most one early read per long interval.
+            int remaining = delay;
+            while (remaining > 4) {
+                if (!pauseStagedLookup(4, maxDelayMillis)) {
+                    return false;
+                }
+                remaining -= 4;
+                if (!isWriteLocked() && !hasChangelogLockWaiters()) {
+                    if (tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                        return true;
+                    }
+                    // A stale hint cannot authorize a grant or exhaust the next interval.
+                    break;
+                }
+            }
+            if (!pauseStagedLookup(remaining, maxDelayMillis)) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static boolean pauseStagedLookup(int delayMillis, int maxDelayMillis) {
+        if (delayMillis > maxDelayMillis) {
+            return false;
+        }
         try {
-            return stagedLsnIntentLocked();
-        } finally {
-            readUnlock();
+            TimeUnit.MILLISECONDS.sleep(delayMillis);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 
-    private AutoIncrementGenerator currentLsnSource(Env env, ChangelogSwitchInfo job) {
+    private AutoIncrementGenerator currentLsnSource(Env env, ChangelogSwitchInfo job, boolean afterJournal) {
         Database db = env.getInternalCatalog().getDbNullable(job.getDbId());
         if (db == null || db.isDropped() || db.getTableNullable(job.getTableId()) != this) {
             return null;
         }
-        if (!tryReadLock(0, TimeUnit.MILLISECONDS)) {
+        if (!tryStagedSourceLock(afterJournal ? 128 : 0)) {
             return null;
         }
         try {
+            if (afterJournal && (env.getInternalCatalog().getDbNullable(job.getDbId()) != db
+                    || db.isDropped() || db.getTableNullable(job.getTableId()) != this)) {
+                return null;
+            }
             if (job != stagedLsnIntentLocked()
                     || job.getPlacement() == null || job.getPlacement().getMapping() == null
                     || job.getPlacement().getSourceIndexId() != getBaseIndexId() || hasChangelog()
@@ -4521,21 +4631,22 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             return null;
         }
         long epoch = env.getEpoch();
-        AutoIncrementGenerator generator = currentLsnSource(env, job);
+        AutoIncrementGenerator generator = currentLsnSource(env, job, false);
         if (generator == null) {
             return null;
         }
         Pair<Long, Long> range;
         synchronized (generator) {
             if (!env.isMaster() || !env.isReady() || env.getEpoch() != epoch
-                    || currentLsnSource(env, job) != generator) {
+                    || currentLsnSource(env, job, false) != generator) {
                 return null;
             }
             generator.setEditLog(env.getEditLog());
             range = generator.getAutoIncrementRange(Column.CHANGELOG_LSN_AUTO_INC_ID, count, -1);
         }
         return env.isMaster() && env.isReady() && env.getEpoch() == epoch
-                && currentLsnSource(env, job) == generator
+                && currentLsnSource(env, job, true) == generator
+                && env.isMaster() && env.isReady() && env.getEpoch() == epoch
                 ? range : null;
     }
 

@@ -460,16 +460,20 @@ public final class ChangelogStagedSchema {
 
     // The supplied ids must be reserved before acquiring the table lock.
     // No network calls, edit log waits or id allocation under the lock.
+    // A null result discards the entire scan. The caller must rewind the private ID range
+    // before retrying. No partial mapping has been journaled or sent to a backend.
     ChangelogSwitchInfo freezePlacement(OlapTable table, ChangelogSwitchInfo job, LongSupplier reservedIds)
             throws AnalysisException {
+        return freezePlacement(table, job, reservedIds, () -> false);
+    }
+
+    ChangelogSwitchInfo freezePlacement(OlapTable table, ChangelogSwitchInfo job, LongSupplier reservedIds,
+            BooleanSupplier retryPartition) throws AnalysisException {
         if (job.getPlacement() != null || reservedIds == null) {
             throw new AnalysisException("Cannot replace frozen changelog placement");
         }
-        Placement frozen = scanPlacement(table, job, reservedIds);
-        if (frozen == null) {
-            throw new AnalysisException("Changelog placement interrupted before reservation");
-        }
-        return job.withPlacement(frozen);
+        Placement frozen = scanPlacement(table, job, reservedIds, null, null, false, retryPartition);
+        return frozen == null ? null : job.withPlacement(frozen);
     }
 
     void verifyPlacement(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
@@ -534,7 +538,7 @@ public final class ChangelogStagedSchema {
     // this local map. The original locations are rechecked again before dispatch.
     private Placement scanPlacement(OlapTable table, ChangelogSwitchInfo job, LongSupplier reservedIds)
             throws AnalysisException {
-        return scanPlacement(table, job, reservedIds, null, null, false);
+        return scanPlacement(table, job, reservedIds, null, null, false, () -> false);
     }
 
     // Build the exact partition indexes needed for replay. Do not register tablets or
@@ -560,7 +564,8 @@ public final class ChangelogStagedSchema {
             throw new AnalysisException("Unrelated changelog activation");
         }
         Map<Long, List<Long>> buckets = new HashMap<>();
-        Placement current = scanPlacement(table, job, null, decision.getCommitted(), buckets, replay);
+        Placement current = scanPlacement(table, job, null, decision.getCommitted(), buckets, replay,
+                () -> false);
         if (current == null || !job.getPlacement().equals(current)) {
             throw new AnalysisException("Changelog placement or version changed before activation");
         }
@@ -579,6 +584,9 @@ public final class ChangelogStagedSchema {
             LocalReplica replica = new LocalReplica(pair.getReplicaId(), pair.getBackendId(),
                     Replica.ReplicaState.NORMAL, covered, hash);
             replica.setPathHash(pair.getPathHash());
+            if (!replay) {
+                replica.expectFirstCompanionReport(pair.getBaseTabletId(), entry.getKey());
+            }
             tablet.addReplica(replica, true);
         }
         Map<Long, MaterializedIndex> result = new HashMap<>();
@@ -604,7 +612,8 @@ public final class ChangelogStagedSchema {
     }
 
     private Placement scanPlacement(OlapTable table, ChangelogSwitchInfo job, LongSupplier reservedIds,
-            Map<Long, Long> committed, Map<Long, List<Long>> buckets, boolean replay) throws AnalysisException {
+            Map<Long, Long> committed, Map<Long, List<Long>> buckets, boolean replay, BooleanSupplier retryPartition)
+            throws AnalysisException {
         if (partitionVersions.isEmpty()) {
             throw new AnalysisException("No changelog partitions to scan");
         }
@@ -612,13 +621,21 @@ public final class ChangelogStagedSchema {
         PlacementScan scan = new PlacementScan(replay);
         for (long partitionId : partitionVersions.keySet()) {
             TCreateTabletReq template;
-            if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-                return null;
+            // An initial lock miss has consumed no ids or buckets in this partition.
+            // Keep fully encoded partitions private. Never resume a partially captured bucket,
+            // a live placement check, or an activation from a failed observation.
+            while (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                if (reservedIds == null || !retryPartition.getAsBoolean()) {
+                    return null;
+                }
             }
             try {
                 ChangelogSwitchInfo current = table.getChangelogSwitchIntent();
                 boolean conflict = reservedIds == null ? current != job : current != null && !current.isReleased();
                 if (conflict || table.hasPendingChangelogIntent() || table.isDropped) {
+                    if (reservedIds != null) {
+                        throw new AnalysisException("Changelog placement superseded before reservation");
+                    }
                     return null;
                 }
                 if (table.getState() != OlapTable.OlapTableState.NORMAL || !table.getAllTempPartitions().isEmpty()
@@ -632,7 +649,10 @@ public final class ChangelogStagedSchema {
                 }
                 List<Long> order = buckets == null ? null : new ArrayList<>();
                 template = capturePartition(table, job, partitionId, reservedIds, scan, order, !replay);
-                if (template == null || (!replay && table.hasChangelogLockWaiters())) {
+                // A private reservation has no further work under this lock. Hand it back
+                // immediately, but keep the completed partition. An interrupted bucket still
+                // discards the entire draft. Dispatch rechecks all placements independently.
+                if (template == null || (reservedIds == null && !replay && table.hasChangelogLockWaiters())) {
                     return null;
                 }
                 if (committed != null) {
@@ -846,16 +866,24 @@ public final class ChangelogStagedSchema {
     }
 
     static boolean isCurrent(Env env, OlapTable table, ChangelogSwitchInfo job) {
-        return matchesIntent(env, table, job, false);
+        return matchesIntent(env, table, job, false, () -> false);
     }
 
     static boolean canCleanup(Env env, OlapTable table, ChangelogSwitchInfo job) {
-        return matchesIntent(env, table, job, true);
+        return matchesIntent(env, table, job, true, () -> false);
     }
 
-    private static boolean matchesIntent(Env env, OlapTable table, ChangelogSwitchInfo job, boolean allowRecycled) {
-        if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-            return false;
+    static boolean isCurrentForCatchUp(Env env, OlapTable table, ChangelogSwitchInfo job,
+            BooleanSupplier retryRead) {
+        return matchesIntent(env, table, job, false, retryRead);
+    }
+
+    private static boolean matchesIntent(Env env, OlapTable table, ChangelogSwitchInfo job, boolean allowRecycled,
+            BooleanSupplier retryRead) {
+        while (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            if (!retryRead.getAsBoolean()) {
+                return false;
+            }
         }
         try {
             if (!env.isMaster() || !env.isReady() || table.getId() != job.getTableId()

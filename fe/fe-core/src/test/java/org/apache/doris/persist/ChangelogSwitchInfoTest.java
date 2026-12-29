@@ -81,6 +81,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 class ChangelogSwitchInfoTest {
     private static final long START = TSOTimestamp.composeRealTso(10000, 1);
@@ -196,6 +197,353 @@ class ChangelogSwitchInfoTest {
         Assertions.assertEquals(limit + 2, restored.reserveStagedChangelogLsns(env, prepared, 1).first);
         Assertions.assertFalse(restored.hasChangelog());
         Assertions.assertNull(restored.getAutoIncrementGenerator());
+    }
+
+    @Test
+    void firstPrefetchFollowsOnlyTheInstalledPreparation() throws Exception {
+        prefetchDuringInstallation("installed");
+    }
+
+    @Test
+    void firstPrefetchCannotSpendAnUnconfirmedReservation() throws Exception {
+        prefetchDuringInstallation("pending");
+    }
+
+    @Test
+    void firstPrefetchRejectsAReplacedReservation() throws Exception {
+        prefetchDuringInstallation("replaced");
+    }
+
+    @Test
+    void firstPrefetchCannotCrossAChangedTerm() throws Exception {
+        prefetchDuringInstallation("epoch");
+    }
+
+    @Test
+    void firstPrefetchRejectsAReleasedReservation() throws Exception {
+        prefetchDuringInstallation("released");
+    }
+
+    private void prefetchDuringInstallation(String outcome) throws Exception {
+        ChangelogSwitchInfo job = mapped(62);
+        env.replayChangelogSwitchIntent(job);
+        ChangelogSwitchInfo ready = job.prepared();
+        OlapTable live = Mockito.spy(table);
+        live.writeLock();
+        try {
+            Deencapsulation.invoke(live, "reserveChangelogIntent", ready);
+        } finally {
+            live.writeUnlock();
+        }
+        var probes = new AtomicInteger();
+        Mockito.doAnswer(call -> {
+            call.callRealMethod();
+            if (probes.incrementAndGet() == 1 && !outcome.equals("pending")) {
+                Assertions.assertTrue(live.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    if (outcome.equals("replaced")) {
+                        Deencapsulation.invoke(live, "releaseChangelogIntent", ready);
+                        ChangelogSwitchInfo other = job.prepared();
+                        Deencapsulation.invoke(live, "reserveChangelogIntent", other);
+                        Assertions.assertTrue((boolean) Deencapsulation.invoke(live,
+                                "applyChangelogSwitchIntent", other));
+                        Deencapsulation.invoke(live, "releaseChangelogIntent", other);
+                    } else {
+                        if (!outcome.equals("released")) {
+                            Assertions.assertTrue((boolean) Deencapsulation.invoke(live,
+                                    "applyChangelogSwitchIntent", ready));
+                        }
+                        Deencapsulation.invoke(live, "releaseChangelogIntent", ready);
+                    }
+                } finally {
+                    live.writeUnlock();
+                }
+                if (outcome.equals("epoch")) {
+                    Mockito.when(env.getEpoch()).thenReturn(9L);
+                }
+            }
+            return null;
+        }).when(live).readUnlock();
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            var observed = live.captureStagedLsnIntent();
+            if (outcome.equals("installed")) {
+                Assertions.assertSame(ready, observed, "first prefetch missed installed reservation");
+            } else {
+                Assertions.assertNull(observed);
+            }
+        }
+        Assertions.assertEquals(outcome.equals("pending") ? 6 : 2, probes.get());
+        Mockito.verify(log, Mockito.never()).logUpdateAutoIncrementId(Mockito.any());
+    }
+
+    @Test
+    void firstPrefetchSurvivesOneBusyFlush() throws Exception {
+        prefetchDuringFlush("released");
+    }
+
+    @Test
+    void firstPrefetchRechecksLockAfterStaleWriterHint() throws Exception {
+        prefetchDuringFlush("stale");
+    }
+
+    @Test
+    void firstPrefetchStopsPollingOnTermChange() throws Exception {
+        prefetchDuringFlush("term");
+    }
+
+    @Test
+    void firstPrefetchStopsPollingWhenWriterDoesNotLeave() throws Exception {
+        prefetchDuringFlush("persistent");
+    }
+
+    @Test
+    void firstPrefetchRejectsCancellationAtRelease() throws Exception {
+        prefetchDuringFlush("cancel");
+    }
+
+    private void prefetchDuringFlush(String outcome) throws Exception {
+        ChangelogSwitchInfo job = mapped(62);
+        env.replayChangelogSwitchIntent(job);
+        ChangelogSwitchInfo ready = job.prepared();
+        env.replayChangelogSwitchIntent(ready);
+        OlapTable live = Mockito.spy(table);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(live);
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(live);
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger hints = new AtomicInteger();
+        var writer = CompletableFuture.runAsync(() -> {
+            live.writeLock();
+            try {
+                held.countDown();
+                Assertions.assertTrue(release.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            } finally {
+                live.writeUnlock();
+            }
+        });
+        try {
+            Assertions.assertTrue(held.await(10, TimeUnit.SECONDS));
+            Mockito.doAnswer(call -> {
+                int probe = hints.incrementAndGet();
+                if (probe == 2 && outcome.equals("stale")) {
+                    return false;
+                }
+                if (probe == 3 && outcome.equals("term")) {
+                    Mockito.when(env.getEpoch()).thenReturn(9L);
+                }
+                if (probe == 7 && !outcome.equals("persistent")) {
+                    release.countDown();
+                    writer.get(10, TimeUnit.SECONDS);
+                    if (outcome.equals("cancel")) {
+                        env.replayChangelogSwitchIntent(ready.cancelled());
+                    }
+                }
+                return call.callRealMethod();
+            }).when(live).isWriteLocked();
+            try (MockedStatic<Env> current = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+                current.when(Env::getCurrentEnv).thenReturn(env);
+                var observed = live.captureStagedLsnIntent();
+                if (outcome.equals("released") || outcome.equals("stale")) {
+                    Assertions.assertSame(ready, observed, "writer flush consumed the first prefetch");
+                } else {
+                    Assertions.assertNull(observed);
+                }
+            }
+            int probes = switch (outcome) {
+                case "persistent" -> 6;
+                case "stale" -> 3;
+                case "term" -> 1;
+                default -> 2;
+            };
+            Mockito.verify(live, Mockito.times(probes)).tryReadLock(0, TimeUnit.MILLISECONDS);
+            if (outcome.equals("persistent")) {
+                Assertions.assertEquals(24, hints.get());
+            }
+            if (outcome.equals("term")) {
+                Assertions.assertEquals(3, hints.get());
+            }
+            if (outcome.equals("cancel")) {
+                Assertions.assertEquals(ChangelogSwitchInfo.State.CANCELLED, live.getChangelogSwitchIntent().getState());
+            }
+            Mockito.verify(log, Mockito.never()).logUpdateAutoIncrementId(Mockito.any());
+        } finally {
+            release.countDown();
+            writer.get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void speculativeLookupSurvivesAnOverlappingCommitBeforeAllocation() throws Exception {
+        ChangelogSwitchInfo job = mapped(60);
+        env.replayChangelogSwitchIntent(job);
+        ChangelogSwitchInfo ready = job.prepared();
+        env.replayChangelogSwitchIntent(ready);
+        OlapTable source = Mockito.spy(table);
+        Mockito.doReturn(false).doCallRealMethod().when(source).tryReadLock(0, TimeUnit.MILLISECONDS);
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            ChangelogSwitchInfo observed = source.captureStagedLsnIntent();
+            Assertions.assertNotNull(observed);
+            Assertions.assertSame(ready, observed);
+        }
+        Mockito.verify(source, Mockito.times(2)).tryReadLock(0, TimeUnit.MILLISECONDS);
+        Mockito.verify(log, Mockito.never()).logUpdateAutoIncrementId(Mockito.any());
+    }
+
+    @Test
+    void speculativeLookupDiscardsNewTermAndBoundsBusyReads() throws Exception {
+        ChangelogSwitchInfo job = mapped(61);
+        env.replayChangelogSwitchIntent(job);
+        env.replayChangelogSwitchIntent(job.prepared());
+        OlapTable changed = Mockito.spy(table);
+        OlapTable busy = Mockito.spy(table);
+        Mockito.doAnswer(call -> {
+            Mockito.when(env.getEpoch()).thenReturn(9L);
+            return false;
+        }).doCallRealMethod().when(changed).tryReadLock(0, TimeUnit.MILLISECONDS);
+        Mockito.doReturn(false).when(busy).tryReadLock(0, TimeUnit.MILLISECONDS);
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            Assertions.assertNull(changed.captureStagedLsnIntent());
+            Assertions.assertNull(busy.captureStagedLsnIntent());
+            Mockito.verify(changed, Mockito.times(2)).tryReadLock(0, TimeUnit.MILLISECONDS);
+            Mockito.verify(busy, Mockito.times(6)).tryReadLock(0, TimeUnit.MILLISECONDS);
+        }
+        Mockito.verify(log, Mockito.never()).logUpdateAutoIncrementId(Mockito.any());
+    }
+
+    @Test
+    void durableRangeRechecksBeforeTheNextLongBackoff() throws Exception {
+        recheckDurableRange("released");
+    }
+
+    @Test
+    void durableRangeIgnoresAStaleReleaseHint() throws Exception {
+        recheckDurableRange("stale");
+    }
+
+    @Test
+    void durableRangeCannotCrossTermsAtAnEarlyRecheck() throws Exception {
+        recheckDurableRange("term");
+    }
+
+    @Test
+    void durableRangeDoesNotSurviveCancellationAtAnEarlyRecheck() throws Exception {
+        recheckDurableRange("cancel");
+    }
+
+    @Test
+    void durableRangeDoesNotPollForever() throws Exception {
+        recheckDurableRange("held");
+    }
+
+    private void recheckDurableRange(String outcome) throws Exception {
+        Mockito.when(env.getEditLog()).thenReturn(log);
+        Mockito.when(env.getInternalCatalog().getDbNullable(1L)).thenReturn(db);
+        ChangelogSwitchInfo job = mapped(64);
+        env.replayChangelogSwitchIntent(job);
+        ChangelogSwitchInfo ready = job.prepared();
+        env.replayChangelogSwitchIntent(ready);
+        OlapTable live = Mockito.spy(table);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(live);
+        Mockito.when(db.getTableOrMetaException(2L, Table.TableType.OLAP)).thenReturn(live);
+        CountDownLatch durable = new CountDownLatch(1);
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger hints = new AtomicInteger();
+        var writer = CompletableFuture.runAsync(() -> {
+            try {
+                Assertions.assertTrue(durable.await(10, TimeUnit.SECONDS));
+                live.writeLock();
+                try {
+                    held.countDown();
+                    Assertions.assertTrue(release.await(10, TimeUnit.SECONDS));
+                } finally {
+                    live.writeUnlock();
+                }
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+        });
+        try {
+            Mockito.doAnswer(call -> {
+                durable.countDown();
+                Assertions.assertTrue(held.await(10, TimeUnit.SECONDS));
+                return null;
+            }).when(log).logUpdateAutoIncrementId(Mockito.any());
+            Mockito.doAnswer(call -> {
+                int poll = hints.incrementAndGet();
+                if (poll == 1 && outcome.equals("stale")) {
+                    return false;
+                }
+                if (poll == 6 && !outcome.equals("held")) {
+                    release.countDown();
+                    writer.get(10, TimeUnit.SECONDS);
+                    if (outcome.equals("term")) {
+                        Mockito.when(env.getEpoch()).thenReturn(9L);
+                    }
+                    if (outcome.equals("cancel")) {
+                        env.replayChangelogSwitchIntent(ready.cancelled());
+                    }
+                }
+                return call.callRealMethod();
+            }).when(live).isWriteLocked();
+            var range = live.reserveStagedChangelogLsns(env, ready, 7);
+            if (outcome.equals("released") || outcome.equals("stale")) {
+                Assertions.assertNotNull(range, "missed release after durable range");
+                Assertions.assertEquals(1L, range.first);
+                Assertions.assertEquals(8L, live.reserveStagedChangelogLsns(env, ready, 2).first);
+            } else {
+                Assertions.assertNull(range);
+            }
+            Assertions.assertEquals(outcome.equals("held") ? 57 : 6, hints.get());
+            Mockito.verify(log).logUpdateAutoIncrementId(Mockito.any());
+        } finally {
+            durable.countDown();
+            release.countDown();
+            writer.get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void journalledRangeSurvivesTransientReadContentionWithoutReallocation() throws Exception {
+        Mockito.when(env.getEditLog()).thenReturn(log);
+        Mockito.when(env.getInternalCatalog().getDbNullable(1L)).thenReturn(db);
+        ChangelogSwitchInfo job = mapped(53);
+        env.replayChangelogSwitchIntent(job);
+        ChangelogSwitchInfo ready = job.prepared();
+        env.replayChangelogSwitchIntent(ready);
+        OlapTable contended = Mockito.spy(table);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(contended);
+        Mockito.doCallRealMethod().doCallRealMethod().doReturn(false).doCallRealMethod()
+                .when(contended).tryReadLock(0, TimeUnit.MILLISECONDS);
+        var range = contended.reserveStagedChangelogLsns(env, ready, 5);
+        Assertions.assertNotNull(range);
+        Assertions.assertEquals(1L, range.first);
+        Assertions.assertEquals(6L, contended.reserveStagedChangelogLsns(env, ready, 3).first);
+        Mockito.verify(log).logUpdateAutoIncrementId(Mockito.any());
+    }
+
+    @Test
+    void leadershipChangeDuringContendedRangeCheckDiscardsReceipt() throws Exception {
+        Mockito.when(env.getEditLog()).thenReturn(log);
+        Mockito.when(env.getInternalCatalog().getDbNullable(1L)).thenReturn(db);
+        ChangelogSwitchInfo job = mapped(54);
+        env.replayChangelogSwitchIntent(job);
+        ChangelogSwitchInfo ready = job.prepared();
+        env.replayChangelogSwitchIntent(ready);
+        OlapTable contended = Mockito.spy(table);
+        Mockito.when(db.getTableNullable(2L)).thenReturn(contended);
+        Mockito.doCallRealMethod().doCallRealMethod().doAnswer(invocation -> {
+            Mockito.when(env.getEpoch()).thenReturn(2L);
+            return false;
+        }).doCallRealMethod().when(contended).tryReadLock(0, TimeUnit.MILLISECONDS);
+        Assertions.assertNull(contended.reserveStagedChangelogLsns(env, ready, 5));
+        Assertions.assertEquals(6L, contended.reserveStagedChangelogLsns(env, ready, 3).first);
+        Mockito.verify(log).logUpdateAutoIncrementId(Mockito.any());
     }
 
     @Test

@@ -47,6 +47,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.MetaNotFoundException;
+import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.journal.JournalEntity;
@@ -112,8 +113,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -684,6 +690,87 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void discardedSchemaPoolTaskCannotStrandRecovery() throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        var job = startCleanupJob(env, table);
+        var recovery = new ChangelogPreparation.Recovery();
+        var pool = ThreadPoolManager.newDaemonCacheThreadPool(1, "changelog-saturated", false);
+        var occupied = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var sent = new HashSet<Long>();
+        ChangelogStagedSchema.PairSender sender = (id, request) -> {
+            Assertions.assertEquals(TChangelogPairAction.PREPARE, request.getAction());
+            Assertions.assertTrue(sent.add(request.getBaseReplicaId()));
+            return new TStatus(TStatusCode.OK);
+        };
+        try {
+            var running = pool.submit(() -> {
+                occupied.countDown();
+                release.await();
+                return null;
+            });
+            Assertions.assertTrue(occupied.await(10, TimeUnit.SECONDS));
+            recovery.schedule(env, pool, sender);
+            Assertions.assertTrue(sent.isEmpty());
+            Assertions.assertSame(job, table.getChangelogSwitchIntent());
+            release.countDown();
+            running.get(10, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            Assertions.assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertTrue(table.getChangelogSwitchIntent().isAwaitingCut());
+        Assertions.assertEquals(job.getPlacement().getPairs().keySet(), sent);
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void activeSchemaPoolWorkerStillOwnsTheOnlyRecoveryPass() throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        var job = startCleanupJob(env, table);
+        var recovery = new ChangelogPreparation.Recovery();
+        var pool = ThreadPoolManager.newDaemonCacheThreadPool(2, "changelog-running", false);
+        var sent = new AtomicLong();
+        var nested = new AtomicLong();
+        try {
+            recovery.schedule(env, pool, (id, request) -> {
+                sent.incrementAndGet();
+                recovery.schedule(env, Runnable::run, (otherId, otherRequest) -> {
+                    nested.incrementAndGet();
+                    return new TStatus(TStatusCode.OK);
+                });
+                return new TStatus(TStatusCode.OK);
+            });
+        } finally {
+            pool.shutdown();
+            Assertions.assertTrue(pool.awaitTermination(15, TimeUnit.SECONDS));
+        }
+        Assertions.assertEquals(0, nested.get());
+        Assertions.assertEquals(job.getPlacement().getPairs().size(), sent.get());
+        Assertions.assertTrue(table.getChangelogSwitchIntent().isAwaitingCut());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void queuedRecoveryStillRetriesAfterExplicitRejection() throws Exception {
+        OlapTable table = existingTable();
+        Env env = journalLeader(table, new ArrayList<>());
+        startCleanupJob(env, table);
+        var recovery = new ChangelogPreparation.Recovery();
+        ChangelogStagedSchema.PairSender sender = (id, request) -> new TStatus(TStatusCode.OK);
+        recovery.schedule(env, task -> {
+            throw new RejectedExecutionException("test");
+        }, sender);
+        recovery.schedule(env, Runnable::run, sender);
+        Assertions.assertTrue(table.getChangelogSwitchIntent().isAwaitingCut());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
     void discoversImageWorkOnceAndDoesNotOverlapRecoveryPasses() throws Exception {
         OlapTable table = existingTable();
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
@@ -805,6 +892,100 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(3, callbacks.stream().map(TChangelogReplicaLookup::getDispatchId).distinct().count());
         Assertions.assertEquals(1, journal.size());
         Assertions.assertEquals(GsonUtils.GSON.toJsonTree(job), GsonUtils.GSON.toJsonTree(journal.get(0)));
+        Assertions.assertFalse(request.isSetDispatchId());
+    }
+
+    @Test
+    void frozenPrefixLookupSurvivesAShortWriterWithoutRepeatingTheRpc() throws Exception {
+        contendOnFrozenPair(true, false, 1, false);
+    }
+
+    @Test
+    void frozenPrefixReplySurvivesThreeBusyReadsWithoutRepeatingTheRpc() throws Exception {
+        contendOnFrozenPair(true, true, 3, false);
+    }
+
+    @Test
+    void frozenPrefixLookupYieldsAfterThreeBackoffs() throws Exception {
+        contendOnFrozenPair(true, false, 5, false);
+    }
+
+    @Test
+    void frozenPrefixLookupCannotCrossALeaderChange() throws Exception {
+        contendOnFrozenPair(true, false, 2, true);
+    }
+
+    @Test
+    void initialPreparationStillYieldsToTheFirstWriter() throws Exception {
+        contendOnFrozenPair(false, false, 2, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void contendOnFrozenPair(boolean frozen, boolean after, int collisions, boolean stepDown)
+            throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        Env env = journalLeader(table, new ArrayList<>());
+        var job = startCleanupJob(env, table);
+        var request = ChangelogStagedSchema.requestFor(job, 409L);
+        if (frozen) {
+            confirmPreparation(env, table, job);
+            var prepared = table.getChangelogSwitchIntent();
+            Assertions.assertTrue(env.recordChangelogCut(prepared.withFrozenCut(500L, job.getPartitionVersions()),
+                    env.getGlobalTransactionMgr().inspectChangelogCommits(prepared)));
+            request.setAction(TChangelogPairAction.CATCH_UP).setCatchUpVersion(request.getCompanion().getVersion());
+        }
+        Backend node = cleanupBackend(9, 11);
+        var cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(node);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        var client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any())).thenReturn(client);
+        var sender = ChangelogPreparation.client(env, pool).bind(table, table.getChangelogSwitchIntent());
+        long epoch = env.getEpoch();
+        AtomicBoolean armed = new AtomicBoolean();
+        AtomicLong misses = new AtomicLong();
+        AtomicLong grants = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if (armed.get() && misses.get() < collisions) {
+                try (PendingWrite writer = new PendingWrite()) {
+                    writer.begin(table);
+                    Assertions.assertFalse((boolean) call.callRealMethod());
+                    if (misses.incrementAndGet() == collisions && stepDown) {
+                        Mockito.when(env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                    return false;
+                }
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
+            TChangelogPairRequest wire = call.getArgument(0);
+            var ask = lookupFor(node, wire);
+            var peer = new TNetworkAddress(node.getHost(), 45000);
+            armed.set(!after);
+            var grant = ChangelogPreparation.lookupPreparation(peer, ask);
+            if (grant.isSetDispatchId()) {
+                Assertions.assertEquals(ask.getDispatchId(), grant.getDispatchId());
+                Assertions.assertEquals(request.getAction().getValue(), grant.getAction());
+                Assertions.assertFalse(ChangelogPreparation.lookupPreparation(peer, ask).isSetDispatchId());
+                grants.incrementAndGet();
+            }
+            armed.set(after);
+            return new TStatus(TStatusCode.OK);
+        });
+        boolean success = frozen && collisions <= 3 && !stepDown;
+        try {
+            Assertions.assertEquals(TStatusCode.OK, sender.send(9L, request).getStatusCode());
+            Assertions.assertTrue(success);
+        } catch (TException deferred) {
+            Assertions.assertEquals("Unconfirmed changelog dispatch", deferred.getMessage());
+            Assertions.assertEquals(success ? 1 : 0, grants.get());
+            Assertions.assertFalse(success);
+        }
+        Assertions.assertEquals(success ? 1 : 0, grants.get());
+        Assertions.assertEquals(frozen ? Math.min(collisions, 4) : 1, misses.get());
+        Mockito.verify(client).switchChangelogPair(Mockito.any());
         Assertions.assertFalse(request.isSetDispatchId());
     }
 
@@ -1356,6 +1537,190 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void mixedCutYieldsOnlyRecoveryBeforeTheFirstPendingRead() throws Exception {
+        exerciseMixedCut(false, false, false);
+    }
+
+    @Test
+    void mixedCutDeferralsHaveAFiniteBudget() throws Exception {
+        exerciseMixedCut(true, false, false);
+    }
+
+    @Test
+    void mixedCutPreferenceDoesNotCrossLeaderTerms() throws Exception {
+        exerciseMixedCut(true, true, false);
+    }
+
+    @Test
+    void mixedCutCannotUseAnOldWriterSample() throws Exception {
+        exerciseMixedCut(false, false, true);
+    }
+
+    private void exerciseMixedCut(boolean overlap, boolean newTerm, boolean lost) throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        var job = confirmPreparation(env, table, startCleanupJob(env, table));
+        var manager = env.getGlobalTransactionMgr();
+        var check = manager.inspectChangelogCommits(job);
+        var sealed = pendingProbe(job, 73, 4);
+        var state = ChangelogWritePlan.Status.BE_UNVERIFIED;
+        Mockito.when(check.getPrecommitted()).thenReturn(Set.of(73L));
+        Mockito.when(check.getPendingWrites()).thenReturn(Map.of(73L, state, 74L, ChangelogWritePlan.Status.COLLECTING));
+        Mockito.when(check.getProbes()).thenReturn(Map.of(73L, sealed));
+        Mockito.when(env.getEpoch()).thenReturn(3L);
+        Mockito.when(env.getTSOService().tryChangelogLowerBound(env)).thenReturn(-1L);
+        var recovery = new ChangelogPreparation.Recovery();
+        var seen = new ArrayList<Long>();
+        var observer = new ChangelogStagedSchema.PairSender() {
+            @Override
+            public TStatus send(long id, TChangelogPairRequest request) {
+                return Assertions.fail("the clock cannot authorize a cut");
+            }
+
+            @Override
+            public TChangelogInspectResult inspect(TChangelogInspectRequest request) {
+                Assertions.assertTrue(request.isVerifyPendingLsns());
+                Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                table.writeUnlock();
+                seen.add(request.getBaseReplicaId());
+                return sourceReply(request);
+            }
+        };
+        for (int round = 0; round < (overlap ? 4 : 1); round++) {
+            recovery.schedule(env, Runnable::run, observer);
+            Assertions.assertEquals(0, seen.size());
+            Assertions.assertSame(job, table.getChangelogSwitchIntent());
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            table.writeUnlock();
+        }
+        Mockito.verify(env.getTSOService(), Mockito.never()).tryChangelogLowerBound(env);
+        if (newTerm) {
+            Mockito.when(env.getEpoch()).thenReturn(4L);
+            recovery.schedule(env, Runnable::run, observer);
+            Assertions.assertTrue(seen.isEmpty());
+        }
+        if (!overlap || newTerm) {
+            Mockito.when(check.getPendingWrites()).thenReturn(Map.of(73L, state));
+        }
+        if (lost) {
+            Mockito.when(check.canFreeze(job, manager)).thenReturn(false);
+            recovery.schedule(env, Runnable::run, observer);
+            Assertions.assertTrue(seen.isEmpty());
+            Mockito.verify(env.getTSOService(), Mockito.never()).tryChangelogLowerBound(env);
+            Mockito.when(check.canFreeze(job, manager)).thenReturn(true);
+        }
+        recovery.schedule(env, Runnable::run, observer);
+        Assertions.assertEquals(sealed.getTargets().size(), seen.size());
+        Assertions.assertEquals(sealed.getTargets().keySet(), Set.copyOf(seen));
+        Mockito.verify(env.getTSOService()).tryChangelogLowerBound(env);
+        Assertions.assertTrue(job.isAwaitingCut());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void firstPendingPairOverlapsBeforeTheClockSample() throws Exception {
+        checkFirstPendingPair("ok");
+    }
+
+    @Test
+    void firstPendingPairDrainsALostReadBeforeReturning() throws Exception {
+        checkFirstPendingPair("lost");
+    }
+
+    @Test
+    void firstPendingPairRejectsAChangedWriter() throws Exception {
+        checkFirstPendingPair("changed");
+    }
+
+    @Test
+    void firstPendingPairRejectsALostEcho() throws Exception {
+        checkFirstPendingPair("echo");
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkFirstPendingPair(String mode) throws Exception {
+        OlapTable table = existingTable();
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        var job = confirmPreparation(env, table, startCleanupJob(env, table));
+        var manager = env.getGlobalTransactionMgr();
+        var sample = manager.inspectChangelogCommits(job);
+        var probe = pendingProbe(job, 73, 4);
+        Mockito.when(probe.getTargets()).thenReturn(new HashMap<>(job.getPlacement().getPairs()));
+        Mockito.when(sample.getProbes()).thenReturn(Map.of(73L, probe));
+        Mockito.when(sample.getPendingWrites()).thenReturn(Map.of(73L, ChangelogWritePlan.Status.BE_UNVERIFIED));
+        Mockito.when(sample.getPrecommitted()).thenReturn(Set.of(73L));
+        AtomicBoolean live = new AtomicBoolean(true);
+        Mockito.when(sample.canFreeze(job, manager)).thenAnswer(call -> live.get());
+        Mockito.when(env.getEpoch()).thenReturn(3L);
+        var cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(env.getClusterInfo()).thenReturn(cluster);
+        for (long id : List.of(9L, 10L)) {
+            Backend node = cleanupBackend(id, id + 2);
+            Mockito.when(cluster.getBackend(id)).thenReturn(node);
+        }
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        var client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        var first = new CountDownLatch(2);
+        var active = new AtomicLong();
+        var overlap = new AtomicBoolean(true);
+        var seen = java.util.concurrent.ConcurrentHashMap.<Long>newKeySet();
+        Mockito.when(env.getTSOService().tryChangelogLowerBound(env)).thenAnswer(call -> {
+            Assertions.assertEquals(0, active.get());
+            Assertions.assertEquals(job.getPlacement().getPairs().keySet(), seen);
+            return -1L;
+        });
+        Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
+            TChangelogInspectRequest wire = call.getArgument(0);
+            Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+            var peer = new TNetworkAddress(cluster.getBackend(wire.getBackendId()).getHost(), 50233);
+            var grant = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
+            Assertions.assertEquals(wire, grant.getInspection());
+            Assertions.assertTrue(wire.isVerifyPendingLsns());
+            Assertions.assertTrue(seen.add(wire.getBaseReplicaId()));
+            var clean = wire.deepCopy();
+            clean.unsetDispatch();
+            active.incrementAndGet();
+            try {
+                if (wire.getBackendId() == 9) {
+                    first.countDown();
+                    if (!first.await(3, TimeUnit.SECONDS)) {
+                        overlap.set(false);
+                    }
+                    if (wire.getPartitionId() == 4) {
+                        if (mode.equals("lost")) {
+                            throw new TException("lost preliminary LSN response");
+                        }
+                        if (mode.equals("changed")) {
+                            live.set(false);
+                        }
+                        if (mode.equals("echo")) {
+                            clean.unsetVerifyPendingLsns();
+                        }
+                    }
+                }
+                return sourceReply(clean);
+            } finally {
+                active.decrementAndGet();
+            }
+        });
+        ChangelogPreparation.resume(env, table, ChangelogPreparation.client(env, pool));
+        Assertions.assertTrue(overlap.get());
+        Assertions.assertEquals(0, active.get());
+        Assertions.assertEquals(0, first.getCount());
+        boolean complete = mode.equals("ok");
+        Assertions.assertEquals(complete ? job.getPlacement().getPairs().keySet() : Set.of(409L, 509L), seen);
+        Mockito.verify(env.getTSOService(), Mockito.times(complete ? 1 : 0)).tryChangelogLowerBound(env);
+        Assertions.assertSame(job, table.getChangelogSwitchIntent());
+        Assertions.assertTrue(job.isAwaitingCut());
+        Assertions.assertEquals(2, journal.size());
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void precommittedLsnsRequireEveryEchoBeforeClockAndCut() throws Exception {
         OlapTable table = existingTable();
@@ -1469,9 +1834,44 @@ class ChangelogStagedSchemaTest {
         verifySealedDispatch(false, false);
     }
 
-    @SuppressWarnings("unchecked")
+    @Test
+    void sealedLookupSurvivesThreeUnrelatedBusyReads() throws Exception {
+        verifySealedDispatch(false, false, false, 3, false, false);
+    }
+
+    @Test
+    void sealedReplySurvivesThreeUnrelatedBusyReads() throws Exception {
+        verifySealedDispatch(false, false, true, 3, false, false);
+    }
+
+    @Test
+    void sealedLookupStopsWhenWriterChangesDuringBackoff() throws Exception {
+        verifySealedDispatch(false, false, false, 2, true, false);
+    }
+
+    @Test
+    void sealedReplyStopsWhenWriterChangesDuringBackoff() throws Exception {
+        verifySealedDispatch(false, false, true, 2, true, false);
+    }
+
+    @Test
+    void sealedLookupYieldsAfterThreeBackoffs() throws Exception {
+        verifySealedDispatch(false, false, false, 5, false, false);
+    }
+
+    @Test
+    void sealedLookupRechecksAfterLockAcquisition() throws Exception {
+        verifySealedDispatch(false, false, false, 1, false, true);
+    }
+
     private void verifySealedDispatch(boolean before, boolean after) throws Exception {
-        OlapTable table = existingTable();
+        verifySealedDispatch(before, after, false, 0, false, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void verifySealedDispatch(boolean before, boolean after, boolean atReply, int busy,
+            boolean changeDuringBackoff, boolean changeOnLock) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
         Env env = journalLeader(table, new ArrayList<>());
         var prepared = confirmPreparation(env, table, startCleanupJob(env, table));
         var manager = env.getGlobalTransactionMgr();
@@ -1502,6 +1902,25 @@ class ChangelogStagedSchemaTest {
         Assertions.assertThrows(TException.class,
                 () -> sender.inspectSealed(read.deepCopy().setVisibleVersion(41L).setBaseOnly(true), check));
         Mockito.verifyNoInteractions(pool);
+        AtomicBoolean overlap = new AtomicBoolean();
+        AtomicLong misses = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if (overlap.get() && misses.get() < busy) {
+                try (PendingWrite writer = new PendingWrite()) {
+                    writer.begin(table);
+                    Assertions.assertFalse((boolean) call.callRealMethod());
+                    if (misses.incrementAndGet() == busy && changeDuringBackoff) {
+                        changed.complete(null);
+                    }
+                    return false;
+                }
+            }
+            boolean acquired = (boolean) call.callRealMethod();
+            if (acquired && overlap.get() && changeOnLock) {
+                changed.complete(null);
+            }
+            return acquired;
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
         List<Boolean> granted = new ArrayList<>();
         Mockito.doAnswer(call -> {
             TChangelogInspectRequest wire = call.getArgument(0);
@@ -1509,7 +1928,9 @@ class ChangelogStagedSchemaTest {
             if (before) {
                 changed.complete(null);
             }
+            overlap.set(!atReply);
             var reply = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
+            overlap.set(false);
             granted.add(reply.isSetInspection());
             if (reply.isSetInspection()) {
                 Assertions.assertEquals(wire, reply.getInspection());
@@ -1517,7 +1938,10 @@ class ChangelogStagedSchemaTest {
             if (after) {
                 changed.complete(null);
             }
-            Assertions.assertFalse(ChangelogPreparation.lookupEvidence(peer, wire.getDispatch()).isSetInspection());
+            if (reply.isSetInspection() || busy == 0) {
+                Assertions.assertFalse(ChangelogPreparation.lookupEvidence(peer, wire.getDispatch()).isSetInspection());
+            }
+            overlap.set(atReply);
             return sourceReply(read.deepCopy());
         }).when(client).inspectChangelogWrite(Mockito.any());
         boolean accepted;
@@ -1526,8 +1950,11 @@ class ChangelogStagedSchemaTest {
         } catch (TException deferred) {
             accepted = false;
         }
-        Assertions.assertEquals(List.of(!before), granted, "sealed grant outlived writer sample");
-        Assertions.assertEquals(!before && !after, accepted, "sealed reply outlived writer sample");
+        boolean interrupted = changeDuringBackoff || changeOnLock || busy > 3;
+        Assertions.assertEquals(!before && !after && !interrupted, accepted);
+        Assertions.assertEquals(List.of(!before && (atReply || !interrupted)), granted);
+        Assertions.assertEquals(Math.min(busy, 4), misses.get());
+        Mockito.verify(client, Mockito.times(1)).inspectChangelogWrite(Mockito.any());
         Assertions.assertSame(job, table.getChangelogSwitchIntent());
         Assertions.assertFalse(table.hasChangelog());
     }
@@ -2292,6 +2719,125 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void initialCountHandlesBurstBeforeReservation() throws Exception {
+        verifyReservationHandoff(false, false);
+    }
+
+    @Test
+    void initialCountHandlesBurstWithReservedIds() throws Exception {
+        verifyReservationHandoff(true, false);
+    }
+
+    @Test
+    void initialCountRejectsLeaderChangeDuringHandoff() throws Exception {
+        verifyReservationHandoff(false, true);
+    }
+
+    private void verifyReservationHandoff(boolean afterAllocation, boolean changeLeader) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        MetaIdGenerator generator = new MetaIdGenerator(1000);
+        AtomicLong allocated = new AtomicLong();
+        AtomicLong handoffs = new AtomicLong();
+        AtomicLong epoch = new AtomicLong(7L);
+        Mockito.when(env.getEpoch()).thenAnswer(call -> epoch.get());
+        Mockito.doAnswer(call -> {
+            allocated.incrementAndGet();
+            return generator.getIdGeneratorBuffer(call.getArgument(0));
+        }).when(env).getIdGeneratorBuffer(Mockito.anyLong());
+        Mockito.doAnswer(call -> {
+            if ((allocated.get() > 0) != afterAllocation || handoffs.get() >= 4) {
+                return call.callRealMethod();
+            }
+            handoffs.incrementAndGet();
+            if (changeLeader) {
+                epoch.incrementAndGet();
+            }
+            return true;
+        }).when(table).hasChangelogLockWaiters();
+        if (changeLeader) {
+            DdlException stale = Assertions.assertThrows(DdlException.class,
+                    () -> ChangelogPreparation.begin(env, db, table, plan));
+            Assertions.assertTrue(stale.getMessage().contains("leader"));
+            Assertions.assertEquals(1, handoffs.get());
+            Assertions.assertEquals(0, allocated.get());
+            Assertions.assertTrue(journal.isEmpty());
+            Assertions.assertFalse(table.hasPendingChangelogIntent());
+            return;
+        }
+        ChangelogSwitchInfo job = ChangelogPreparation.begin(env, db, table, plan);
+        Assertions.assertEquals(4, handoffs.get());
+        Assertions.assertEquals(1, allocated.get());
+        Mockito.verify(env).getIdGeneratorBuffer(8L);
+        Assertions.assertEquals(1, journal.size());
+        Assertions.assertEquals(job.getPlacement(), journal.get(0).getPlacement());
+        Assertions.assertEquals(4, job.getPlacement().getPairs().size());
+    }
+
+    @Test
+    void initialSubmissionSurvivesWriterAtReservation() throws Exception {
+        verifyInitialSubmission(1, false);
+    }
+
+    @Test
+    void initialSubmissionSurvivesSeveralHandoffs() throws Exception {
+        verifyInitialSubmission(4, false);
+    }
+
+    @Test
+    void initialSubmissionRejectsLeaderChange() throws Exception {
+        verifyInitialSubmission(1, true);
+    }
+
+    @Test
+    void initialSubmissionGivesUpBeforeEnqueue() throws Exception {
+        verifyInitialSubmission(10, false);
+    }
+
+    private void verifyInitialSubmission(int blocked, boolean changeLeader) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        AtomicLong attempts = new AtomicLong();
+        AtomicLong term = new AtomicLong(7L);
+        Mockito.when(env.getEpoch()).thenAnswer(call -> term.get());
+        Mockito.doAnswer(call -> {
+            Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+            Assertions.assertFalse(table.hasPendingChangelogIntent());
+            if (attempts.incrementAndGet() > blocked) {
+                return call.callRealMethod();
+            }
+            if (changeLeader) {
+                term.incrementAndGet();
+            }
+            return false;
+        }).when(table).tryWriteLock(0, TimeUnit.MILLISECONDS);
+        if (changeLeader || blocked > 8) {
+            DdlException ex = Assertions.assertThrows(DdlException.class,
+                    () -> ChangelogPreparation.begin(env, db, table, plan));
+            Assertions.assertTrue(ex.getMessage().contains(changeLeader ? "leadership" : "busy"));
+            Assertions.assertEquals(changeLeader ? 1 : 9, attempts.get());
+            Assertions.assertTrue(journal.isEmpty());
+            Assertions.assertNull(table.getChangelogSwitchIntent());
+        } else {
+            ChangelogSwitchInfo intent = ChangelogPreparation.begin(env, db, table, plan);
+            Assertions.assertEquals(blocked + 1, attempts.get());
+            Assertions.assertEquals(1, journal.size());
+            Assertions.assertEquals(intent.getJobId(), journal.get(0).getJobId());
+            Assertions.assertSame(intent, table.getChangelogSwitchIntent());
+        }
+        Assertions.assertFalse(table.hasPendingChangelogIntent());
+        Mockito.verify(env).getIdGeneratorBuffer(8L);
+    }
+
+    @Test
     void sustainedReservationContentionStopsOnlyTheAlter() throws Exception {
         OlapTable table = Mockito.spy(existingTable());
         List<ChangelogSwitchInfo> journal = new ArrayList<>();
@@ -2310,6 +2856,293 @@ class ChangelogStagedSchemaTest {
         Assertions.assertNotNull(ChangelogPreparation.begin(env, db, table, plan));
         Mockito.verify(env).getIdGeneratorBuffer(8L);
         Assertions.assertEquals(1, journal.size());
+    }
+
+    @Test
+    void initialPlacementRechecksAfterOneWriterOwnsMultipleProbes() throws Exception {
+        placementDuringFlush(false, false, false);
+    }
+
+    @Test
+    void placementStillRequiresTheLockAfterAnInaccurateHint() throws Exception {
+        placementDuringFlush(true, false, false);
+    }
+
+    @Test
+    void placementCannotSurviveTermChangeDuringAWriterFlush() throws Exception {
+        placementDuringFlush(false, true, false);
+    }
+
+    @Test
+    void placementNeverQueuesBehindAPersistentWriter() throws Exception {
+        placementDuringFlush(false, false, true);
+    }
+
+    private void placementDuringFlush(boolean staleHint, boolean stepDown, boolean persistent) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        var epoch = new AtomicLong(7);
+        Mockito.when(env.getEpoch()).thenAnswer(call -> epoch.get());
+        var misses = new AtomicLong();
+        var hints = new AtomicLong();
+        var armed = new AtomicBoolean();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (armed.compareAndSet(false, true)) {
+                    writer.begin(table);
+                }
+                boolean acquired = (boolean) call.callRealMethod();
+                if (!acquired) {
+                    misses.incrementAndGet();
+                }
+                return acquired;
+            }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            Mockito.doAnswer(call -> {
+                if (!armed.get()) {
+                    return call.callRealMethod();
+                }
+                long observation = hints.incrementAndGet();
+                if (staleHint && observation == 2) {
+                    return false;
+                }
+                if (!persistent && observation == 10) {
+                    writer.close();
+                    if (stepDown) {
+                        epoch.incrementAndGet();
+                    }
+                }
+                return call.callRealMethod();
+            }).when(table).isWriteLocked();
+            if (persistent || stepDown) {
+                if (persistent) {
+                    Assertions.assertThrows(AnalysisException.class,
+                            () -> ChangelogPreparation.begin(env, db, table, plan));
+                } else {
+                    Assertions.assertThrows(DdlException.class,
+                            () -> ChangelogPreparation.begin(env, db, table, plan));
+                }
+                Assertions.assertTrue(journal.isEmpty());
+                Assertions.assertNull(table.getChangelogSwitchIntent());
+                Assertions.assertFalse(table.hasPendingChangelogIntent());
+            } else {
+                var result = Assertions.assertDoesNotThrow(() -> ChangelogPreparation.begin(env, db, table, plan));
+                Assertions.assertEquals(4, result.getPlacement().getPairs().size());
+                Assertions.assertEquals(1, journal.size());
+                Assertions.assertSame(result, table.getChangelogSwitchIntent());
+                Assertions.assertEquals(result.getPlacement(), journal.get(0).getPlacement());
+            }
+            Assertions.assertTrue(hints.get() >= 10);
+            Assertions.assertEquals(staleHint ? 2 : 1, misses.get());
+        }
+        Mockito.verify(env).getIdGeneratorBuffer(8L);
+    }
+
+    @Test
+    void initialPlacementKeepsCompletePartitionsAcrossBusyBoundary() throws Exception {
+        checkBusyPlacementBoundary(1, false);
+    }
+
+    @Test
+    void exhaustedPlacementBudgetNeverPublishesAPrefix() throws Exception {
+        checkBusyPlacementBoundary(9, false);
+    }
+
+    @Test
+    void changedEpochCannotPublishAResumedPlacement() throws Exception {
+        checkBusyPlacementBoundary(1, true);
+    }
+
+    private void checkBusyPlacementBoundary(int busy, boolean changeLeader) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        AtomicLong templates = new AtomicLong();
+        AtomicLong misses = new AtomicLong();
+        AtomicLong epoch = new AtomicLong(7L);
+        Mockito.when(env.getEpoch()).thenAnswer(call -> epoch.get());
+        Mockito.doAnswer(call -> {
+            templates.incrementAndGet();
+            return call.callRealMethod();
+        }).when(table).getInvertedIndexFileStorageFormatForPartition(Mockito.anyLong());
+        Mockito.doAnswer(call -> {
+            if (templates.get() != 1 || misses.get() >= busy) {
+                return call.callRealMethod();
+            }
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                commitBase(table, 4, 40 + misses.incrementAndGet());
+                if (changeLeader) {
+                    epoch.incrementAndGet();
+                }
+            } finally {
+                table.writeUnlock();
+            }
+            return false;
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        if (changeLeader || busy > 8) {
+            if (changeLeader) {
+                Assertions.assertThrows(DdlException.class, () -> ChangelogPreparation.begin(env, db, table, plan));
+            } else {
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> ChangelogPreparation.begin(env, db, table, plan));
+            }
+            Assertions.assertEquals(1, templates.get());
+            Assertions.assertTrue(journal.isEmpty());
+            Assertions.assertNull(table.getChangelogSwitchIntent());
+            Assertions.assertFalse(table.hasPendingChangelogIntent());
+        } else {
+            ChangelogSwitchInfo result = ChangelogPreparation.begin(env, db, table, plan);
+            Assertions.assertEquals(2, templates.get());
+            Assertions.assertEquals(1, journal.size());
+            Assertions.assertEquals(result.getPlacement(), journal.get(0).getPlacement());
+            Assertions.assertEquals(Map.of(4L, 40L, 5L, 50L), result.getPartitionVersions());
+            Assertions.assertEquals(41, table.getBaseOnlyThrough(result.getJobId(), 4L));
+            Assertions.assertEquals(4, result.getPlacement().getPairs().size());
+            Set<Long> ids = new HashSet<>();
+            result.getPlacement().getPairs().values().forEach(pair -> {
+                ids.add(pair.getCompanionId());
+                ids.add(pair.getReplicaId());
+            });
+            long id = result.getJobId();
+            Assertions.assertEquals(Set.of(id + 2, id + 3, id + 4, id + 5, id + 6, id + 7), ids);
+        }
+        Assertions.assertEquals(busy, misses.get());
+        Assertions.assertEquals(40 + busy, table.getPartition(4).getCommittedVersion());
+        Mockito.verify(env).getIdGeneratorBuffer(8L);
+    }
+
+    @Test
+    void initialPlacementSurvivesFirstBusyPartition() throws Exception {
+        verifyPlacementHandoff(1, false, false);
+    }
+
+    @Test
+    void initialPlacementRewindsIdsAfterPartialScan() throws Exception {
+        verifyPlacementHandoff(2, false, false);
+    }
+
+    @Test
+    void placementHandoffRejectsChangedSchema() throws Exception {
+        verifyPlacementHandoff(2, true, false);
+    }
+
+    @Test
+    void placementHandoffRejectsLeaderChange() throws Exception {
+        verifyPlacementHandoff(2, false, true);
+    }
+
+    private void verifyPlacementHandoff(int busyAt, boolean changeTable, boolean changeLeader) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        AtomicLong attempts = new AtomicLong();
+        AtomicLong epoch = new AtomicLong(7L);
+        Mockito.when(env.getEpoch()).thenAnswer(call -> epoch.get());
+        Mockito.doAnswer(call -> {
+            if (attempts.incrementAndGet() != busyAt) {
+                return call.callRealMethod();
+            }
+            Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            try {
+                commitBase(table, 4, 41);
+                if (changeTable) {
+                    table.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
+                }
+                if (changeLeader) {
+                    epoch.incrementAndGet();
+                }
+            } finally {
+                table.writeUnlock();
+            }
+            return false;
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        if (changeTable || changeLeader) {
+            if (changeTable) {
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> ChangelogPreparation.begin(env, db, table, plan));
+            } else {
+                Assertions.assertThrows(DdlException.class, () -> ChangelogPreparation.begin(env, db, table, plan));
+            }
+            Assertions.assertTrue(journal.isEmpty());
+            Assertions.assertNull(table.getChangelogSwitchIntent());
+            Assertions.assertFalse(table.hasPendingChangelogIntent());
+        } else {
+            ChangelogSwitchInfo result = ChangelogPreparation.begin(env, db, table, plan);
+            Assertions.assertEquals(1, journal.size());
+            Assertions.assertEquals(result.getPlacement(), journal.get(0).getPlacement());
+            Assertions.assertEquals(Map.of(4L, 40L, 5L, 50L), result.getPartitionVersions());
+            Assertions.assertEquals(4, result.getPlacement().getPairs().size());
+            Set<Long> ids = new HashSet<>();
+            result.getPlacement().getPairs().values().forEach(pair -> {
+                ids.add(pair.getCompanionId());
+                ids.add(pair.getReplicaId());
+            });
+            long id = result.getJobId();
+            Assertions.assertEquals(Set.of(id + 2, id + 3, id + 4, id + 5, id + 6, id + 7), ids);
+        }
+        Assertions.assertEquals(41, table.getPartition(4).getCommittedVersion());
+        Mockito.verify(env).getIdGeneratorBuffer(8L);
+    }
+
+    @Test
+    void completedPlacementYieldsToWriterOnPartitionFour() throws Exception {
+        verifyCompletedPlacementHandoff(4);
+    }
+
+    @Test
+    void completedPlacementYieldsToWriterOnPartitionFive() throws Exception {
+        verifyCompletedPlacementHandoff(5);
+    }
+
+    private void verifyCompletedPlacementHandoff(long partitionId) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        List<ChangelogSwitchInfo> journal = new ArrayList<>();
+        Env env = journalLeader(table, journal);
+        Database db = env.getInternalCatalog().getDbNullable(1L);
+        ChangelogAlterPlan plan = ChangelogAlterPlan.analyze("t", new ChangelogConfig(),
+                Map.of("changelog.enable", "true"));
+        List<CompletableFuture<Void>> writes = new ArrayList<>();
+        Thread owner = Thread.currentThread();
+        Mockito.doAnswer(call -> {
+            Object format = call.callRealMethod();
+            // A real writer arrives after the last bucket's yield point. Repeat on
+            // every rescan so a discarded template cannot pass via a quiet retry.
+            CompletableFuture<Void> writer = new CompletableFuture<>();
+            writes.add(writer);
+            queueWriter(table, writer, () -> commitBase(table, partitionId,
+                    table.getPartition(partitionId).getNextVersion()));
+            return format;
+        }).when(table).getInvertedIndexFileStorageFormatForPartition(partitionId);
+        Mockito.doAnswer(call -> {
+            call.callRealMethod();
+            // Synchronize the test only after the actual read lock has been released.
+            if (Thread.currentThread() == owner && !writes.isEmpty()) {
+                writes.get(writes.size() - 1).get(5, TimeUnit.SECONDS);
+            }
+            return null;
+        }).when(table).readUnlock();
+        ChangelogSwitchInfo result = ChangelogPreparation.begin(env, db, table, plan);
+        Assertions.assertEquals(1, writes.size());
+        Assertions.assertTrue(writes.get(0).isDone());
+        Assertions.assertEquals(Map.of(4L, 40L, 5L, 50L), result.getPartitionVersions());
+        long committed = partitionId * 10 + 1;
+        Assertions.assertEquals(committed, table.getPartition(partitionId).getCommittedVersion());
+        Assertions.assertEquals(committed, table.getBaseOnlyThrough(result.getJobId(), partitionId));
+        Assertions.assertEquals(1, journal.size());
+        Assertions.assertEquals(4, result.getPlacement().getPairs().size());
+        Assertions.assertEquals(result.getPlacement(), journal.get(0).getPlacement());
+        Assertions.assertFalse(table.hasChangelog());
+        Mockito.verify(env).getIdGeneratorBuffer(8L);
     }
 
     @Test
@@ -2861,6 +3694,11 @@ class ChangelogStagedSchemaTest {
 
         EventPass(List<ChangelogSwitchInfo> replay, boolean quietSecond, boolean idle, OlapTable table)
                 throws Exception {
+            this(replay, quietSecond, idle, table, false);
+        }
+
+        EventPass(List<ChangelogSwitchInfo> replay, boolean quietSecond, boolean idle, OlapTable table,
+                boolean bothAdvanced) throws Exception {
             this.table = table;
             env = journalLeader(table, journal, () -> { }, leader(table, Mockito.withSettings().stubOnly()));
             if (replay.isEmpty()) {
@@ -2878,6 +3716,10 @@ class ChangelogStagedSchemaTest {
             }
             commitBase(table, 4, 41);
             table.getPartition(4).setVisibleVersionAndTime(41, 123457);
+            if (bothAdvanced) {
+                commitBase(table, 5, 51);
+                table.getPartition(5).setVisibleVersionAndTime(51, 123457);
+            }
             if (replay.isEmpty()) {
                 recovery.schedule(env, Runnable::run, this);
                 Assertions.assertTrue(recovery.lastPass(table.getChangelogSwitchIntent())
@@ -2893,11 +3735,12 @@ class ChangelogStagedSchemaTest {
                 commitBase(table, 4, 43);
                 table.getPartition(4).setVisibleVersionAndTime(43, 123458);
             }
+            long secondVersion = bothAdvanced ? 52L : 51L;
             if (!quietSecond) {
-                commitBase(table, 5, 51);
-                table.getPartition(5).setVisibleVersionAndTime(51, 123459);
+                commitBase(table, 5, secondVersion);
+                table.getPartition(5).setVisibleVersionAndTime(secondVersion, 123459);
             }
-            first = published(73, quietSecond ? Map.of(4L, 42L) : Map.of(4L, 42L, 5L, 51L), 500);
+            first = published(73, quietSecond ? Map.of(4L, 42L) : Map.of(4L, 42L, 5L, secondVersion), 500);
             second = published(12, Map.of(4L, 43L), 501);
             Mockito.when(check.getPublished()).thenReturn(idle ? Map.of() : Map.of(12L, second, 73L, first));
             Mockito.when(env.getGlobalTransactionMgr().readChangelogWindow(Mockito.same(job), Mockito.any()))
@@ -2950,7 +3793,7 @@ class ChangelogStagedSchemaTest {
                 return new TStatus(loseQuietReplica && backend == 10
                         ? TStatusCode.INTERNAL_ERROR : TStatusCode.OK);
             }
-            Assertions.assertEquals(41, request.getCatchUpVersion());
+            Assertions.assertEquals(request.getBaseReplicaId() < 500 ? 41 : 51, request.getCatchUpVersion());
             prefixes++;
             return new TStatus(rejectPrefix && backend == 9 ? TStatusCode.INTERNAL_ERROR : TStatusCode.OK);
         }
@@ -2959,6 +3802,10 @@ class ChangelogStagedSchemaTest {
         public TChangelogInspectResult inspect(TChangelogInspectRequest request) {
             Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
             table.writeUnlock();
+            return inspectReply(request);
+        }
+
+        private TChangelogInspectResult inspectReply(TChangelogInspectRequest request) {
             if (prefixes == 2) {
                 Assertions.assertTrue(request.isBaseOnly());
                 Assertions.assertFalse(request.isSetCommitTso());
@@ -3134,6 +3981,165 @@ class ChangelogStagedSchemaTest {
             if (writer != null) {
                 writer.join();
             }
+        }
+    }
+
+    @Test
+    void emptyReverseReadRecoversAfterFlushBeforeRefresh() throws Exception {
+        contendAfterEmptyWindow("complete");
+    }
+
+    @Test
+    void privateRefreshStillRequiresEveryNewPrefixReceipt() throws Exception {
+        contendAfterEmptyWindow("lost");
+    }
+
+    @Test
+    void privateRefreshCannotOutwaitTheVisitBudget() throws Exception {
+        contendAfterEmptyWindow("budget");
+    }
+
+    @Test
+    void privateRefreshCannotFollowANewLeader() throws Exception {
+        contendAfterEmptyWindow("leader");
+    }
+
+    @Test
+    void privateRefreshYieldsToAPersistentWriter() throws Exception {
+        contendAfterEmptyWindow("persistent");
+    }
+
+    private void contendAfterEmptyWindow(String mode) throws Exception {
+        QuietPass quiet = new QuietPass(Mockito.spy(existingTable()));
+        var manager = quiet.env.getGlobalTransactionMgr();
+        var job = quiet.table.getChangelogSwitchIntent();
+        long epoch = quiet.env.getEpoch();
+        var fresh = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var moved = new AtomicBoolean();
+        var sampled = new AtomicBoolean();
+        var collided = new AtomicBoolean();
+        Mockito.when(manager.inspectChangelogCommits(Mockito.any())).thenAnswer(call ->
+                moved.get() ? fresh : quiet.check);
+        Mockito.when(manager.recheckChangelogCommits(quiet.table, quiet.check)).thenAnswer(call ->
+                moved.get() ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Mockito.when(manager.recheckChangelogCommits(quiet.table, fresh)).thenAnswer(call -> {
+            sampled.set(true);
+            return ChangelogWritePlan.CommitStatus.BE_UNVERIFIED;
+        });
+        quiet.onRecheck = () -> {
+            Assertions.assertEquals(4, quiet.replies.size());
+            quiet.replies.clear();
+            moved.set(true);
+            if (mode.equals("lost")) {
+                quiet.missing = 409;
+            }
+        };
+        var recovery = new ChangelogPreparation.Recovery();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                // The first probe in catchUp after extend returns, before the scheduler
+                // can request fresh prefix receipts. Do not disturb the tail snapshot.
+                if (sampled.get() && !collided.get() && StackWalker.getInstance().walk(frames ->
+                        frames.noneMatch(frame -> frame.getMethodName().equals("extend")))) {
+                    collided.set(true);
+                    writer.begin(quiet.table);
+                    Assertions.assertFalse((boolean) call.callRealMethod());
+                    if (!mode.equals("persistent")) {
+                        writer.close();
+                    }
+                    if (mode.equals("leader")) {
+                        Mockito.when(quiet.env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                    return false;
+                }
+                return call.callRealMethod();
+            }).when(quiet.table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            recovery.schedule(quiet.env, Runnable::run, quiet, mode.equals("budget") ? 0 : Long.MAX_VALUE);
+            Assertions.assertTrue(collided.get());
+        }
+        // Freezing the cut replaces the intent. Look up the observation for that
+        // installed object only, never the object captured before schedule().
+        var frozen = quiet.table.getChangelogSwitchIntent();
+        Assertions.assertEquals(job.getJobId(), frozen.getJobId());
+        Assertions.assertTrue(frozen.hasValidFrozenCut());
+        Assertions.assertEquals(quiet.journal.get(2).getFrozenCut(), frozen.getFrozenCut());
+        var pass = recovery.lastObservation(frozen);
+        Assertions.assertFalse(quiet.table.hasChangelog());
+        Assertions.assertEquals(3, quiet.journal.size());
+        if (mode.equals("leader") || mode.equals("persistent")) {
+            Assertions.assertNull(pass);
+            Assertions.assertTrue(quiet.replies.isEmpty());
+            return;
+        }
+        Assertions.assertNotNull(pass, "lost fresh prefix after the writer released");
+        if (mode.equals("budget")) {
+            Assertions.assertNull(pass.activation);
+            Assertions.assertTrue(quiet.replies.isEmpty());
+            return;
+        }
+        Assertions.assertEquals(4, quiet.replies.size());
+        Assertions.assertEquals(mode.equals("lost") ? 3 : 4, pass.acknowledged);
+        Assertions.assertEquals(mode.equals("complete"), pass.activation != null);
+    }
+
+    @Test
+    void emptyReverseReadReacquiresAllReceiptsAfterGenerationChange() throws Exception {
+        recheckEmptyGeneration("complete");
+    }
+
+    @Test
+    void emptyReverseReadHonorsTheSharedVisitBudget() throws Exception {
+        recheckEmptyGeneration("budget");
+    }
+
+    @Test
+    void emptyReverseReadCannotReuseAMissingReceipt() throws Exception {
+        recheckEmptyGeneration("lost");
+    }
+
+    @Test
+    void failedReverseReadCannotAuthorizeAnotherPass() throws Exception {
+        recheckEmptyGeneration("window");
+    }
+
+    private void recheckEmptyGeneration(String mode) throws Exception {
+        var quiet = new QuietPass();
+        var manager = quiet.env.getGlobalTransactionMgr();
+        var fresh = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var moved = new AtomicBoolean();
+        Mockito.when(manager.inspectChangelogCommits(Mockito.any())).thenAnswer(call ->
+                moved.get() ? fresh : quiet.check);
+        Mockito.when(manager.recheckChangelogCommits(quiet.table, quiet.check)).thenAnswer(call ->
+                moved.get() ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Mockito.when(manager.recheckChangelogCommits(quiet.table, fresh))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        quiet.loseWindow = mode.equals("window");
+        quiet.onRecheck = () -> {
+            Assertions.assertEquals(4, quiet.replies.size());
+            quiet.replies.clear();
+            moved.set(true);
+            if (mode.equals("lost")) {
+                quiet.missing = 409;
+            }
+        };
+        var recovery = new ChangelogPreparation.Recovery();
+        recovery.schedule(quiet.env, Runnable::run, quiet, mode.equals("budget") ? 0L : TimeUnit.MINUTES.toNanos(1));
+        var pass = recovery.lastObservation(quiet.table.getChangelogSwitchIntent());
+        Assertions.assertTrue(moved.get());
+        Assertions.assertNotNull(pass);
+        Assertions.assertFalse(quiet.table.hasChangelog());
+        if (mode.equals("budget") || quiet.loseWindow) {
+            Assertions.assertNull(pass.activation);
+            Assertions.assertTrue(quiet.replies.isEmpty());
+            return;
+        }
+        Assertions.assertEquals(4, quiet.replies.size());
+        if (mode.equals("lost")) {
+            Assertions.assertNull(pass.activation);
+            Assertions.assertEquals(3, pass.acknowledged);
+        } else {
+            Assertions.assertNotNull(pass.activation);
+            Assertions.assertNotNull(pass.prepareActivation());
         }
     }
 
@@ -3344,14 +4350,26 @@ class ChangelogStagedSchemaTest {
     @Test
     void lostClientReturnDoesNotStarveOtherCatchUpReplicas() throws Exception {
         QuietPass quiet = new QuietPass();
-        List<Long> sent = new ArrayList<>();
+        var pairs = quiet.table.getChangelogSwitchIntent().getPlacement().getPairs();
+        var sent = ConcurrentHashMap.<Long>newKeySet();
+        var returned = ConcurrentHashMap.<Long>newKeySet();
+        // Independent partitions can reach the same backend in either order. Match the
+        // client return to its own synchronous RPC, even if its sibling already replied.
+        var inFlight = new ThreadLocal<Long>();
+        var failed = new AtomicReference<Long>();
         var pool = pairPool(quiet.env, (be, op) -> {
             Assertions.assertEquals(TChangelogPairAction.CATCH_UP, op.getAction());
-            sent.add(op.getBaseReplicaId());
+            Assertions.assertNull(inFlight.get());
+            Assertions.assertTrue(sent.add(op.getBaseReplicaId()));
+            inFlight.set(op.getBaseReplicaId());
             return new TStatus(TStatusCode.OK);
         });
         Mockito.doAnswer(call -> {
-            if (sent.size() == 1) {
+            Long replica = inFlight.get();
+            inFlight.remove();
+            Assertions.assertNotNull(replica);
+            Assertions.assertTrue(returned.add(replica));
+            if (failed.compareAndSet(null, replica)) {
                 throw new IllegalStateException("failed to return the first catch-up client");
             }
             return null;
@@ -3361,16 +4379,21 @@ class ChangelogStagedSchemaTest {
         Assertions.assertNotNull(partial);
         Assertions.assertEquals(4, partial.requested);
         Assertions.assertEquals(3, partial.acknowledged);
-        Assertions.assertEquals(4, sent.stream().distinct().count());
-        var pairs = quiet.table.getChangelogSwitchIntent().getPlacement().getPairs();
-        long missing = pairs.get(sent.get(0)).getPartitionId();
+        Assertions.assertEquals(pairs.keySet(), sent);
+        Assertions.assertEquals(sent, returned);
+        Assertions.assertNotNull(failed.get());
+        long missing = pairs.get(failed.get()).getPartitionId();
         Assertions.assertFalse(partial.confirmedVersions.containsKey(missing));
         Assertions.assertEquals(1, partial.confirmedVersions.size());
         Assertions.assertNull(partial.prepareActivation());
         Assertions.assertFalse(quiet.table.hasChangelog());
+        sent.clear();
+        returned.clear();
         var complete = ChangelogPreparation.resume(quiet.env, quiet.table, sender);
+        Assertions.assertEquals(4, complete.requested);
         Assertions.assertEquals(4, complete.acknowledged);
-        Assertions.assertEquals(sent.subList(0, 4), sent.subList(4, sent.size()));
+        Assertions.assertEquals(pairs.keySet(), sent);
+        Assertions.assertEquals(sent, returned);
         Assertions.assertNotNull(complete.prepareActivation());
     }
 
@@ -3541,6 +4564,70 @@ class ChangelogStagedSchemaTest {
     @Test
     void cutSamplingYieldsToWritersBeforeFreezingOrSending() throws Exception {
         checkSamplingYields(false);
+    }
+
+    @Test
+    void firstDescriptorPrecedesTheDurableCut() throws Exception {
+        var table = Mockito.spy(existingTable());
+        var quiet = new QuietPass(table);
+        var observed = new AtomicReference<ChangelogSwitchInfo>();
+        Mockito.doAnswer(call -> {
+            observed.compareAndSet(null, table.getChangelogSwitchIntent());
+            return call.callRealMethod();
+        }).when(table).getBaseSchema(true);
+        var pass = quiet.observe();
+        Assertions.assertTrue(observed.get().isAwaitingCut());
+        var persisted = quiet.journal.get(2).getFrozenCut();
+        Assertions.assertEquals(persisted.getLowerBound(), pass.job.getFrozenCut().getLowerBound());
+        Assertions.assertEquals(persisted.getCommitted(), pass.job.getFrozenCut().getCommitted());
+        Assertions.assertTrue(pass.job.hasValidFrozenCut());
+        Assertions.assertEquals(4, quiet.replies.size());
+        Assertions.assertNotNull(pass.prepareActivation());
+    }
+
+    @Test
+    void queuedWriterDuringDescriptorBuildLeavesCutUnfrozen() throws Exception {
+        var table = Mockito.spy(existingTable());
+        var quiet = new QuietPass(table);
+        var ready = table.getChangelogSwitchIntent();
+        var writer = new CompletableFuture<Void>();
+        var reads = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if (reads.incrementAndGet() == 1) {
+                queueWriter(table, writer);
+            }
+            return call.callRealMethod();
+        }).when(table).getBaseSchema(true);
+        Assertions.assertNull(ChangelogPreparation.resume(quiet.env, table, quiet));
+        writer.get(5, TimeUnit.SECONDS);
+        Assertions.assertSame(ready, table.getChangelogSwitchIntent());
+        Assertions.assertTrue(ready.isAwaitingCut());
+        Assertions.assertEquals(2, quiet.journal.size());
+        Assertions.assertTrue(quiet.replies.isEmpty());
+        Mockito.verify(quiet.env.getTSOService(), Mockito.never()).tryChangelogLowerBound(quiet.env);
+        Assertions.assertNotNull(quiet.observe().prepareActivation());
+    }
+
+    @Test
+    void writerGenerationChangeDuringDescriptorBuildDefersTheCut() throws Exception {
+        var table = Mockito.spy(existingTable());
+        var quiet = new QuietPass(table);
+        var ready = table.getChangelogSwitchIntent();
+        var manager = quiet.env.getGlobalTransactionMgr();
+        var reads = new AtomicLong();
+        Mockito.when(quiet.check.canFreeze(ready, manager)).thenAnswer(call -> reads.get() == 0);
+        Mockito.doAnswer(call -> {
+            reads.incrementAndGet();
+            return call.callRealMethod();
+        }).when(table).getBaseSchema(true);
+        Assertions.assertNull(ChangelogPreparation.resume(quiet.env, table, quiet));
+        Assertions.assertTrue(reads.get() > 0);
+        Assertions.assertSame(ready, table.getChangelogSwitchIntent());
+        Assertions.assertEquals(2, quiet.journal.size());
+        Assertions.assertTrue(quiet.replies.isEmpty());
+        Mockito.verify(quiet.env.getTSOService(), Mockito.never()).tryChangelogLowerBound(quiet.env);
+        Mockito.when(quiet.check.canFreeze(ready, manager)).thenReturn(true);
+        Assertions.assertNotNull(quiet.observe().prepareActivation());
     }
 
     @Test
@@ -3847,6 +4934,9 @@ class ChangelogStagedSchemaTest {
         }
 
         boolean reported;
+        boolean declined;
+        boolean uncertain;
+        final Map<Long, TransactionState> states = new HashMap<>();
 
         InstalledRecovery(boolean split) throws Exception {
             this(split, false);
@@ -3860,17 +4950,27 @@ class ChangelogStagedSchemaTest {
             reported = true;
         }
 
-        @SuppressWarnings("unchecked")
         InstalledRecovery(boolean split, boolean racingReport) throws Exception {
-            events = new EventPass();
+            this(split, racingReport, new EventPass());
+        }
+
+        @SuppressWarnings("unchecked")
+        InstalledRecovery(boolean split, boolean racingReport, EventPass events) throws Exception {
+            this(split, racingReport, events, false);
+        }
+
+        @SuppressWarnings("unchecked")
+        InstalledRecovery(boolean split, boolean racingReport, EventPass events, boolean delayed) throws Exception {
+            this.events = events;
             env = events.env;
             table = events.table;
             var state = beforeSwitch(events, 98);
             var decision = events.observe().activation;
             Assertions.assertTrue(replayActivation(table, decision));
-            var versions = split ? Map.of(4L, 44L, 5L, 52L) : Map.of(4L, 44L);
+            var versions = delayed ? Map.of(4L, 45L, 5L, 53L)
+                    : split ? Map.of(4L, 44L, 5L, 52L) : Map.of(4L, 44L);
             Assertions.assertTrue(ChangelogSourceFixture.reportAfterSwitch(state, table, versions.keySet()));
-            ChangelogSourceFixture.publish(state, 2, versions, 502);
+            ChangelogSourceFixture.publish(state, 2, versions, delayed ? 503 : 502);
             retained = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class);
             job = table.captureChangelogActivation(decision.getPeriodId()).getPrepared();
             var part = table.getPartition(4);
@@ -3884,12 +4984,24 @@ class ChangelogStagedSchemaTest {
                     reportSecondPartition();
                 }
             }
+            if (delayed) {
+                part.setNextVersion(46);
+                part.setVisibleVersionAndTime(45, 123462, 503);
+                var other = table.getPartition(5);
+                other.setNextVersion(54);
+                other.setVisibleVersionAndTime(53, 123462, 503);
+                states.put(98L, retained);
+            }
             var txns = env.getGlobalTransactionMgr();
             Mockito.when(txns.getTransactionState(1L, 98L)).thenReturn(retained);
             Mockito.doAnswer(call -> {
                 Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
                 table.writeUnlock();
                 ChangelogSourceWindow cursor = call.getArgument(1);
+                if (delayed) {
+                    Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), cursor.getAfter());
+                    return ChangelogSourceFixture.inspectRetained(job, cursor, states);
+                }
                 Assertions.assertEquals(Map.of(4L, 43L, 5L, reported ? 52L : 51L), cursor.getAfter());
                 Assertions.assertEquals(Map.of(4L, 44L, 5L, split ? 52L : 51L), cursor.getUpper());
                 return ChangelogSourceFixture.readRetained(job, cursor, retained);
@@ -3913,7 +5025,10 @@ class ChangelogStagedSchemaTest {
                 var peer = new TNetworkAddress(node.getHost(), 50303);
                 Assertions.assertTrue(ChangelogPublish.lookupDispatched(peer, ask).isSetActivationVersion());
                 publishes.add(id);
-                return new TStatus(TStatusCode.OK);
+                if (uncertain && publishes.size() == 1) {
+                    throw new TException("lost publication reply");
+                }
+                return new TStatus(declined ? TStatusCode.ABORTED : TStatusCode.OK);
             });
             Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
                 Assertions.assertTrue(table.tryWriteLock(0, TimeUnit.MILLISECONDS));
@@ -3924,7 +5039,7 @@ class ChangelogStagedSchemaTest {
                 var grant = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
                 Assertions.assertEquals(wire, grant.getInspection());
                 Assertions.assertEquals(versions.get(wire.getPartitionId()).longValue(), wire.getVisibleVersion());
-                Assertions.assertEquals(502, wire.getCommitTso());
+                Assertions.assertEquals(delayed ? 503 : 502, wire.getCommitTso());
                 Assertions.assertFalse(wire.isSetBaseOnly());
                 long id = wire.getBaseReplicaId();
                 reads.add(id);
@@ -3947,7 +5062,7 @@ class ChangelogStagedSchemaTest {
                 var read = wire.getSource().getObserved();
                 Assertions.assertFalse(read.isSetDispatch());
                 Assertions.assertFalse(read.isSetBaseOnly());
-                Assertions.assertEquals(502, wire.getEventTso());
+                Assertions.assertEquals(delayed ? 503 : 502, wire.getEventTso());
                 Assertions.assertEquals(read.getPartitionId() == 4 ? 43 : 51, wire.getPrefixVersion());
                 Assertions.assertEquals(decision.getStartTso(), wire.getLowerBound());
                 var node = nodes.get(read.getBackendId());
@@ -3988,6 +5103,378 @@ class ChangelogStagedSchemaTest {
                 Assertions.assertEquals(43, replica.getVersion());
             }
             return recovery.lastPass(job);
+        }
+    }
+
+    @Test
+    void firstEventNeedsAnIndependentSecondVisit() throws Exception {
+        verifyFirstOffer("ok");
+    }
+
+    @Test
+    void firstEventCannotFollowLostSecondRead() throws Exception {
+        verifyFirstOffer("lost");
+    }
+
+    @Test
+    void firstEventCannotUseAnExpiredNativeCommit() throws Exception {
+        verifyFirstOffer("expired");
+    }
+
+    @Test
+    void firstEventStopsAfterLostReceipt() throws Exception {
+        verifyFirstOffer("reply");
+    }
+
+    @Test
+    void firstEventRechecksNativeSiblingAfterEveryGrant() throws Exception {
+        verifyFirstOffer("next");
+    }
+
+    @Test
+    void firstEventStopsOnDuplicateReceipt() throws Exception {
+        verifyFirstOffer("alias");
+    }
+
+    @Test
+    void firstEventCannotUseAChangedLeader() throws Exception {
+        verifyFirstOffer("term");
+    }
+
+    @Test
+    void firstEventCannotInferApprovalFromOneInspection() throws Exception {
+        verifyFirstOffer("gap");
+    }
+
+    private void verifyFirstOffer(String mode) throws Exception {
+        var pass = new InstalledRecovery(true, true, new EventPass(), true);
+        pass.declined = true;
+        pass.acknowledge = true;
+        var nativeWrite = writer(101L);
+        nativeWrite.registerWriteSchema(101L, TxnWriteSchemaSnapshot.capture(pass.table, false));
+        nativeWrite.refreshLoadedTableIndexesAfterVisible(pass.table);
+        ChangelogSourceFixture.publish(nativeWrite, 2, Map.of(4L, 44L, 5L, 52L), 502);
+        pass.states.put(101L, nativeWrite);
+        Runnable visit = () -> pass.recovery.schedule(pass.env, Runnable::run,
+                (be, op) -> Assertions.fail("unexpected preparation"));
+        visit.run();
+        Assertions.assertEquals(4, pass.reads.size());
+        Assertions.assertTrue(pass.deliveries.isEmpty());
+        pass.loseAt = mode.equals("lost") || mode.equals("gap") ? 8 : 0;
+        pass.lostDelivery = mode.equals("reply") ? 1 : 0;
+        pass.duplicate = mode.equals("alias");
+        pass.afterRead = () -> {
+            if (pass.reads.size() == 8 && mode.equals("expired")) {
+                pass.states.remove(101L);
+            }
+        };
+        pass.beforeGrant = () -> {
+            if (mode.equals("next")) {
+                pass.states.remove(101L);
+            } else if (mode.equals("term")) {
+                Mockito.when(pass.env.getEpoch()).thenReturn(19L);
+            }
+        };
+        visit.run();
+        Assertions.assertEquals(8, pass.reads.size());
+        Assertions.assertEquals(8, pass.publishes.size());
+        if (mode.equals("ok")) {
+            Assertions.assertEquals(4, pass.deliveries.size(), "second visit missed independently granted event");
+            Assertions.assertEquals(Set.copyOf(pass.reads), Set.copyOf(pass.deliveries));
+            Assertions.assertTrue(pass.recovery.lastPass(pass.job).contains("event publication unconfirmed"));
+        } else if (mode.equals("reply") || mode.equals("next")) {
+            Assertions.assertEquals(1, pass.deliveries.size());
+        } else if (mode.equals("alias")) {
+            Assertions.assertEquals(2, pass.deliveries.size());
+        } else {
+            Assertions.assertTrue(pass.deliveries.isEmpty());
+        }
+        if (mode.equals("gap")) {
+            visit.run();
+            Assertions.assertEquals(12, pass.reads.size());
+            Assertions.assertTrue(pass.deliveries.isEmpty());
+        }
+        for (long part : List.of(4L, 5L)) {
+            var child = pass.table.getPartition(part).getIndex(pass.job.getPlacement().getIndexId());
+            for (var bucket : child.getTablets()) {
+                for (var replica : bucket.getReplicas()) {
+                    Assertions.assertEquals(part == 4L ? 43L : 51L, replica.getVersion());
+                }
+            }
+        }
+    }
+
+    @Test
+    void pendingInspectionCrossesOneRetainedNativeCommit() throws Exception {
+        checkPredecessor("ok");
+    }
+
+    @Test
+    void pendingInspectionCannotGuessAnAbsentPredecessor() throws Exception {
+        checkPredecessor("missing");
+    }
+
+    @Test
+    void pendingInspectionRejectsDuplicatePredecessors() throws Exception {
+        checkPredecessor("duplicate");
+    }
+
+    @Test
+    void pendingInspectionRejectsATiedTimestamp() throws Exception {
+        checkPredecessor("tied");
+    }
+
+    @Test
+    void pendingInspectionRejectsAnIncompletePredecessor() throws Exception {
+        checkPredecessor("incomplete");
+    }
+
+    @Test
+    void pendingInspectionRejectsAReplacedPredecessor() throws Exception {
+        checkPredecessor("replaced");
+    }
+
+    @Test
+    void pendingInspectionRejectsAnExpiredPredecessor() throws Exception {
+        checkPredecessor("expired");
+    }
+
+    @Test
+    void pendingInspectionRejectsAnUnregisteredSink() throws Exception {
+        checkPredecessor("unregistered");
+    }
+
+    @Test
+    void pendingInspectionRejectsAnErroredNativeSink() throws Exception {
+        checkPredecessor("error");
+    }
+
+    private void checkPredecessor(String mode) throws Exception {
+        var pass = new InstalledRecovery(true, true, new EventPass(), true);
+        pass.declined = true;
+        for (long id : mode.equals("duplicate") ? List.of(101L, 102L) : List.of(101L)) {
+            var nativeWrite = writer(id);
+            if (!mode.equals("unregistered")) {
+                nativeWrite.registerWriteSchema(id, TxnWriteSchemaSnapshot.capture(pass.table, false));
+                nativeWrite.refreshLoadedTableIndexesAfterVisible(pass.table);
+            }
+            var legs = mode.equals("incomplete") ? Map.of(4L, 44L) : Map.of(4L, 44L, 5L, 52L);
+            ChangelogSourceFixture.publish(nativeWrite, 2, legs, mode.equals("tied") ? 503 : 502);
+            if (mode.equals("error")) {
+                nativeWrite.setErrorReplicas(Set.of(409L));
+            }
+            if (!mode.equals("missing")) {
+                pass.states.put(id, nativeWrite);
+            }
+        }
+        pass.afterRead = () -> {
+            if (pass.reads.size() == 4 && mode.equals("expired")) {
+                pass.states.remove(101L);
+            } else if (pass.reads.size() == 4 && mode.equals("replaced")) {
+                var copy = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(pass.states.get(101L)), TransactionState.class);
+                pass.states.put(101L, copy);
+            }
+        };
+        pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertEquals(4, pass.publishes.size());
+        Assertions.assertTrue(pass.deliveries.isEmpty());
+        String result = pass.recovery.lastPass(pass.job);
+        if (mode.equals("ok")) {
+            Assertions.assertEquals(4, pass.reads.size(), "delayed transaction hidden by ordinary predecessor");
+            Assertions.assertTrue(result.contains("transaction 98 on 4 replicas, event publication unconfirmed"));
+        } else {
+            Assertions.assertEquals(mode.equals("replaced") || mode.equals("expired") ? 4 : 0, pass.reads.size());
+            Assertions.assertEquals("", result);
+        }
+        for (long part : List.of(4L, 5L)) {
+            var child = pass.table.getPartition(part).getIndex(pass.job.getPlacement().getIndexId());
+            for (var bucket : child.getTablets()) {
+                for (var replica : bucket.getReplicas()) {
+                    Assertions.assertEquals(part == 4L ? 43L : 51L, replica.getVersion());
+                }
+            }
+        }
+    }
+
+    @Test
+    void pendingPublicationInspectsTheFirstStagedTransactionFromTheDecision() throws Exception {
+        verifyPendingPublication("normal");
+    }
+
+    @Test
+    void pendingPublicationCannotSkipAReportedPartition() throws Exception {
+        verifyPendingPublication("ahead");
+    }
+
+    @Test
+    void pendingPublicationRejectsALostSourceReply() throws Exception {
+        verifyPendingPublication("lost");
+    }
+
+    @Test
+    void pendingPublicationRejectsADuplicateSource() throws Exception {
+        verifyPendingPublication("alias");
+    }
+
+    @Test
+    void pendingPublicationCannotUseAChangedEndpoint() throws Exception {
+        verifyPendingPublication("node");
+    }
+
+    @Test
+    void pendingPublicationCannotFollowANewTerm() throws Exception {
+        verifyPendingPublication("term");
+    }
+
+    @Test
+    void lostPublicationReplyDoesNotAuthorizeAPendingInspection() throws Exception {
+        verifyPendingPublication("timeout");
+    }
+
+    @Test
+    void pendingPublicationDoesNotRememberAStaleTransaction() throws Exception {
+        verifyPendingPublication("replace");
+    }
+
+    @Test
+    void pendingPublicationRechecksTheSourceBeforeNormalDelivery() throws Exception {
+        verifyPendingPublication("retry");
+    }
+
+    private void verifyPendingPublication(String mode) throws Exception {
+        var pass = new InstalledRecovery(true, true);
+        pass.declined = true;
+        pass.uncertain = mode.equals("timeout");
+        pass.loseAt = mode.equals("lost") ? 4 : 0;
+        pass.alias = mode.equals("alias");
+        if (mode.equals("ahead")) {
+            for (var bucket : pass.table.getPartition(5).getIndex(pass.job.getPlacement().getIndexId()).getTablets()) {
+                bucket.getReplicas().forEach(replica -> replica.updateVersion(52));
+            }
+        }
+        pass.afterRead = () -> {
+            if (pass.reads.size() != 4) {
+                return;
+            }
+            if (mode.equals("node")) {
+                long backend = pass.job.getPlacement().getPairs().get(pass.reads.get(0)).getBackendId();
+                pass.nodes.put(backend, cleanupBackend(backend, 29L));
+            } else if (mode.equals("term")) {
+                Mockito.when(pass.env.getEpoch()).thenReturn(19L);
+            } else if (mode.equals("replace")) {
+                var other = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(pass.retained), TransactionState.class);
+                Mockito.when(pass.env.getGlobalTransactionMgr().getTransactionState(1L, 98L)).thenReturn(other);
+            }
+        };
+        pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertEquals(4, pass.publishes.size());
+        Assertions.assertTrue(pass.deliveries.isEmpty());
+        String observed = pass.recovery.lastPass(pass.job);
+        if (pass.uncertain) {
+            Assertions.assertTrue(pass.reads.isEmpty());
+            Assertions.assertEquals("", observed);
+            return;
+        }
+        if (pass.alias) {
+            Assertions.assertEquals(2, pass.reads.size());
+        } else {
+            Assertions.assertEquals(4, pass.reads.size(), "declined pair did not inspect the original transaction");
+        }
+        if (mode.equals("normal") || mode.equals("ahead") || mode.equals("retry")) {
+            Assertions.assertTrue(observed.contains("transaction 98 on 4 replicas, event publication unconfirmed"));
+        } else {
+            Assertions.assertEquals("", observed);
+        }
+        for (var bucket : pass.table.getPartition(4).getIndex(pass.job.getPlacement().getIndexId()).getTablets()) {
+            bucket.getReplicas().forEach(replica -> Assertions.assertEquals(43L, replica.getVersion()));
+        }
+        if (mode.equals("retry")) {
+            pass.declined = false;
+            pass.reads.clear();
+            pass.afterRead = () -> {
+                if (pass.reads.size() == 4) {
+                    pass.reportSecondPartition();
+                }
+            };
+            pass.acknowledge = true;
+            pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+            Assertions.assertEquals(8, pass.publishes.size());
+            Assertions.assertEquals(8, pass.reads.size());
+            Assertions.assertEquals(4, pass.deliveries.size());
+        }
+    }
+
+    @Test
+    void installedLookupRecoversAfterSingleWriter() throws Exception {
+        raceAtInstalledLookup(3, "release");
+    }
+
+    @Test
+    void installedLookupRechecksTheLastCatalogSample() throws Exception {
+        raceAtInstalledLookup(4, "release");
+    }
+
+    @Test
+    void installedLookupDoesNotRepeatWithoutWriter() throws Exception {
+        raceAtInstalledLookup(4, "absent");
+    }
+
+    @Test
+    void installedLookupStopsAtNewTerm() throws Exception {
+        raceAtInstalledLookup(4, "term");
+    }
+
+    @Test
+    void installedLookupStopsAtChangedActivation() throws Exception {
+        raceAtInstalledLookup(4, "changed");
+    }
+
+    @Test
+    void installedLookupLeavesLongWriterAlone() throws Exception {
+        raceAtInstalledLookup(4, "held");
+    }
+
+    private void raceAtInstalledLookup(int conflict, String outcome) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        var pass = new InstalledRecovery(false, false, new EventPass(List.of(), false, false, table));
+        pass.acknowledge = true;
+        var samples = new AtomicLong();
+        var collision = new AtomicBoolean();
+        var owner = table.captureChangelogActivation(pass.job.getJobId());
+        var replacement = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(owner), owner.getClass());
+        Assertions.assertNotSame(owner, replacement);
+        Mockito.doAnswer(call -> {
+            long attempt = samples.incrementAndGet();
+            if (attempt == conflict) {
+                collision.set(true);
+                return null;
+            }
+            if (attempt > conflict && outcome.equals("changed")) {
+                return replacement;
+            }
+            return call.callRealMethod();
+        }).when(table).captureChangelogActivation(pass.job.getJobId());
+        Mockito.doAnswer(call -> {
+            if (collision.getAndSet(false)) {
+                if (outcome.equals("term")) {
+                    Mockito.when(pass.env.getEpoch()).thenReturn(34L);
+                }
+                return !outcome.equals("absent");
+            }
+            return samples.get() >= conflict && outcome.equals("held");
+        }).when(table).isWriteLocked();
+        pass.recovery.schedule(pass.env, Runnable::run, (be, op) -> Assertions.fail("unexpected preparation"));
+        Assertions.assertTrue(samples.get() >= conflict);
+        if (outcome.equals("release")) {
+            Assertions.assertEquals(4, pass.publishes.size(), "missed installed publication after short writer");
+            Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(pass.reads));
+            Assertions.assertEquals(2, pass.deliveries.size());
+            Assertions.assertTrue(pass.recovery.lastPass(pass.job).contains("event receipts verified"));
+        } else {
+            Assertions.assertTrue(pass.publishes.isEmpty());
+            Assertions.assertTrue(pass.reads.isEmpty());
+            Assertions.assertTrue(pass.deliveries.isEmpty());
+            Assertions.assertEquals(conflict + (outcome.equals("changed") ? 1 : 0), samples.get());
         }
     }
 
@@ -5129,6 +6616,390 @@ class ChangelogStagedSchemaTest {
         Mockito.when(pass.check.getPublished()).thenReturn(Map.of());
     }
 
+    private EventPass remainingPrivateTransactions() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        for (long version = 172; version <= 200; version++) {
+            long txn = version + 1000;
+            pass.manifests.put(txn, pass.published(txn, Map.of(4L, version), version + 458));
+        }
+        commitBase(pass.table, 4, 200);
+        pass.table.getPartition(4).setVisibleVersionAndTime(200, 123462);
+        pass.run(128);
+        var first = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(169L, first.cursor.getAfter().get(4L));
+        Assertions.assertEquals(200L, first.cursor.getUpper().get(4L));
+        Assertions.assertNull(first.activation);
+        return pass;
+    }
+
+    @Test
+    void interruptedFinalPrivatePageKeepsOnlyWholeGroups() throws Exception {
+        EventPass pass = remainingPrivateTransactions();
+        pass.calls.clear();
+        pass.reads = 0;
+        pass.prefixes = 0;
+        pass.loseReplyAt = 34;
+        pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+        var progress = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(34, pass.calls.size());
+        Assertions.assertEquals(185L, progress.cursor.getAfter().get(4L));
+        Assertions.assertEquals(16, progress.derivedTransactions);
+        Assertions.assertEquals(200L, progress.cursor.getUpper().get(4L));
+        Assertions.assertNull(progress.activation);
+        Assertions.assertNull(progress.prepareActivation());
+        Assertions.assertFalse(pass.table.hasChangelog());
+        pass.loseReplyAt = 0;
+        pass.starts.clear();
+        pass.run(15);
+        Assertions.assertEquals(progress.cursor.getAfter(), pass.starts.get(0));
+        Assertions.assertEquals(30, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertEquals(320, pass.calls.size());
+        Assertions.assertEquals(640, pass.reads);
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void interruptedFinalPrivateGroupCannotSkipAMissingReplica() throws Exception {
+        EventPass pass = remainingPrivateTransactions();
+        pass.loseReplyAt = 32;
+        pass.run(0);
+        Assertions.assertEquals(32, pass.calls.size());
+        var progress = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(169L, progress.cursor.getAfter().get(4L));
+        Assertions.assertNull(progress.activation);
+    }
+
+    @Test
+    void revokedSourceOnFinalPrivatePageInvalidatesItsGroups() throws Exception {
+        EventPass pass = remainingPrivateTransactions();
+        pass.loseReplyAt = 34;
+        pass.change = reply -> {
+            if (pass.calls.size() == 33) {
+                pass.manifests.remove(1170L);
+            }
+        };
+        pass.run(0);
+        Assertions.assertEquals(34, pass.calls.size());
+        var progress = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(169L, progress.cursor.getAfter().get(4L));
+        Assertions.assertNull(progress.activation);
+    }
+
+    @Test
+    void missingFinalVerificationCannotReuseSuccessfulPrivateGroups() throws Exception {
+        EventPass pass = remainingPrivateTransactions();
+        pass.loseReplyAt = 62;
+        pass.run(16);
+        Assertions.assertEquals(62, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.loseReplyAt = 0;
+        pass.run(15);
+        Assertions.assertEquals(30, pass.calls.size());
+        pass.loseReplyAt = 320;
+        pass.run(0);
+        Assertions.assertEquals(320, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void busyPrivatePageChecksItsCompletedGroupBeforeAnotherRpc() throws Exception {
+        verifyPrivateGroupBudget("save");
+    }
+
+    @Test
+    void briefCollisionStillAllowsTheWholePrivatePage() throws Exception {
+        verifyPrivateGroupBudget("short");
+    }
+
+    @Test
+    void busyPrivateGroupDoesNotRetainARevokedSource() throws Exception {
+        verifyPrivateGroupBudget("revoke");
+    }
+
+    @Test
+    void busyPrivateGroupStillNeedsItsLastReplica() throws Exception {
+        verifyPrivateGroupBudget("lose");
+    }
+
+    @Test
+    void busyPrivateGroupCannotCertifyAMissingFinalReply() throws Exception {
+        verifyPrivateGroupBudget("verify");
+    }
+
+    private void verifyPrivateGroupBudget(String mode) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        populateTwoPages(pass);
+        boolean brief = mode.equals("short");
+        int limit = brief ? 1 : 5;
+        AtomicLong collisions = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if (pass.calls.size() == 1 && collisions.get() < limit) {
+                collisions.incrementAndGet();
+                return false;
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        if (mode.equals("lose")) {
+            pass.loseReplyAt = 34;
+        } else if (mode.equals("revoke")) {
+            pass.change = reply -> {
+                if (pass.calls.size() == 33) {
+                    pass.manifests.remove(73L);
+                }
+            };
+        }
+        pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        Assertions.assertEquals(limit, collisions.get());
+        Assertions.assertEquals(brief ? 258 : 34, pass.calls.size(),
+                "busy page crossed the checked group boundary");
+        var partial = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(partial);
+        Assertions.assertNull(partial.activation);
+        Assertions.assertNull(partial.prepareActivation());
+        Assertions.assertFalse(table.hasChangelog());
+        if (mode.equals("lose") || mode.equals("revoke")) {
+            Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), partial.cursor.getAfter());
+            Assertions.assertEquals(0, partial.derivedTransactions);
+            return;
+        }
+        Assertions.assertEquals(brief ? 128 : 16, partial.derivedTransactions);
+        Assertions.assertEquals(brief ? 169L : 57L, partial.cursor.getAfter().get(4L));
+        Assertions.assertEquals(51L, partial.cursor.getAfter().get(5L));
+        pass.starts.clear();
+        pass.run(brief ? 2 : 114);
+        Assertions.assertEquals(partial.cursor.getAfter(), pass.starts.get(0));
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        boolean lose = mode.equals("verify");
+        pass.loseReplyAt = lose ? 262 : 0;
+        pass.run(0);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertEquals(lose, pass.recovery.lastObservation(pass.job).activation == null);
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void interruptedPrivatePageResumesAtACompleteTransaction() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        // 34 replies cover the first 16 transactions, including one across both partitions.
+        // Only one replica of the next transaction responds before the transport failure.
+        pass.loseReplyAt = 36;
+        pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+        var partial = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(36, pass.calls.size());
+        Assertions.assertEquals(57L, partial.cursor.getAfter().get(4L));
+        Assertions.assertEquals(51L, partial.cursor.getAfter().get(5L));
+        Assertions.assertEquals(171L, partial.cursor.getUpper().get(4L));
+        Assertions.assertEquals(16, partial.derivedTransactions);
+        Assertions.assertNull(partial.activation);
+        Assertions.assertNull(partial.prepareActivation());
+        Assertions.assertFalse(pass.table.hasChangelog());
+        pass.loseReplyAt = 0;
+        pass.starts.clear();
+        pass.run(114);
+        Assertions.assertEquals(partial.cursor.getAfter(), pass.starts.get(0));
+        Assertions.assertEquals(228, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertEquals(524, pass.reads);
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void privateGroupRequiresEveryReplicaOfItsLastTransaction() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        pass.loseReplyAt = 34;
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(34, pass.calls.size());
+        Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), result.cursor.getAfter());
+        Assertions.assertNull(result.activation);
+    }
+
+    @Test
+    void revokedOrReplacedSourceCannotAdvanceAnInterruptedPrivatePage() throws Exception {
+        for (boolean revoked : List.of(true, false)) {
+            EventPass pass = new EventPass();
+            populateTwoPages(pass);
+            pass.loseReplyAt = 36;
+            pass.change = reply -> {
+                if (pass.calls.size() == 35) {
+                    if (revoked) {
+                        pass.manifests.remove(73L);
+                    } else {
+                        pass.manifests.put(73L, pass.published(73, Map.of(4L, 42L, 5L, 51L), 499));
+                    }
+                }
+            };
+            pass.run(0);
+            var result = pass.recovery.lastObservation(pass.job);
+            Assertions.assertEquals(36, pass.calls.size());
+            Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), result.cursor.getAfter());
+            Assertions.assertNull(result.activation);
+        }
+    }
+
+    @Test
+    void privateGroupsShareTheRowsetCollisionCheck() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        pass.change = reply -> {
+            if (pass.calls.size() == 35) {
+                reply.setEventRowsetId("event-1");
+            }
+        };
+        pass.run(16);
+        Assertions.assertEquals(35, pass.calls.size());
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(57L, result.cursor.getAfter().get(4L));
+        Assertions.assertNull(result.activation);
+    }
+
+    @Test
+    void privateFirstPageRetryUsesItsOwnUpperBoundAfterAnotherCommit() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        pass.loseReplyAt = 1;
+        pass.run(0);
+        Assertions.assertEquals(1, pass.calls.size());
+        var first = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(171L, first.cursor.getUpper().get(4L));
+        Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), first.cursor.getAfter());
+        commitBase(pass.table, 4, 172);
+        pass.table.getPartition(4).setVisibleVersionAndTime(172, 123461);
+        pass.manifests.put(1172L, pass.published(1172L, Map.of(4L, 172L), 630));
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.of(73L, pass.first, 12L, pass.second));
+        pass.loseReplyAt = 0;
+        pass.run(128);
+        Assertions.assertEquals(258, pass.reads);
+        Assertions.assertEquals(258, pass.calls.size());
+        var next = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(0, next.publishedSources);
+        Assertions.assertEquals(169L, next.cursor.getAfter().get(4L));
+        Assertions.assertEquals(first.cursor.getUpper(), next.cursor.getUpper());
+        Assertions.assertNull(next.activation);
+        pass.run(2);
+        Assertions.assertEquals(4, pass.reads);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.loseReplyAt = 264;
+        pass.run(0);
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void growingHeadCannotTurnAShortOriginalWindowIntoAPrivatePage() throws Exception {
+        EventPass pass = new EventPass();
+        pass.loseReplyAt = 1;
+        pass.run(0);
+        var first = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(43L, first.cursor.getUpper().get(4L));
+        populateTwoPages(pass);
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.of(73L, pass.first, 12L, pass.second));
+        pass.loseReplyAt = 0;
+        pass.run(2);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(6, result.publishedSources);
+        Assertions.assertEquals(12, pass.reads);
+        Assertions.assertEquals(first.cursor.getUpper(), result.cursor.getAfter());
+        Assertions.assertNull(result.activation);
+    }
+
+    @Test
+    void missingInitialReplicaStopsTheFullRangeBeforeLaterTransactions() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.copyOf(pass.manifests));
+        pass.run(128);
+        pass.run(2);
+        var finished = pass.recovery.lastObservation(pass.job).cursor.getAfter();
+        pass.firstRead = reply -> {
+            if (pass.reads == 1) {
+                reply.getObserved().setVisibleVersion(999L);
+            }
+        };
+        pass.run(0);
+        // Transaction 73 spans two partitions with two replicas each.
+        Assertions.assertEquals(4, pass.first.getProbe().getTargets().size());
+        Assertions.assertEquals(4, pass.reads);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        var partial = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(3, partial.publishedSources);
+        Assertions.assertEquals(finished, partial.cursor.getAfter());
+        Assertions.assertNull(partial.activation);
+        Assertions.assertNull(partial.prepareActivation());
+        pass.firstRead = reply -> {};
+        pass.run(0);
+        Assertions.assertEquals(524, pass.reads);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void fullRangeDrainsAllReplicasOfTheRejectedTransaction() throws Exception {
+        EventPass pass = completedPrivateRange();
+        pass.firstRead = reply -> {
+            if (pass.reads == 2) {
+                reply.getObserved().setVisibleVersion(999L);
+            }
+        };
+        pass.run(0);
+        Assertions.assertEquals(4, pass.reads);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        var partial = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(3, partial.publishedSources);
+        Assertions.assertNull(partial.activation);
+        Assertions.assertNull(partial.prepareActivation());
+        pass.firstRead = reply -> {};
+        pass.run(0);
+        Assertions.assertEquals(12, pass.reads);
+        Assertions.assertEquals(6, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void privatePagingReadsEachSourceOnceBeforeIndependentFullVerification() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.copyOf(pass.manifests));
+        pass.run(128);
+        Assertions.assertEquals(258, pass.reads);
+        Assertions.assertEquals(258, pass.calls.size());
+        Assertions.assertEquals(0, pass.recovery.lastObservation(pass.job).publishedSources);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(2);
+        Assertions.assertEquals(4, pass.reads);
+        Assertions.assertEquals(4, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertEquals(524, pass.reads);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void privatePagingWithRollingSampleCannotCertifyALostFinalReply() throws Exception {
+        EventPass pass = new EventPass();
+        populateTwoPages(pass);
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.copyOf(pass.manifests));
+        pass.run(128);
+        pass.run(2);
+        pass.loseReplyAt = 262;
+        pass.run(0);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.loseReplyAt = 0;
+        pass.run(0);
+        Assertions.assertEquals(524, pass.reads);
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
     @Test
     void verifyOvertakenRangeDuringTheSameVisit() throws Exception {
         movingPrivatePages(false, 0, false, 1);
@@ -5478,6 +7349,343 @@ class ChangelogStagedSchemaTest {
         Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
     }
 
+    private EventPass completedPrivateRange() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.of());
+        pass.run(2);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        Assertions.assertTrue(pass.recovery.lastObservation(pass.job).cursor.isComplete());
+        return pass;
+    }
+
+    @Test
+    void shortWriterBetweenPublishedReadsKeepsTheBoundedScan() throws Exception {
+        checkWriterDuringPublishedScan(1, false);
+    }
+
+    @Test
+    void shortWriterAtPublishedCommitRecheckKeepsTheBoundedScan() throws Exception {
+        checkWriterDuringPublishedScan(2, false);
+    }
+
+    @Test
+    void shortWriterAtIndependentIntentReadKeepsTheBoundedScan() throws Exception {
+        checkWriterDuringPublishedScan(3, false);
+    }
+
+    @Test
+    void resumedPublishedScanStillRequiresTheLastReply() throws Exception {
+        checkWriterDuringPublishedScan(3, true);
+    }
+
+    private void checkWriterDuringPublishedScan(int blockAt, boolean loseLast) throws Exception {
+        EventPass pass = completedPrivateRange();
+        AtomicLong attempts = new AtomicLong();
+        AtomicLong misses = new AtomicLong();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (pass.reads == 1 && pass.prefixes == 0 && attempts.incrementAndGet() == blockAt) {
+                    writer.begin(pass.table);
+                    boolean acquired = (boolean) call.callRealMethod();
+                    writer.close();
+                    Assertions.assertFalse(acquired);
+                    misses.incrementAndGet();
+                    return false;
+                }
+                return call.callRealMethod();
+            }).when(pass.table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            pass.loseReplyAt = loseLast ? 6 : 0;
+            pass.run(0);
+            Assertions.assertEquals(1, misses.get());
+            Assertions.assertEquals(6, pass.calls.size());
+            Assertions.assertEquals(6, new HashSet<>(pass.calls).size());
+            Assertions.assertEquals(12, pass.reads);
+            Assertions.assertEquals(loseLast, pass.recovery.lastObservation(pass.job).activation == null);
+        }
+    }
+
+    @Test
+    void leadershipChangeAtPublishedIntentReadStopsBeforeAnotherRpc() throws Exception {
+        EventPass pass = completedPrivateRange();
+        long epoch = pass.env.getEpoch();
+        AtomicLong attempts = new AtomicLong();
+        AtomicLong retirementChecks = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if (pass.reads != 1 || pass.prefixes != 0) {
+                return call.callRealMethod();
+            }
+            // Recovery.visit also checks released jobs once in its finally block.
+            // Count it separately so an extra retry in inspectPublished cannot pass.
+            String caller = StackWalker.getInstance().walk(frames -> frames
+                    .filter(frame -> frame.getClassName().startsWith(ChangelogPreparation.class.getName())
+                            || frame.getClassName().equals(ChangelogStagedSchema.class.getName()))
+                    .findFirst().orElseThrow().getMethodName());
+            if ("visit".equals(caller)) {
+                retirementChecks.incrementAndGet();
+                return call.callRealMethod();
+            }
+            if (attempts.incrementAndGet() == 3) {
+                Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                return false;
+            }
+            return call.callRealMethod();
+        }).when(pass.table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        pass.calls.clear();
+        pass.reads = 0;
+        pass.prefixes = 0;
+        pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        Assertions.assertEquals(3, attempts.get());
+        Assertions.assertEquals(1, retirementChecks.get());
+        Assertions.assertEquals(1, pass.reads);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        Assertions.assertFalse(pass.table.hasChangelog());
+    }
+
+    @Test
+    void publishedReadsAndPrivateDerivationShareOneBudget() throws Exception {
+        EventPass pass = completedPrivateRange();
+        AtomicLong misses = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if ((pass.reads == 1 && pass.prefixes == 0 && misses.get() < 3)
+                    || (pass.calls.size() == 1 && misses.get() < 6)) {
+                misses.incrementAndGet();
+                return false;
+            }
+            return call.callRealMethod();
+        }).when(pass.table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        pass.calls.clear();
+        pass.reads = 0;
+        pass.prefixes = 0;
+        pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        Assertions.assertEquals(6, misses.get());
+        Assertions.assertEquals(1, pass.calls.size());
+        var last = pass.recovery.lastObservation(pass.job);
+        Assertions.assertTrue(last == null || last.activation == null);
+        Assertions.assertFalse(pass.table.hasChangelog());
+    }
+
+    @Test
+    void shortWriterBetweenDerivationRepliesPreservesConfirmedCalls() throws Exception {
+        verifyWriterBetweenDerivations(1);
+    }
+
+    @Test
+    void shortWriterDuringCommitRecheckPreservesConfirmedCalls() throws Exception {
+        verifyWriterBetweenDerivations(2);
+    }
+
+    private void verifyWriterBetweenDerivations(int blockAt) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        AtomicLong attempts = new AtomicLong();
+        AtomicLong misses = new AtomicLong();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (pass.calls.size() == 1 && attempts.incrementAndGet() == blockAt) {
+                    writer.begin(table);
+                    boolean acquired = (boolean) call.callRealMethod();
+                    writer.close();
+                    Assertions.assertFalse(acquired);
+                    misses.incrementAndGet();
+                    return false;
+                }
+                return call.callRealMethod();
+            }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            var page = pass.observe();
+            Assertions.assertEquals(1, misses.get());
+            Assertions.assertEquals(6, pass.calls.size());
+            Assertions.assertEquals(6, new HashSet<>(pass.calls).size());
+            Assertions.assertEquals(12, pass.reads);
+            Assertions.assertNotNull(page);
+            Assertions.assertEquals(2, page.derivedTransactions);
+        }
+    }
+
+    @Test
+    void privateScanYieldsToOneFlushWithoutRepeatingAReplica() throws Exception {
+        privateScanDuringFlush(false, false, false, false);
+    }
+
+    @Test
+    void privateScanChecksTheLockAfterAFalseIdleHint() throws Exception {
+        privateScanDuringFlush(true, false, false, false);
+    }
+
+    @Test
+    void privateScanChecksLeadershipAfterTheFlush() throws Exception {
+        privateScanDuringFlush(false, true, false, false);
+    }
+
+    @Test
+    void privateScanCannotOutwaitAPersistentWriter() throws Exception {
+        privateScanDuringFlush(false, false, true, false);
+    }
+
+    @Test
+    void privateScanCannotCertifyALostReplyAfterTheFlush() throws Exception {
+        privateScanDuringFlush(false, false, false, true);
+    }
+
+    private void privateScanDuringFlush(boolean stale, boolean stepDown, boolean persistent, boolean lost)
+            throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        long epoch = pass.env.getEpoch();
+        var misses = new AtomicLong();
+        var hints = new AtomicLong();
+        var started = new AtomicBoolean();
+        var released = new AtomicBoolean();
+        pass.loseReplyAt = lost ? 6 : 0;
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (pass.calls.size() == 1 && started.compareAndSet(false, true)) {
+                    writer.begin(table);
+                }
+                boolean acquired = (boolean) call.callRealMethod();
+                if (!acquired) {
+                    misses.incrementAndGet();
+                }
+                return acquired;
+            }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            Mockito.doAnswer(call -> {
+                if (!started.get() || released.get()) {
+                    return call.callRealMethod();
+                }
+                long hint = hints.incrementAndGet();
+                if (stale && hint == 2) {
+                    return false;
+                }
+                if (!persistent && hint == 7) {
+                    writer.close();
+                    released.set(true);
+                    if (stepDown) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                }
+                return call.callRealMethod();
+            }).when(table).isWriteLocked();
+            var page = pass.observe();
+            Assertions.assertEquals(persistent || stepDown ? 1 : 6, pass.calls.size(),
+                    "private scan lost the page during one flush");
+            Assertions.assertEquals(pass.calls.size(), new HashSet<>(pass.calls).size());
+            Assertions.assertTrue(hints.get() >= 7);
+            // A persistent writer also refuses the unconditional final intent check.
+            // It must not receive a second RPC or leave any usable observation.
+            Assertions.assertEquals(stale || persistent ? 2 : 1, misses.get());
+            if (persistent) {
+                Assertions.assertNull(page);
+            }
+            if (persistent || stepDown || lost) {
+                Assertions.assertTrue(page == null || page.activation == null);
+            } else {
+                Assertions.assertNotNull(page);
+                Assertions.assertEquals(2, page.derivedTransactions);
+                Assertions.assertEquals(12, pass.reads);
+            }
+        }
+        Assertions.assertFalse(table.hasChangelog());
+    }
+
+    @Test
+    void privateDerivationBackoffCannotFollowANewLeader() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        long epoch = pass.env.getEpoch();
+        AtomicLong misses = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if (pass.calls.size() == 1 && misses.compareAndSet(0, 1)) {
+                Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                return false;
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        Assertions.assertNull(pass.observe());
+        Assertions.assertEquals(1, misses.get());
+        Assertions.assertEquals(1, pass.calls.size());
+    }
+
+    @Test
+    void privateDerivationsShareThePrefixBudget() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        AtomicLong misses = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if ((pass.prefixes == 1 && misses.get() < 3) || (pass.calls.size() == 1 && misses.get() < 6)) {
+                misses.incrementAndGet();
+                return false;
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        var page = pass.observe();
+        Assertions.assertEquals(6, misses.get());
+        Assertions.assertEquals(1, pass.calls.size());
+        Assertions.assertTrue(page == null || page.activation == null);
+    }
+
+    @Test
+    void shortWriterBetweenPrefixCallsDoesNotDiscardThePage() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        AtomicLong misses = new AtomicLong();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (pass.prefixes == 1 && misses.get() == 0) {
+                    writer.begin(table);
+                    boolean acquired = (boolean) call.callRealMethod();
+                    writer.close();
+                    Assertions.assertFalse(acquired);
+                    misses.incrementAndGet();
+                    return false;
+                }
+                return call.callRealMethod();
+            }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            var page = pass.observe();
+            Assertions.assertEquals(1, misses.get());
+            Assertions.assertNotNull(page);
+            Assertions.assertEquals(2, pass.prefixes);
+            Assertions.assertEquals(2, page.derivedTransactions);
+        }
+    }
+
+    @Test
+    void catchUpReadBackoffCannotFollowANewLeader() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        long epoch = pass.env.getEpoch();
+        AtomicLong misses = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if (pass.prefixes == 1 && misses.compareAndSet(0, 1)) {
+                Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                return false;
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        Assertions.assertNull(pass.observe());
+        Assertions.assertEquals(1, misses.get());
+        Assertions.assertEquals(1, pass.prefixes);
+        Assertions.assertTrue(pass.calls.isEmpty());
+    }
+
+    @Test
+    void catchUpBackoffIsBoundedAndDoesNotRepeatTheFirstRequest() throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        AtomicLong misses = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if (pass.prefixes == 1) {
+                Assertions.assertTrue(misses.incrementAndGet() <= 6);
+                return false;
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        Assertions.assertNull(pass.observe());
+        Assertions.assertEquals(6, misses.get());
+        Assertions.assertEquals(1, pass.prefixes);
+        Assertions.assertTrue(pass.calls.isEmpty());
+    }
+
     @Test
     void shortWriterFinishingBeforeRecoveryChecksTheLockDoesNotRewindThePage() throws Exception {
         OlapTable table = Mockito.spy(existingTable());
@@ -5513,6 +7721,110 @@ class ChangelogStagedSchemaTest {
         Assertions.assertNotNull(retained);
         Assertions.assertNull(retained.prepareActivation());
         Assertions.assertEquals(Map.of(4L, 169L, 5L, 51L), retained.cursor.getAfter());
+        pass.run(2);
+        Assertions.assertEquals(4, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertEquals(524, pass.reads);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void releasedWriterAtFinalIntentKeepsOnlyPriorPrivatePage() throws Exception {
+        releaseAfterLastProbe(0, false, false);
+    }
+
+    @Test
+    void releasedWriterBetweenPrefixesKeepsOnlyPriorPrivatePage() throws Exception {
+        releaseAfterLastProbe(1, false, false);
+    }
+
+    @Test
+    void releasedWriterAfterPrefixesKeepsOnlyPriorPrivatePage() throws Exception {
+        releaseAfterLastProbe(2, false, false);
+    }
+
+    @Test
+    void releasedWriterCannotRestoreAPageAcrossTerms() throws Exception {
+        releaseAfterLastProbe(0, true, false);
+    }
+
+    @Test
+    void releasedWriterCannotRestoreAPageAfterEndpointMoves() throws Exception {
+        releaseAfterLastProbe(0, false, true);
+    }
+
+    @Test
+    void releasedWriterAtCommitSnapshotKeepsOnlyThePriorPage() throws Exception {
+        releaseAfterLastProbe(2, false, false, true);
+    }
+
+    @Test
+    void releasedWriterAtCommitSnapshotCannotChangeTerm() throws Exception {
+        releaseAfterLastProbe(2, true, false, true);
+    }
+
+    @Test
+    void releasedWriterAtCommitSnapshotCannotMoveEndpoints() throws Exception {
+        releaseAfterLastProbe(2, false, true, true);
+    }
+
+    private void releaseAfterLastProbe(int prefixes, boolean newTerm, boolean moved) throws Exception {
+        releaseAfterLastProbe(prefixes, newTerm, moved, false);
+    }
+
+    private void releaseAfterLastProbe(int prefixes, boolean newTerm, boolean moved, boolean atCommit)
+            throws Exception {
+        var table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        populateTwoPages(pass);
+        pass.run(128);
+        var previous = pass.recovery.lastObservation(pass.job);
+        Assertions.assertFalse(previous.cursor.isComplete());
+        pass.calls.clear();
+        pass.prefixes = 0;
+        pass.reads = 0;
+        AtomicLong misses = new AtomicLong();
+        // A writer holds the table through the last zero-timeout probe and releases
+        // before the scheduler checks for contention. No writer waits for the reader.
+        int limit = prefixes == 0 ? 7 : 6;
+        // Finish the intent lookup and one placement read per partition before
+        // contending on the separate commit snapshot. All prefix replies arrived.
+        int beforeCommit = 1 + pass.job.getFrozenCut().getCommitted().size();
+        AtomicLong successfulProbes = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            boolean atProbe = prefixes == 0 ? pass.calls.size() == 1 : pass.prefixes == prefixes;
+            if (atProbe && atCommit && successfulProbes.get() < beforeCommit) {
+                successfulProbes.incrementAndGet();
+                return call.callRealMethod();
+            }
+            if (atProbe && misses.get() < limit) {
+                if (misses.incrementAndGet() == limit) {
+                    if (newTerm) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(4L);
+                    }
+                    if (moved) {
+                        pass.endpoint = () -> false;
+                    }
+                }
+                return false;
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+        Assertions.assertEquals(limit, misses.get());
+        Assertions.assertEquals(prefixes == 0 ? 1 : 0, pass.calls.size());
+        Assertions.assertEquals(prefixes == 1 ? 1 : 2, pass.prefixes);
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertEquals(3, pass.journal.size());
+        var saved = pass.recovery.lastObservation(pass.job);
+        if (newTerm || moved) {
+            Assertions.assertNull(saved);
+            return;
+        }
+        Assertions.assertSame(previous, saved, "released writer erased private position");
+        Assertions.assertNull(saved.prepareActivation());
         pass.run(2);
         Assertions.assertEquals(4, pass.calls.size());
         Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
@@ -5860,10 +8172,83 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(Map.of(4L, 554L, 5L, 51L), decision.getCommitted());
     }
 
+    @Test
+    void tailWriterBeforeFirstPartitionPreservesVerifiedReceipts() throws Exception {
+        queuedBeforeTail("success");
+    }
+
+    @Test
+    void tailWriterBeforeFirstPartitionStillNeedsBothEvents() throws Exception {
+        queuedBeforeTail("lost");
+    }
+
+    @Test
+    void tailWriterBeforeFirstPartitionCannotMoveAcrossTerms() throws Exception {
+        queuedBeforeTail("epoch");
+    }
+
+    @Test
+    void tailWriterBeforeFirstPartitionRejectsAStaleSample() throws Exception {
+        queuedBeforeTail("stale");
+    }
+
+    @Test
+    void tailWriterBeforeFirstPartitionCannotUseAnInvisibleCommit() throws Exception {
+        queuedBeforeTail("hidden");
+    }
+
+    private void queuedBeforeTail(String mode) throws Exception {
+        var next = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        EventPass pass = firstArrival(true, !mode.equals("hidden"), next);
+        var writer = new CompletableFuture<Void>();
+        var checks = new AtomicLong();
+        var manager = pass.env.getGlobalTransactionMgr();
+        long epoch = pass.env.getEpoch();
+        Mockito.doAnswer(call -> {
+            long sample = checks.incrementAndGet();
+            // First comes the private identity check. The next check and
+            // the partition walk share one lock, so a writer can queue here.
+            if (sample == 2) {
+                queueWriter(pass.table, writer, () -> {
+                    if (mode.equals("epoch")) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                });
+            }
+            return sample > 2 && mode.equals("stale") ? ChangelogWritePlan.CommitStatus.STALE_JOB
+                    : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED;
+        }).when(manager).recheckChangelogCommits(pass.table, next);
+        pass.loseReplyAt = mode.equals("lost") ? 4 : 0;
+        var result = pass.observe();
+        writer.get(5, TimeUnit.SECONDS);
+        Assertions.assertEquals(2, pass.quietReplies.size());
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertFalse(pass.table.hasChangelog());
+        if (!mode.equals("success")) {
+            Assertions.assertEquals(mode.equals("lost") ? 4 : 0, pass.calls.size());
+            if (result != null) {
+                Assertions.assertNull(result.activation);
+                Assertions.assertNull(result.prepareActivation());
+            }
+            return;
+        }
+        Assertions.assertEquals(4, pass.calls.size(), "writer before tail discarded the verified prefix");
+        Assertions.assertEquals(4, new HashSet<>(pass.calls).size());
+        Assertions.assertTrue(checks.get() >= 4);
+        Assertions.assertNotNull(result);
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 42L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
     private EventPass firstArrival(boolean idle, boolean visible) throws Exception {
+        return firstArrival(idle, visible, Mockito.mock(ChangelogWritePlan.CommitCheck.class));
+    }
+
+    private EventPass firstArrival(boolean idle, boolean visible, ChangelogWritePlan.CommitCheck next)
+            throws Exception {
         EventPass pass = new EventPass(List.of(), true, idle);
         var manager = pass.env.getGlobalTransactionMgr();
-        var next = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
         pass.manifests = new HashMap<>(pass.check.getPublished());
         long version = idle ? 42 : 44;
         var extra = pass.published(1172, Map.of(4L, version, 5L, 51L), 502);
@@ -5895,6 +8280,137 @@ class ChangelogStagedSchemaTest {
             }
         };
         return pass;
+    }
+
+    @Test
+    void emptyEventWindowConfirmsEveryReplicaWithoutReadingEarlierEvents() throws Exception {
+        EventPass pass = new EventPass(List.of(), true, true);
+        addRollingReport(pass, Map.of(4L, 41L), -1);
+        var result = pass.observe();
+        Assertions.assertEquals(0, pass.reads);
+        Assertions.assertEquals(0, result.publishedSources);
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertEquals(2, pass.quietReplies.size());
+        Assertions.assertTrue(pass.calls.isEmpty());
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), result.activation.getCommitted());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void emptyEventWindowStillRejectsLostPrefixAndConflictingTime() throws Exception {
+        EventPass lost = new EventPass(List.of(), true, true);
+        addRollingReport(lost, Map.of(4L, 41L), 499);
+        lost.loseQuietReplica = true;
+        Assertions.assertNull(lost.observe().activation);
+        Assertions.assertEquals(0, lost.reads);
+
+        EventPass conflict = new EventPass(List.of(), true, true);
+        addRollingReport(conflict, Map.of(4L, 41L), 500);
+        var result = conflict.observe();
+        Assertions.assertFalse(result.cut.completeOrder);
+        Assertions.assertNull(result.activation);
+    }
+
+    @Test
+    void emptyEventWindowStillRequiresAllNewReceiptsDuringTheFirstCommit() throws Exception {
+        for (boolean lost : List.of(true, false)) {
+            EventPass pass = firstArrival(true, true);
+            var earlier = pass.published(70, Map.of(4L, 41L), 499);
+            Mockito.when(pass.check.getPublished()).thenReturn(Map.of(70L, earlier));
+            pass.loseReplyAt = lost ? 4 : 0;
+            var result = pass.observe();
+            Assertions.assertEquals(8, pass.reads);
+            Assertions.assertEquals(4, pass.calls.size());
+            if (lost) {
+                Assertions.assertNull(result.activation);
+            } else {
+                Assertions.assertNotNull(result.activation);
+                Assertions.assertEquals(Map.of(4L, 42L, 5L, 51L), result.activation.getCommitted());
+                Assertions.assertNotNull(result.prepareActivation());
+            }
+        }
+    }
+
+    @Test
+    void queuedFirstCommitResamplesAllPartitionsWithoutRepeatingPrefix() throws Exception {
+        queuedFirstCommit("success");
+    }
+
+    @Test
+    void queuedFirstCommitMustNotAuthorizeAMissingTailReceipt() throws Exception {
+        queuedFirstCommit("lost");
+    }
+
+    @Test
+    void queuedFirstCommitMustNotBridgeAnInvisiblePartition() throws Exception {
+        queuedFirstCommit("hidden");
+    }
+
+    @Test
+    void queuedFirstCommitCannotCrossLeaderTerms() throws Exception {
+        queuedFirstCommit("term");
+    }
+
+    @Test
+    void queuedFirstCommitCannotOutliveItsIntent() throws Exception {
+        queuedFirstCommit("stale");
+    }
+
+    private void queuedFirstCommit(String mode) throws Exception {
+        var pass = firstArrival(true, !mode.equals("hidden"));
+        collectingWriter(pass);
+        pass.duringQuietCheck = () -> { };
+        var writer = new CompletableFuture<Void>();
+        var queued = new AtomicBoolean();
+        var manager = pass.env.getGlobalTransactionMgr();
+        Mockito.doAnswer(call -> {
+            if (pass.quietReplies.size() == 2 && queued.compareAndSet(false, true)) {
+                // The writer arrives after the status read. It must take the table
+                // before a second snapshot can observe its new partition versions.
+                queueWriter(pass.table, writer, () -> {
+                    pass.appendCommitted.run();
+                    if (mode.equals("term")) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(4L);
+                    }
+                });
+                return ChangelogWritePlan.CommitStatus.PENDING_WRITES;
+            }
+            if (!pass.manifests.containsKey(1172L)) {
+                return ChangelogWritePlan.CommitStatus.PENDING_WRITES;
+            }
+            return mode.equals("stale") ? ChangelogWritePlan.CommitStatus.STALE_JOB
+                    : ChangelogWritePlan.CommitStatus.CHANGED;
+        }).when(manager).recheckChangelogCommits(pass.table, pass.check);
+        pass.loseReplyAt = mode.equals("lost") ? 4 : 0;
+        var result = pass.observe();
+        Assertions.assertTrue(queued.get());
+        writer.get(5, TimeUnit.SECONDS);
+        Assertions.assertEquals(2, pass.quietReplies.size());
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertEquals(42, pass.table.getPartition(4).getCommittedVersion());
+        Assertions.assertEquals(51, pass.table.getPartition(5).getCommittedVersion());
+        if (mode.equals("term") || mode.equals("stale")) {
+            Assertions.assertNull(result);
+            Assertions.assertTrue(pass.calls.isEmpty());
+            return;
+        }
+        Assertions.assertNotNull(result, "queued first commit discarded both prefix receipts");
+        if (mode.equals("hidden")) {
+            Assertions.assertNull(result.activation);
+            Assertions.assertNull(result.prepareActivation());
+            return;
+        }
+        Assertions.assertEquals(4, pass.calls.size());
+        Assertions.assertEquals(4, new HashSet<>(pass.calls).size());
+        if (mode.equals("lost")) {
+            Assertions.assertNull(result.activation);
+            Assertions.assertNull(result.prepareActivation());
+            return;
+        }
+        Assertions.assertNotNull(result.activation);
+        Assertions.assertEquals(Map.of(4L, 42L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertNotNull(result.prepareActivation());
     }
 
     @Test
@@ -5939,6 +8455,175 @@ class ChangelogStagedSchemaTest {
         Mockito.when(pass.env.getGlobalTransactionMgr().recheckChangelogCommits(pass.table, pass.check))
                 .thenAnswer(call -> pass.manifests.containsKey(1172L)
                         ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+    }
+
+    @Test
+    void failedVerificationKeepsItsPositionWhenAnotherWriterArrives() throws Exception {
+        interruptFailedVerification("retry");
+    }
+
+    @Test
+    void newGenerationKeepsOnlyItsPrivatePositionAfterALostReply() throws Exception {
+        interruptFailedVerification("changed");
+    }
+
+    @Test
+    void retainedVerificationCannotSupplyAMissingReceipt() throws Exception {
+        interruptFailedVerification("lost");
+    }
+
+    @Test
+    void retainedVerificationCannotCrossAnElection() throws Exception {
+        interruptFailedVerification("leader");
+    }
+
+    @Test
+    void retainedVerificationCannotCrossAReplicaRestart() throws Exception {
+        interruptFailedVerification("restart");
+    }
+
+    private void interruptFailedVerification(String mode) throws Exception {
+        EventPass pass = completedPrivateRange();
+        var manager = pass.env.getGlobalTransactionMgr();
+        var status = mode.equals("changed") ? ChangelogWritePlan.CommitStatus.CHANGED
+                : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED;
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check)).thenReturn(status);
+        pass.loseReplyAt = 6;
+        pass.run(0, status);
+        var previous = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(6, pass.calls.size());
+        Assertions.assertTrue(previous.cursor.isComplete());
+        Assertions.assertNull(previous.prepareActivation());
+        pass.calls.clear();
+        pass.starts.clear();
+        AtomicLong probes = new AtomicLong();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (probes.incrementAndGet() == 1) {
+                    writer.begin(pass.table);
+                    if (mode.equals("leader")) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(4L);
+                    }
+                    if (mode.equals("restart")) {
+                        pass.endpoint = () -> false;
+                    }
+                }
+                return pass.check;
+            }).when(manager).inspectChangelogCommits(pass.job);
+            pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+            Assertions.assertEquals(1, probes.get());
+            Assertions.assertTrue(pass.calls.isEmpty());
+            Assertions.assertTrue(pass.starts.isEmpty());
+        }
+        var retained = pass.recovery.lastObservation(pass.job);
+        if (mode.equals("leader") || mode.equals("restart")) {
+            Assertions.assertNull(retained);
+            return;
+        }
+        Assertions.assertNotNull(retained, "writer erased the completed private cursor");
+        Assertions.assertSame(previous.cursor, retained.cursor);
+        Assertions.assertNull(retained.prepareActivation());
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        pass.loseReplyAt = mode.equals("lost") ? 1 : 0;
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        if (mode.equals("lost")) {
+            Assertions.assertNull(result.activation);
+            Assertions.assertNull(result.prepareActivation());
+        } else {
+            Assertions.assertEquals(12, pass.reads);
+            Assertions.assertEquals(6, pass.calls.size());
+            Assertions.assertNotNull(result.prepareActivation());
+        }
+    }
+
+    @Test
+    void writerBetweenProbesKeepsOnlyTheCompletedPrivatePosition() throws Exception {
+        interruptPendingProbe("same");
+    }
+
+    @Test
+    void interruptedProbeStillNeedsEveryReceiptWhenTheWriterFinishes() throws Exception {
+        interruptPendingProbe("lost");
+    }
+
+    @Test
+    void interruptedProbeCannotCarryItsPositionToAnotherEndpoint() throws Exception {
+        interruptPendingProbe("restart");
+    }
+
+    @Test
+    void interruptedProbeCannotCarryItsPositionAcrossTerms() throws Exception {
+        interruptPendingProbe("leader");
+    }
+
+    @Test
+    void interruptedProbeRescansForADifferentCollectingWriter() throws Exception {
+        interruptPendingProbe("changed");
+    }
+
+    private void interruptPendingProbe(String mode) throws Exception {
+        var pass = completedPrivateRange();
+        collectingWriter(pass);
+        var manager = pass.env.getGlobalTransactionMgr();
+        var pending = ChangelogWritePlan.CommitStatus.PENDING_WRITES;
+        pass.run(0, pending);
+        Assertions.assertEquals(6, pass.calls.size());
+        pass.run(0, pending);
+        var previous = pass.recovery.lastObservation(pass.job);
+        Assertions.assertTrue(previous.cursor.isComplete());
+        Assertions.assertNull(previous.prepareActivation());
+        Assertions.assertEquals(0, pass.calls.size());
+        pass.starts.clear();
+        AtomicLong probes = new AtomicLong();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (probes.incrementAndGet() == 1) {
+                    writer.begin(pass.table);
+                    if (mode.equals("leader")) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(4L);
+                    }
+                    if (mode.equals("restart")) {
+                        pass.endpoint = () -> false;
+                    }
+                }
+                return pass.check;
+            }).when(manager).inspectChangelogCommits(pass.job);
+            pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+            Assertions.assertEquals(1, probes.get());
+            Assertions.assertTrue(pass.calls.isEmpty());
+            Assertions.assertTrue(pass.starts.isEmpty());
+        }
+        var retained = pass.recovery.lastObservation(pass.job);
+        if (mode.equals("restart") || mode.equals("leader")) {
+            Assertions.assertNull(retained);
+            return;
+        }
+        Assertions.assertTrue(retained != null);
+        Assertions.assertSame(previous.cursor, retained.cursor);
+        Assertions.assertNull(retained.prepareActivation());
+        if (mode.equals("changed")) {
+            Mockito.when(pass.check.getPendingWrites())
+                    .thenReturn(Map.of(1173L, ChangelogWritePlan.Status.COLLECTING));
+            pass.run(0, pending);
+            Assertions.assertEquals(6, pass.calls.size());
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+            return;
+        }
+        pass.run(0, pending);
+        Assertions.assertEquals(List.of(0, 0, 0, 0),
+                List.of(pass.calls.size(), pass.reads, pass.prefixes, pass.starts.size()));
+        Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of());
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        pass.loseReplyAt = mode.equals("lost") ? 6 : 0;
+        pass.run(0);
+        Assertions.assertEquals(6, pass.calls.size());
+        Assertions.assertEquals(12, pass.reads);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(!mode.equals("lost"), result.activation != null);
+        Assertions.assertEquals(!mode.equals("lost"), result.prepareActivation() != null);
     }
 
     @Test
@@ -6096,7 +8781,11 @@ class ChangelogStagedSchemaTest {
     }
 
     private EventPass singlePageWithConcurrentCommit(boolean visible) throws Exception {
-        EventPass pass = new EventPass();
+        return singlePageWithConcurrentCommit(visible, new EventPass(), () -> {});
+    }
+
+    private EventPass singlePageWithConcurrentCommit(boolean visible, EventPass pass, Runnable onFresh)
+            throws Exception {
         pass.manifests = new HashMap<>(pass.check.getPublished());
         var next = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
         var manager = pass.env.getGlobalTransactionMgr();
@@ -6108,7 +8797,13 @@ class ChangelogStagedSchemaTest {
                 .thenAnswer(call -> pass.manifests.containsKey(1172L)
                         ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
         Mockito.when(manager.inspectChangelogCommits(pass.job))
-                .thenAnswer(call -> pass.manifests.containsKey(1172L) ? next : pass.check);
+                .thenAnswer(call -> {
+                    if (!pass.manifests.containsKey(1172L)) {
+                        return pass.check;
+                    }
+                    onFresh.run();
+                    return next;
+                });
         pass.appendCommitted = () -> {
             Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
             try {
@@ -6129,6 +8824,271 @@ class ChangelogStagedSchemaTest {
             }
         };
         return pass;
+    }
+
+    @Test
+    void shortWriterAtFreshTailIntentDoesNotDiscardThePrefix() throws Exception {
+        verifyTailContention(1, false, false);
+    }
+
+    @Test
+    void shortWriterAtFreshTailRecheckDoesNotRequireAnotherRpc() throws Exception {
+        verifyTailContention(2, false, false);
+    }
+
+    @Test
+    void shortWriterAtFreshTailSnapshotRevalidatesTheIntent() throws Exception {
+        verifyTailContention(3, false, false);
+    }
+
+    @Test
+    void leadershipChangeDuringPrivateTailBackoffDiscardsTheTail() throws Exception {
+        verifyTailContention(3, true, false);
+    }
+
+    @Test
+    void shortWriterAtTailSnapshotDoesNotPermitALostLastReply() throws Exception {
+        verifyTailContention(3, false, true);
+    }
+
+    @Test
+    void forwardScanContentionRetainsCompletedPrivateRange() throws Exception {
+        EventPass pass = completedPrivateRange();
+        AtomicLong misses = new AtomicLong();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (misses.get() == 0 && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                        frame.getClassName().equals(ChangelogPreparation.class.getName() + "$Verification")
+                                && frame.getMethodName().equals("collect")))) {
+                    writer.begin(pass.table);
+                    boolean acquired = (boolean) call.callRealMethod();
+                    writer.close();
+                    Assertions.assertFalse(acquired);
+                    misses.incrementAndGet();
+                    return false;
+                }
+                return call.callRealMethod();
+            }).when(pass.table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            pass.run(0);
+            Assertions.assertEquals(1, misses.get());
+            Assertions.assertTrue(pass.recovery.lastObservation(pass.job).activation != null);
+            Assertions.assertEquals(6, pass.calls.size());
+            Assertions.assertEquals(6, new HashSet<>(pass.calls).size());
+            Assertions.assertEquals(12, pass.reads);
+        }
+    }
+
+    @Test
+    void shortWriterAtTailForwardIntentRetainsThePrefix() throws Exception {
+        verifyTailContention(4, false, false);
+    }
+
+    @Test
+    void shortWriterAtTailForwardRecheckRetainsThePrefix() throws Exception {
+        verifyTailContention(5, false, false);
+    }
+
+    @Test
+    void termChangeAtTailForwardRecheckCannotBeRetried() throws Exception {
+        verifyTailContention(5, true, false);
+    }
+
+    @Test
+    void lostTailReplyAfterForwardContentionCannotAuthorizeActivation() throws Exception {
+        verifyTailContention(4, false, true);
+    }
+
+    private void verifyTailContention(int blockAt, boolean newTerm, boolean loseLast) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        AtomicLong samples = new AtomicLong();
+        AtomicLong attempts = new AtomicLong();
+        AtomicLong misses = new AtomicLong();
+        EventPass pass = singlePageWithConcurrentCommit(true, new EventPass(List.of(), false, false, table),
+                samples::incrementAndGet);
+        long epoch = pass.env.getEpoch();
+        pass.loseReplyAt = loseLast ? 10 : 0;
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (samples.get() == 1 && attempts.incrementAndGet() == blockAt) {
+                    writer.begin(table);
+                    boolean acquired = (boolean) call.callRealMethod();
+                    writer.close();
+                    Assertions.assertFalse(acquired);
+                    misses.incrementAndGet();
+                    if (newTerm) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                    return false;
+                }
+                return call.callRealMethod();
+            }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            var result = pass.observe();
+            Assertions.assertEquals(1, samples.get());
+            Assertions.assertEquals(1, misses.get());
+            Assertions.assertEquals(newTerm ? 6 : 10, pass.calls.size());
+            Assertions.assertEquals(pass.calls.size(), new HashSet<>(pass.calls).size());
+            if (newTerm || loseLast) {
+                Assertions.assertTrue(result == null || result.activation == null);
+                return;
+            }
+            Assertions.assertNotNull(result.activation);
+            Assertions.assertEquals(Map.of(4L, 44L, 5L, 52L), result.activation.getCommitted());
+            Assertions.assertNotNull(result.prepareActivation());
+        }
+    }
+
+    private AtomicLong supplyTailSnapshots(EventPass pass, List<ChangelogWritePlan.CommitCheck> snapshots)
+            throws Exception {
+        var manager = pass.env.getGlobalTransactionMgr();
+        AtomicLong count = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            if (!pass.manifests.containsKey(1172L)) {
+                return pass.check;
+            }
+            return snapshots.get((int) count.getAndIncrement());
+        }).when(manager).inspectChangelogCommits(pass.job);
+        return count;
+    }
+
+    private ChangelogWritePlan.CommitCheck tailSnapshot(EventPass pass, ChangelogWritePlan.CommitStatus status)
+            throws Exception {
+        var sample = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        Mockito.when(sample.getPublished()).thenAnswer(call -> Map.of(1172L, pass.manifests.get(1172L)));
+        Mockito.when(pass.env.getGlobalTransactionMgr().recheckChangelogCommits(pass.table, sample))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED, status);
+        return sample;
+    }
+
+    @Test
+    void supersededTailSnapshotRechecksTheNewGenerationWithoutReplayingTheHead() throws Exception {
+        EventPass pass = singlePageWithConcurrentCommit(true);
+        var count = supplyTailSnapshots(pass, List.of(tailSnapshot(pass, ChangelogWritePlan.CommitStatus.CHANGED),
+                tailSnapshot(pass, ChangelogWritePlan.CommitStatus.BE_UNVERIFIED)));
+        var result = pass.observe();
+        Assertions.assertTrue(result.activation != null);
+        Assertions.assertEquals(2, count.get());
+        Assertions.assertEquals(Map.of(4L, 44L, 5L, 52L), result.activation.getCommitted());
+        Assertions.assertEquals(10, pass.calls.size());
+        Assertions.assertEquals(10, new HashSet<>(pass.calls).size());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void privateTailSurvivesOneBusyFinalRead() throws Exception {
+        contendAfterLastTail("release");
+    }
+
+    @Test
+    void privateTailSharesItsFiniteReadBudget() throws Exception {
+        contendAfterLastTail("exhaust");
+    }
+
+    @Test
+    void privateTailCannotMoveAcrossLeaderTerms() throws Exception {
+        contendAfterLastTail("term");
+    }
+
+    @Test
+    void privateTailCannotSurviveLeadershipLoss() throws Exception {
+        contendAfterLastTail("master");
+    }
+
+    private void contendAfterLastTail(String mode) throws Exception {
+        var table = Mockito.spy(existingTable());
+        var fixture = new EventPass(List.of(), false, false, table);
+        var pass = singlePageWithConcurrentCommit(true, fixture, () -> {});
+        var samples = new ArrayList<ChangelogWritePlan.CommitCheck>();
+        for (int i = 0; i < 4; i++) {
+            samples.add(tailSnapshot(pass, ChangelogWritePlan.CommitStatus.CHANGED));
+        }
+        var count = supplyTailSnapshots(pass, samples);
+        AtomicLong misses = new AtomicLong();
+        Mockito.doAnswer(call -> {
+            // Inject only after the fourth superseded tail, outside any extension.
+            if (count.get() == 4 && (misses.get() == 0 || mode.equals("exhaust"))
+                    && StackWalker.getInstance().walk(frames -> {
+                        List<String> names = frames.map(StackWalker.StackFrame::getMethodName).toList();
+                        return names.contains("catchUp") && names.contains("matchesIntent")
+                                && !names.contains("extend") && !names.contains("reread")
+                                && !names.contains("currentSample");
+                    })) {
+                if (mode.equals("term")) {
+                    Mockito.when(pass.env.getEpoch()).thenReturn(4L);
+                }
+                if (mode.equals("master")) {
+                    Mockito.when(pass.env.isMaster()).thenReturn(false);
+                }
+                misses.incrementAndGet();
+                return false;
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        var result = pass.observe();
+        Assertions.assertEquals(4, count.get());
+        Assertions.assertEquals(6, pass.calls.size());
+        Assertions.assertEquals(6, new HashSet<>(pass.calls).size());
+        Assertions.assertEquals(mode.equals("exhaust") ? 6 : 1, misses.get());
+        if (mode.equals("release")) {
+            Assertions.assertNotNull(result, "short flush discarded nonempty tail");
+            Assertions.assertNull(result.activation);
+            Assertions.assertNull(result.prepareActivation());
+            Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), result.cursor.getAfter());
+        } else {
+            Assertions.assertNull(result);
+        }
+    }
+
+    @Test
+    void exhaustedSupersededSnapshotsCannotAuthorizeTheTail() throws Exception {
+        EventPass pass = singlePageWithConcurrentCommit(true);
+        var samples = new ArrayList<ChangelogWritePlan.CommitCheck>();
+        for (int i = 0; i < 4; i++) {
+            samples.add(tailSnapshot(pass, ChangelogWritePlan.CommitStatus.CHANGED));
+        }
+        var count = supplyTailSnapshots(pass, samples);
+        var result = pass.observe();
+        Assertions.assertNull(result.activation);
+        Assertions.assertEquals(4, count.get());
+        Assertions.assertEquals(6, pass.calls.size());
+    }
+
+    @Test
+    void staleTailJobMustNotConsumeAnotherSnapshot() throws Exception {
+        EventPass pass = singlePageWithConcurrentCommit(true);
+        var count = supplyTailSnapshots(pass, List.of(tailSnapshot(pass, ChangelogWritePlan.CommitStatus.STALE_JOB)));
+        Assertions.assertNull(pass.observe().activation);
+        Assertions.assertEquals(1, count.get());
+        Assertions.assertEquals(6, pass.calls.size());
+    }
+
+    @Test
+    void supersededSnapshotCannotBeReusedOrDropPendingWriters() throws Exception {
+        for (boolean repeat : List.of(false, true)) {
+            EventPass pass = singlePageWithConcurrentCommit(true);
+            var first = tailSnapshot(pass, ChangelogWritePlan.CommitStatus.CHANGED);
+            if (!repeat) {
+                Mockito.when(first.getPendingWrites()).thenReturn(Map.of(1173L, ChangelogWritePlan.Status.COLLECTING));
+            }
+            var count = supplyTailSnapshots(pass, List.of(first, repeat ? first
+                    : tailSnapshot(pass, ChangelogWritePlan.CommitStatus.BE_UNVERIFIED)));
+            Assertions.assertNull(pass.observe().activation);
+            Assertions.assertEquals(2, count.get());
+            Assertions.assertEquals(6, pass.calls.size());
+        }
+    }
+
+    @Test
+    void lostReplyAfterSupersededSnapshotCannotBeRetried() throws Exception {
+        EventPass pass = singlePageWithConcurrentCommit(true);
+        pass.loseReplyAt = 10;
+        var count = supplyTailSnapshots(pass, List.of(tailSnapshot(pass, ChangelogWritePlan.CommitStatus.CHANGED),
+                tailSnapshot(pass, ChangelogWritePlan.CommitStatus.BE_UNVERIFIED)));
+        var result = pass.observe();
+        Assertions.assertNull(result.activation);
+        Assertions.assertEquals(2, count.get());
+        Assertions.assertEquals(10, pass.calls.size());
+        Assertions.assertEquals(10, new HashSet<>(pass.calls).size());
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), result.cursor.getAfter());
     }
 
     @Test
@@ -6538,6 +9498,17 @@ class ChangelogStagedSchemaTest {
     }
 
     private EventPass movingHead(int arrivals, int collectingSamples) throws Exception {
+        int[] sizes = new int[arrivals];
+        java.util.Arrays.fill(sizes, 1);
+        return movingBursts(collectingSamples, sizes);
+    }
+
+    private EventPass movingBursts(int collectingSamples, int... sizes) throws Exception {
+        return movingBursts(false, collectingSamples, sizes);
+    }
+
+    private EventPass movingBursts(boolean conflict, int collectingSamples, int... sizes) throws Exception {
+        int arrivals = sizes.length;
         EventPass pass = completedTwoPages();
         var manager = pass.env.getGlobalTransactionMgr();
         List<ChangelogWritePlan.CommitCheck> samples = new ArrayList<>();
@@ -6550,8 +9521,10 @@ class ChangelogStagedSchemaTest {
             int sampled = i;
             boolean collecting = i < collectingSamples;
             if (collecting) {
+                // The next writer follows all previously committed transactions in every burst.
+                long writer = 1172L + (conflict ? i : java.util.Arrays.stream(sizes, 0, i).sum());
                 Mockito.when(samples.get(i).getPendingWrites())
-                        .thenReturn(Map.of(1172L + i, ChangelogWritePlan.Status.COLLECTING));
+                        .thenReturn(Map.of(writer, ChangelogWritePlan.Status.COLLECTING));
             }
             var current = collecting ? ChangelogWritePlan.CommitStatus.PENDING_WRITES
                                      : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED;
@@ -6561,14 +9534,16 @@ class ChangelogStagedSchemaTest {
         Mockito.when(manager.inspectChangelogCommits(pass.job)).thenAnswer(call -> samples.get(generation[0]));
         pass.change = reply -> {
             int index = generation[0];
-            if (index >= arrivals || pass.calls.size() != (index == 0 ? 3 : 261 + index * 2)) {
+            int assigned = java.util.Arrays.stream(sizes, 0, index).sum();
+            if (index >= arrivals || pass.calls.size() != (index == 0 ? 3 : 261 + assigned * 2)) {
                 return;
             }
-            long next = 172L + index;
-            var extra = pass.published(1000 + next, Map.of(4L, next), next + 458);
+            long next = 171L + assigned + sizes[index];
             Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
             try {
-                pass.manifests.put(1000 + next, extra);
+                for (long v = 172L + assigned; v <= next; v++) {
+                    pass.manifests.put(1000 + v, pass.published(1000 + v, Map.of(4L, v), v + 458));
+                }
                 commitBase(pass.table, 4, next);
                 pass.table.getPartition(4).setVisibleVersionAndTime(next, 123470 + next);
                 generation[0]++;
@@ -6637,6 +9612,221 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(266, pass.calls.size());
         Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
         Assertions.assertFalse(pass.table.hasChangelog());
+    }
+
+    private enum ScanTail {
+        MISSING, REVOKED, LOST, REPEATED, DELAYED
+    }
+
+    @Test
+    void retainFullScanProgressWhenANewerTailIsUnavailable() throws Exception {
+        verifyOvertakenFullScan(ScanTail.MISSING);
+    }
+
+    @Test
+    void revokedFirstSourceDiscardsOvertakenFullScan() throws Exception {
+        verifyOvertakenFullScan(ScanTail.REVOKED);
+    }
+
+    @Test
+    void lostLastReplyDiscardsOvertakenFullScan() throws Exception {
+        verifyOvertakenFullScan(ScanTail.LOST);
+    }
+
+    @Test
+    void repeatedSampleCannotAdvanceOvertakenFullScan() throws Exception {
+        verifyOvertakenFullScan(ScanTail.REPEATED);
+    }
+
+    @Test
+    void delayedCommitKeepsOnlyTheCheckedFullScan() throws Exception {
+        verifyOvertakenFullScan(ScanTail.DELAYED);
+    }
+
+    private void verifyOvertakenFullScan(ScanTail tail) throws Exception {
+        EventPass pass = completedTwoPages();
+        var manager = pass.env.getGlobalTransactionMgr();
+        var fresh = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var changed = new AtomicBoolean();
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenAnswer(call -> changed.get() ? ChangelogWritePlan.CommitStatus.CHANGED
+                        : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, fresh))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Mockito.when(manager.inspectChangelogCommits(pass.job))
+                .thenAnswer(call -> changed.get() && tail != ScanTail.REPEATED ? fresh : pass.check);
+        // 171 was scheduled. 172 is visible when the full verification begins.
+        pass.manifests.put(1172L, pass.published(1172, Map.of(4L, 172L), 630));
+        commitBase(pass.table, 4, 172);
+        pass.table.getPartition(4).setVisibleVersionAndTime(172, 123472);
+        pass.change = reply -> {
+            if (pass.calls.size() == 3 && changed.compareAndSet(false, true)) {
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    commitBase(pass.table, 4, 173);
+                    if (tail != ScanTail.DELAYED) {
+                        pass.table.getPartition(4).setVisibleVersionAndTime(173, 123473);
+                    }
+                    if (tail == ScanTail.REVOKED) {
+                        Assertions.assertNotNull(pass.manifests.remove(73L));
+                    }
+                } finally {
+                    pass.table.writeUnlock();
+                }
+            }
+        };
+        if (tail == ScanTail.LOST) {
+            pass.loseReplyAt = 264;
+        }
+        pass.run(0);
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertTrue(changed.get());
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertNull(saved.activation);
+        Assertions.assertNull(saved.prepareActivation());
+        boolean keep = tail == ScanTail.MISSING || tail == ScanTail.DELAYED;
+        Assertions.assertEquals(keep ? 172L : 171L, saved.cursor.getAfter().get(4L));
+        if (!keep) {
+            return;
+        }
+        pass.change = reply -> {};
+        pass.starts.clear();
+        pass.manifests.put(1173L, pass.published(1173, Map.of(4L, 173L), 631));
+        if (tail == ScanTail.DELAYED) {
+            pass.table.getPartition(4).setVisibleVersionAndTime(173, 123473);
+        }
+        pass.run(1);
+        Assertions.assertEquals(List.of(saved.cursor.getAfter()), pass.starts);
+        Assertions.assertEquals(2, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+        pass.run(0);
+        Assertions.assertEquals(266, pass.calls.size());
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(Map.of(4L, 173L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void laterGenerationWithMissingTailKeepsOnlyTheReverseCheckedCursor() throws Exception {
+        verifyDeferredGeneration(false);
+    }
+
+    @Test
+    void revokedHeadCannotMoveTheCursorDuringAnIncompleteRefresh() throws Exception {
+        verifyDeferredGeneration(true);
+    }
+
+    private void verifyDeferredGeneration(boolean revoke) throws Exception {
+        EventPass pass = movingHead(2);
+        var append = pass.change;
+        var delayed = new AtomicReference<ChangelogWritePlan.Published>();
+        pass.change = reply -> {
+            append.accept(reply);
+            if (pass.calls.size() == 264) {
+                delayed.set(pass.manifests.remove(1173L));
+                if (revoke) {
+                    Assertions.assertNotNull(pass.manifests.remove(73L));
+                }
+            }
+        };
+        pass.run(0);
+        Assertions.assertNotNull(delayed.get());
+        Assertions.assertEquals(264, pass.calls.size());
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNull(saved.activation);
+        Assertions.assertNull(saved.prepareActivation());
+        Assertions.assertEquals(revoke ? 171L : 172L, saved.cursor.getAfter().get(4L));
+        if (revoke) {
+            return;
+        }
+        pass.change = reply -> {};
+        pass.manifests.put(1173L, delayed.get());
+        pass.starts.clear();
+        pass.run(1);
+        Assertions.assertEquals(List.of(saved.cursor.getAfter()), pass.starts);
+        Assertions.assertEquals(2, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertEquals(266, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+    }
+
+    @Test
+    void shrinkingTailRejectsAnAlreadyPublishedPendingWriter() throws Exception {
+        EventPass pass = movingBursts(true, 5, 17, 9, 3, 2, 1);
+        pass.run(0, ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        Assertions.assertEquals(262, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+    }
+
+    @Test
+    void shrinkingTailCanCloseTheLastGenerationWithoutAFullRestart() throws Exception {
+        EventPass pass = movingBursts(5, 17, 9, 3, 2, 1);
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(result.activation, "strictly shrinking tail was discarded");
+        Assertions.assertEquals(Map.of(4L, 203L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 661L, 5L, 500L), result.activation.getLastCommits());
+        Assertions.assertEquals(326, pass.calls.size());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void shrinkingTailCanSpendAtMostTwoLastSamples() throws Exception {
+        EventPass complete = movingBursts(0, 24, 10, 6, 3, 2, 1);
+        complete.run(0);
+        Assertions.assertEquals(354, complete.calls.size());
+        Assertions.assertNotNull(complete.recovery.lastObservation(complete.job).prepareActivation());
+
+        EventPass moving = movingBursts(0, 24, 10, 6, 4, 3, 2, 1);
+        moving.run(0);
+        Assertions.assertEquals(360, moving.calls.size());
+        var last = moving.recovery.lastObservation(moving.job);
+        Assertions.assertEquals(Map.of(4L, 220L, 5L, 51L), last.cursor.getAfter());
+        Assertions.assertEquals(221, moving.table.getPartition(4).getCommittedVersion());
+        Assertions.assertNull(last.prepareActivation());
+    }
+
+    @Test
+    void shrinkingTailCannotRecoverFromFlatOrGrowingArrivals() throws Exception {
+        for (int second : List.of(8, 9)) {
+            EventPass pass = movingBursts(0, 8, second, 4, 2, 1);
+            pass.run(0);
+            Assertions.assertEquals(262 + 2 * (14 + second), pass.calls.size());
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+        }
+    }
+
+    @Test
+    void shrinkingTailCannotRetryALostLastReceipt() throws Exception {
+        EventPass pass = movingBursts(0, 17, 9, 3, 2, 1);
+        pass.loseReplyAt = 326;
+        pass.run(0);
+        Assertions.assertEquals(326, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+    }
+
+    @Test
+    void shrinkingTailDoesNotHideARevokedFirstPage() throws Exception {
+        EventPass pass = movingBursts(0, 17, 9, 3, 2, 1);
+        var append = pass.change;
+        pass.change = reply -> {
+            append.accept(reply);
+            if (pass.calls.size() == 326) {
+                Assertions.assertNotNull(pass.manifests.remove(73L));
+            }
+        };
+        pass.run(0);
+        Assertions.assertEquals(326, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+    }
+
+    @Test
+    void shrinkingTailChargesTheOriginalTransactionBudget() throws Exception {
+        EventPass pass = movingBursts(0, 80, 32, 12, 4, 1);
+        pass.run(0);
+        Assertions.assertEquals(262 + 2 * 128, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
     }
 
     @Test
@@ -7147,6 +10337,101 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void shortContinuationInspectsOnlyTheNewTransactionUntilFinalVerification() throws Exception {
+        verifyShortContinuation(false);
+    }
+
+    @Test
+    void lostShortContinuationDoesNotAdvanceOrReuseTheRollingSample() throws Exception {
+        verifyShortContinuation(true);
+    }
+
+    private void verifyShortContinuation(boolean lose) throws Exception {
+        EventPass pass = new EventPass();
+        commitBase(pass.table, 4, 44);
+        pass.run(2);
+        var prior = pass.recovery.lastObservation(pass.job).cursor.getAfter();
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), prior);
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        pass.manifests.put(1172L, pass.published(1172, Map.of(4L, 44L), 502));
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.copyOf(pass.manifests));
+        pass.table.getPartition(4).setVisibleVersionAndTime(44, 123470);
+        if (lose) {
+            pass.loseReplyAt = 2;
+            pass.run(0);
+            Assertions.assertEquals(2, pass.calls.size());
+            Assertions.assertEquals(prior, pass.recovery.lastObservation(pass.job).cursor.getAfter());
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+            pass.loseReplyAt = 0;
+        }
+        pass.run(1);
+        Assertions.assertEquals(2, pass.reads);
+        Assertions.assertEquals(2, pass.calls.size());
+        Assertions.assertEquals(0, pass.recovery.lastObservation(pass.job).publishedSources);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertEquals(16, pass.reads);
+        Assertions.assertEquals(8, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void frozenPrefixDoesNotInflateTheFirstPageReceiptCount() throws Exception {
+        EventPass pass = new EventPass();
+        addRollingReport(pass, Map.of(4L, 41L), 499);
+        pass.run(2);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(12, pass.reads);
+        Assertions.assertEquals(6, result.publishedSources);
+        Assertions.assertEquals(6, pass.calls.size());
+        Assertions.assertNotNull(result.activation);
+    }
+
+    @Test
+    void frozenPrefixCannotReplaceMissingEventReads() throws Exception {
+        EventPass pass = new EventPass();
+        addRollingReport(pass, Map.of(4L, 41L), -1);
+        pass.firstRead = reply -> {
+            if (reply.getObserved().getPlan().getWriteTxnId() == 12) {
+                reply.getObserved().getPlan().setJobId(-1);
+            }
+        };
+        pass.run(2);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(4, result.publishedSources);
+        Assertions.assertNull(result.activation);
+        pass.firstRead = reply -> {};
+        pass.run(0);
+        Assertions.assertEquals(12, pass.reads);
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void rollingReportAcrossTheCutStillVetoesTheFirstPage() throws Exception {
+        EventPass pass = new EventPass();
+        addRollingReport(pass, Map.of(4L, 41L, 5L, 51L), 499);
+        pass.run(2);
+        Assertions.assertFalse(pass.recovery.lastObservation(pass.job).cut.completeOrder);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void oldVersionWithANewEventTimeStillVetoesTheFirstPage() throws Exception {
+        EventPass pass = new EventPass();
+        addRollingReport(pass, Map.of(4L, 41L), 502);
+        pass.run(2);
+        Assertions.assertFalse(pass.recovery.lastObservation(pass.job).cut.completeOrder);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    private void addRollingReport(EventPass pass, Map<Long, Long> versions, long tso) {
+        pass.manifests = pass.check.getPublished();
+        var sample = new HashMap<>(pass.manifests);
+        sample.put(70L, pass.published(70, versions, tso));
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.copyOf(sample));
+    }
+
+    @Test
     void lostReplyOnVisiblePrefixCannotAdvanceOrSkipItsFirstTransaction() throws Exception {
         EventPass pass = new EventPass();
         commitBase(pass.table, 4, 44);
@@ -7282,6 +10567,206 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void frozenSourceUsesTheWriterGapWithoutRepeatingLookup() throws Exception {
+        verifyHistoryWriterGap(false, false, false);
+    }
+
+    @Test
+    void frozenSourceRechecksLockAfterAnInaccurateWriterHint() throws Exception {
+        verifyHistoryWriterGap(true, false, false);
+    }
+
+    @Test
+    void frozenSourceDoesNotCrossTermsAfterWriterRelease() throws Exception {
+        verifyHistoryWriterGap(true, true, false);
+    }
+
+    @Test
+    void frozenSourceStillDefersOnContinuousWriteOwnership() throws Exception {
+        verifyHistoryWriterGap(true, false, true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void verifyHistoryWriterGap(boolean after, boolean stepDown, boolean persistent) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(pass.env.getClusterInfo()).thenReturn(cluster);
+        Backend node = cleanupBackend(9L, 11L);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(node);
+        var peer = new TNetworkAddress(node.getHost(), 50233);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        var sender = ChangelogPreparation.client(pass.env, pool).bind(pass.table, pass.job);
+        var pair = pass.job.getPlacement().getPairs().get(409L);
+        var read = ChangelogInspection.request(pass.job, 73L, pass.first.getProbe().toThrift(), 409L, pair)
+                .setVisibleVersion(42).setBaseOnly(true);
+        long epoch = pass.env.getEpoch();
+        AtomicLong calls = new AtomicLong();
+        AtomicLong hints = new AtomicLong();
+        AtomicLong misses = new AtomicLong();
+        AtomicBoolean armed = new AtomicBoolean();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (!armed.get()) {
+                    return call.callRealMethod();
+                }
+                long hint = hints.incrementAndGet();
+                if (after && hint == 1) {
+                    // A writer may acquire the lock between this hint and the actual read.
+                    return false;
+                }
+                if (!persistent && hint == 3) {
+                    writer.close();
+                    if (stepDown) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                }
+                return call.callRealMethod();
+            }).when(table).isWriteLocked();
+            Mockito.doAnswer(call -> {
+                boolean acquired = (boolean) call.callRealMethod();
+                if (armed.get() && !acquired) {
+                    misses.incrementAndGet();
+                }
+                return acquired;
+            }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
+                calls.incrementAndGet();
+                TChangelogInspectRequest wire = call.getArgument(0);
+                if (!after) {
+                    writer.begin(table);
+                    armed.set(true);
+                }
+                var grant = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
+                if (!grant.isSetInspection()) {
+                    throw new TException("Source deferred");
+                }
+                Assertions.assertEquals(wire, grant.getInspection());
+                var result = pass.inspect(read.deepCopy());
+                if (after) {
+                    writer.begin(table);
+                    armed.set(true);
+                }
+                return result;
+            });
+            boolean success;
+            try {
+                success = ChangelogInspection.matches(read, sender.inspect(read));
+            } catch (TException deferred) {
+                success = false;
+            }
+            if (stepDown || persistent) {
+                Assertions.assertFalse(success);
+            } else {
+                Assertions.assertTrue(success);
+            }
+            Assertions.assertTrue(hints.get() >= 3 && hints.get() <= 127);
+            Assertions.assertEquals(after ? 2 : 1, misses.get());
+            Assertions.assertEquals(1, calls.get());
+            Assertions.assertFalse(read.isSetDispatch());
+        }
+    }
+
+    @Test
+    void writerDuringEvidenceLookupDoesNotRequireAnotherRpc() throws Exception {
+        contendOnFrozenHistory(false, false);
+    }
+
+    @Test
+    void writerAfterEvidenceLookupDoesNotDiscardTheOnlyReply() throws Exception {
+        contendOnFrozenHistory(true, false);
+    }
+
+    @Test
+    void retryingEvidenceLookupCannotGrantWorkForAnOldTerm() throws Exception {
+        contendOnFrozenHistory(false, true);
+    }
+
+    @Test
+    void frozenEvidenceSurvivesSixBusyReadsAfterTheReply() throws Exception {
+        contendOnFrozenHistory(true, false, 6);
+    }
+
+    @Test
+    void frozenEvidenceSurvivesSixBusyReadsAtLookup() throws Exception {
+        contendOnFrozenHistory(false, false, 6);
+    }
+
+    @Test
+    void frozenEvidenceNeverSpinsBeyondItsBudget() throws Exception {
+        contendOnFrozenHistory(true, false, 8);
+    }
+
+    @Test
+    void frozenEvidenceRechecksTermOnExtendedBackoff() throws Exception {
+        contendOnFrozenHistory(false, true, 6);
+    }
+
+    private void contendOnFrozenHistory(boolean after, boolean stepDown) throws Exception {
+        contendOnFrozenHistory(after, stepDown, 1);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void contendOnFrozenHistory(boolean after, boolean stepDown, int collisions) throws Exception {
+        OlapTable table = Mockito.spy(existingTable());
+        EventPass pass = new EventPass(List.of(), false, false, table);
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(pass.env.getClusterInfo()).thenReturn(cluster);
+        Backend node = cleanupBackend(9L, 11L);
+        Mockito.when(cluster.getBackend(9L)).thenReturn(node);
+        var peer = new TNetworkAddress(node.getHost(), 50233);
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        BackendService.Client client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        var sender = ChangelogPreparation.client(pass.env, pool).bind(pass.table, pass.job);
+        var pair = pass.job.getPlacement().getPairs().get(409L);
+        var read = ChangelogInspection.request(pass.job, 73L, pass.first.getProbe().toThrift(), 409L, pair)
+                .setVisibleVersion(42).setBaseOnly(true);
+        long epoch = pass.env.getEpoch();
+        AtomicLong calls = new AtomicLong();
+        AtomicLong misses = new AtomicLong();
+        AtomicBoolean armed = new AtomicBoolean();
+        Mockito.doAnswer(call -> {
+            if (armed.get() && misses.get() < collisions) {
+                try (PendingWrite writer = new PendingWrite()) {
+                    writer.begin(table);
+                    Assertions.assertFalse((boolean) call.callRealMethod());
+                    misses.incrementAndGet();
+                    if (stepDown && misses.get() == collisions) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                    return false;
+                }
+            }
+            return call.callRealMethod();
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
+            calls.incrementAndGet();
+            TChangelogInspectRequest wire = call.getArgument(0);
+            armed.set(!after);
+            var grant = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
+            if (stepDown) {
+                Assertions.assertFalse(grant.isSetInspection());
+            } else {
+                Assertions.assertEquals(wire, grant.getInspection());
+            }
+            var response = pass.inspect(read.deepCopy());
+            armed.set(after);
+            return response;
+        });
+        if (stepDown || collisions == 8) {
+            Assertions.assertThrows(TException.class, () -> sender.inspect(read));
+        } else {
+            Assertions.assertTrue(ChangelogInspection.matches(read, sender.inspect(read)));
+        }
+        Assertions.assertEquals(1, calls.get());
+        Assertions.assertEquals(collisions, misses.get());
+        Assertions.assertFalse(read.isSetDispatch());
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void inspectionNeedsItsOwnLiveCallbackAndRejectsReadReplay() throws Exception {
         EventPass pass = new EventPass();
@@ -7339,9 +10824,361 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
+    void separatePartitionsCanDeriveTogetherWithoutOvertakingTheTransaction() throws Exception {
+        pairedDerivations(false, false, false);
+    }
+
+    @Test
+    void missingPrivateReplyDrainsTheSiblingWithoutIssuingTheNextTransaction() throws Exception {
+        pairedDerivations(true, false, false);
+    }
+
+    @Test
+    void simultaneousDuplicateRowsetIdsCannotCertifyPrivateProgress() throws Exception {
+        pairedDerivations(false, true, false);
+    }
+
+    @Test
     void deriveClientCannotCombineReceiptsAcrossBackendRestarts() throws Exception {
-        EventPass pass = new EventPass();
+        pairedDerivations(false, false, true);
+    }
+
+    @Test
+    void sealedStreamChecksTwoPartitionsBeforeAndAfterPrefix() throws Exception {
+        verifyPendingPartitionPair("ok");
+    }
+
+    @Test
+    void lostSealedReadDrainsItsSiblingBeforeLeavingTheFirstPair() throws Exception {
+        verifyPendingPartitionPair("lost");
+    }
+
+    @Test
+    void sealedRereadRejectsChangedRowsetWithoutRepeatingEitherRead() throws Exception {
+        verifyPendingPartitionPair("changed");
+    }
+
+    @Test
+    void sealedPairCannotSurviveAConcurrentCommit() throws Exception {
+        verifyPendingPartitionPair("commit");
+    }
+
+    @Test
+    void sealedPairCannotShareARowset() throws Exception {
+        verifyPendingPartitionPair("alias");
+    }
+
+    @Test
+    void independentQuietPrefixesOverlapOnlyBetweenSealedChecks() throws Exception {
+        verifyPendingPartitionPair("prefixOk");
+    }
+
+    @Test
+    void lostQuietWorkerReceiptCannotAdmitOrReplayTheSibling() throws Exception {
+        verifyPendingPartitionPair("prefixLost");
+    }
+
+    @Test
+    void lostQuietCallerReceiptDrainsTheWorker() throws Exception {
+        verifyPendingPartitionPair("prefixCaller");
+    }
+
+    @Test
+    void rejectedQuietWorkerReceiptCannotPass() throws Exception {
+        verifyPendingPartitionPair("prefixBad");
+    }
+
+    @SuppressWarnings("unchecked")
+    private void verifyPendingPartitionPair(String mode) throws Exception {
+        EventPass pass = new EventPass(List.of(), true, true);
+        var manager = pass.env.getGlobalTransactionMgr();
+        var sample = pass.check;
+        var probe = pass.published(73L, Map.of(4L, 42L, 5L, 51L), 500L).getProbe();
+        AtomicBoolean live = new AtomicBoolean(true);
+        Mockito.when(sample.getProbes()).thenReturn(Map.of(73L, probe));
+        Mockito.when(sample.getPendingWrites()).thenReturn(Map.of(73L, ChangelogWritePlan.Status.BE_UNVERIFIED));
+        Mockito.when(sample.getPrecommitted()).thenReturn(Set.of(73L));
+        Mockito.when(sample.isPrecommitted(73L)).thenReturn(true);
+        Mockito.when(sample.canInspectSealed(pass.job, manager)).thenAnswer(call -> live.get());
+        Mockito.when(manager.recheckChangelogCommits(pass.table, sample)).thenAnswer(call ->
+                live.get() ? ChangelogWritePlan.CommitStatus.PENDING_WRITES : ChangelogWritePlan.CommitStatus.CHANGED);
+        var cluster = Mockito.mock(SystemInfoService.class);
+        Mockito.when(pass.env.getClusterInfo()).thenReturn(cluster);
+        for (long id : List.of(9L, 10L)) {
+            Backend node = cleanupBackend(id, 11);
+            Mockito.when(cluster.getBackend(id)).thenReturn(node);
+        }
+        GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        var client = Mockito.mock(BackendService.Client.class);
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        var first = new CountDownLatch(2);
+        var last = new CountDownLatch(2);
+        AtomicLong active = new AtomicLong();
+        AtomicLong reads = new AtomicLong();
+        AtomicBoolean overlap = new AtomicBoolean(true);
+        AtomicLong confirmations = new AtomicLong();
+        var inPrefix = new AtomicLong();
+        var prefixes = java.util.concurrent.ConcurrentHashMap.<Long>newKeySet();
+        var meeting = new CountDownLatch(2);
+        var before = java.util.concurrent.ConcurrentHashMap.<Long>newKeySet();
+        var after = java.util.concurrent.ConcurrentHashMap.<Long>newKeySet();
+        Field field = Table.class.getDeclaredField("rwLock");
+        field.setAccessible(true);
+        var lock = (java.util.concurrent.locks.ReentrantReadWriteLock) field.get(pass.table);
+        Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
+            TChangelogPairRequest request = call.getArgument(0);
+            Assertions.assertEquals(0, active.get());
+            confirmations.incrementAndGet();
+            var clean = acknowledge(cluster.getBackend(request.getPathHash() - 300L), request);
+            // Check this caller's lock state for all modes. Trying to acquire the
+            // table for writing here races a sibling performing its own lookup.
+            long replica = clean.getBaseReplicaId();
+            Assertions.assertEquals(TChangelogPairAction.CATCH_UP, clean.getAction());
+            Assertions.assertEquals(replica < 500 ? 41 : 50, clean.getCatchUpVersion());
+            Assertions.assertTrue(prefixes.add(replica));
+            Assertions.assertEquals(0, lock.getReadHoldCount());
+            Assertions.assertFalse(lock.isWriteLocked());
+            inPrefix.incrementAndGet();
+            try {
+                if (mode.startsWith("prefix") && (replica == 409 || replica == 509)) {
+                    meeting.countDown();
+                    if (!meeting.await(3, TimeUnit.SECONDS)) {
+                        overlap.set(false);
+                    }
+                }
+                if ((mode.equals("prefixLost") && replica == 509)
+                        || (mode.equals("prefixCaller") && replica == 409)) {
+                    throw new TException("lost catch-up receipt");
+                }
+                return new TStatus(mode.equals("prefixBad") && replica == 509
+                        ? TStatusCode.INTERNAL_ERROR : TStatusCode.OK);
+            } finally {
+                inPrefix.decrementAndGet();
+            }
+        });
+        Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
+            TChangelogInspectRequest wire = call.getArgument(0);
+            var peer = new TNetworkAddress(cluster.getBackend(wire.getBackendId()).getHost(), 50233);
+            var grant = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
+            Assertions.assertEquals(wire, grant.getInspection());
+            Assertions.assertEquals(0, lock.getReadHoldCount());
+            Assertions.assertFalse(lock.isWriteLocked());
+            var clean = grant.getInspection();
+            clean.unsetDispatch();
+            Assertions.assertTrue(clean.isVerifyPendingLsns());
+            Assertions.assertEquals(0, inPrefix.get());
+            long count = confirmations.get();
+            Assertions.assertTrue(count == 0 || count == 4);
+            boolean reread = count == 4;
+            long replica = clean.getBaseReplicaId();
+            Assertions.assertTrue((reread ? after : before).add(replica));
+            reads.incrementAndGet();
+            active.incrementAndGet();
+            try {
+                if (clean.getBackendId() == 9) {
+                    var both = reread ? last : first;
+                    both.countDown();
+                    if (!both.await(3, TimeUnit.SECONDS)) {
+                        overlap.set(false);
+                    }
+                    if (clean.getPartitionId() == 4) {
+                        if (mode.equals("lost")) {
+                            throw new TException("Missing pending response");
+                        }
+                        if (mode.equals("commit")) {
+                            live.set(false);
+                        }
+                    }
+                }
+                String row = mode.equals("alias") ? "same" : "pending-" + replica;
+                if (reread && mode.equals("changed") && replica == 509) {
+                    row += "-replaced";
+                }
+                return sourceReply(clean).setBaseUid(new TUniqueId(1, replica))
+                        .setCompanionUid(new TUniqueId(2, replica)).setRowsetId(row);
+            } finally {
+                active.decrementAndGet();
+            }
+        });
+        var result = ChangelogPreparation.resume(pass.env, pass.table, ChangelogPreparation.client(pass.env, pool));
+        Assertions.assertTrue(overlap.get());
+        Assertions.assertEquals(0, active.get());
+        Assertions.assertFalse(pass.table.hasChangelog());
+        var complete = Set.of(409L, 410L, 509L, 510L);
+        var pair = Set.of(409L, 509L);
+        if (mode.startsWith("prefix")) {
+            Assertions.assertEquals(complete, before);
+            Assertions.assertEquals(complete, prefixes);
+            Assertions.assertEquals(0, inPrefix.get());
+            Assertions.assertEquals(4, confirmations.get());
+            if (mode.equals("prefixOk")) {
+                Assertions.assertEquals(complete, after);
+                Assertions.assertNotNull(result.activation);
+                Assertions.assertNotNull(result.prepareActivation());
+            } else {
+                Assertions.assertNull(result.activation);
+                Assertions.assertTrue(after.isEmpty());
+            }
+            return;
+        }
+        Assertions.assertEquals(0, inPrefix.get());
+        Assertions.assertEquals(prefixes.size(), confirmations.get());
+        boolean full = mode.equals("ok") || mode.equals("changed");
+        Assertions.assertEquals(full ? complete : pair, before);
+        Assertions.assertEquals(mode.equals("ok") ? complete : full ? pair : Set.of(), after);
+        Assertions.assertEquals(0, first.getCount());
+        Assertions.assertEquals(full ? 0 : 2, last.getCount());
+        if (mode.equals("ok")) {
+            Assertions.assertEquals(8, reads.get());
+            Assertions.assertNotNull(result.activation);
+            Assertions.assertNotNull(result.prepareActivation());
+        } else {
+            Assertions.assertEquals(mode.equals("changed") ? 6 : 2, reads.get());
+            Assertions.assertNull(result.activation);
+        }
+    }
+
+    @Test
+    void privateReadCanHandOffAfterRpcBeforeWorkerReturns() throws Exception {
+        var launch = ChangelogInspection.class.getDeclaredMethod("startRead",
+                ChangelogStagedSchema.PairSender.class, TChangelogInspectRequest.class);
+        launch.setAccessible(true);
+        var sender = Mockito.mock(ChangelogStagedSchema.PairSender.class);
+        var request = new TChangelogInspectRequest();
+        var entered = new CountDownLatch(1);
+        var returning = new CountDownLatch(1);
+        var releaseCall = new CompletableFuture<Void>();
+        var releaseWorker = new CompletableFuture<Void>();
+        var calls = new AtomicLong();
+        Mockito.when(sender.inspect(Mockito.any())).thenAnswer(call -> {
+            if (calls.incrementAndGet() == 1) {
+                entered.countDown();
+                releaseCall.get(10, TimeUnit.SECONDS);
+            }
+            return new TChangelogInspectResult();
+        });
+        var first = (CompletableFuture<?>) launch.invoke(null, sender, request);
+        Assertions.assertNotNull(first);
+        CompletableFuture<?> next;
+        try {
+            Assertions.assertTrue(entered.await(10, TimeUnit.SECONDS));
+            Assertions.assertNull(launch.invoke(null, sender, request));
+            first.thenRun(() -> {
+                returning.countDown();
+                releaseWorker.join();
+            });
+            releaseCall.complete(null);
+            Assertions.assertTrue(returning.await(10, TimeUnit.SECONDS));
+            // The first read has returned but its completion callback still owns the worker.
+            next = (CompletableFuture<?>) launch.invoke(null, sender, request);
+            Assertions.assertTrue(next != null);
+            Assertions.assertNull(launch.invoke(null, sender, request));
+            Assertions.assertEquals(1, calls.get());
+        } finally {
+            releaseCall.complete(null);
+            releaseWorker.complete(null);
+        }
+        Assertions.assertNotNull(first.get(10, TimeUnit.SECONDS));
+        Assertions.assertNotNull(next.get(10, TimeUnit.SECONDS));
+        Assertions.assertEquals(2, calls.get());
+    }
+
+    private enum SourceCheck {
+        NORMAL, PROBE, LOST, WRONG_VERSION, RESTART, INITIAL, INITIAL_LOST, INITIAL_CHANGED
+    }
+
+    @Test
+    void independentPublishedReadsDrainBeforePrefixRequests() throws Exception {
+        pairedDerivations(false, false, false, SourceCheck.INITIAL);
+    }
+
+    @Test
+    void missingPublishedReadIsNotCountedOrResent() throws Exception {
+        pairedDerivations(false, false, false, SourceCheck.INITIAL_LOST);
+    }
+
+    @Test
+    void changedPublishedReplyIsNotCredited() throws Exception {
+        pairedDerivations(false, false, false, SourceCheck.INITIAL_CHANGED);
+    }
+
+    @Test
+    void independentSourceRereadsFinishBeforePrivateMutations() throws Exception {
+        pairedDerivations(false, false, false, SourceCheck.PROBE);
+    }
+
+    @Test
+    void lostIndependentReadDrainsOtherReadAndRejectsMutation() throws Exception {
+        pairedDerivations(false, false, false, SourceCheck.LOST);
+    }
+
+    @Test
+    void mismatchedIndependentReadCannotDeriveAnyEvent() throws Exception {
+        pairedDerivations(false, false, false, SourceCheck.WRONG_VERSION);
+    }
+
+    @Test
+    void restartDuringIndependentRereadRejectsBothReceipts() throws Exception {
+        pairedDerivations(false, false, false, SourceCheck.RESTART);
+    }
+
+    private void pairedDerivations(boolean lose, boolean alias, boolean restart) throws Exception {
+        pairedDerivations(lose, alias, restart, SourceCheck.NORMAL);
+    }
+
+    @Test
+    void advancedPrefixesOverlapBeforeAnyEventDerivation() throws Exception {
+        pairedDerivations(false, false, false, SourceCheck.INITIAL, "ok");
+    }
+
+    @Test
+    void advancedPrefixLossDrainsTheWorker() throws Exception {
+        pairedDerivations(false, false, false, SourceCheck.INITIAL, "caller");
+    }
+
+    @Test
+    void advancedWorkerLossCannotAuthorizeDerivation() throws Exception {
+        pairedDerivations(false, false, false, SourceCheck.INITIAL, "worker");
+    }
+
+    @Test
+    void advancedWorkerVetoCannotAuthorizeDerivation() throws Exception {
+        pairedDerivations(false, false, false, SourceCheck.INITIAL, "veto");
+    }
+
+    @Test
+    void advancedPrefixRequestMutationRejectsThePair() throws Exception {
+        pairedDerivations(false, false, false, SourceCheck.INITIAL, "changed");
+    }
+
+    private void pairedDerivations(boolean lose, boolean alias, boolean restart, SourceCheck check) throws Exception {
+        pairedDerivations(lose, alias, restart, check, "");
+    }
+
+    @SuppressWarnings("unchecked")
+    private void pairedDerivations(boolean lose, boolean alias, boolean restart, SourceCheck check,
+            String prefixCase) throws Exception {
+        boolean initial = check == SourceCheck.INITIAL || check == SourceCheck.INITIAL_LOST
+                || check == SourceCheck.INITIAL_CHANGED;
+        CountDownLatch rereading = new CountDownLatch(2);
+        AtomicLong returned = new AtomicLong();
+        AtomicLong inRead = new AtomicLong();
+        AtomicBoolean together = new AtomicBoolean(true);
+        boolean advanced = !prefixCase.isEmpty();
+        var meeting = new CountDownLatch(2);
+        var activePrefixes = new AtomicLong();
+        var prefixOverlap = new AtomicBoolean(true);
+        var prefixIds = java.util.concurrent.ConcurrentHashMap.<Long>newKeySet();
+        var pass = new EventPass(List.of(), false, false, existingTable(), advanced);
+        Field field = Table.class.getDeclaredField("rwLock");
+        field.setAccessible(true);
+        var lock = (java.util.concurrent.locks.ReentrantReadWriteLock) field.get(pass.table);
+        CountDownLatch entered = new CountDownLatch(2);
+        AtomicBoolean concurrent = new AtomicBoolean(true);
+        AtomicLong completed = new AtomicLong();
+        AtomicLong started = new AtomicLong();
+        AtomicLong active = new AtomicLong();
+        AtomicBoolean overtaken = new AtomicBoolean();
         SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
         Mockito.when(pass.env.getClusterInfo()).thenReturn(cluster);
         Backend nine = cleanupBackend(9L, 11L);
@@ -7353,7 +11190,43 @@ class ChangelogStagedSchemaTest {
         Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
         Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
             TChangelogPairRequest request = call.getArgument(0);
-            return pass.send(0, acknowledge(cluster.getBackend(request.getPathHash() - 300L), request));
+            if (initial && request.isSetCatchUpVersion()) {
+                Assertions.assertEquals(2, returned.get());
+                Assertions.assertEquals(0, inRead.get());
+            }
+            var clean = acknowledge(cluster.getBackend(request.getPathHash() - 300L), request);
+            if (!advanced) {
+                return pass.send(0, clean);
+            }
+            long id = clean.getBaseReplicaId();
+            Assertions.assertTrue(prefixIds.add(id));
+            Assertions.assertEquals(id < 500 ? 41 : 51, clean.getCatchUpVersion());
+            Assertions.assertEquals(0, lock.getReadHoldCount());
+            Assertions.assertFalse(lock.isWriteLocked());
+            Assertions.assertEquals(0, started.get());
+            activePrefixes.incrementAndGet();
+            try {
+                if (id == 409 || id == 509) {
+                    meeting.countDown();
+                    if (!meeting.await(3, TimeUnit.SECONDS)) {
+                        prefixOverlap.set(false);
+                    }
+                }
+                if ((id == 409 && prefixCase.equals("caller")) || (id == 509 && prefixCase.equals("worker"))) {
+                    throw new TException("lost advanced prefix response");
+                }
+                if (id == 509 && prefixCase.equals("veto")) {
+                    return new TStatus(TStatusCode.INTERNAL_ERROR);
+                }
+                if (id == 509 && prefixCase.equals("changed")) {
+                    request.setCatchUpVersion(52);
+                }
+                synchronized (pass) {
+                    return pass.send(0, clean);
+                }
+            } finally {
+                activePrefixes.decrementAndGet();
+            }
         });
         Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
             TChangelogInspectRequest wire = call.getArgument(0);
@@ -7363,7 +11236,41 @@ class ChangelogStagedSchemaTest {
             Assertions.assertFalse(grant.isSetDerivation());
             var clean = grant.getInspection();
             clean.unsetDispatch();
-            return pass.inspect(clean);
+            // Another RPC can be checking its grant under a read lock. Test the calling
+            // thread directly rather than contending with that independent validation.
+            Assertions.assertFalse(lock.isWriteLocked());
+            Assertions.assertEquals(0, lock.getReadHoldCount());
+            boolean probing = check != SourceCheck.NORMAL && (initial == (pass.prefixes == 0))
+                    && clean.getPlan().getWriteTxnId() == 73 && clean.getBackendId() == 9;
+            if (!probing) {
+                synchronized (pass) {
+                    return pass.inspectReply(clean);
+                }
+            }
+            inRead.incrementAndGet();
+            try {
+                rereading.countDown();
+                if (!rereading.await(3, TimeUnit.SECONDS)) {
+                    together.set(false);
+                }
+                TChangelogInspectResult result;
+                synchronized (pass) {
+                    result = pass.inspectReply(clean);
+                }
+                if (clean.getPartitionId() == 4) {
+                    if (check == SourceCheck.LOST || check == SourceCheck.INITIAL_LOST) {
+                        throw new TException("lost source reply");
+                    } else if (check == SourceCheck.WRONG_VERSION || check == SourceCheck.INITIAL_CHANGED) {
+                        result.getObserved().setVisibleVersion(999L);
+                    } else if (check == SourceCheck.RESTART) {
+                        nine.setLastStartTime(12L);
+                    }
+                }
+                return result;
+            } finally {
+                returned.incrementAndGet();
+                inRead.decrementAndGet();
+            }
         });
         Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> {
             TChangelogDeriveRequest wire = call.getArgument(0);
@@ -7374,18 +11281,80 @@ class ChangelogStagedSchemaTest {
             Assertions.assertFalse(ChangelogPreparation.lookupEvidence(peer, wire.getDispatch()).isSetDerivation());
             var clean = grant.getDerivation();
             clean.unsetDispatch();
-            return pass.derive(clean);
-        });
-        pass.change = reply -> {
-            if (pass.calls.size() == 6) {
-                long last = reply.getObserved().getSource().getObserved().getBackendId();
-                (last == 9 ? ten : nine).setLastStartTime(12L);
+            var read = clean.getSource().getObserved();
+            Assertions.assertFalse(lock.isWriteLocked());
+            Assertions.assertEquals(0, lock.getReadHoldCount());
+            Assertions.assertEquals(0, activePrefixes.get());
+            if (advanced) {
+                Assertions.assertEquals(4, prefixIds.size());
             }
-        };
+            long ordinal = started.incrementAndGet();
+            if (check != SourceCheck.NORMAL) {
+                Assertions.assertEquals(0, inRead.get());
+                Assertions.assertEquals(2, returned.get());
+            }
+            long txn = read.getPlan().getWriteTxnId();
+            long inFlight = active.incrementAndGet();
+            try {
+                if (txn == 73 && read.getBackendId() == 9) {
+                    entered.countDown();
+                    if (!entered.await(3, TimeUnit.SECONDS)) {
+                        concurrent.set(false);
+                    }
+                    if (lose && read.getPartitionId() == 4) {
+                        throw new TException("lost private reply");
+                    }
+                } else if (txn == 12 && (completed.get() < 4 || inFlight != 1)) {
+                    overtaken.set(true);
+                }
+                if (restart && ordinal == 6) {
+                    (read.getBackendId() == 9 ? ten : nine).setLastStartTime(12L);
+                }
+                return new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(clean)
+                        .setEventRowsetId("event-" + (alias ? 1 : ordinal)).setEventRows(3);
+            } finally {
+                active.decrementAndGet();
+                completed.incrementAndGet();
+            }
+        });
         pass.prefixes = 0;
         pass.recovery.schedule(pass.env, Runnable::run, ChangelogPreparation.client(pass.env, pool));
-        Assertions.assertEquals(6, pass.calls.size());
-        Assertions.assertTrue(pass.recovery.lastPass(pass.job).contains("privately derived transactions 0,"));
+        if (advanced) {
+            Assertions.assertEquals(Set.of(409L, 410L, 509L, 510L), prefixIds);
+            Assertions.assertTrue(prefixOverlap.get(), "advanced partitions serialized their prefix RPCs");
+            Assertions.assertEquals(0, activePrefixes.get());
+            Assertions.assertFalse(pass.table.hasChangelog());
+            if (!prefixCase.equals("ok")) {
+                Assertions.assertEquals(0, started.get());
+                String detail = pass.recovery.lastPass(pass.job);
+                Assertions.assertTrue(detail.contains("3/4 replicas acknowledged"), detail);
+                return;
+            }
+        }
+        if (check != SourceCheck.NORMAL) {
+            Assertions.assertTrue(together.get());
+            Assertions.assertEquals(2, returned.get());
+            Assertions.assertEquals(0, inRead.get());
+            if (initial) {
+                String details = pass.recovery.lastPass(pass.job);
+                int observed = check == SourceCheck.INITIAL ? 6 : 5;
+                Assertions.assertTrue(details.contains("published sources observed " + observed + ","), details);
+                Assertions.assertFalse(pass.table.hasChangelog());
+            } else if (check != SourceCheck.PROBE) {
+                Assertions.assertEquals(0, started.get());
+                Assertions.assertFalse(pass.table.hasChangelog());
+                Assertions.assertFalse(pass.recovery.lastPass(pass.job).contains("privately derived transactions 2,"));
+                return;
+            }
+        }
+        Assertions.assertTrue(concurrent.get());
+        Assertions.assertFalse(overtaken.get());
+        Assertions.assertEquals(0, active.get());
+        Assertions.assertEquals(lose || alias ? 2 : 6, completed.get());
+        Assertions.assertEquals(completed.get(), started.get());
+        int expected = lose || alias || restart ? 0 : 2;
+        String last = pass.recovery.lastPass(pass.job);
+        Assertions.assertTrue(last.contains("privately derived transactions " + expected + ","), last);
         Assertions.assertFalse(pass.table.hasChangelog());
     }
 

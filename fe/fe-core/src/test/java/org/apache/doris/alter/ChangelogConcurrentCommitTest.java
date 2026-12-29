@@ -102,6 +102,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -1507,8 +1508,8 @@ class ChangelogConcurrentCommitTest {
         return reports;
     }
 
-    private void recoverInterruptedFlush(List<byte[]> durable, ChangelogSwitchInfo initial, ChangelogSwitchInfo prepared,
-            TransactionState original, long a, long b) throws Exception {
+    private void recoverInterruptedFlush(List<byte[]> durable, ChangelogSwitchInfo initial,
+            ChangelogSwitchInfo prepared, TransactionState original, long a, long b) throws Exception {
         Env successor = CatalogTestUtil.createTestCatalog();
         Database db = successor.getInternalCatalog().getDbOrMetaException(initial.getDbId());
         OlapTable table = (OlapTable) db.getTableOrMetaException(initial.getTableId());
@@ -1982,7 +1983,8 @@ class ChangelogConcurrentCommitTest {
                     Assertions.assertEquals("100%", finished.get(11));
                 }
                 if (mode.startsWith("journalSchedule")) {
-                    Assertions.assertTrue(pass.activation.sameActivation(table.captureChangelogActivation(job.getJobId())));
+                    Assertions.assertTrue(pass.activation.sameActivation(
+                            table.captureChangelogActivation(job.getJobId())));
                 } else {
                     Assertions.assertSame(pass.activation, table.captureChangelogActivation(job.getJobId()));
                 }
@@ -2253,6 +2255,32 @@ class ChangelogConcurrentCommitTest {
         }
     }
 
+    @FunctionalInterface
+    private interface StreamTransition {
+        void apply(long replica) throws Exception;
+    }
+
+    private static StreamTransition streamTransition(Env env, StreamTransition transition) {
+        // Only the synthetic transaction callbacks share history and a test journal.
+        // The two incoming requests and evidence lookups may still run concurrently.
+        Thread owner = Thread.currentThread();
+        Object order = new Object();
+        return replica -> {
+            synchronized (order) {
+                if (Thread.currentThread() == owner) {
+                    transition.apply(replica);
+                } else {
+                    // Mockito static scopes belong to a single thread. Bind the same catalog
+                    // on a borrowed RPC worker only for this callback, then release its scope.
+                    try (FakeEnv worker = new FakeEnv()) {
+                        Assertions.assertSame(env, Env.getCurrentEnv());
+                        transition.apply(replica);
+                    }
+                }
+            }
+        };
+    }
+
     @Test
     void sealedStreamCanCommitAfterLiveHandoff() throws Exception {
         checkStreamHandoff(false, false);
@@ -2497,10 +2525,51 @@ class ChangelogConcurrentCommitTest {
                 publishAtRead, sealFrom, rollback, 0);
     }
 
-    @SuppressWarnings("unchecked")
+    private enum TailRace {
+        NONE, FIRST, LAST, LOST, CHURN
+    }
+
+    @Test
+    void resampleWhenWriterFinishesDuringFirstTailRead() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 1, 0, 0, null, PeerRollback.NONE, 0, TailRace.FIRST);
+    }
+
+    @Test
+    void resampleWhenWriterFinishesDuringLastTailRead() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 1, 0, 0, null, PeerRollback.NONE, 0, TailRace.LAST);
+    }
+
+    @Test
+    void restartedTailStillChecksRowsetIdentity() throws Exception {
+        checkStreamHandoff(true, false, null, Set.of(), 1, 0, 0, null, PeerRollback.NONE, 0, TailRace.FIRST);
+    }
+
+    @Test
+    void restartedTailStillRejectsANewWriter() throws Exception {
+        checkStreamHandoff(false, true, null, Set.of(), 1, 0, 0, null, PeerRollback.NONE, 0, TailRace.LAST);
+    }
+
+    @Test
+    void unconfirmedTailAloneCannotStartAnotherRead() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 1, 0, 0, null, PeerRollback.NONE, 0, TailRace.LOST);
+    }
+
+    @Test
+    void tailChurnCannotExceedRefreshLimit() throws Exception {
+        checkStreamHandoff(false, false, null, Set.of(), 1, 0, 0, null, PeerRollback.NONE, 0, TailRace.CHURN);
+    }
+
     private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount, Set<Long> reusedPartitions,
             int overlapAt, int rollbackAt, int publishAtRead, ChangelogWritePlan.Status sealFrom,
             PeerRollback rollback, int newcomerAt) throws Exception {
+        checkStreamHandoff(changed, join, durableCount, reusedPartitions, overlapAt, rollbackAt,
+                publishAtRead, sealFrom, rollback, newcomerAt, TailRace.NONE);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkStreamHandoff(boolean changed, boolean join, Integer durableCount, Set<Long> reusedPartitions,
+            int overlapAt, int rollbackAt, int publishAtRead, ChangelogWritePlan.Status sealFrom,
+            PeerRollback rollback, int newcomerAt, TailRace race) throws Exception {
         boolean enabled = Config.enable_feature_changelog;
         try (FakeEditLog log = new FakeEditLog(); FakeEnv fake = new FakeEnv();
                 FakeTransactionIDGenerator ids = new FakeTransactionIDGenerator()) {
@@ -2539,8 +2608,10 @@ class ChangelogConcurrentCommitTest {
             }
             var newcomer = new AtomicLong(-1);
             var inspected = new ArrayList<Long>();
-            int normalReads = overlapAt == 0 && rollbackAt == 0 ? publishAtRead + 4 : 6;
-            int expectedReads = newcomerAt == 0 ? normalReads : 10;
+            int publishedPair = ((publishAtRead + 1) / 2) * 2;
+            int normalReads = overlapAt == 0 && rollbackAt == 0 ? publishedPair + 4 : 6;
+            int interruptedAt = race == TailRace.FIRST ? 3 : race == TailRace.LAST ? 4 : 0;
+            int expectedReads = interruptedAt > 0 ? 8 : newcomerAt == 0 ? normalReads : 10;
             var history = new ArrayList<Long>();
             Env leader = Mockito.mock(Env.class);
             Mockito.when(leader.getGlobalTransactionMgr()).thenReturn(global);
@@ -2555,6 +2626,15 @@ class ChangelogConcurrentCommitTest {
             var peer = new TNetworkAddress("127.0.0.1", 50233);
             var reads = new ArrayList<Long>();
             var prefixes = new ArrayList<Long>();
+            // Either RPC may be first. Bind the test catalog only for the injected
+            // transaction and order its journal, without serializing dispatch or lookup.
+            StreamTransition onPrefix = streamTransition(env, replica -> {
+                prefixes.add(replica);
+                if (prefixes.size() == overlapAt) {
+                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                    earlier.set(publishWhileSealed(env, global, db, table, job));
+                }
+            });
             Mockito.when(client.switchChangelogPair(Mockito.any())).thenAnswer(call -> {
                 TChangelogPairRequest pair = call.getArgument(0);
                 Assertions.assertEquals(TChangelogPairAction.CATCH_UP, pair.getAction());
@@ -2563,12 +2643,28 @@ class ChangelogConcurrentCommitTest {
                         .setBaseReplicaId(pair.getBaseReplicaId()).setPathHash(pair.getPathHash());
                 var receipt = ChangelogPreparation.lookupPreparation(peer, ask);
                 Assertions.assertEquals(ask.getDispatchId(), receipt.getDispatchId());
-                prefixes.add(pair.getBaseReplicaId());
-                if (prefixes.size() == overlapAt) {
+                onPrefix.apply(pair.getBaseReplicaId());
+                return new TStatus(TStatusCode.OK);
+            });
+            // An independent pair must already be in flight when a synthetic writer intervenes.
+            // Keep the actual requests concurrent. Only the test journal and read order are serialized.
+            var arrived = new CyclicBarrier(2);
+            StreamTransition onInspection = streamTransition(env, step -> {
+                int ordinal = Math.toIntExact(step);
+                if (ordinal == 3 && race == TailRace.LOST) {
+                    throw new TException("lost reply without an overlapping writer");
+                }
+                if (ordinal == interruptedAt || (race == TailRace.CHURN && ordinal >= 3 && ordinal % 2 == 1)) {
+                    Assertions.assertTrue(history.isEmpty());
+                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
+                    abortDuringPrefix(env, env, job, ordinal);
+                }
+                if (ordinal == publishAtRead) {
                     Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
                     earlier.set(publishWhileSealed(env, global, db, table, job));
+                    Assertions.assertEquals(TransactionStatus.PRECOMMITTED,
+                            global.getTransactionState(db.getId(), id).getTransactionStatus());
                 }
-                return new TStatus(TStatusCode.OK);
             });
             Mockito.when(client.inspectChangelogWrite(Mockito.any())).thenAnswer(call -> {
                 TChangelogInspectRequest read = call.getArgument(0);
@@ -2588,31 +2684,27 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertTrue(read.isVerifyPendingLsns());
                 long writer = read.getPlan().getWriteTxnId();
                 Assertions.assertTrue(writer == id || (newcomer.get() > 0 && writer == newcomer.get()));
-                inspected.add(writer);
                 Assertions.assertFalse(read.isSetCommitTso() || read.isSetVisibleVersion());
                 long replica = read.getBaseReplicaId();
-                reads.add(replica);
-                if (reads.size() == publishAtRead) {
-                    Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
-                    earlier.set(publishWhileSealed(env, global, db, table, job));
-                    Assertions.assertEquals(TransactionStatus.PRECOMMITTED,
-                            global.getTransactionState(db.getId(), id).getTransactionStatus());
+                if (race != TailRace.NONE || publishAtRead > 0) {
+                    arrived.await(15, TimeUnit.SECONDS);
+                }
+                int ordinal;
+                synchronized (reads) {
+                    inspected.add(writer);
+                    reads.add(replica);
+                    ordinal = reads.size();
+                    onInspection.apply(ordinal);
                 }
                 var observed = read.deepCopy();
                 observed.unsetDispatch();
                 String prefix = writer == id ? "pending-" : "newcomer-";
-                String rowset = (changed && reads.size() == expectedReads ? "changed-" : prefix) + replica;
+                String rowset = (changed && ordinal == expectedReads ? "changed-" : prefix) + replica;
                 return new TChangelogInspectResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(observed)
                         .setBaseUid(new TUniqueId(1, replica)).setCompanionUid(new TUniqueId(2, replica))
                         .setLoadId(new TUniqueId(3, writer)).setRowsetId(rowset);
             });
-            Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> {
-                TChangelogDeriveRequest derive = call.getArgument(0);
-                Assertions.assertEquals(derive, handoffReply(peer, derive.getDispatch()).getDerivation());
-                Assertions.assertEquals(501L, derive.getEventTso());
-                var read = derive.getSource().getObserved();
-                Assertions.assertEquals(earlier.get(), read.getPlan().getWriteTxnId());
-                long replica = read.getBaseReplicaId();
+            StreamTransition onDerived = streamTransition(env, replica -> {
                 history.add(replica);
                 if (history.size() == newcomerAt) {
                     Assertions.assertFalse(table.isWriteLockHeldByCurrentThread());
@@ -2665,6 +2757,15 @@ class ChangelogConcurrentCommitTest {
                     Assertions.assertEquals(TransactionStatus.PRECOMMITTED,
                             global.getTransactionState(db.getId(), id).getTransactionStatus());
                 }
+            });
+            Mockito.when(client.deriveChangelogEvents(Mockito.any())).thenAnswer(call -> {
+                TChangelogDeriveRequest derive = call.getArgument(0);
+                Assertions.assertEquals(derive, handoffReply(peer, derive.getDispatch()).getDerivation());
+                Assertions.assertEquals(501L, derive.getEventTso());
+                var read = derive.getSource().getObserved();
+                Assertions.assertEquals(earlier.get(), read.getPlan().getWriteTxnId());
+                long replica = read.getBaseReplicaId();
+                onDerived.apply(replica);
                 var observed = derive.deepCopy();
                 observed.unsetDispatch();
                 return new TChangelogDeriveResult().setStatus(new TStatus(TStatusCode.OK)).setObserved(observed)
@@ -2672,6 +2773,26 @@ class ChangelogConcurrentCommitTest {
             });
             var pass = ChangelogPreparation.resume(leader, table, ChangelogPreparation.client(leader, pool));
             Assertions.assertNotNull(pass);
+            if (race == TailRace.LOST || race == TailRace.CHURN) {
+                // One initial pair. A lost reply exhausts its pair without a new attempt.
+                // Repeated rollbacks consume exactly four refresh attempts, two distinct legs each.
+                Assertions.assertEquals(race == TailRace.LOST ? 4 : 10, reads.size());
+                for (int i = 0; i < reads.size(); i += 2) {
+                    Assertions.assertEquals(job.getPlacement().getPairs().keySet(),
+                            Set.copyOf(reads.subList(i, i + 2)));
+                }
+                Assertions.assertTrue(history.isEmpty());
+                Assertions.assertNull(pass.prepareActivation());
+                Assertions.assertFalse(table.hasChangelog());
+                commitSealed(env, global, db, table, id);
+                finishBase(global, db, table, id);
+                verifySealedSource(job, global.getTransactionState(db.getId(), id), table, false, 2);
+                return;
+            }
+            if (interruptedAt > 0) {
+                Assertions.assertEquals(expectedReads, reads.size());
+                Assertions.assertEquals(2, history.size(), "derive exactly once per replica");
+            }
             if (last) {
                 Assertions.assertEquals(2, history.size());
                 Assertions.assertEquals(job.getPlacement().getPairs().keySet(), Set.copyOf(history));
@@ -2719,7 +2840,7 @@ class ChangelogConcurrentCommitTest {
                 Assertions.assertTrue(earlier.get() > 0);
                 Assertions.assertEquals(expectedReads, reads.size(), "lost refresh during sealed confirmation");
                 Assertions.assertEquals(2, history.size(), "commit must be derived once on both replicas");
-                Assertions.assertEquals(publishAtRead - 2, Set.copyOf(reads.subList(2, publishAtRead)).size());
+                Assertions.assertEquals(replicas, Set.copyOf(reads.subList(2, publishedPair)));
             }
             boolean emptyAtStart = earlier.get() == -1 || overlapAt > 0 || publishAtRead > 0;
             Assertions.assertEquals(emptyAtStart ? replicas : Set.of(), Set.copyOf(prefixes));
@@ -2731,7 +2852,11 @@ class ChangelogConcurrentCommitTest {
             Config.enable_feature_changelog = true;
             if (!collision) {
                 Assertions.assertEquals(expectedReads, reads.size(), "missing sealed stream reread");
-                for (int start = Math.max(2, publishAtRead); start < expectedReads; start += 2) {
+                if (interruptedAt > 0) {
+                    Assertions.assertEquals(replicas, Set.copyOf(reads.subList(2, 4)));
+                }
+                int restart = interruptedAt > 0 ? 4 : publishedPair;
+                for (int start = Math.max(2, restart); start < expectedReads; start += 2) {
                     Assertions.assertEquals(replicas, Set.copyOf(reads.subList(start, start + 2)));
                 }
             }

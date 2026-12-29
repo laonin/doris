@@ -2919,11 +2919,26 @@ public class Env {
         EditLog.EditLogItem item;
         // An already committed entry must be installed, but before enqueue a busy
         // writer can simply win. Retry with new receipts on the next pass.
-        if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+        int attempts = 0;
+        while (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
             if (receipts != null || writers != null) {
                 return false;
             }
-            throw new DdlException("Changelog preparation deferred while the table is busy");
+            // The initial intent is still private. Yield without queuing a writer or
+            // repeating serialization. Never retry a cancellation or an enqueue.
+            if (info.getState() != ChangelogSwitchInfo.State.PREPARING || attempts >= 8) {
+                throw new DdlException("Changelog preparation deferred while the table is busy");
+            }
+            try {
+                TimeUnit.MILLISECONDS.sleep(1L << attempts++);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new DdlException("Interrupted before changelog submission");
+            }
+            if (!isMaster() || !isReady() || getEpoch() != term || editLog != journal
+                    || changelogTable(info) != table) {
+                throw new DdlException("Changelog leadership, journal or table changed before submission");
+            }
         }
         try {
             if (!isMaster() || !isReady() || changelogTable(info) != table

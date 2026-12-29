@@ -65,12 +65,14 @@ import org.apache.doris.transaction.TransactionStatus;
 import org.apache.doris.tso.TSOService;
 import org.apache.doris.tso.TSOTimestamp;
 
+import com.google.common.collect.Iterators;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -83,6 +85,8 @@ import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
@@ -110,6 +114,33 @@ public final class ChangelogPreparation {
         // Only the single recovery worker accesses this map. A rejection can outlive a
         // failed attempt to journal CANCELLED. It never authorizes a cancellation RPC.
         private final Map<Long, ChangelogSwitchInfo> rejected = new HashMap<>();
+
+        // A sealed stream can span activation. A collecting peer cannot, even when
+        // both plans can cross the provisional cut. Prefer sampling the cut before
+        // that overlap becomes a durable range that has to be derived and rechecked.
+        // Only recovery yields. A long-lived collector must not starve preparation.
+        private static final int MAX_MIXED_DEFERRALS = 4;
+
+        private record CutPreference(ChangelogSwitchInfo job, int deferred) {
+        }
+
+        private final Map<Long, CutPreference> cutPreferences = new HashMap<>();
+
+        private boolean deferMixedCut(ChangelogSwitchInfo job, CommitCheck writers) {
+            if (writers.getPrecommitted().isEmpty()
+                    || writers.getPrecommitted().equals(writers.getPendingWrites().keySet())
+                    || job.expiredAt(System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(1))) {
+                return false;
+            }
+            long tableId = job.getTableId();
+            CutPreference previous = cutPreferences.get(tableId);
+            int deferred = previous != null && previous.job() == job ? previous.deferred() : 0;
+            if (deferred >= MAX_MIXED_DEFERRALS) {
+                return false;
+            }
+            cutPreferences.put(tableId, new CutPreference(job, deferred + 1));
+            return true;
+        }
 
         // A committed activation replaces the preparation intent. Keep only a local
         // retry ledger, rebuilt on leadership changes from the installed catalog.
@@ -198,17 +229,29 @@ public final class ChangelogPreparation {
                 return;
             }
             long epoch = env.getEpoch();
+            // The schema-change pool hands work directly to a worker and discards
+            // excess tasks without throwing. Claim only on the worker in this case.
+            // An executor with a queue needs the earlier claim to coalesce ticks.
+            boolean handoff = executor instanceof ThreadPoolExecutor pool
+                    && pool.getQueue() instanceof SynchronousQueue<?>;
             if ((discoveredEpoch == epoch && tracked.isEmpty() && deferred.isEmpty()
                     && publications.isEmpty())
-                    || !busy.compareAndSet(false, true)) {
+                    || (handoff ? busy.get() : !busy.compareAndSet(false, true))) {
                 return;
             }
             try {
                 executor.execute(() -> {
+                    if (handoff && !busy.compareAndSet(false, true)) {
+                        return;
+                    }
                     try {
+                        if (handoff && (!env.isReady() || !env.isMaster() || env.getEpoch() != epoch)) {
+                            return;
+                        }
                         if (discoveredEpoch != epoch) {
                             observations.clear();
                             rejected.clear();
+                            cutPreferences.clear();
                             publications.clear();
                             discover(env, epoch);
                         } else if (!deferred.isEmpty()) {
@@ -233,7 +276,9 @@ public final class ChangelogPreparation {
                     }
                 });
             } catch (RuntimeException e) {
-                busy.set(false);
+                if (!handoff) {
+                    busy.set(false);
+                }
                 LOG.warn("Unable to schedule changelog recovery", e);
             }
         }
@@ -281,7 +326,28 @@ public final class ChangelogPreparation {
             }
         }
 
+        // The two catalog samples are independent zero-timeout reads. A writer
+        // can win the second race even though the same activation is installed.
+        // Only the background lookup may yield once, before any dispatch. Do
+        // not carry a lookup or an acknowledgement across a different owner.
+        private static ChangelogPublish.Retry firstPublication(Env env, long epoch, Database db,
+                OlapTable table, Publication hint, ActivationDecision decision) throws AnalysisException {
+            try {
+                return ChangelogPublish.retryFromCatalog(env, hint.dbId, table.getId(), hint.jobId);
+            } catch (AnalysisException e) {
+                if (!table.isWriteLocked() || !new CatchUpReads(4, table).getAsBoolean()
+                        || !env.isMaster() || !env.isReady() || env.getEpoch() != epoch
+                        || env.getInternalCatalog().getDbNullable(hint.dbId) != db || db.isDropped()
+                        || db.getTableNullable(table.getId()) != table || table.hasChangelogLockWaiters()
+                        || table.captureChangelogActivation(hint.jobId) != decision) {
+                    throw e;
+                }
+                return ChangelogPublish.retryFromCatalog(env, hint.dbId, table.getId(), hint.jobId);
+            }
+        }
+
         private void publishInstalled(Env env, long epoch, long tableId, Publication hint) {
+            var prior = hint.latest;
             hint.latest = null;
             try {
                 Database db = env.getInternalCatalog().getDbNullable(hint.dbId);
@@ -290,6 +356,7 @@ public final class ChangelogPreparation {
                     hint.retry = null;
                     return;
                 }
+                ActivationDecision decision = null;
                 if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
                     return;
                 }
@@ -304,11 +371,17 @@ public final class ChangelogPreparation {
                         trackInstalled(table);
                         return;
                     }
+                    if (hint.retry == null) {
+                        decision = table.captureChangelogActivation(hint.jobId);
+                        if (decision == null) {
+                            return;
+                        }
+                    }
                 } finally {
                     table.readUnlock();
                 }
                 if (hint.retry == null) {
-                    hint.retry = ChangelogPublish.retryFromCatalog(env, hint.dbId, tableId, hint.jobId);
+                    hint.retry = firstPublication(env, epoch, db, table, hint, decision);
                 }
                 if (!env.isMaster() || !env.isReady() || env.getEpoch() != epoch) {
                     hint.retry = null;
@@ -320,8 +393,12 @@ public final class ChangelogPreparation {
                 var progress = hint.retry.attemptBackend(pool);
                 if (progress == ChangelogPublish.Progress.STALE) {
                     hint.retry = null;
-                } else if (progress == ChangelogPublish.Progress.COMPLETE) {
-                    var source = hint.retry.inspectHandoff(pool);
+                } else {
+                    // The hint schedules a second visit. It never carries a reusable RPC grant.
+                    long revisit = prior != null && !prior.confirmed() && prior.job().getJobId() == hint.jobId
+                            ? prior.txn() : -1;
+                    var source = progress == ChangelogPublish.Progress.COMPLETE
+                            ? hint.retry.inspectHandoff(pool) : hint.retry.inspectBeforePublish(pool, revisit);
                     if (source != null) {
                         // Keep only a description. Repeat every source read on the next visit.
                         hint.latest = new SourceObservation(source.owner(), source.transaction(),
@@ -383,14 +460,19 @@ public final class ChangelogPreparation {
                     && hasPrivatePosition(env, epoch, hint, pass) && !pass.cursor.isComplete();
         }
 
-        // A writer can also interrupt the visit between the final private page and
-        // independent verification. Keep that position for scheduling, without admitting
-        // a previous proof or continuing past a complete window in this visit.
+        // A writer can interrupt the visit after a final page or a failed recheck.
+        // The latter may have no fresh derivations. Preserve only its position when
+        // every endpoint is still pinned. A later verification must start from the
+        // frozen cut, even when just the last replica reply was missing.
+        // Never retain an admission proof or continue beyond a complete window.
         private static boolean hasPrivatePosition(Env env, long epoch, ChangelogSwitchInfo hint, CatchUpPass pass) {
             return pass != null && pass.cut != null && pass.cut.epoch == epoch && pass.activation == null
                     && pass.cursor != null && !pass.pinned.isEmpty()
                     && !pass.cursor.getAfter().equals(pass.job.getFrozenCut().getCommitted())
-                    && (!pass.cursor.isComplete() || (pass.derivedTransactions > 0 && pass.proof == null))
+                    && pass.proof == null
+                    && (!pass.cursor.isComplete() || pass.derivedTransactions > 0
+                            || (mayRefreshFinalPage(pass)
+                                    && pass.pinned.keySet().equals(pass.job.getPlacement().getPairs().keySet())))
                     && pass.requested == pass.acknowledged
                     && !Thread.currentThread().isInterrupted() && env.isReady() && env.isMaster()
                     && env.getEpoch() == epoch && pass.job.getJobId() == hint.getJobId()
@@ -481,6 +563,9 @@ public final class ChangelogPreparation {
                 if (current != null && (current.getDbId() != hint.getDbId()
                         || current.getTableId() != table.getId())) {
                     return;
+                }
+                if (current == null || !current.isAwaitingCut() || current.getJobId() != hint.getJobId()) {
+                    cutPreferences.remove(hint.getTableId());
                 }
                 if (current != rejected.get(hint.getTableId())) {
                     rejected.remove(hint.getTableId());
@@ -604,6 +689,11 @@ public final class ChangelogPreparation {
         @Override
         TChangelogInspectResult inspectSealed(TChangelogInspectRequest request, CommitCheck writers)
                 throws TException;
+    }
+
+    // Each bound RPC obtains its own client and one-use dispatch. Arbitrary observers may be stateful.
+    static boolean canOverlapDerivations(ChangelogStagedSchema.PairSender sender) {
+        return sender instanceof HandoffInspector;
     }
 
     static ChangelogStagedSchema.PairSender client(Env env, GenericPool<BackendService.Client> pool) {
@@ -771,16 +861,42 @@ public final class ChangelogPreparation {
                     && replica.getId() == read.getCompanionReplicaId() && replica.getPathHash() == read.getPathHash();
         }
 
+        private boolean tryLockSource() {
+            // Only the background observer backs off, without holding a lock or
+            // resending the RPC. A sealed stream can finish or abort at any time.
+            // Check its generation before each attempt and again under the lock.
+            CatchUpReads retry = null;
+            while (env.getEpoch() == dispatch.getLeaderEpoch() && endpoint.getAsBoolean()) {
+                if ((writers != null && !writers.canInspectSealed(job, env.getGlobalTransactionMgr()))
+                        || (installed != null && !retainedSource())) {
+                    return false;
+                }
+                if (table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                    return true;
+                }
+                boolean sealed = writers != null && read.isVerifyPendingLsns() && job.getFrozenCut() != null;
+                boolean history = writers == null && read.isBaseOnly() && read.isSetVisibleVersion();
+                if (installed != null || (!sealed && !history) || job.expiredAt(System.currentTimeMillis())) {
+                    return false;
+                }
+                if (retry == null) {
+                    // Sealed reads get only the prefix budget of 1 + 2 + 4 ms.
+                    retry = new CatchUpReads(sealed ? 4 : 64);
+                }
+                if (!(sealed ? retry.getAsBoolean() : retry.retryAfterWriter(table, 1))) {
+                    return false;
+                }
+            }
+            return false;
+        }
+
         boolean current() {
-            // A sealed stream can finish or abort during the RPC. Recheck the
-            // same sample before granting work and before using the response.
-            if (env.getEpoch() != dispatch.getLeaderEpoch() || !endpoint.getAsBoolean()
-                    || (writers != null && !writers.canInspectSealed(job, env.getGlobalTransactionMgr()))
-                    || (installed != null && !retainedSource()) || !table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            if (!tryLockSource()) {
                 return false;
             }
             try {
                 if (table.hasPendingChangelogIntent() || !ownerCurrent()
+                        || (writers != null && !writers.canInspectSealed(job, env.getGlobalTransactionMgr()))
                         || table.getBaseIndexId() != job.getPlacement().getSourceIndexId()) {
                     return false;
                 }
@@ -949,8 +1065,31 @@ public final class ChangelogPreparation {
     private record PendingPair(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
             long backend, long process, String host, TChangelogPairRequest request,
             BooleanSupplier endpoint, AtomicBoolean answered) {
+        private boolean tryLockPair() {
+            // A frozen prefix cannot move while a writer advances a later version.
+            // Retry only the local read, never the RPC. At most 1 + 2 + 4 ms per
+            // check, outside the lock. Preparation and cleanup still yield at once.
+            CatchUpReads retry = null;
+            while (env.getEpoch() == epoch && endpoint.getAsBoolean()) {
+                if (table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                    return true;
+                }
+                if (request.getAction() != TChangelogPairAction.CATCH_UP || job.getFrozenCut() == null
+                        || job.expiredAt(System.currentTimeMillis())) {
+                    return false;
+                }
+                if (retry == null) {
+                    retry = new CatchUpReads(4);
+                }
+                if (!retry.getAsBoolean()) {
+                    return false;
+                }
+            }
+            return false;
+        }
+
         boolean current() {
-            if (env.getEpoch() != epoch || !endpoint.getAsBoolean() || !table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            if (!tryLockPair()) {
                 return false;
             }
             try {
@@ -1063,8 +1202,12 @@ public final class ChangelogPreparation {
             throw new TException("Changelog dispatch deferred");
         }
         try {
-            TStatus status = client.switchChangelogPair(wire);
-            if (!pending.answered.get() || !pending.current() || status == null || !status.isSetStatusCode()
+            // Keep the granted request separate from the transport copy. A successful
+            // callback cannot confirm a different prefix, tablet or dispatch.
+            var sent = wire.deepCopy();
+            TStatus status = client.switchChangelogPair(sent);
+            if (!wire.equals(sent) || !pending.answered.get() || !pending.current()
+                    || status == null || !status.isSetStatusCode()
                     || status.getStatusCode() == TStatusCode.THRIFT_RPC_ERROR
                     || status.getStatusCode() == TStatusCode.TIMEOUT) {
                 throw new TException("Unconfirmed changelog dispatch");
@@ -1208,8 +1351,10 @@ public final class ChangelogPreparation {
         long sourcePeriod;
         // On either pass, drop the fair read lock for queued writers and discard partial counts.
         // Never reserve a second range or carry a layout across a handoff without rechecking it.
+        long epoch = env.getEpoch();
         int yields = 0;
         while (true) {
+            boolean interrupted;
             table.readLock();
             try {
                 ChangelogSwitchInfo existing = existing(table, plan);
@@ -1231,15 +1376,19 @@ public final class ChangelogPreparation {
                 }
                 // Only a successful initial count may allocate IDs. Both kinds of interrupted
                 // scan share one retry budget, including a writer arriving during version capture.
-                if (required < 0 || ids != null) {
-                    if (++yields > 2) {
-                        throw new DdlException("Changelog preparation yielded to concurrent table operations");
-                    }
-                    continue;
+                interrupted = required < 0 || ids != null;
+                if (!interrupted) {
+                    size = required;
                 }
-                size = required;
             } finally {
                 table.readUnlock();
+            }
+            if (interrupted) {
+                if (yields >= 8) {
+                    throw new DdlException("Changelog preparation yielded to concurrent table operations");
+                }
+                yieldToWriters(env, db, table, epoch, yields++);
+                continue;
             }
             ids = env.getIdGeneratorBuffer(size);
             jobId = ids.getNextId();
@@ -1250,16 +1399,69 @@ public final class ChangelogPreparation {
         ChangelogStagedSchema staged = snapshot.build();
         ChangelogSwitchInfo draft = new ChangelogSwitchInfo(db.getId(), snapshot.tableId(), jobId,
                 sourcePeriod, snapshot.baseVersion(), staged.getPartitionVersions(), source, snapshot.target());
-        // A concurrent layout change must never exhaust the buffer or borrow another job's IDs.
-        PrimitiveIterator.OfLong reserved = LongStream.rangeClosed(indexId + 1, ids.getBatchEndId()).iterator();
-        ChangelogSwitchInfo intent = staged.freezePlacement(table, draft,
-                () -> reserved.hasNext() ? reserved.nextLong() : -1L);
-        if (reserved.hasNext()) {
-            throw new DdlException("Changelog replica layout shrank during preparation");
-        }
+        ChangelogSwitchInfo intent = reservePlacement(env, db, table, staged, draft, indexId + 1,
+                ids.getBatchEndId(), epoch);
         env.recordChangelogSwitchIntent(intent);
         env.getSchemaChangeHandler().trackChangelogPreparation(intent);
         return intent;
+    }
+
+    private static ChangelogSwitchInfo reservePlacement(Env env, Database db, OlapTable table,
+            ChangelogStagedSchema staged, ChangelogSwitchInfo draft, long first, long last, long epoch)
+            throws UserException {
+        // Budget all placement handoffs together, including restarts after an interrupted bucket.
+        // Only this private ALTER worker yields, for at most 1 + 2 + ... + 128 ms in total.
+        CatchUpReads budget = new CatchUpReads(128);
+        // A single edit log flush can span multiple backoffs. Do not spend fresh probes
+        // on a known writer. Ownership and the actual lock are still checked on every retry.
+        BooleanSupplier pause = () -> budget.retryAfterWriter(table, table.isWriteLocked() ? 1 : budget.delayMillis)
+                && samePlacementOwner(env, db, table, epoch);
+        while (true) {
+            // Restart from the original ID range, never from a partially consumed partition.
+            PrimitiveIterator.OfLong reserved = LongStream.rangeClosed(first, last).iterator();
+            ChangelogSwitchInfo intent = staged.freezePlacement(table, draft,
+                    () -> reserved.hasNext() ? reserved.nextLong() : -1L, pause);
+            requirePlacementOwner(env, db, table, epoch);
+            if (intent != null) {
+                if (reserved.hasNext()) {
+                    throw new DdlException("Changelog replica layout shrank during preparation");
+                }
+                return intent;
+            }
+            if (!pause.getAsBoolean()) {
+                requirePlacementOwner(env, db, table, epoch);
+                throw new AnalysisException("Changelog placement interrupted before reservation");
+            }
+        }
+    }
+
+    // A fair read lock may immediately admit another reader before an arriving writer.
+    // Only the ALTER backs off. Both callers release their lock before reaching this point.
+    private static void yieldToWriters(Env env, Database db, OlapTable table, long epoch, int attempt)
+            throws DdlException {
+        try {
+            TimeUnit.MILLISECONDS.sleep(1L << attempt);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new DdlException("Interrupted while preparing changelog placement");
+        }
+        requirePlacementOwner(env, db, table, epoch);
+    }
+
+    private static boolean samePlacementOwner(Env env, Database db, OlapTable table, long epoch) {
+        return env.isMaster() && env.isReady() && env.getEpoch() == epoch
+                && env.getInternalCatalog().getDbNullable(db.getId()) == db
+                && db.getTableNullable(table.getId()) == table;
+    }
+
+    private static void requirePlacementOwner(Env env, Database db, OlapTable table, long epoch)
+            throws DdlException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new DdlException("Interrupted while preparing changelog placement");
+        }
+        if (!samePlacementOwner(env, db, table, epoch)) {
+            throw new DdlException("Changelog placement lost its original table or leader");
+        }
     }
 
     private static long reservationSize(OlapTable table) throws DdlException {
@@ -1473,9 +1675,15 @@ public final class ChangelogPreparation {
         }
 
         private boolean overtaken(Env env, ChangelogSwitchInfo job, long epoch) {
-            return rereading && interrupted && env.getEpoch() == epoch
+            return interrupted && env.getEpoch() == epoch
                     && !sample.canInspectSealed(job, env.getGlobalTransactionMgr());
         }
+    }
+
+    private static boolean matchesPending(SealedStreams sealed, long txn, TChangelogInspectRequest read,
+            TChangelogInspectResult result) {
+        return ChangelogInspection.matches(read, result)
+                && (sealed == null || sealed.observe(txn, read.getBaseReplicaId(), result));
     }
 
     private static boolean verifyPendingLsns(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
@@ -1491,7 +1699,25 @@ public final class ChangelogPreparation {
                 return false;
             }
             var plan = probe.toThrift();
+            List<TChangelogInspectRequest> batch = new ArrayList<>();
             for (var target : probe.getTargets().entrySet()) {
+                try {
+                    var read = ChangelogInspection.request(job, txn, plan, target.getKey(), target.getValue());
+                    if (read == null) {
+                        return false;
+                    }
+                    batch.add(read.setVerifyPendingLsns(true));
+                } catch (AnalysisException e) {
+                    LOG.debug("Invalid pending LSN request for transaction {} replica {}", txn, target.getKey(), e);
+                    return false;
+                }
+            }
+            boolean parallel = batch.size() > 1 && sender instanceof HandoffInspector;
+            if (parallel && batch.size() > 2) {
+                batch.sort(Comparator.comparingLong(TChangelogInspectRequest::getBackendId)
+                        .thenComparingLong(TChangelogInspectRequest::getPartitionId));
+            }
+            for (int i = 0; i < batch.size();) {
                 // A writer can invalidate this sample while a replica is reading segments.
                 // Stop the worker's remaining RPCs, without delaying the original writer.
                 var manager = env.getGlobalTransactionMgr();
@@ -1502,23 +1728,39 @@ public final class ChangelogPreparation {
                     }
                     return false;
                 }
+                var read = batch.get(i++);
                 try {
-                    var read = ChangelogInspection.request(job, txn, plan, target.getKey(), target.getValue());
-                    if (read == null) {
-                        return false;
+                    if (parallel && i < batch.size()) {
+                        var task = ChangelogInspection.startPendingRead(sender, writers, frozen, read,
+                                batch.get(i));
+                        if (task != null) {
+                            var other = batch.get(i++);
+                            TChangelogInspectResult left;
+                            TChangelogInspectResult right;
+                            try {
+                                right = frozen ? sender.inspectSealed(other.deepCopy(), writers)
+                                        : sender.inspect(other.deepCopy());
+                            } finally {
+                                left = task.join().checked();
+                            }
+                            if (!matchesPending(sealed, txn, read, left)
+                                    || !matchesPending(sealed, txn, other, right)) {
+                                return false;
+                            }
+                            continue;
+                        }
                     }
-                    read.setVerifyPendingLsns(true);
                     var result = frozen ? sender.inspectSealed(read.deepCopy(), writers)
                             : sender.inspect(read.deepCopy());
-                    if (!ChangelogInspection.matches(read, result)
-                            || (sealed != null && !sealed.observe(txn, target.getKey(), result))) {
+                    if (!matchesPending(sealed, txn, read, result)) {
                         return false;
                     }
-                } catch (AnalysisException | TException e) {
-                    if (sealed != null && e instanceof TException) {
+                } catch (TException e) {
+                    if (sealed != null) {
                         sealed.interrupted = true;
                     }
-                    LOG.debug("Unconfirmed pending LSNs for transaction {} replica {}", txn, target.getKey(), e);
+                    LOG.debug("Unconfirmed pending LSNs for transaction {} replica {}",
+                            txn, read.getBaseReplicaId(), e);
                     return false;
                 }
             }
@@ -1526,15 +1768,28 @@ public final class ChangelogPreparation {
         return true;
     }
 
+    private record StagedCut(ChangelogSwitchInfo frozen, ChangelogStagedSchema schema) {
+    }
+
     // Sample commits awaiting visibility as well. The clock observation is local and
     // nonblocking. Copying the journal record and waiting for it must not hold the table.
-    private static ChangelogSwitchInfo freezeCut(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
-            ChangelogStagedSchema.PairSender sender) throws UserException {
+    private static StagedCut freezeCut(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
+            ChangelogStagedSchema.PairSender sender, Recovery recovery) throws UserException {
         // Classify in-flight sinks before taking a table lock. Old and late-bound
         // plans finish normally. Only the activation worker retries the sample.
         var manager = env.getGlobalTransactionMgr();
         CommitCheck writers = manager.inspectChangelogCommits(job);
         if (!writers.canFreeze(job, manager)) {
+            return null;
+        }
+        if (recovery != null && recovery.deferMixedCut(job, writers)) {
+            return null;
+        }
+        // The placement, schema hash and partition starts predate the cut. Rebuild the
+        // descriptor while a queued writer can still defer the clock and the journal.
+        ChangelogStagedSchema schema = ChangelogStagedSchema.resumeDescriptor(table, job);
+        if (schema == null || env.getEpoch() != epoch || !writers.canFreeze(job, manager)
+                || !ChangelogStagedSchema.isCurrent(env, table, job)) {
             return null;
         }
         boolean pending = !writers.getPrecommitted().isEmpty();
@@ -1575,7 +1830,8 @@ public final class ChangelogPreparation {
         if (!recorded) {
             return null;
         }
-        return env.getEpoch() == epoch && ChangelogStagedSchema.isCurrent(env, table, frozen) ? frozen : null;
+        return env.getEpoch() == epoch && ChangelogStagedSchema.isCurrent(env, table, frozen)
+                ? new StagedCut(frozen, schema) : null;
     }
 
     // Per-pass evidence. Only the journaled lower bound and committed versions are reusable.
@@ -1996,6 +2252,105 @@ public final class ChangelogPreparation {
         private static final long serialVersionUID = 1L;
     }
 
+    // Limit prefix backoff to 31 ms and frozen evidence to 127 ms. Never queue a reader ahead of
+    // a writer or repeat an RPC. Share the prefix budget across all private derivations in the pass.
+    private static final class CatchUpReads implements BooleanSupplier {
+        private final int lastDelayMillis;
+        private int delayMillis = 1;
+        private int remainingMillis;
+        private boolean yielded;
+
+        private final OlapTable backgroundTable;
+
+        private CatchUpReads(OlapTable backgroundTable) {
+            this(16, backgroundTable);
+        }
+
+        private CatchUpReads(int lastDelayMillis) {
+            this(lastDelayMillis, null);
+        }
+
+        private CatchUpReads(int lastDelayMillis, OlapTable backgroundTable) {
+            this.backgroundTable = backgroundTable;
+            this.lastDelayMillis = lastDelayMillis;
+            this.remainingMillis = 2 * lastDelayMillis - 1;
+        }
+
+        // An edit log flush can outlast several attempts. Spend the same bounded
+        // sleep budget checking a hint, instead of using up lock probes while a
+        // writer is known to hold the lock. No reader is queued. Only the normal
+        // zero-timeout read and full ownership checks can authorize a receipt.
+        private boolean retryAfterWriter(OlapTable table, int firstDelay) {
+            if (delayMillis > lastDelayMillis || Thread.currentThread().isInterrupted()) {
+                return false;
+            }
+            int pause = firstDelay;
+            do {
+                if (remainingMillis <= 0) {
+                    return false;
+                }
+                int sleep = Math.min(pause, remainingMillis);
+                try {
+                    TimeUnit.MILLISECONDS.sleep(sleep);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+                remainingMillis -= sleep;
+                pause = Math.min(4, pause * 2);
+            } while (table.isWriteLocked());
+            delayMillis *= 2;
+            return true;
+        }
+
+        @Override
+        public boolean getAsBoolean() {
+            // A single flush may span several probes. Share the original 31 ms across
+            // the whole private scan, polling outside the lock while a writer owns it.
+            // The hint cannot authorize a read. Recheck the lock and source after yielding.
+            if (backgroundTable != null) {
+                yielded = !retryAfterWriter(backgroundTable, backgroundTable.isWriteLocked() ? 1 : delayMillis);
+                return !yielded;
+            }
+            if (delayMillis > lastDelayMillis || Thread.currentThread().isInterrupted()) {
+                return false;
+            }
+            try {
+                TimeUnit.MILLISECONDS.sleep(delayMillis);
+                delayMillis *= 2;
+                return true;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+
+        // Reserve time for the independent source and endpoint checks at a group boundary.
+        // This is a scheduling hint only. No retry budget is renewed and a failed recheck
+        // still discards all new work. A final verification never uses this shortcut.
+        boolean pausePrivatePage() {
+            return remainingMillis < lastDelayMillis || delayMillis > lastDelayMillis;
+        }
+
+        boolean current(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch) {
+            // Only a failed lock probe in this identity check can preserve the old position.
+            // An earlier collision cannot excuse a stale intent or a lost master term.
+            yielded = false;
+            return env.getEpoch() == epoch && ChangelogStagedSchema.isCurrentForCatchUp(env, table, job, this)
+                    && env.getEpoch() == epoch;
+        }
+
+        // A writer can release the table before visit() sees it. Return only the previous
+        // private page, never receipts from the interrupted scan or an admission candidate.
+        CatchUpPass deferred(Env env, long epoch, ChangelogSwitchInfo job, CatchUpPass prior) {
+            return yielded ? Recovery.deferredPage(env, epoch, job, prior) : null;
+        }
+
+        boolean sample(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch, CommitCheck check) {
+            return currentSample(env, table, job, epoch, check, false, null, this);
+        }
+    }
+
     private static CatchUpPass catchUp(Env env, OlapTable table, ChangelogSwitchInfo job,
             ChangelogStagedSchema staged, Map<Long, CatchUpTarget> sample, CatchUpPass prior,
             long epoch, CommitCheck check, ChangelogStagedSchema.PairSender sender)
@@ -2047,6 +2402,7 @@ public final class ChangelogPreparation {
         // A long-running writer can hold the same completed window for many visits.
         // Defer historical RPCs only. A new writer set, version or endpoint requires
         // a fresh pass, and this scheduling hint never contributes activation evidence.
+        CatchUpReads reads = new CatchUpReads(table);
         boolean inspectSealed = check.canInspectSealed(job, env.getGlobalTransactionMgr());
         boolean awaitingWriter = !inspectSealed && cursor != null && cursor.isComplete()
                 && cursor.getAfter().equals(upper)
@@ -2058,7 +2414,7 @@ public final class ChangelogPreparation {
                 && !cursor.getAfter().equals(job.getFrozenCut().getCommitted())
                 && (cursor.getAfter().equals(upper) || prior.derivedTransactions > 0)
                 && canVerifyPrefix && sample.values().stream().allMatch(part -> part.committed == part.visible)) {
-            verification = Verification.collect(env, table, job, epoch, check, cursor.getAfter(), upper);
+            verification = Verification.collect(env, table, job, epoch, check, cursor.getAfter(), upper, reads);
         }
         if (cursor == null) {
             cursor = ChangelogSourceWindow.freeze(job, job.getFrozenCut().getCommitted(), upper,
@@ -2123,60 +2479,124 @@ public final class ChangelogPreparation {
         }
         Map<Long, Published> manifest = verification == null ? check.getPublished() : verification.ordered;
         boolean chunked = verification != null && verification.legs > Verification.CHUNK_LEGS;
-        int published = chunked || deferHistory ? 0 : ChangelogInspection.inspectPublished(
-                env, table, job, check, sample, sender, evidence, manifest,
-                verification == null ? () -> true : () -> currentSample(env, table, job, epoch, check));
-        for (Map.Entry<Long, ReplicaPair> entry : job.getPlacement().getPairs().entrySet()) {
-            ReplicaPair pair = entry.getValue();
+        // A continuation cannot certify a switch regardless of its size. Only a first
+        // page can prove the whole range or the visible head. Do not first rescan a
+        // rolling sample for private work. Final verification still reads every leg.
+        // A previously deferred head has no acknowledgements. Probe it afresh even
+        // if its prefix is subsequently rejected, without advancing the cursor.
+        boolean continuation = !cursor.getAfter().equals(frozenVersions) && prior != null
+                && prior.requested > 0 && prior.requested == prior.acknowledged;
+        // A retry still targets the same finite window even when another writer has extended
+        // the live head. Only the retained bounds can tell us whether this page can finish it.
+        boolean multiplePages = largestDelta > Verification.PAGE_SIZE && cursor.getUpper().entrySet().stream()
+                .anyMatch(entry -> entry.getValue() - frozenVersions.get(entry.getKey()) > Verification.PAGE_SIZE);
+        boolean privatePage = verification == null && !cursor.isComplete() && visibleThrough(cursor, sample)
+                && (continuation || multiplePages);
+        // The rolling sample can include transactions covered by the frozen prefix.
+        // Count only event receipts against completePage's exact leg count. Keep the
+        // original manifest for conflict, order and partition checks in CommitCut.
+        Map<Long, Published> inspections = manifest;
+        // This also applies before the first new event. A quiet pass still
+        // confirms every prefix, including idle replicas, and rereads the window.
+        if (verification == null && !deferHistory && !privatePage) {
+            inspections = new LinkedHashMap<>(manifest);
+            inspections.values().removeIf(source -> Verification.beforeCut(source, job.getFrozenCut()));
+        }
+        int published = chunked || deferHistory || privatePage ? 0 : ChangelogInspection.inspectPublished(
+                env, table, job, check, sample, sender, evidence, inspections,
+                verification == null ? () -> env.getEpoch() == epoch && !job.expiredAt(System.currentTimeMillis())
+                        : () -> reads.sample(env, table, job, epoch, check), reads, verification != null);
+        // Pair independent partitions only when every replica has a prefix request.
+        // A nonempty window can skip idle partitions. Never consume a skipped peer
+        // or overlap a source scan with a prefix RPC. Only the caller folds replies.
+        boolean overlap = candidate && sender instanceof HandoffInspector && targets.size() > 1
+                && (quiet || targets.values().stream().allMatch(target -> target.visible > target.start));
+        var pairs = job.getPlacement().getPairs();
+        var order = overlap ? pairs.keySet().stream()
+                .sorted(Comparator.comparingLong((Long id) -> pairs.get(id).getBackendId())
+                        .thenComparingLong(id -> pairs.get(id).getPartitionId())).iterator()
+                : pairs.keySet().iterator();
+        var replicasToCheck = Iterators.peekingIterator(order);
+        while (replicasToCheck.hasNext()) {
+            long replica = replicasToCheck.next();
+            ReplicaPair pair = pairs.get(replica);
             CatchUpTarget target = targets.get(pair.getPartitionId());
             if (deferHistory || (target.visible == target.start && !quiet)) {
                 continue;
             }
-            if (quiet && (!candidate || !endpoints.get(entry.getKey()).getAsBoolean())) {
+            if (quiet && (!candidate || !endpoints.get(replica).getAsBoolean())) {
                 confirmed.remove(pair.getPartitionId());
                 continue;
             }
-            if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
-                return null;
+            if (!reads.current(env, table, job, epoch)) {
+                return reads.deferred(env, epoch, job, prior);
             }
             // Use the visible prefix sampled before the first RPC. New commits belong to
             // the next pass. A lagging BE cannot make a different partition skip its turn.
+            Long sibling = overlap && replicasToCheck.hasNext() ? replicasToCheck.peek() : null;
+            ReplicaPair peer = sibling == null ? null : pairs.get(sibling);
+            long version = peer == null ? 0 : targets.get(peer.getPartitionId()).visible;
+            var task = peer != null && endpoints.get(sibling).getAsBoolean()
+                    ? evidence.startPrefix(pair, sibling, version, sender) : null;
             requested++;
             try {
-                if (evidence.confirmPrefix(entry.getKey(), target.visible, sender)) {
+                if (evidence.confirmPrefix(replica, target.visible, sender)) {
                     acknowledged++;
-                    continue;
+                } else {
+                    confirmed.remove(pair.getPartitionId());
                 }
             } catch (TException e) {
-                LOG.debug("Changelog catch-up unconfirmed for job {} replica {}", job.getJobId(), entry.getKey(), e);
+                confirmed.remove(pair.getPartitionId());
+                LOG.debug("Changelog catch-up unconfirmed for job {} replica {}", job.getJobId(), replica, e);
+            } finally {
+                // Even on a failed caller RPC, drain the sibling before sampling writers again.
+                if (task != null) {
+                    boolean accepted = task.join();
+                    replicasToCheck.next();
+                    requested++;
+                    if (evidence.acceptPrefix(sibling, version, accepted)) {
+                        acknowledged++;
+                    } else {
+                        confirmed.remove(peer.getPartitionId());
+                    }
+                }
             }
-            confirmed.remove(pair.getPartitionId());
         }
-        if (!ChangelogStagedSchema.isCurrent(env, table, job)) {
-            return null;
+        if (!reads.current(env, table, job, epoch)) {
+            return reads.deferred(env, epoch, job, prior);
         }
         if ((requested > 0 || sources > 0) && !staged.checkRollingPlacement(table, job)) {
             return null;
         }
         CommitStatus status;
         Map<Long, CatchUpTarget> current;
-        if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-            return null;
-        }
-        try {
-            if (table.getChangelogSwitchIntent() != job) {
-                return null;
+        while (true) {
+            if (table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                try {
+                    if (env.getEpoch() != epoch || table.getChangelogSwitchIntent() != job) {
+                        return null;
+                    }
+                    status = env.getGlobalTransactionMgr().recheckChangelogCommits(table, check);
+                    if (status == null || status == CommitStatus.STALE_JOB) {
+                        return null;
+                    }
+                    if (!table.hasChangelogLockWaiters()) {
+                        current = catchUpTargets(table, job);
+                        if (current == null) {
+                            // An interrupted partition walk invalidates the RPC receipts.
+                            return null;
+                        }
+                        break;
+                    }
+                } finally {
+                    table.readUnlock();
+                }
             }
-            status = env.getGlobalTransactionMgr().recheckChangelogCommits(table, check);
-            if (status == null || status == CommitStatus.STALE_JOB) {
-                return null;
+            // Before reading any partition, a queued writer wins just like a
+            // failed tryReadLock. Recheck the generation after dropping the lock.
+            if (!reads.getAsBoolean()) {
+                return reads.deferred(env, epoch, job, prior);
             }
-            current = catchUpTargets(table, job);
-            if (current == null) {
-                return null;
-            }
-        } finally {
-            table.readUnlock();
         }
         boolean advanced = false;
         for (Map.Entry<Long, CatchUpTarget> entry : sample.entrySet()) {
@@ -2208,10 +2628,10 @@ public final class ChangelogPreparation {
             CommitCut head = new CommitCut(epoch, cut.lowerBound, targets, confirmed, sample, check, manifest);
             if (candidate && head.completeOrder && head.prefixDebt.isEmpty() && requested == acknowledged
                     && staged.checkRollingPlacement(table, job)) {
-                BooleanSupplier currentCheck = () -> currentSample(env, table, job, epoch, check);
+                BooleanSupplier currentCheck = () -> reads.sample(env, table, job, epoch, check);
                 if (chunked) {
                     if (Verification.deriveChunks(env, table, job, check, sample, sender, evidence, head,
-                            manifest, endpoints, currentCheck)) {
+                            manifest, endpoints, reads)) {
                         published = verification.legs;
                         ready = verification;
                     }
@@ -2219,9 +2639,14 @@ public final class ChangelogPreparation {
                         sender, endpoints, currentCheck, evidence)) {
                     ready = verification;
                 }
+                // A full scan can itself advance beyond the scheduled position.
+                // Keep its bounded head separate from any later transaction sample.
+                if (ready != null) {
+                    ready.verifiedCut = head;
+                }
             }
-            if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
-                return null;
+            if (!reads.current(env, table, job, epoch)) {
+                return reads.deferred(env, epoch, job, prior);
             }
         } else if (quiet && candidate && requested == acknowledged
                 && requested == job.getPlacement().getPairs().size()
@@ -2249,18 +2674,24 @@ public final class ChangelogPreparation {
             ChangelogSourceWindow.Batch page = readable == null ? null : readWindow(env, job, readable);
             if (page != null && !page.getOrdered().isEmpty()
                     && page.getOrdered().keySet().stream().noneMatch(check.getPendingWrites()::containsKey)) {
-                boolean complete = ChangelogInspection.derive(job, cut, page.getOrdered(), sender, endpoints,
-                        () -> currentSample(env, table, job, epoch, check), evidence);
-                if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
-                    return null;
+                boolean segmented = privatePage && cursor == readable
+                        && page.getOrdered().size() > Verification.PRIVATE_GROUP_SIZE;
+                int completed = derivePage(job, cut, page.getOrdered(), sender, endpoints,
+                        () -> reads.sample(env, table, job, epoch, check), evidence,
+                        segmented ? reads::pausePrivatePage : null);
+                boolean complete = completed == page.getOrdered().size();
+                ChangelogSourceWindow partial = !complete && completed > 0
+                        ? checkedPosition(env, job, cursor, page, completed) : null;
+                if (!reads.current(env, table, job, epoch)) {
+                    return reads.deferred(env, epoch, job, prior);
                 }
-                if (complete && staged.checkRollingPlacement(table, job)
+                if ((complete || partial != null) && staged.checkRollingPlacement(table, job)
                         && pins.values().stream().allMatch(BooleanSupplier::getAsBoolean)
                         && endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
-                        && currentSample(env, table, job, epoch, check)) {
+                        && reads.sample(env, table, job, epoch, check)) {
                     // The cursor schedules private work. Only a full set of current, independently
                     // checked receipts can form a candidate, even when the last page completed.
-                    if (canVerifyPrefix && (status == CommitStatus.CHANGED || !advanced)
+                    if (!privatePage && canVerifyPrefix && (status == CommitStatus.CHANGED || !advanced)
                             && page.getNext().isComplete()
                             && cursor.getAfter().equals(job.getFrozenCut().getCommitted())) {
                         // The first RPC can already overlap a commit. Validate the original
@@ -2280,8 +2711,8 @@ public final class ChangelogPreparation {
                         ready = Verification.publishedHead(env, job, page, cut, targets, confirmed, sample,
                                 check, manifest, published);
                     }
-                    cursor = page.getNext();
-                    derived = page.getOrdered().size();
+                    cursor = complete ? page.getNext() : partial;
+                    derived = completed;
                     pins = endpoints;
                 }
             }
@@ -2306,6 +2737,8 @@ public final class ChangelogPreparation {
             // Only private work can overlap another commit. Never reuse an
             // older candidate when a new source, receipt or endpoint cannot be verified.
             int refreshes = 0;
+            int priorGrowth = Verification.PAGE_SIZE + 1;
+            boolean shrinking = true;
             // Charge every suffix transaction from the end actually inspected, including
             // versions already committed but not yet visible when this visit began.
             Map<Long, Long> inspectedThrough = ready.end.getUpper();
@@ -2345,13 +2778,53 @@ public final class ChangelogPreparation {
                         // this visit's existing refresh budget and reread the extended range.
                     }
                 }
-                if (++refreshes > Verification.MAX_REFRESHES) {
-                    // A later write exhausted this visit. Retain only the last fully checked
-                    // position so the ordinary pager need not derive the same tail twice.
-                    // Never pass this reread to finishActivation: the sample is not stable.
-                    if (ready.extendedCut != null && !ready.end.getAfter().equals(cursor.getAfter())) {
+                boolean exhausted;
+                CommitCheck fresh;
+                Verification extension;
+                CommitCheck interrupted = null;
+                while (true) {
+                    // When each confirmed suffix is strictly smaller, the last one or two
+                    // writers can overtake a long scan even as it converges. Keep the original
+                    // transaction bound and require a new, fully checked generation each time.
+                    exhausted = ++refreshes > Verification.MAX_REFRESHES
+                            && (!shrinking || refreshes > Verification.MAX_SHRINKING_REFRESHES);
+                    fresh = exhausted ? null : env.getGlobalTransactionMgr().inspectChangelogCommits(job);
+                    if (fresh == null || (interrupted != null && (fresh == interrupted
+                            || !fresh.getPrecommitted().equals(interrupted.getPrecommitted())
+                            || !fresh.getPendingWrites().equals(interrupted.getPendingWrites())))) {
+                        extension = null;
+                        break;
+                    }
+                    var observed = new SealedStreams(fresh);
+                    extension = ready.extend(env, table, job, epoch, finalCheck, observed, interrupted,
+                            inspectedThrough, targets, confirmed, evidence, endpoints, sender);
+                    // A writer may supersede the snapshot before we see the new tail
+                    // or during its first sealed read.
+                    // No event has been derived for that tail yet. Discard every partial
+                    // receipt, charge a refresh and restart at the last confirmed prefix.
+                    if (extension != null || !observed.overtaken(env, job, epoch)) {
+                        break;
+                    }
+                    shrinking = false;
+                    interrupted = fresh;
+                }
+                if (extension == null) {
+                    // A writer can finish during the reverse read, after the initial status check.
+                    // Request fresh prefix receipts under the existing visit budget.
+                    if (ready.emptyGenerationChanged) {
+                        status = CommitStatus.CHANGED;
+                    }
+                    // A distinct generation can arrive before its complete tail is readable.
+                    // Keep only the previously confirmed position after a full reverse reread,
+                    // just as at the refresh limit. Neither a failed tail nor a repeated sample
+                    // can certify the switch or contribute new progress.
+                    if (ready.verifiedCut != null && (ready != verification || ready.newerCommit)
+                            && !ready.end.getAfter().equals(cursor.getAfter())
+                            && (exhausted || (fresh != null && fresh != finalCheck
+                                    && currentSample(env, table, job, epoch, fresh)))) {
                         var prefix = ready.reread(env, table, job, epoch, finalCheck);
-                        if (prefix != null && evidence.verify(job, cut, ready.end.getUpper(), prefix) != null
+                        if (prefix != null
+                                && evidence.verify(job, ready.verifiedCut, ready.end.getUpper(), prefix) != null
                                 && endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)
                                 && staged.checkRollingPlacement(table, job)) {
                             cursor = ready.end;
@@ -2360,12 +2833,9 @@ public final class ChangelogPreparation {
                     }
                     break;
                 }
-                CommitCheck fresh = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
-                Verification extension = ready.extend(env, table, job, epoch, finalCheck, fresh,
-                        inspectedThrough, targets, confirmed, evidence, endpoints, sender);
-                if (extension == null) {
-                    break;
-                }
+                int growth = extension.ordered.size() - ready.ordered.size();
+                shrinking &= growth > 0 && growth < priorGrowth;
+                priorGrowth = growth;
                 advanced |= !ready.end.getUpper().equals(extension.end.getUpper());
                 ready = extension;
                 // A new generation cannot inherit pending source observations. Its own
@@ -2374,7 +2844,7 @@ public final class ChangelogPreparation {
                 probes = fresh.getProbes().size();
                 sources = sealed == null ? 0 : sealed.sourceCount();
                 finalCheck = fresh;
-                cut = extension.extendedCut;
+                cut = extension.verifiedCut;
                 status = Verification.expectedStatus(fresh);
                 published = extension.legs;
                 if (ready.delayedCursor != null) {
@@ -2398,7 +2868,14 @@ public final class ChangelogPreparation {
                 cursor = ready.end;
                 pins = endpoints;
             }
-            if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
+            // A writer may still be flushing after a nonempty tail, too. Use only
+            // the remaining private read budget to check this exact intent. On a
+            // yield discard all new receipts. Never retry activation or a replica RPC.
+            if (activation == null) {
+                if (!reads.current(env, table, job, epoch)) {
+                    return reads.deferred(env, epoch, job, prior);
+                }
+            } else if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
                 return null;
             }
         }
@@ -2414,11 +2891,13 @@ public final class ChangelogPreparation {
     // invocation is evidence here. Oversized ranges remain private and can still catch up.
     private static final class Verification {
         private static final int PAGE_SIZE = 128;
+        private static final int PRIVATE_GROUP_SIZE = 16;
         // Bound full RPC snapshots separately from the lightweight transaction index.
         // An individual transaction is never split across chunks.
         private static final int CHUNK_LEGS = 4096;
         private static final int MAX_REPLICA_LEGS = 4 * CHUNK_LEGS;
         private static final int MAX_REFRESHES = 4;
+        private static final int MAX_SHRINKING_REFRESHES = MAX_REFRESHES + 2;
 
         private final List<ChangelogSourceWindow> windows = new ArrayList<>();
         private final Map<Long, Published> ordered = new LinkedHashMap<>();
@@ -2511,8 +2990,17 @@ public final class ChangelogPreparation {
             return total;
         }
 
+        private static boolean beforeCut(Published source, ChangelogSwitchInfo.FrozenCut frozen) {
+            long tso = source.getEventTso();
+            return (tso == -1 || (tso > 0 && tso < frozen.getLowerBound()))
+                    && !source.getVersions().isEmpty() && source.getVersions().entrySet().stream().allMatch(leg ->
+                            leg.getValue() > 0
+                                    && leg.getValue() <= frozen.getCommitted().getOrDefault(leg.getKey(), -1L));
+        }
+
         static Verification collect(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
-                CommitCheck check, Map<Long, Long> scheduledThrough, Map<Long, Long> upper) throws AnalysisException {
+                CommitCheck check, Map<Long, Long> scheduledThrough, Map<Long, Long> upper, CatchUpReads reads)
+                throws AnalysisException {
             var frozen = job.getFrozenCut();
             Map<Long, Long> frozenVersions = frozen.getCommitted();
             int required = requiredLegs(job, upper);
@@ -2536,7 +3024,10 @@ public final class ChangelogPreparation {
             long last = frozen.getLowerBound() - 1;
             int arrivals = 0;
             while (!result.end.isComplete()) {
-                if (result.ordered.size() >= changes || !currentSample(env, table, job, epoch, check)) {
+                // These are private forward reads. A writer between pages may use the remaining
+                // local read budget, shared with the replica checks. Never retry readWindow,
+                // the final reverse scan, a failed receipt or admission.
+                if (result.ordered.size() >= changes || !reads.sample(env, table, job, epoch, check)) {
                     return null;
                 }
                 result.windows.add(result.end);
@@ -2593,10 +3084,7 @@ public final class ChangelogPreparation {
             // The rolling scan may be incomplete. Any contradictory report still vetoes the pass.
             for (var entry : check.getPublished().entrySet()) {
                 Published sample = entry.getValue();
-                if (!sample.getVersions().isEmpty() && sample.getVersions().entrySet().stream().allMatch(leg ->
-                        leg.getValue() > 0 && leg.getValue() <= frozen.getCommitted().getOrDefault(leg.getKey(), -1L))
-                        && (sample.getEventTso() == -1 || (sample.getEventTso() > 0
-                                && sample.getEventTso() < frozen.getLowerBound()))) {
+                if (beforeCut(sample, frozen)) {
                     continue;
                 }
                 Published source = result.ordered.get(entry.getKey());
@@ -2613,7 +3101,7 @@ public final class ChangelogPreparation {
         private static boolean deriveChunks(Env env, OlapTable table, ChangelogSwitchInfo job,
                 CommitCheck check, Map<Long, CatchUpTarget> sample, ChangelogStagedSchema.PairSender sender,
                 ChangelogInspection.Evidence evidence, CommitCut cut, Map<Long, Published> manifest,
-                Map<Long, BooleanSupplier> endpoints, BooleanSupplier current) throws AnalysisException {
+                Map<Long, BooleanSupplier> endpoints, CatchUpReads reads) throws AnalysisException {
             if (manifest.isEmpty() || !evidence.fold(cut)) {
                 return false;
             }
@@ -2626,7 +3114,7 @@ public final class ChangelogPreparation {
                 }
                 if (count > CHUNK_LEGS - legs) {
                     if (!deriveChunk(env, table, job, check, sample, sender, evidence, cut,
-                            chunk, legs, endpoints, current)) {
+                            chunk, legs, endpoints, reads)) {
                         return false;
                     }
                     chunk.clear();
@@ -2636,21 +3124,24 @@ public final class ChangelogPreparation {
                 legs += count;
             }
             return deriveChunk(env, table, job, check, sample, sender, evidence, cut,
-                    chunk, legs, endpoints, current);
+                    chunk, legs, endpoints, reads);
         }
 
         private static boolean deriveChunk(Env env, OlapTable table, ChangelogSwitchInfo job,
                 CommitCheck check, Map<Long, CatchUpTarget> sample, ChangelogStagedSchema.PairSender sender,
                 ChangelogInspection.Evidence evidence, CommitCut cut, Map<Long, Published> chunk,
-                int legs, Map<Long, BooleanSupplier> endpoints, BooleanSupplier current) throws AnalysisException {
+                int legs, Map<Long, BooleanSupplier> endpoints, CatchUpReads reads) throws AnalysisException {
+            BooleanSupplier current = () -> reads.sample(env, table, job, cut.epoch, check);
             return !job.expiredAt(System.currentTimeMillis()) && current.getAsBoolean()
                     && legs == ChangelogInspection.inspectPublished(env, table, job, check, sample,
-                            sender, evidence, chunk, current)
+                            sender, evidence, chunk, current, reads, true)
                     && ChangelogInspection.derive(job, cut, chunk, sender, endpoints, current, evidence)
                     && evidence.fold(cut);
         }
 
-        private CommitCut extendedCut;
+        private CommitCut verifiedCut;
+        private boolean newerCommit;
+        private boolean emptyGenerationChanged;
         private SealedStreams streams;
         // Unlike end (the checked prefix), this cursor retains the committed upper bound.
         private ChangelogSourceWindow delayedCursor;
@@ -2716,32 +3207,66 @@ public final class ChangelogPreparation {
         }
 
         private Verification extend(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
-                CommitCheck original, CommitCheck fresh, Map<Long, Long> previous,
+                CommitCheck original, SealedStreams observed, CommitCheck interrupted, Map<Long, Long> previous,
                 Map<Long, CatchUpTarget> targets, Map<Long, Long> confirmed, ChangelogInspection.Evidence evidence,
                 Map<Long, BooleanSupplier> endpoints, ChangelogStagedSchema.PairSender sender)
                 throws AnalysisException {
             // New writers may already be collecting while the previous tail becomes
             // visible. Derive that tail privately, never treating it as a stable cut.
-            if (fresh == null || fresh == original || !currentSample(env, table, job, epoch, fresh)) {
+            CommitCheck fresh = observed.sample;
+            if (fresh == original) {
                 return null;
             }
+            // The source window is still private. A writer between sampling and the local
+            // snapshot shares the tail's existing read budget. Never retry an RPC
+            // or the final admission. No lock is held during backoff.
+            CatchUpReads tailReads = new CatchUpReads(table);
             Map<Long, CatchUpTarget> latest;
-            if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-                return null;
-            }
-            try {
-                if (env.getGlobalTransactionMgr().recheckChangelogCommits(table, original) != CommitStatus.CHANGED
-                        || env.getGlobalTransactionMgr().recheckChangelogCommits(table, fresh)
-                                != expectedStatus(fresh)) {
+            while (true) {
+                if (!tailReads.sample(env, table, job, epoch, fresh)) {
                     return null;
                 }
-                latest = catchUpTargets(table, job);
-                if (latest == null) {
+                if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                    if (!tailReads.getAsBoolean()) {
+                        return null;
+                    }
+                    continue;
+                }
+                try {
+                    if (env.getEpoch() != epoch || job.expiredAt(System.currentTimeMillis())
+                            || env.getGlobalTransactionMgr().recheckChangelogCommits(table, original)
+                                    != CommitStatus.CHANGED
+                            || (interrupted != null && env.getGlobalTransactionMgr()
+                                    .recheckChangelogCommits(table, interrupted) != CommitStatus.CHANGED)) {
+                        return null;
+                    }
+                    CommitStatus status = env.getGlobalTransactionMgr().recheckChangelogCommits(table, fresh);
+                    if (status != expectedStatus(fresh)) {
+                        // No tail reads yet. Only a superseded snapshot can spend another
+                        // refresh. Discard it and require a distinct, fully checked sample.
+                        observed.interrupted = status == CommitStatus.CHANGED;
+                        return null;
+                    }
+                    if (!table.hasChangelogLockWaiters()) {
+                        latest = catchUpTargets(table, job);
+                        if (latest == null) {
+                            return null;
+                        }
+                        break;
+                    }
+                } finally {
+                    table.readUnlock();
+                }
+                // Recheck the old and new generations only if no partition
+                // was read yet. An interrupted walk still needs new receipts.
+                if (!tailReads.getAsBoolean()) {
                     return null;
                 }
-            } finally {
-                table.readUnlock();
             }
+            // Only a distinct, rechecked generation with a later committed version
+            // may preserve the position reached by an overtaken full scan.
+            newerCommit = latest.entrySet().stream()
+                    .anyMatch(e -> e.getValue().committed > end.getUpper().get(e.getKey()));
             boolean delayed = latest.values().stream().anyMatch(p -> p.committed != p.visible);
             if (!canVerifyPrefix(fresh, delayed)) {
                 return null;
@@ -2770,6 +3295,8 @@ public final class ChangelogPreparation {
             boolean unchanged = end.getUpper().equals(upper);
             boolean pendingRefresh = unchanged && !fresh.getPendingWrites().isEmpty();
             if (unchanged && ordered.isEmpty()) {
+                emptyGenerationChanged = !delayed && (fresh.getPendingWrites().isEmpty()
+                        || fresh.getPrecommitted().equals(fresh.getPendingWrites().keySet()));
                 return null;
             }
             if (pendingRefresh && (delayed || !(sender instanceof HandoffInspector)
@@ -2781,7 +3308,7 @@ public final class ChangelogPreparation {
             if (unchanged && !reconcilePendingWriters(env, job, original, fresh)) {
                 return null;
             }
-            Verification next = collect(env, table, job, epoch, fresh, previous, upper);
+            Verification next = collect(env, table, job, epoch, fresh, previous, upper, tailReads);
             if (next == null || next.ordered.size() < ordered.size()
                     || unchanged != (next.ordered.size() == ordered.size())) {
                 return null;
@@ -2826,9 +3353,11 @@ public final class ChangelogPreparation {
             // generation before deriving the tail, with no table or transaction lock.
             if (!delayed && sender instanceof HandoffInspector
                     && fresh.canInspectSealed(job, env.getGlobalTransactionMgr())) {
-                var observed = new SealedStreams(fresh);
-                if (!verifyPendingLsns(env, table, job, epoch, fresh, sender, observed)
-                        || env.getEpoch() != epoch || !fresh.canInspectSealed(job, env.getGlobalTransactionMgr())) {
+                if (!verifyPendingLsns(env, table, job, epoch, fresh, sender, observed)) {
+                    return null;
+                }
+                observed.interrupted = !fresh.canInspectSealed(job, env.getGlobalTransactionMgr());
+                if (observed.interrupted || env.getEpoch() != epoch) {
                     return null;
                 }
                 next.streams = observed;
@@ -2836,10 +3365,10 @@ public final class ChangelogPreparation {
                 return null;
             }
             if (!unchanged && !deriveChunks(env, table, job, fresh, latest, sender, evidence, cut, tail,
-                    endpoints, () -> currentSample(env, table, job, epoch, fresh))) {
+                    endpoints, tailReads)) {
                 return null;
             }
-            next.extendedCut = cut;
+            next.verifiedCut = cut;
             return next;
         }
 
@@ -2879,6 +3408,59 @@ public final class ChangelogPreparation {
             ids.forEach(id -> result.put(id, retained.get(id)));
             return result;
         }
+    }
+
+    // Any fully visible private page can yield, including the last. A failed group
+    // contributes no position. Keep a single collision set across all replies in this visit.
+    private static int derivePage(ChangelogSwitchInfo job, CommitCut cut, Map<Long, Published> ordered,
+            ChangelogStagedSchema.PairSender sender, Map<Long, BooleanSupplier> endpoints,
+            BooleanSupplier current, ChangelogInspection.Evidence evidence, BooleanSupplier pauseAtBoundary)
+            throws AnalysisException {
+        if (pauseAtBoundary == null) {
+            return ChangelogInspection.derive(job, cut, ordered, sender, endpoints, current, evidence)
+                    ? ordered.size() : 0;
+        }
+        int completed = 0;
+        Map<Long, Published> group = new LinkedHashMap<>();
+        for (var entry : ordered.entrySet()) {
+            group.put(entry.getKey(), entry.getValue());
+            if (group.size() == Verification.PRIVATE_GROUP_SIZE || completed + group.size() == ordered.size()) {
+                if (!ChangelogInspection.derive(job, cut, group, sender, endpoints, current, evidence)) {
+                    break;
+                }
+                completed += group.size();
+                if (completed < ordered.size() && pauseAtBoundary.getAsBoolean()) {
+                    break;
+                }
+                group.clear();
+            }
+        }
+        return completed;
+    }
+
+    // Re-read the same bounded window. Remember only the last complete transaction for scheduling.
+    // In particular, neither its receipts nor a partly confirmed transaction can enter admission.
+    private static ChangelogSourceWindow checkedPosition(Env env, ChangelogSwitchInfo job,
+            ChangelogSourceWindow start, ChangelogSourceWindow.Batch page, int completed) throws AnalysisException {
+        var fresh = readWindow(env, job, start);
+        if (fresh == null || fresh.getOrdered().size() < completed) {
+            return null;
+        }
+        Map<Long, Long> through = new HashMap<>(start.getAfter());
+        var original = page.getOrdered().entrySet().iterator();
+        var current = fresh.getOrdered().entrySet().iterator();
+        long tso = 0;
+        for (int i = 0; i < completed; i++) {
+            var before = original.next();
+            var after = current.next();
+            if (!before.getKey().equals(after.getKey())
+                    || !ChangelogInspection.sameSource(before.getValue(), after.getValue())) {
+                return null;
+            }
+            through.putAll(after.getValue().getVersions());
+            tso = after.getValue().getEventTso();
+        }
+        return ChangelogSourceWindow.freeze(job, through, start.getUpper(), tso + 1);
     }
 
     private static ChangelogSourceWindow.Batch readWindow(Env env, ChangelogSwitchInfo job,
@@ -2970,24 +3552,34 @@ public final class ChangelogPreparation {
 
     private static boolean stableSample(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
             CommitCheck check, SealedStreams sealed) {
-        return currentSample(env, table, job, epoch, check, true, sealed);
+        return currentSample(env, table, job, epoch, check, true, sealed, () -> false);
     }
 
     private static boolean currentSample(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
             CommitCheck check) {
-        return currentSample(env, table, job, epoch, check, false, null);
+        return currentSample(env, table, job, epoch, check, false, null, () -> false);
     }
 
     private static boolean currentSample(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
-            CommitCheck check, boolean verifying, SealedStreams sealed) {
-        if (env.getEpoch() != epoch || job.expiredAt(System.currentTimeMillis())
-                || !ChangelogStagedSchema.isCurrent(env, table, job)) {
-            return false;
-        }
-        if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-            return false;
+            CommitCheck check, boolean verifying, SealedStreams sealed, BooleanSupplier retryRead) {
+        while (true) {
+            if (env.getEpoch() != epoch || job.expiredAt(System.currentTimeMillis())
+                    || !ChangelogStagedSchema.isCurrentForCatchUp(env, table, job, retryRead)) {
+                return false;
+            }
+            if (table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                break;
+            }
+            // Nothing is held here. Revalidate the intent on every retry. Handoff and
+            // final verification always decline on contention.
+            if (!retryRead.getAsBoolean()) {
+                return false;
+            }
         }
         try {
+            if (env.getEpoch() != epoch || job.expiredAt(System.currentTimeMillis())) {
+                return false;
+            }
             // A later writer cannot invalidate an already visible, bounded page.
             // Keep CHANGED and PENDING_WRITES in the report. Neither allows activation.
             CommitStatus live = env.getGlobalTransactionMgr().recheckChangelogCommits(table, check);
@@ -3077,12 +3669,15 @@ public final class ChangelogPreparation {
         ChangelogStagedSchema.PreparePass prepared;
         try {
             CommitCheck check = null;
+            ChangelogStagedSchema staged = null;
             if (job.getState() == State.PREPARED) {
                 if (job.isAwaitingCut()) {
-                    job = freezeCut(env, table, job, epoch, sender);
-                    if (job == null) {
+                    StagedCut cut = freezeCut(env, table, job, epoch, sender, recovery);
+                    if (cut == null) {
                         return null;
                     }
+                    job = cut.frozen();
+                    staged = cut.schema();
                 }
                 // A legacy PREPARED record may have derived private events before restart.
                 // Never infer their boundary from today's visible or committed versions.
@@ -3092,7 +3687,9 @@ public final class ChangelogPreparation {
                 // The journal replaces the intent object. Inspect only its durable successor.
                 check = env.getGlobalTransactionMgr().inspectChangelogCommits(job);
             }
-            ChangelogStagedSchema staged = ChangelogStagedSchema.resumeDescriptor(table, job);
+            if (staged == null) {
+                staged = ChangelogStagedSchema.resumeDescriptor(table, job);
+            }
             if (env.getEpoch() != epoch) {
                 return null;
             }

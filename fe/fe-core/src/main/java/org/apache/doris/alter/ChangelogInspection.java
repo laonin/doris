@@ -20,6 +20,7 @@ package org.apache.doris.alter;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.ChangelogSwitchInfo.ReplicaPair;
 import org.apache.doris.thrift.TChangelogDeriveRequest;
@@ -44,12 +45,21 @@ import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /** Pass-local inspection and private derivation. Neither authorizes publication. */
 public final class ChangelogInspection {
@@ -149,6 +159,37 @@ public final class ChangelogInspection {
 
         boolean confirmPrefix(long replica, long version, ChangelogStagedSchema.PairSender sender)
                 throws AnalysisException, TException {
+            return acceptPrefix(replica, version, readPrefix(replica, version, sender));
+        }
+
+        // The recovery thread owns all maps. A worker only performs its own bound RPC.
+        boolean acceptPrefix(long replica, long version, boolean accepted) {
+            return accepted && prefixes.putIfAbsent(replica, version) == null;
+        }
+
+        CompletableFuture<Boolean> startPrefix(ReplicaPair first, long replica, long version,
+                ChangelogStagedSchema.PairSender sender) {
+            ReplicaPair next = owner.getPlacement().getPairs().get(replica);
+            if (!ChangelogPreparation.canOverlapDerivations(sender)
+                    || first.getPartitionId() == next.getPartitionId()
+                    || first.getBaseTabletId() == next.getBaseTabletId()
+                    || first.getCompanionId() == next.getCompanionId()
+                    || first.getBaseTabletId() == next.getCompanionId()
+                    || first.getCompanionId() == next.getBaseTabletId()) {
+                return null;
+            }
+            return PrivateWorker.tryStart(() -> {
+                try {
+                    return readPrefix(replica, version, sender);
+                } catch (AnalysisException | TException e) {
+                    LOG.debug("Unconfirmed changelog prefix for replica {}", replica, e);
+                    return false;
+                }
+            });
+        }
+
+        private boolean readPrefix(long replica, long version, ChangelogStagedSchema.PairSender sender)
+                throws AnalysisException, TException {
             ReplicaPair pair = owner.getPlacement().getPairs().get(replica);
             long start = owner.getPartitionVersions().get(pair.getPartitionId());
             TChangelogPairRequest expected;
@@ -171,10 +212,7 @@ public final class ChangelogInspection {
                 // caller continue checking other partitions without certifying this one.
                 throw new TException("Missing changelog catch-up reply for replica " + replica, e);
             }
-            if (reply == null || reply.getStatusCode() != TStatusCode.OK || !expected.equals(sent)) {
-                return false;
-            }
-            return prefixes.putIfAbsent(replica, version) == null;
+            return reply != null && reply.getStatusCode() == TStatusCode.OK && expected.equals(sent);
         }
 
         // Only the final activation attempt needs fresh receipts for idle partitions.
@@ -322,31 +360,38 @@ public final class ChangelogInspection {
             Map<Long, ChangelogPreparation.CatchUpTarget> targets, ChangelogStagedSchema.PairSender sender)
             throws AnalysisException {
         return inspectPublished(env, table, job, check, targets, sender, new Evidence(job),
-                check.getPublished(), () -> true);
+                check.getPublished(), () -> true, () -> false, false);
     }
 
     static int inspectPublished(Env env, OlapTable table, ChangelogSwitchInfo job, CommitCheck check,
             Map<Long, ChangelogPreparation.CatchUpTarget> targets, ChangelogStagedSchema.PairSender sender,
-            Evidence evidence, Map<Long, Published> manifest, BooleanSupplier current) throws AnalysisException {
+            Evidence evidence, Map<Long, Published> manifest, BooleanSupplier current, BooleanSupplier retryRead,
+            boolean requireComplete)
+            throws AnalysisException {
+        // A writer may arrive between the transaction sample and the separate intent check.
+        // Revalidate both after yielding. A missed reply is never retried in this pass.
+        BooleanSupplier retry = () -> retryRead.getAsBoolean() && current.getAsBoolean();
         int observed = 0;
         Map<Long, Long> frozen = job.hasValidFrozenCut() ? job.getFrozenCut().getCommitted() : Map.of();
         for (Map.Entry<Long, Published> entry : manifest.entrySet()) {
             long txnId = entry.getKey();
             Published published = entry.getValue();
             if (check.getPendingWrites().containsKey(txnId)) {
+                if (requireComplete) {
+                    return observed;
+                }
                 continue;
             }
+            int before = observed;
             Probe probe = published.getProbe();
             TStagedChangelogWrite plan = probe.toThrift();
+            List<TChangelogInspectRequest> batch = new ArrayList<>();
             for (Map.Entry<Long, ReplicaPair> target : probe.getTargets().entrySet()) {
                 long partition = target.getValue().getPartitionId();
                 long version = published.getVersion(partition);
                 ChangelogPreparation.CatchUpTarget range = targets.get(partition);
                 if (range == null || version <= range.start || version > range.visible) {
                     continue;
-                }
-                if (!current.getAsBoolean() || !ChangelogStagedSchema.isCurrent(env, table, job)) {
-                    return 0;
                 }
                 TChangelogInspectRequest request = request(job, txnId, plan, target.getKey(), target.getValue());
                 if (request == null) {
@@ -358,22 +403,70 @@ public final class ChangelogInspection {
                 } else {
                     request.setCommitTso(published.getCommitTso());
                 }
-                try {
-                    TChangelogInspectResult reply = sender.inspect(request.deepCopy());
-                    TChangelogInspectResult snapshot = reply == null ? null : reply.deepCopy();
-                    if (matches(request, snapshot)) {
-                        if (version > frozen.getOrDefault(partition, Long.MAX_VALUE)) {
-                            evidence.reads.computeIfAbsent(txnId, ignored -> new HashMap<>())
-                                    .put(target.getKey(), snapshot);
-                        }
-                        observed++;
-                    }
-                } catch (TException e) {
-                    LOG.debug("Unconfirmed visible source for transaction {} replica {}", txnId, target.getKey(), e);
+                batch.add(request);
+            }
+            // Only the bound client issues independent, single-use dispatches. Keep stateful
+            // senders serial and update diagnostics and receipts on the recovery thread.
+            boolean parallel = published.isBaseOnly() && batch.size() > 1
+                    && ChangelogPreparation.canOverlapDerivations(sender);
+            if (parallel && batch.size() > 2) {
+                batch.sort(Comparator.comparingLong(TChangelogInspectRequest::getBackendId)
+                        .thenComparingLong(TChangelogInspectRequest::getPartitionId));
+            }
+            for (int i = 0; i < batch.size();) {
+                var first = batch.get(i++);
+                if (!current.getAsBoolean()
+                        || !ChangelogStagedSchema.isCurrentForCatchUp(env, table, job, retry)) {
+                    return 0;
                 }
+                if (parallel && i < batch.size() && independent(first, batch.get(i))) {
+                    if (!current.getAsBoolean()
+                            || !ChangelogStagedSchema.isCurrentForCatchUp(env, table, job, retry)) {
+                        return 0;
+                    }
+                    var pending = startRead(sender, first);
+                    if (pending != null) {
+                        var other = batch.get(i++);
+                        TChangelogInspectResult left;
+                        TChangelogInspectResult right;
+                        try {
+                            right = inspectOne(sender, other);
+                        } finally {
+                            left = pending.join();
+                        }
+                        observed += recordPublished(txnId, first, left, frozen, evidence);
+                        observed += recordPublished(txnId, other, right, frozen, evidence);
+                        continue;
+                    }
+                    parallel = false;
+                }
+                observed += recordPublished(txnId, first, inspectOne(sender, first), frozen, evidence);
+            }
+            // Drain the current transaction, including both concurrent reads. A full
+            // scan cannot admit any later transaction after a missing replica. A
+            // rolling observation still reports the other independently visible legs.
+            if (requireComplete && observed - before != probe.getTargets().size()) {
+                return observed;
             }
         }
         return observed;
+    }
+
+    private static int recordPublished(long txnId, TChangelogInspectRequest request, TChangelogInspectResult snapshot,
+            Map<Long, Long> frozen, Evidence evidence) {
+        if (!matches(request, snapshot)) {
+            return 0;
+        }
+        if (request.getVisibleVersion() > frozen.getOrDefault(request.getPartitionId(), Long.MAX_VALUE)) {
+            evidence.reads.computeIfAbsent(txnId, ignored -> new HashMap<>())
+                    .put(request.getBaseReplicaId(), snapshot);
+        }
+        return 1;
+    }
+
+    private static CompletableFuture<TChangelogInspectResult> startRead(ChangelogStagedSchema.PairSender sender,
+            TChangelogInspectRequest first) {
+        return PrivateWorker.tryStart(() -> inspectOne(sender, first));
     }
 
     static boolean sameSource(Published first, Published second) {
@@ -462,56 +555,240 @@ public final class ChangelogInspection {
             Probe probe = source.getProbe();
             TStagedChangelogWrite plan = probe.toThrift();
             List<TChangelogDeriveRequest> requests = new ArrayList<>();
-            try {
-                // Re-inspect every leg before sending the first mutation for this transaction.
-                for (Map.Entry<Long, ReplicaPair> target : probe.getTargets().entrySet()) {
-                    long replica = target.getKey();
-                    long partition = target.getValue().getPartitionId();
-                    TChangelogInspectRequest read = request(job, entry.getKey(), plan, replica, target.getValue());
-                    if (read == null || !current.getAsBoolean() || !endpoints.get(replica).getAsBoolean()) {
-                        return false;
-                    }
-                    read.setVisibleVersion(source.getVersions().get(partition)).setBaseOnly(true);
-                    TChangelogInspectResult result = sender.inspect(read.deepCopy());
-                    if (result == null) {
-                        return false;
-                    }
-                    // The sender may retain or mutate both arguments and responses. Keep a private snapshot.
-                    TChangelogInspectResult snapshot = result.deepCopy();
-                    if (!matches(read, snapshot)
-                            || !evidence.baseUids.computeIfAbsent(replica, k -> snapshot.getBaseUid())
-                                    .equals(snapshot.getBaseUid())
-                            || !evidence.companionUids.computeIfAbsent(replica, k -> snapshot.getCompanionUid())
-                                    .equals(snapshot.getCompanionUid())) {
-                        return false;
-                    }
-                    requests.add(new TChangelogDeriveRequest().setSource(snapshot)
-                            .setPrefixVersion(cut.committed.get(partition)).setLowerBound(cut.lowerBound)
-                            .setEventTso(source.getEventTso()));
+            List<TChangelogInspectRequest> checks = new ArrayList<>();
+            for (Map.Entry<Long, ReplicaPair> target : probe.getTargets().entrySet()) {
+                TChangelogInspectRequest read = request(job, entry.getKey(), plan, target.getKey(), target.getValue());
+                if (read == null) {
+                    return false;
                 }
-                Map<Long, Long> rows = new HashMap<>();
-                for (TChangelogDeriveRequest expected : requests) {
-                    TChangelogInspectRequest read = expected.getSource().getObserved();
-                    if (!current.getAsBoolean() || !endpoints.get(read.getBaseReplicaId()).getAsBoolean()) {
-                        return false;
-                    }
-                    TChangelogDeriveResult result = sender.derive(expected.deepCopy());
-                    TChangelogDeriveResult receipt = result == null ? null : result.deepCopy();
-                    if (!matches(expected, receipt) || !evidence.rowsetIds.add(receipt.getEventRowsetId())) {
-                        return false;
-                    }
-                    evidence.receipts.computeIfAbsent(entry.getKey(), ignored -> new HashMap<>())
-                            .put(read.getBaseReplicaId(), expected);
-                    Long previous = rows.putIfAbsent(read.getBaseTabletId(), receipt.getEventRows());
-                    if (previous != null && previous != receipt.getEventRows()) {
-                        return false;
-                    }
-                }
-                evidence.order.add(entry.getKey());
-            } catch (TException e) {
-                LOG.debug("Unconfirmed private changelog events for transaction {}", entry.getKey(), e);
+                checks.add(read.setVisibleVersion(source.getVersions().get(read.getPartitionId())).setBaseOnly(true));
+            }
+            // No mutation before every leg of this transaction has been independently re-read.
+            if (!reinspect(source, checks, requests, sender, endpoints, current, evidence, cut)
+                    || !deriveTransaction(entry.getKey(), requests, sender, endpoints, current, evidence)) {
                 return false;
             }
+            evidence.order.add(entry.getKey());
+        }
+        return true;
+    }
+
+    private static TChangelogInspectResult inspectOne(ChangelogStagedSchema.PairSender sender,
+            TChangelogInspectRequest read) {
+        try {
+            var reply = sender.inspect(read.deepCopy());
+            return reply == null ? null : reply.deepCopy();
+        } catch (TException e) {
+            LOG.debug("Unconfirmed private changelog source for replica {}", read.getBaseReplicaId(), e);
+            return null;
+        }
+    }
+
+    private static boolean reinspect(Published source, List<TChangelogInspectRequest> checks,
+            List<TChangelogDeriveRequest> requests, ChangelogStagedSchema.PairSender sender,
+            Map<Long, BooleanSupplier> endpoints, BooleanSupplier current, Evidence evidence,
+            ChangelogPreparation.CommitCut cut) {
+        boolean parallel = checks.size() > 1 && ChangelogPreparation.canOverlapDerivations(sender);
+        if (parallel && checks.size() > 2) {
+            checks.sort(Comparator.comparingLong(TChangelogInspectRequest::getBackendId)
+                    .thenComparingLong(TChangelogInspectRequest::getPartitionId));
+        }
+        for (int i = 0; i < checks.size();) {
+            var first = checks.get(i++);
+            if (!current.getAsBoolean() || !endpoints.get(first.getBaseReplicaId()).getAsBoolean()) {
+                return false;
+            }
+            if (parallel && i < checks.size() && independent(first, checks.get(i))) {
+                var other = checks.get(i);
+                if (!current.getAsBoolean() || !endpoints.get(other.getBaseReplicaId()).getAsBoolean()) {
+                    return false;
+                }
+                var pending = startRead(sender, first);
+                if (pending == null) {
+                    parallel = false;
+                }
+                if (pending != null) {
+                    TChangelogInspectResult left;
+                    TChangelogInspectResult right;
+                    try {
+                        right = inspectOne(sender, other);
+                    } finally {
+                        left = pending.join();
+                    }
+                    if (!endpoints.get(first.getBaseReplicaId()).getAsBoolean()
+                            || !endpoints.get(other.getBaseReplicaId()).getAsBoolean()
+                            || !acceptRead(first, left, evidence, cut, source, requests)
+                            || !acceptRead(other, right, evidence, cut, source, requests)) {
+                        return false;
+                    }
+                    i++;
+                    continue;
+                }
+            }
+            if (!acceptRead(first, inspectOne(sender, first), evidence, cut, source, requests)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean acceptRead(TChangelogInspectRequest read, TChangelogInspectResult snapshot,
+            Evidence evidence, ChangelogPreparation.CommitCut cut, Published source,
+            List<TChangelogDeriveRequest> requests) {
+        long replica = read.getBaseReplicaId();
+        if (snapshot == null || !matches(read, snapshot)
+                || !evidence.baseUids.computeIfAbsent(replica, k -> snapshot.getBaseUid())
+                        .equals(snapshot.getBaseUid())
+                || !evidence.companionUids.computeIfAbsent(replica, k -> snapshot.getCompanionUid())
+                        .equals(snapshot.getCompanionUid())) {
+            return false;
+        }
+        requests.add(new TChangelogDeriveRequest().setSource(snapshot)
+                .setPrefixVersion(cut.committed.get(read.getPartitionId())).setLowerBound(cut.lowerBound)
+                .setEventTso(source.getEventTso()));
+        return true;
+    }
+
+    // Completing a future may wake the caller before the worker polls again. Permit that
+    // handoff, but reserve at most one outstanding RPC across all tables. A competing
+    // recovery never waits behind another RPC and uses the original serial path.
+    private static final class PrivateWorker {
+        private static final AtomicBoolean BUSY = new AtomicBoolean();
+        private static final Executor INSTANCE = ThreadPoolManager.newDaemonThreadPool(0, 1, 30, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(1), new ThreadPoolExecutor.AbortPolicy(), "changelog-private-derive", false);
+
+        private static <T> CompletableFuture<T> tryStart(Supplier<T> task) {
+            if (!BUSY.compareAndSet(false, true)) {
+                return null;
+            }
+            try {
+                return CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return task.get();
+                    } finally {
+                        BUSY.set(false);
+                    }
+                }, INSTANCE);
+            } catch (RejectedExecutionException busy) {
+                BUSY.set(false);
+                return null;
+            } catch (RuntimeException | Error failure) {
+                BUSY.set(false);
+                throw failure;
+            }
+        }
+    }
+
+    // A sealed transaction has no assigned version. Read at most two independent
+    // partitions under the same sample. Never fold either response on the worker.
+    record SealedReply(TChangelogInspectResult result, TException failure) {
+        TChangelogInspectResult checked() throws TException {
+            if (failure != null) {
+                throw failure;
+            }
+            return result;
+        }
+    }
+
+    static CompletableFuture<SealedReply> startPendingRead(ChangelogStagedSchema.PairSender sender,
+            CommitCheck writers, boolean frozen, TChangelogInspectRequest first, TChangelogInspectRequest next) {
+        if (!ChangelogPreparation.canOverlapDerivations(sender) || !independent(first, next)) {
+            return null;
+        }
+        return PrivateWorker.tryStart(() -> {
+            try {
+                // The first sample predates the frozen cut and has no sealed-stream grant yet.
+                var reply = frozen ? sender.inspectSealed(first.deepCopy(), writers) : sender.inspect(first.deepCopy());
+                return new SealedReply(reply == null ? null : reply.deepCopy(), null);
+            } catch (TException failure) {
+                return new SealedReply(null, failure);
+            }
+        });
+    }
+
+    private static boolean independent(TChangelogInspectRequest a, TChangelogInspectRequest b) {
+        return a.getPartitionId() != b.getPartitionId() && a.getBaseTabletId() != b.getBaseTabletId()
+                && a.getCompanionTabletId() != b.getCompanionTabletId()
+                && a.getBaseTabletId() != b.getCompanionTabletId()
+                && b.getBaseTabletId() != a.getCompanionTabletId();
+    }
+
+    private static TChangelogDeriveResult deriveOne(ChangelogStagedSchema.PairSender sender,
+            TChangelogDeriveRequest request) {
+        try {
+            var result = sender.derive(request.deepCopy());
+            return result == null ? null : result.deepCopy();
+        } catch (TException e) {
+            LOG.debug("Unconfirmed private changelog event for replica {}",
+                    request.getSource().getObserved().getBaseReplicaId(), e);
+            return null;
+        }
+    }
+
+    // Only the recovery thread samples the writer, spends its read budget and folds receipts.
+    // Both legs have already been independently inspected. Drain every issued RPC before
+    // leaving this transaction, including when one side loses its reply or throws.
+    private static boolean deriveTransaction(long transaction, List<TChangelogDeriveRequest> requests,
+            ChangelogStagedSchema.PairSender sender, Map<Long, BooleanSupplier> endpoints,
+            BooleanSupplier current, Evidence evidence) {
+        boolean parallel = requests.size() > 1 && ChangelogPreparation.canOverlapDerivations(sender);
+        Map<Long, Long> rows = new HashMap<>();
+        int i = 0;
+        while (i < requests.size()) {
+            var first = requests.get(i++);
+            var a = first.getSource().getObserved();
+            if (!current.getAsBoolean() || !endpoints.get(a.getBaseReplicaId()).getAsBoolean()) {
+                return false;
+            }
+            if (parallel && i < requests.size()) {
+                var other = requests.get(i);
+                var b = other.getSource().getObserved();
+                if (independent(a, b)) {
+                    if (!current.getAsBoolean() || !endpoints.get(b.getBaseReplicaId()).getAsBoolean()) {
+                        return false;
+                    }
+                    var pending = PrivateWorker.tryStart(() -> deriveOne(sender, first));
+                    if (pending == null) {
+                        // No task accepted. Never fall back on an RPC or receipt failure.
+                        parallel = false;
+                    }
+                    if (pending != null) {
+                        TChangelogDeriveResult left;
+                        TChangelogDeriveResult right;
+                        try {
+                            right = deriveOne(sender, other);
+                        } finally {
+                            left = pending.join();
+                        }
+                        if (!endpoints.get(a.getBaseReplicaId()).getAsBoolean()
+                                || !endpoints.get(b.getBaseReplicaId()).getAsBoolean()
+                                || !record(transaction, first, left, rows, evidence)
+                                || !record(transaction, other, right, rows, evidence)) {
+                            return false;
+                        }
+                        i++;
+                        continue;
+                    }
+                }
+            }
+            if (!record(transaction, first, deriveOne(sender, first), rows, evidence)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean record(long transaction, TChangelogDeriveRequest expected,
+            TChangelogDeriveResult receipt, Map<Long, Long> rows, Evidence evidence) {
+        TChangelogInspectRequest read = expected.getSource().getObserved();
+        if (!matches(expected, receipt) || !evidence.rowsetIds.add(receipt.getEventRowsetId())) {
+            return false;
+        }
+        evidence.receipts.computeIfAbsent(transaction, ignored -> new HashMap<>())
+                .put(read.getBaseReplicaId(), expected);
+        Long previous = rows.putIfAbsent(read.getBaseTabletId(), receipt.getEventRows());
+        if (previous != null && previous != receipt.getEventRows()) {
+            return false;
         }
         return true;
     }
