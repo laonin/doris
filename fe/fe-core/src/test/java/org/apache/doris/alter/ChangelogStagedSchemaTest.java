@@ -5231,16 +5231,21 @@ class ChangelogStagedSchemaTest {
 
         @SuppressWarnings("unchecked")
         InstalledRecovery(boolean split, boolean racingReport, EventPass events, boolean delayed) throws Exception {
+            this(split, racingReport, events, delayed ? 1 : 0);
+        }
+
+        InstalledRecovery(boolean split, boolean racingReport, EventPass events, int prior) throws Exception {
+            boolean delayed = prior > 0;
             this.events = events;
             env = events.env;
             table = events.table;
             var state = beforeSwitch(events, 98);
             var decision = events.observe().activation;
             Assertions.assertTrue(replayActivation(table, decision));
-            var versions = delayed ? Map.of(4L, 45L, 5L, 53L)
+            var versions = delayed ? Map.of(4L, 44L + prior, 5L, 52L + prior)
                     : split ? Map.of(4L, 44L, 5L, 52L) : Map.of(4L, 44L);
             Assertions.assertTrue(ChangelogSourceFixture.reportAfterSwitch(state, table, versions.keySet()));
-            ChangelogSourceFixture.publish(state, 2, versions, delayed ? 503 : 502);
+            ChangelogSourceFixture.publish(state, 2, versions, 502 + prior);
             retained = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class);
             job = table.captureChangelogActivation(decision.getPeriodId()).getPrepared();
             var part = table.getPartition(4);
@@ -5255,11 +5260,11 @@ class ChangelogStagedSchemaTest {
                 }
             }
             if (delayed) {
-                part.setNextVersion(46);
-                part.setVisibleVersionAndTime(45, 123462, 503);
+                part.setNextVersion(45 + prior);
+                part.setVisibleVersionAndTime(44 + prior, 123462, 502 + prior);
                 var other = table.getPartition(5);
-                other.setNextVersion(54);
-                other.setVisibleVersionAndTime(53, 123462, 503);
+                other.setNextVersion(53 + prior);
+                other.setVisibleVersionAndTime(52 + prior, 123462, 502 + prior);
                 states.put(98L, retained);
             }
             var txns = env.getGlobalTransactionMgr();
@@ -5309,7 +5314,7 @@ class ChangelogStagedSchemaTest {
                 var grant = ChangelogPreparation.lookupEvidence(peer, wire.getDispatch());
                 Assertions.assertEquals(wire, grant.getInspection());
                 Assertions.assertEquals(versions.get(wire.getPartitionId()).longValue(), wire.getVisibleVersion());
-                Assertions.assertEquals(delayed ? 503 : 502, wire.getCommitTso());
+                Assertions.assertEquals(502 + prior, wire.getCommitTso());
                 Assertions.assertFalse(wire.isSetBaseOnly());
                 long id = wire.getBaseReplicaId();
                 reads.add(id);
@@ -5332,7 +5337,7 @@ class ChangelogStagedSchemaTest {
                 var read = wire.getSource().getObserved();
                 Assertions.assertFalse(read.isSetDispatch());
                 Assertions.assertFalse(read.isSetBaseOnly());
-                Assertions.assertEquals(delayed ? 503 : 502, wire.getEventTso());
+                Assertions.assertEquals(502 + prior, wire.getEventTso());
                 Assertions.assertEquals(read.getPartitionId() == 4 ? 43 : 51, wire.getPrefixVersion());
                 Assertions.assertEquals(decision.getStartTso(), wire.getLowerBound());
                 var node = nodes.get(read.getBackendId());
@@ -5463,6 +5468,97 @@ class ChangelogStagedSchemaTest {
             visit.run();
             Assertions.assertEquals(12, pass.reads.size());
             Assertions.assertTrue(pass.deliveries.isEmpty());
+        }
+        for (long part : List.of(4L, 5L)) {
+            var child = pass.table.getPartition(part).getIndex(pass.job.getPlacement().getIndexId());
+            for (var bucket : child.getTablets()) {
+                for (var replica : bucket.getReplicas()) {
+                    Assertions.assertEquals(part == 4L ? 43L : 51L, replica.getVersion());
+                }
+            }
+        }
+    }
+
+    @Test
+    void pendingInspectionCrossesTwoMappedCommitsBeforeDelayedWrite() throws Exception {
+        checkMappedPrefix("complete", 2);
+    }
+
+    @Test
+    void pendingInspectionCrossesThreeMappedCommitsInVersionOrder() throws Exception {
+        checkMappedPrefix("complete", 3);
+    }
+
+    @Test
+    void pendingInspectionCannotSkipAMissingMiddleReceipt() throws Exception {
+        checkMappedPrefix("missing", 3);
+    }
+
+    @Test
+    void pendingInspectionRejectsConflictingSecondReceipt() throws Exception {
+        checkMappedPrefix("duplicate", 2);
+    }
+
+    @Test
+    void pendingInspectionRejectsSecondReceiptWithEqualTso() throws Exception {
+        checkMappedPrefix("tie", 2);
+    }
+
+    @Test
+    void pendingInspectionRechecksAllMappedStatesAfterRead() throws Exception {
+        checkMappedPrefix("replace", 3);
+    }
+
+    @Test
+    void pendingInspectionRequiresEveryLegOfTheSecondCommit() throws Exception {
+        checkMappedPrefix("partial", 2);
+    }
+
+    @Test
+    void pendingInspectionNeverSkipsAStagedSourceOutsideThePage() throws Exception {
+        checkMappedPrefix("limit", 128);
+    }
+
+    private void checkMappedPrefix(String mode, int count) throws Exception {
+        var pass = new InstalledRecovery(true, true, new EventPass(), count);
+        pass.declined = true;
+        pass.acknowledge = true;
+        for (int pos = count; pos >= 1; pos--) {
+            if (pos == 2 && mode.equals("missing")) {
+                continue;
+            }
+            int copies = pos == 2 && mode.equals("duplicate") ? 2 : 1;
+            for (int copy = 0; copy < copies; copy++) {
+                long id = 1000L + pos + 200L * copy;
+                var nativeWrite = writer(id);
+                nativeWrite.registerWriteSchema(id, TxnWriteSchemaSnapshot.capture(pass.table, false));
+                nativeWrite.refreshLoadedTableIndexesAfterVisible(pass.table);
+                var legs = pos == 2 && mode.equals("partial") ? Map.of(4L, 43L + pos)
+                        : Map.of(4L, 43L + pos, 5L, 51L + pos);
+                ChangelogSourceFixture.publish(nativeWrite, 2, legs, pos == 2 && mode.equals("tie") ? 502 : 501 + pos);
+                pass.states.put(id, nativeWrite);
+            }
+        }
+        Runnable visit = () -> pass.recovery.schedule(pass.env, Runnable::run,
+                (be, op) -> Assertions.fail("unexpected preparation"));
+        pass.afterRead = () -> {
+            if (pass.reads.size() == 4 && mode.equals("replace")) {
+                var value = GsonUtils.GSON.toJson(pass.states.get(1002L));
+                pass.states.put(1002L, GsonUtils.GSON.fromJson(value, TransactionState.class));
+            }
+        };
+        visit.run();
+        Assertions.assertTrue(pass.deliveries.isEmpty());
+        if (mode.equals("complete")) {
+            Assertions.assertEquals(4, pass.reads.size(), "mapped prefix hid the delayed transaction");
+            Assertions.assertTrue(pass.recovery.lastPass(pass.job).contains("transaction 98 on 4 replicas"));
+            visit.run();
+            Assertions.assertEquals(8, pass.reads.size());
+            Assertions.assertEquals(4, pass.deliveries.size());
+            Assertions.assertEquals(Set.copyOf(pass.reads), Set.copyOf(pass.deliveries));
+        } else {
+            Assertions.assertEquals(mode.equals("replace") ? 4 : 0, pass.reads.size(), "predecessor recheck");
+            Assertions.assertEquals("", pass.recovery.lastPass(pass.job));
         }
         for (long part : List.of(4L, 5L)) {
             var child = pass.table.getPartition(part).getIndex(pass.job.getPlacement().getIndexId());

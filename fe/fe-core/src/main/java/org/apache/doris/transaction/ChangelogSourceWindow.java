@@ -110,7 +110,8 @@ public final class ChangelogSourceWindow {
         return new ChangelogSourceWindow(window.job, window.after, window.upper, window.lastTso, Map.of(), cut);
     }
 
-    // Inspect at most one ordinary mapped commit before the first delayed event.
+    // A prepared writer can finish after several ordinary mapped commits. Bound
+    // the search by one page and prove every intervening version independently.
     // Keep the original journal frontier. An observation cannot advance a reader.
     public static ChangelogSourceWindow forPendingInspection(ChangelogSwitchInfo.ActivationDecision decision,
             Map<Long, Long> visible) throws AnalysisException {
@@ -126,7 +127,7 @@ public final class ChangelogSourceWindow {
             if (current < from) {
                 throw new AnalysisException("Pending publication precedes installed cut");
             }
-            high.put(leg.getKey(), current - from > 2 ? from + 2 : current);
+            high.put(leg.getKey(), current - from > PAGE_SIZE ? from + PAGE_SIZE : current);
         }
         return new ChangelogSourceWindow(anchor.job, cut, high, anchor.lastTso, Map.of(), cut, true);
     }
@@ -181,13 +182,14 @@ public final class ChangelogSourceWindow {
     public static final class Batch {
         private final Map<Long, Published> ordered;
         private final ChangelogSourceWindow next;
-        private final Map<Long, Predecessor> preceding;
+        private final Map<Long, List<Predecessor>> preceding;
 
         private Batch(Map<Long, Published> ordered, ChangelogSourceWindow next) {
             this(ordered, next, Map.of());
         }
 
-        private Batch(Map<Long, Published> ordered, ChangelogSourceWindow next, Map<Long, Predecessor> preceding) {
+        private Batch(Map<Long, Published> ordered, ChangelogSourceWindow next,
+                Map<Long, List<Predecessor>> preceding) {
             this.preceding = Map.copyOf(preceding);
             this.ordered = Collections.unmodifiableMap(ordered);
             this.next = next;
@@ -202,14 +204,22 @@ public final class ChangelogSourceWindow {
                     && preceding.entrySet().stream().allMatch(e -> {
                         var old = e.getValue();
                         var now = other.preceding.get(e.getKey());
-                        return old.state == now.state && old.txn == now.txn && old.tso == now.tso;
+                        if (old.size() != now.size()) {
+                            return false;
+                        }
+                        for (int i = 0; i < old.size(); i++) {
+                            if (!old.get(i).sameReceipt(now.get(i))) {
+                                return false;
+                            }
+                        }
+                        return true;
                     });
         }
 
         public boolean follows(long partition, long version, long cut, long tso) {
             var candidate = preceding.get(partition);
             return version > cut && (candidate == null ? version - cut == 1
-                    : version - cut == 2 && candidate.tso < tso);
+                    : version - cut == candidate.size() + 1 && candidate.get(candidate.size() - 1).tso < tso);
         }
 
         public ChangelogSourceWindow getNext() {
@@ -876,24 +886,35 @@ public final class ChangelogSourceWindow {
     }
 
     private record Predecessor(long txn, long tso, TransactionState state) {
+        private boolean sameReceipt(Predecessor other) {
+            return state == other.state && txn == other.txn && tso == other.tso;
+        }
     }
 
     // A native full-row sink has no staged slot. Inspect retained final states
     // off the write path. Never infer an ordinary write from an empty index.
-    private Map<Long, Predecessor> predecessors(Index index, Map<Long, TransactionState> retained)
+    private Map<Long, List<Predecessor>> predecessors(Index index, Map<Long, TransactionState> retained)
             throws AnalysisException {
-        Set<Long> missing = new HashSet<>();
+        Map<Long, Long> through = new HashMap<>();
+        int remaining = PAGE_SIZE;
         for (var e : after.entrySet()) {
             long id = e.getKey();
-            if (upper.get(id) > e.getValue()
-                    && !index.slots.containsKey(new Key(job.getTableId(), id, e.getValue() + 1))) {
-                missing.add(id);
+            long end = e.getValue();
+            while (end < upper.get(id) && !index.slots.containsKey(new Key(job.getTableId(), id, end + 1))) {
+                if (--remaining < 0) {
+                    throw new AnalysisException("Too many pending native predecessors");
+                }
+                end++;
+            }
+            if (end > e.getValue()) {
+                through.put(id, end);
             }
         }
-        if (missing.isEmpty()) {
+        if (through.isEmpty()) {
             return Map.of();
         }
-        Map<Long, Predecessor> result = new HashMap<>();
+        // Sample retained states once for the whole page, even for a multi-partition sink.
+        Map<Key, Predecessor> receipts = new HashMap<>();
         int budget = PAGE_SIZE * 32;
         for (var entry : retained.entrySet()) {
             if (--budget < 0) {
@@ -907,24 +928,38 @@ public final class ChangelogSourceWindow {
             for (var part : info.getIdToPartitionCommitInfo().entrySet()) {
                 long id = part.getKey();
                 var leg = part.getValue();
-                if (!missing.contains(id) || leg.getVersion() != after.get(id) + 1) {
+                if (!through.containsKey(id) || leg.getVersion() <= after.get(id)
+                        || leg.getVersion() > through.get(id)) {
                     continue;
                 }
                 long tso = state.getCommitTSO();
                 long txn = state.getTransactionId();
+                var key = new Key(job.getTableId(), id, leg.getVersion());
                 if (txn <= 0 || entry.getKey() != txn || !state.matchesHandoffSink(job, TransactionStatus.VISIBLE)
                         || state.hasDeferredChangelog() || state.hasStagedSource(job.getTableId())
                         || state.getErrorReplicas() == null || !state.getErrorReplicas().isEmpty()
                         || info.getTableId() != job.getTableId() || info.getCommitTSO() != tso
                         || leg.isTempPartition() || leg.getPartitionId() != id || leg.getTso() != tso
                         || tso <= lastTso || tso > TSOTimestamp.MAX_REAL_TSO || retained.get(txn) != state
-                        || result.putIfAbsent(id, new Predecessor(txn, tso, state)) != null) {
+                        || receipts.putIfAbsent(key, new Predecessor(txn, tso, state)) != null) {
                     throw new AnalysisException("Incomplete or ambiguous native predecessor");
                 }
             }
         }
-        if (!result.keySet().equals(missing)) {
-            throw new AnalysisException("Missing native predecessor");
+        Map<Long, List<Predecessor>> result = new HashMap<>();
+        for (var entry : through.entrySet()) {
+            long id = entry.getKey();
+            long previous = lastTso;
+            List<Predecessor> ordered = new ArrayList<>();
+            for (long version = after.get(id); version < entry.getValue(); version++) {
+                var receipt = receipts.get(new Key(job.getTableId(), id, version + 1));
+                if (receipt == null || receipt.tso <= previous) {
+                    throw new AnalysisException("Missing or unordered native predecessor");
+                }
+                ordered.add(receipt);
+                previous = receipt.tso;
+            }
+            result.put(id, List.copyOf(ordered));
         }
         return result;
     }
@@ -933,7 +968,7 @@ public final class ChangelogSourceWindow {
         var preceding = predecessors(index, retained);
         Map<Long, Long> head = new HashMap<>(after);
         Map<Long, Long> limits = new HashMap<>(upper);
-        preceding.forEach((id, value) -> head.put(id, after.get(id) + 1));
+        preceding.forEach((id, value) -> head.put(id, after.get(id) + value.size()));
         limits.replaceAll((id, high) -> high.equals(head.get(id)) ? high : head.get(id) + 1);
         var probe = new ChangelogSourceWindow(job, head, limits, lastTso, Map.of(), installedCut);
         var result = probe.read(job, index, retained);
@@ -942,10 +977,13 @@ public final class ChangelogSourceWindow {
         }
         var source = result.ordered.values().iterator().next();
         for (var e : preceding.entrySet()) {
-            var prior = e.getValue();
-            if (prior.tso >= source.getCommitTso() || retained.get(prior.txn) != prior.state
-                    || index.slots.containsKey(new Key(job.getTableId(), e.getKey(), head.get(e.getKey())))) {
-                throw new AnalysisException("Native predecessor changed during inspection");
+            long version = after.get(e.getKey());
+            for (var prior : e.getValue()) {
+                version++;
+                if (prior.tso >= source.getCommitTso() || retained.get(prior.txn) != prior.state
+                        || index.slots.containsKey(new Key(job.getTableId(), e.getKey(), version))) {
+                    throw new AnalysisException("Native predecessor changed during inspection");
+                }
             }
         }
         return new Batch(result.ordered, this, preceding);
