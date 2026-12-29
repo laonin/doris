@@ -1636,6 +1636,7 @@ public final class ChangelogPreparation {
         private final Set<String> rowsets = new HashSet<>();
         private boolean rereading;
         private boolean interrupted;
+        private boolean publicationChanged;
 
         private SealedStreams(CommitCheck sample) {
             this.sample = sample;
@@ -2739,6 +2740,7 @@ public final class ChangelogPreparation {
             int refreshes = 0;
             int priorGrowth = Verification.PAGE_SIZE + 1;
             boolean shrinking = true;
+            boolean yieldedForPublication = false;
             // Charge every suffix transaction from the end actually inspected, including
             // versions already committed but not yet visible when this visit began.
             Map<Long, Long> inspectedThrough = ready.end.getUpper();
@@ -2782,6 +2784,7 @@ public final class ChangelogPreparation {
                 CommitCheck fresh;
                 Verification extension;
                 CommitCheck interrupted = null;
+                CommitCheck unpublished = null;
                 while (true) {
                     // When each confirmed suffix is strictly smaller, the last one or two
                     // writers can overtake a long scan even as it converges. Keep the original
@@ -2797,7 +2800,14 @@ public final class ChangelogPreparation {
                     }
                     var observed = new SealedStreams(fresh);
                     extension = ready.extend(env, table, job, epoch, finalCheck, observed, interrupted,
-                            inspectedThrough, targets, confirmed, evidence, endpoints, sender);
+                            unpublished, !yieldedForPublication, inspectedThrough, targets, confirmed, evidence,
+                            endpoints, sender);
+                    if (observed.publicationChanged) {
+                        // Spend a refresh, never a second visit or a repeated inspection of a receipt.
+                        unpublished = fresh;
+                        yieldedForPublication = true;
+                        continue;
+                    }
                     // A writer may supersede the snapshot before we see the new tail
                     // or during its first sealed read.
                     // No event has been derived for that tail yet. Discard every partial
@@ -3206,15 +3216,45 @@ public final class ChangelogPreparation {
             return check.getPendingWrites().isEmpty() ? CommitStatus.BE_UNVERIFIED : CommitStatus.PENDING_WRITES;
         }
 
+        // Only the private worker yields, before it reads any tail receipts. No table or
+        // transaction lock is held while sleeping. Use the remaining local read budget.
+        private static boolean publicationChanged(Env env, OlapTable table, ChangelogSwitchInfo job,
+                long epoch, CommitCheck sample, CatchUpReads reads) throws AnalysisException {
+            while (reads.getAsBoolean()) {
+                if (env.getEpoch() != epoch || job.expiredAt(System.currentTimeMillis())) {
+                    return false;
+                }
+                if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                    continue;
+                }
+                try {
+                    if (table.getChangelogSwitchIntent() != job || env.getEpoch() != epoch) {
+                        return false;
+                    }
+                    if (table.hasChangelogLockWaiters()) {
+                        continue;
+                    }
+                    var status = env.getGlobalTransactionMgr().recheckChangelogCommits(table, sample);
+                    if (status != expectedStatus(sample)) {
+                        return status == CommitStatus.CHANGED;
+                    }
+                } finally {
+                    table.readUnlock();
+                }
+            }
+            return false;
+        }
+
         private Verification extend(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
-                CommitCheck original, SealedStreams observed, CommitCheck interrupted, Map<Long, Long> previous,
-                Map<Long, CatchUpTarget> targets, Map<Long, Long> confirmed, ChangelogInspection.Evidence evidence,
+                CommitCheck original, SealedStreams observed, CommitCheck interrupted,
+                CommitCheck unpublished, boolean canYield, Map<Long, Long> previous, Map<Long, CatchUpTarget> targets,
+                Map<Long, Long> confirmed, ChangelogInspection.Evidence evidence,
                 Map<Long, BooleanSupplier> endpoints, ChangelogStagedSchema.PairSender sender)
                 throws AnalysisException {
             // New writers may already be collecting while the previous tail becomes
             // visible. Derive that tail privately, never treating it as a stable cut.
             CommitCheck fresh = observed.sample;
-            if (fresh == original) {
+            if (fresh == original || fresh == unpublished) {
                 return null;
             }
             // The source window is still private. A writer between sampling and the local
@@ -3236,6 +3276,8 @@ public final class ChangelogPreparation {
                     if (env.getEpoch() != epoch || job.expiredAt(System.currentTimeMillis())
                             || env.getGlobalTransactionMgr().recheckChangelogCommits(table, original)
                                     != CommitStatus.CHANGED
+                            || (unpublished != null && env.getGlobalTransactionMgr()
+                                    .recheckChangelogCommits(table, unpublished) != CommitStatus.CHANGED)
                             || (interrupted != null && env.getGlobalTransactionMgr()
                                     .recheckChangelogCommits(table, interrupted) != CommitStatus.CHANGED)) {
                         return null;
@@ -3273,6 +3315,19 @@ public final class ChangelogPreparation {
             }
             Map<Long, Long> upper = new HashMap<>();
             latest.forEach((id, target) -> upper.put(id, target.visible));
+            if (end.getUpper().equals(upper)) {
+                // Only a newly visible suffix can replace the transient generation.
+                // A stale intent, a rollback or a generation change alone cannot.
+                if (unpublished != null) {
+                    return null;
+                }
+                if (canYield && interrupted == null && !ordered.isEmpty()
+                        && (delayed || fresh.getPendingWrites().containsValue(Status.COLLECTING)
+                                || fresh.getPendingWrites().containsValue(Status.MAY_JOIN))) {
+                    observed.publicationChanged = publicationChanged(env, table, job, epoch, fresh, tailReads);
+                    return null;
+                }
+            }
             ChangelogSourceWindow.Batch visiblePage = null;
             if (delayed) {
                 // Never drop an invisible partition from the merge. The next source

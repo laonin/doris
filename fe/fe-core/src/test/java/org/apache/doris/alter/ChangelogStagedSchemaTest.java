@@ -9321,6 +9321,115 @@ class ChangelogStagedSchemaTest {
         return pass;
     }
 
+    private EventPass transientWriter(ChangelogWritePlan.Status state, boolean changes,
+            boolean publish, boolean revoke) throws Exception {
+        EventPass pass = completedTwoPages();
+        var manager = pass.env.getGlobalTransactionMgr();
+        var pending = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var next = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        Mockito.when(pending.getPendingWrites()).thenReturn(Map.of(1172L, state));
+        var extra = pass.published(1172, Map.of(4L, 172L), 630);
+        if (publish) {
+            Mockito.when(next.getPublished()).thenReturn(Map.of(1172L, extra));
+        }
+        int[] generation = {0};
+        int[] probes = {0};
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenAnswer(call -> generation[0] == 0 ? ChangelogWritePlan.CommitStatus.BE_UNVERIFIED
+                        : ChangelogWritePlan.CommitStatus.CHANGED);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pending)).thenAnswer(call -> {
+            Assertions.assertTrue(++probes[0] <= 8);
+            return changes && probes[0] >= 3 ? ChangelogWritePlan.CommitStatus.CHANGED
+                    : ChangelogWritePlan.CommitStatus.PENDING_WRITES;
+        });
+        Mockito.when(manager.recheckChangelogCommits(pass.table, next))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Mockito.when(manager.inspectChangelogCommits(pass.job)).thenAnswer(call -> {
+            if (generation[0] == 0) {
+                return pass.check;
+            }
+            if (generation[0] == 1) {
+                generation[0] = 2;
+                return pending;
+            }
+            Assertions.assertTrue(changes && probes[0] >= 3);
+            if (generation[0] == 2 && publish) {
+                Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                try {
+                    pass.manifests.put(1172L, extra);
+                    commitBase(pass.table, 4, 172);
+                    pass.table.getPartition(4).setVisibleVersionAndTime(172, 123465);
+                    if (revoke) {
+                        pass.manifests.remove(73L);
+                    }
+                } finally {
+                    pass.table.writeUnlock();
+                }
+            }
+            generation[0] = 3;
+            return next;
+        });
+        pass.change = reply -> {
+            if (pass.calls.size() == 3) {
+                generation[0] = 1;
+            }
+        };
+        return pass;
+    }
+
+    private void verifyPublishedWriter(ChangelogWritePlan.Status state) throws Exception {
+        EventPass pass = transientWriter(state, true, true, false);
+        pass.run(0);
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNotNull(result.activation,
+                "visible writer after transient sample was not independently checked");
+        Assertions.assertEquals(Map.of(4L, 172L, 5L, 51L), result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 630L, 5L, 500L), result.activation.getLastCommits());
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertNotNull(result.prepareActivation());
+    }
+
+    @Test
+    void joiningWriterCanFinishBeforeTheLastTailRefresh() throws Exception {
+        verifyPublishedWriter(ChangelogWritePlan.Status.MAY_JOIN);
+    }
+
+    @Test
+    void collectingWriterCanFinishBeforeTheLastTailRefresh() throws Exception {
+        verifyPublishedWriter(ChangelogWritePlan.Status.COLLECTING);
+    }
+
+    @Test
+    void publicationHintAloneCannotProveAnUnchangedTail() throws Exception {
+        EventPass pass = transientWriter(ChangelogWritePlan.Status.COLLECTING, true, false, false);
+        pass.run(0);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void publicationHintCannotReplaceLostTailEvidence() throws Exception {
+        EventPass pass = transientWriter(ChangelogWritePlan.Status.MAY_JOIN, true, true, false);
+        pass.loseReplyAt = 264;
+        pass.run(0);
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void unchangedCollectingWriterGetsNoFurtherInspection() throws Exception {
+        EventPass pass = transientWriter(ChangelogWritePlan.Status.COLLECTING, false, false, false);
+        pass.run(0);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void publicationHintCannotMaskAnEarlierSourceChange() throws Exception {
+        EventPass pass = transientWriter(ChangelogWritePlan.Status.MAY_JOIN, true, true, true);
+        pass.run(0);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        Assertions.assertFalse(pass.table.hasChangelog());
+    }
+
     private EventPass writeDuringFinalPin(int pin, boolean invalidateEndpoint) throws Exception {
         EventPass pass = extendingPass();
         pass.change = reply -> {};
