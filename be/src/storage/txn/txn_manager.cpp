@@ -24,6 +24,7 @@
 #include <thrift/protocol/TDebugProtocol.h>
 #include <time.h>
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <iterator>
@@ -37,6 +38,8 @@
 #include <set>
 #include <string>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "common/config.h"
 #include "common/logging.h"
@@ -1004,7 +1007,11 @@ static Status verify_event_prefix(Tablet* tablet, const TabletMetaPB& disk,
                                   const TxnManager::StagedCommitOrder& order,
                                   const PStagedEventReceipt& wanted,
                                   PStagedEventReceipt* existing) {
-    std::map<int64_t, const RowsetMetaPB*> by_version;
+    // Appends usually keep the header ordered. Index this read only, without a tree
+    // allocation per rowset. Still reject duplicate starts before accepting any receipt.
+    using Entry = std::pair<int64_t, const RowsetMetaPB*>;
+    std::vector<Entry> by_version;
+    by_version.reserve(disk.rs_metas_size());
     for (const auto& row : disk.rs_metas()) {
         auto active = tablet->get_rowset_by_version({row.start_version(), row.end_version()});
         if (!active || active->rowset_id().to_string() != row.rowset_id_v2() ||
@@ -1012,10 +1019,16 @@ static Status verify_event_prefix(Tablet* tablet, const TabletMetaPB& disk,
              (!empty_staged_event(row) ||
               !empty_staged_event(active->rowset_meta()->get_rowset_pb(true)))) ||
             !row.has_start_version() || !row.has_end_version() || row.end_version() < row.start_version() ||
-            row.end_version() == std::numeric_limits<int64_t>::max() ||
-            !by_version.emplace(row.start_version(), &row).second) {
+            row.end_version() == std::numeric_limits<int64_t>::max()) {
             return Status::Aborted("Divergent event rowset");
         }
+        by_version.emplace_back(row.start_version(), &row);
+    }
+    if (!std::ranges::is_sorted(by_version, {}, &Entry::first)) {
+        std::ranges::sort(by_version, {}, &Entry::first);
+    }
+    if (std::ranges::adjacent_find(by_version, {}, &Entry::first) != by_version.end()) {
+        return Status::Aborted("Divergent event rowset");
     }
     int64_t next = 0;
     int64_t last = order.lower_bound - 1;
