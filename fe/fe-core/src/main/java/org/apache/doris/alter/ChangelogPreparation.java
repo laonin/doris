@@ -2683,10 +2683,6 @@ public final class ChangelogPreparation {
                     }
                     if (!table.hasChangelogLockWaiters()) {
                         current = catchUpTargets(table, job);
-                        if (current == null) {
-                            // An interrupted partition walk invalidates the RPC receipts.
-                            return null;
-                        }
                         break;
                     }
                 } finally {
@@ -2698,6 +2694,12 @@ public final class ChangelogPreparation {
             if (!reads.getAsBoolean()) {
                 return reads.deferred(env, epoch, job, prior);
             }
+        }
+        if (current == null) {
+            // A queued writer interrupted a partition walk. Discard all responses from
+            // this pass, even if the writer has already left. Recheck only the old
+            // position's endpoint pins and only after releasing the table lock.
+            return Recovery.deferredPage(env, epoch, job, prior);
         }
         boolean advanced = false;
         for (Map.Entry<Long, CatchUpTarget> entry : sample.entrySet()) {

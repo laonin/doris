@@ -4746,6 +4746,124 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void firstPartitionQueueKeepsOnlyThePreviousPrivateCursor() throws Exception {
+        interruptPostRpcSample(1, "resume");
+    }
+
+    @Test
+    void lastPartitionQueueKeepsOnlyThePreviousPrivateCursor() throws Exception {
+        interruptPostRpcSample(2, "resume");
+    }
+
+    @Test
+    void postRpcQueueStillNeedsTheLastDerivedReply() throws Exception {
+        interruptPostRpcSample(1, "lost");
+    }
+
+    @Test
+    void postRpcQueueRetainsAnUnfinishedPositionWithoutAdvancingIt() throws Exception {
+        interruptPostRpcSample(2, "unfinished");
+    }
+
+    @Test
+    void postRpcQueueCannotRetainAnEarlierTerm() throws Exception {
+        interruptPostRpcSample(1, "term");
+    }
+
+    @Test
+    void postRpcQueueCannotRetainAnUnpinnedCursor() throws Exception {
+        interruptPostRpcSample(2, "moved");
+    }
+
+    @Test
+    void postRpcQueueCannotRestoreAnAdmissionProof() throws Exception {
+        interruptPostRpcSample(1, "admission");
+    }
+
+    private void interruptPostRpcSample(int at, String mode) throws Exception {
+        EventPass pass;
+        boolean unfinished = mode.equals("unfinished");
+        if (unfinished) {
+            pass = new EventPass(List.of(), false, false, Mockito.spy(existingTable()));
+            populateTwoPages(pass);
+            pass.run(128);
+        } else {
+            pass = completedPrivateRange();
+            if (mode.equals("admission")) {
+                pass.run(0);
+                Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+            }
+        }
+        var previous = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(!unfinished, previous.cursor.isComplete());
+        var table = pass.table;
+        long epoch = pass.env.getEpoch();
+        var writer = new CompletableFuture<Void>();
+        var owner = Thread.currentThread();
+        var visited = new AtomicLong();
+        pass.calls.clear();
+        pass.starts.clear();
+        pass.prefixes = 0;
+        pass.reads = 0;
+        Mockito.doAnswer(call -> {
+            Object through = call.callRealMethod();
+            if (pass.prefixes == 2 && visited.incrementAndGet() == at) {
+                queueWriter(table, writer);
+            }
+            return through;
+        }).when(table).getBaseOnlyThrough(Mockito.anyLong(), Mockito.anyLong());
+        Mockito.doAnswer(call -> {
+            call.callRealMethod();
+            // Join only in this test, after releasing the real lock. There must
+            // be no remaining waiter when recovery decides what to retain.
+            if (Thread.currentThread() == owner && visited.get() == at) {
+                writer.get(5, TimeUnit.SECONDS);
+                if (mode.equals("term")) {
+                    Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                }
+                if (mode.equals("moved")) {
+                    pass.endpoint = () -> false;
+                }
+            }
+            return null;
+        }).when(table).readUnlock();
+        pass.recovery.schedule(pass.env, Runnable::run, pass, Long.MAX_VALUE);
+        Assertions.assertTrue(writer.isDone());
+        Assertions.assertEquals(at, visited.get());
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        Assertions.assertFalse(table.hasChangelogLockWaiters());
+        Assertions.assertFalse(table.isWriteLocked());
+        Assertions.assertEquals(3, pass.journal.size());
+        Assertions.assertFalse(table.hasChangelog());
+        var saved = pass.recovery.lastObservation(pass.job);
+        if (mode.equals("term") || mode.equals("moved") || mode.equals("admission")) {
+            Assertions.assertNull(saved);
+            return;
+        }
+        Assertions.assertSame(previous, saved, "queued writer erased prior position after prefix RPCs");
+        Assertions.assertNull(saved.prepareActivation());
+        pass.starts.clear();
+        if (unfinished) {
+            pass.run(2);
+            Assertions.assertEquals(saved.cursor.getAfter(), pass.starts.get(0));
+            Assertions.assertEquals(4, pass.calls.size());
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        } else if (mode.equals("lost")) {
+            pass.loseReplyAt = 6;
+            pass.run(0);
+            Assertions.assertEquals(6, pass.calls.size());
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+            pass.loseReplyAt = 0;
+        }
+        pass.run(0);
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertEquals(unfinished ? 262 : 6, pass.calls.size());
+        Assertions.assertEquals(unfinished ? 524 : 12, pass.reads);
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void postRpcSamplingYieldsToWritersAndRequiresFreshReceipts() throws Exception {
         checkSamplingYields(true);
     }
