@@ -7568,6 +7568,68 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void firstPartitionCheckSurvivesAWriterFinishingBeforeTheRetry() throws Exception {
+        verifyFirstPartitionCollision(false, false);
+    }
+
+    @Test
+    void firstPartitionRetryCannotCertifyAMissingReply() throws Exception {
+        verifyFirstPartitionCollision(false, true);
+    }
+
+    @Test
+    void firstPartitionRetryCannotFollowAChangedTerm() throws Exception {
+        verifyFirstPartitionCollision(true, false);
+    }
+
+    private void verifyFirstPartitionCollision(boolean stepDown, boolean lose) throws Exception {
+        EventPass pass = completedPrivateRange();
+        var sender = Mockito.mock(ChangelogStagedSchema.PairSender.class);
+        var armed = new AtomicBoolean();
+        var missed = new AtomicLong();
+        long epoch = pass.env.getEpoch();
+        pass.calls.clear();
+        pass.reads = 0;
+        pass.loseReplyAt = lose ? 6 : 0;
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                var bound = pass.bind(pass.table, pass.job);
+                writer.begin(pass.table);
+                armed.set(true);
+                return bound;
+            }).when(sender).bind(pass.table, pass.job);
+            Mockito.doAnswer(call -> {
+                if (armed.compareAndSet(true, false)) {
+                    Assertions.assertFalse((boolean) call.callRealMethod());
+                    writer.close();
+                    missed.incrementAndGet();
+                    if (stepDown) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                    return false;
+                }
+                return call.callRealMethod();
+            }).when(pass.table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            pass.recovery.schedule(pass.env, Runnable::run, sender, 0);
+        }
+        Assertions.assertEquals(1, missed.get());
+        Assertions.assertFalse(pass.table.hasChangelog());
+        Assertions.assertEquals(3, pass.journal.size());
+        var last = pass.recovery.lastObservation(pass.job);
+        if (stepDown) {
+            Assertions.assertTrue(last == null || last.activation == null);
+            Assertions.assertEquals(0, pass.reads);
+            Assertions.assertTrue(pass.calls.isEmpty());
+            return;
+        }
+        Assertions.assertEquals(6, pass.calls.size(), "first partition collision discarded the verified position");
+        Assertions.assertEquals(6, new HashSet<>(pass.calls).size());
+        Assertions.assertEquals(12, pass.reads);
+        Assertions.assertNotNull(last);
+        Assertions.assertEquals(lose, last.activation == null);
+    }
+
+    @Test
     void briefIndependentFlushesShareTimeAcrossPublishedAndPrivateReads() throws Exception {
         verifyIndependentFlushes(false, false);
     }

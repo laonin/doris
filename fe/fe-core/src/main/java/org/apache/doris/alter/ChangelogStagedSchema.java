@@ -524,7 +524,12 @@ public final class ChangelogStagedSchema {
     // A rolling observation, never an atomic snapshot for publication. Yield to a queued
     // writer between buckets and do serialization and map comparisons outside the lock.
     boolean checkRollingPlacement(OlapTable table, ChangelogSwitchInfo job) throws AnalysisException {
-        Placement current = scanPlacement(table, job, null);
+        return checkRollingPlacement(table, job, () -> false);
+    }
+
+    boolean checkRollingPlacement(OlapTable table, ChangelogSwitchInfo job, BooleanSupplier retryPartition)
+            throws AnalysisException {
+        Placement current = scanPlacement(table, job, null, null, null, false, retryPartition);
         if (current == null) {
             return false;
         }
@@ -532,13 +537,6 @@ public final class ChangelogStagedSchema {
             throw new AnalysisException("Changelog placement changed during scan");
         }
         return true;
-    }
-
-    // A draft has no durable identity yet. If a different reservation intervenes, discard
-    // this local map. The original locations are rechecked again before dispatch.
-    private Placement scanPlacement(OlapTable table, ChangelogSwitchInfo job, LongSupplier reservedIds)
-            throws AnalysisException {
-        return scanPlacement(table, job, reservedIds, null, null, false, () -> false);
     }
 
     // Build the exact partition indexes needed for replay. Do not register tablets or
@@ -622,10 +620,10 @@ public final class ChangelogStagedSchema {
         for (long partitionId : partitionVersions.keySet()) {
             TCreateTabletReq template;
             // An initial lock miss has consumed no ids or buckets in this partition.
-            // Keep fully encoded partitions private. Never resume a partially captured bucket,
-            // a live placement check, or an activation from a failed observation.
+            // Only a draft or private catch-up scan can retry before reading this partition.
+            // A partial bucket, dispatch or activation still requires a fresh observation.
             while (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-                if (reservedIds == null || !retryPartition.getAsBoolean()) {
+                if (!retryPartition.getAsBoolean()) {
                     return null;
                 }
             }

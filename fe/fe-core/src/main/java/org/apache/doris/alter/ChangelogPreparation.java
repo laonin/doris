@@ -2375,9 +2375,12 @@ public final class ChangelogPreparation {
         Map<Long, Long> frozenVersions = job.getFrozenCut().getCommitted();
         Map<Long, CatchUpTarget> targets = CommitCut.prefix(sample, frozenVersions,
                 previous == null ? Map.of() : previous.advancedThrough);
-        if (env.getEpoch() != epoch || !staged.checkRollingPlacement(table, job)
-                || !ChangelogStagedSchema.isCurrent(env, table, job)) {
-            return null;
+        // The first partition can already be busy when the sender is bound. Share the
+        // background budget across placement, intent and the following replica checks.
+        CatchUpReads reads = new CatchUpReads(table);
+        if (env.getEpoch() != epoch || !staged.checkRollingPlacement(table, job, reads)
+                || !reads.current(env, table, job, epoch)) {
+            return reads.deferred(env, epoch, job, prior);
         }
         // Never hold a writer or table lock during inspection. A positive observation
         // cannot remove a pending transaction or establish durable event coverage.
@@ -2417,7 +2420,6 @@ public final class ChangelogPreparation {
         // A long-running writer can hold the same completed window for many visits.
         // Defer historical RPCs only. A new writer set, version or endpoint requires
         // a fresh pass, and this scheduling hint never contributes activation evidence.
-        CatchUpReads reads = new CatchUpReads(table);
         boolean inspectSealed = check.canInspectSealed(job, env.getGlobalTransactionMgr());
         boolean awaitingWriter = !inspectSealed && cursor != null && cursor.isComplete()
                 && cursor.getAfter().equals(upper)
