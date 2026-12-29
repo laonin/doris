@@ -185,7 +185,10 @@ bool _has_changelog(const TOlapTableSink& sink) {
         return false;
     }
     for (const auto* index_schema : schema.indexes()) {
-        if (index_schema->changelog_index_id > 0) {
+        // The sink-node memtable writer cannot carry staged row order. Use the
+        // same sender as an active index, but only for this transaction and source.
+        if (index_schema->changelog_index_id > 0 ||
+            schema.staged_changelog_write(sink.txn_id, index_schema->index_id) != nullptr) {
             return true;
         }
     }
