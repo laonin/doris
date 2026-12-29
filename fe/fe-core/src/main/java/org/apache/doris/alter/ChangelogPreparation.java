@@ -2402,10 +2402,10 @@ public final class ChangelogPreparation {
         @Override
         public boolean getAsBoolean() {
             // A single flush may span several probes. Share the original 31 ms across
-            // the whole private scan, polling outside the lock while a writer owns it.
+            // the private scan. A fair lock also denies readers behind queued writers.
             // The hint cannot authorize a read. Recheck the lock and source after yielding.
             if (backgroundTable != null) {
-                boolean writer = backgroundTable.isWriteLocked();
+                boolean writer = backgroundTable.isWriteLocked() || backgroundTable.hasChangelogLockWaiters();
                 sawWriter |= writer;
                 yielded = !retryAfterWriter(backgroundTable, writer ? 1 : delayMillis, writer);
                 return !yielded;

@@ -8343,6 +8343,128 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void briefQueuedWritersCanReleaseDuringTheSamePrivateScan() throws Exception {
+        shortQueues("complete");
+    }
+
+    @Test
+    void briefQueuedWritersStillNeedTheLastDerivation() throws Exception {
+        shortQueues("lost");
+    }
+
+    @Test
+    void briefQueuedWritersCannotCrossAnElection() throws Exception {
+        shortQueues("term");
+    }
+
+    @Test
+    void briefQueuedWritersCannotChangeAnEndpoint() throws Exception {
+        shortQueues("restart");
+    }
+
+    @Test
+    void persistentQueueConsumesTheSharedScanBudget() throws Exception {
+        shortQueues("stuck");
+    }
+
+    @Test
+    void briefQueuedWritersCannotChangeTheSourcePeriod() throws Exception {
+        shortQueues("period");
+    }
+
+    private void shortQueues(String mode) throws Exception {
+        EventPass pass = completedPrivateRange();
+        OlapTable table = pass.table;
+        Thread observer = Thread.currentThread();
+        long epoch = pass.env.getEpoch();
+        long period = table.getChangelogPeriodId();
+        pass.reads = 0;
+        pass.prefixes = 0;
+        pass.calls.clear();
+        pass.loseReplyAt = mode.equals("lost") ? 6 : 0;
+        var count = new AtomicLong();
+        var polls = new AtomicLong();
+        var unpark = new AtomicReference<Runnable>();
+        // An old reader holds the lock. A queued writer wins the next probe
+        // even though isWriteLocked() is false throughout the collision.
+        Mockito.doAnswer(call -> {
+            long n = count.get();
+            if (Thread.currentThread() != observer || unpark.get() != null
+                    || !((n < 5 && pass.prefixes == 0 && pass.reads == n + 1)
+                        || (n == 5 && pass.calls.size() == 1))) {
+                return call.callRealMethod();
+            }
+            var held = new CompletableFuture<Void>();
+            var release = new CompletableFuture<Void>();
+            var writer = new CompletableFuture<Void>();
+            var reader = CompletableFuture.runAsync(() -> {
+                table.readLock();
+                try {
+                    held.complete(null);
+                    release.orTimeout(15, TimeUnit.SECONDS).join();
+                } finally {
+                    table.readUnlock();
+                }
+            });
+            held.get(5, TimeUnit.SECONDS);
+            queueWriter(table, writer);
+            Assertions.assertFalse((boolean) call.callRealMethod());
+            count.incrementAndGet();
+            polls.set(0);
+            unpark.set(() -> {
+                release.complete(null);
+                reader.orTimeout(5, TimeUnit.SECONDS).join();
+                writer.orTimeout(5, TimeUnit.SECONDS).join();
+            });
+            return false;
+        }).when(table).tryReadLock(0, TimeUnit.MILLISECONDS);
+        Mockito.doAnswer(call -> {
+            boolean held = (boolean) call.callRealMethod();
+            if (Thread.currentThread() == observer && unpark.get() != null) {
+                Assertions.assertFalse(held);
+                Assertions.assertTrue(table.hasChangelogLockWaiters());
+                if (polls.incrementAndGet() == 2 && !mode.equals("stuck")) {
+                    unpark.getAndSet(null).run();
+                    if (count.get() == 3) {
+                        if (mode.equals("term")) {
+                            Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                        } else if (mode.equals("restart")) {
+                            pass.endpoint = () -> false;
+                        } else if (mode.equals("period")) {
+                            Mockito.doReturn(period + 1).when(table).getChangelogPeriodId();
+                        }
+                    }
+                }
+            }
+            return held;
+        }).when(table).isWriteLocked();
+        try {
+            pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        } finally {
+            Runnable close = unpark.getAndSet(null);
+            if (close != null) {
+                close.run();
+            }
+        }
+        Assertions.assertFalse(table.hasChangelogLockWaiters());
+        Assertions.assertFalse(table.hasChangelog());
+        Assertions.assertEquals(3, pass.journal.size());
+        var last = pass.recovery.lastObservation(pass.job);
+        if (mode.equals("complete") || mode.equals("lost")) {
+            Assertions.assertEquals(6, count.get());
+            Assertions.assertEquals(6, pass.calls.size(), "brief queues exhausted the private scan");
+            Assertions.assertEquals(6, new HashSet<>(pass.calls).size());
+            Assertions.assertEquals(12, pass.reads);
+            Assertions.assertNotNull(last);
+            Assertions.assertEquals(mode.equals("lost"), last.activation == null);
+        } else {
+            Assertions.assertTrue(count.get() >= (mode.equals("stuck") ? 1 : 3));
+            Assertions.assertTrue(last == null || last.activation == null);
+            Assertions.assertTrue(pass.calls.isEmpty());
+        }
+    }
+
+    @Test
     void briefIndependentFlushesShareTimeAcrossPublishedAndPrivateReads() throws Exception {
         verifyIndependentFlushes(false, false);
     }
