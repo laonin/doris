@@ -10189,6 +10189,61 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void lastSampleCanFinishWhenAConvergingTailRepeatsOneTransaction() throws Exception {
+        for (int first : List.of(14, 19)) {
+            EventPass pass = movingBursts(0, first, 8, 4, 1, 1, 1);
+            pass.run(0);
+            var result = pass.recovery.lastObservation(pass.job);
+            Assertions.assertNotNull(result.activation, "the final singleton still fits the six-sample budget");
+            long through = 171L + first + 15;
+            Assertions.assertEquals(Map.of(4L, through, 5L, 51L), result.activation.getCommitted());
+            Assertions.assertEquals(Map.of(4L, through + 458, 5L, 500L), result.activation.getLastCommits());
+            Assertions.assertEquals(262 + 2 * (first + 15), pass.calls.size());
+            Assertions.assertNotNull(result.prepareActivation());
+        }
+    }
+
+    @Test
+    void repeatedSingletonStillStopsBeforeASeventhSample() throws Exception {
+        EventPass pass = movingBursts(0, 14, 8, 4, 1, 1, 1, 1);
+        pass.run(0);
+        var last = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNull(last.prepareActivation());
+        Assertions.assertEquals(201, pass.table.getPartition(4).getCommittedVersion());
+        Assertions.assertEquals(320, pass.calls.size(), "one final sample, no seventh sample");
+    }
+
+    @Test
+    void finalSingletonDoesNotCertifyALostReceiptOrRevokedHistory() throws Exception {
+        for (boolean lose : List.of(true, false)) {
+            EventPass pass = movingBursts(0, 14, 8, 4, 1, 1, 1);
+            var append = pass.change;
+            pass.loseReplyAt = lose ? 320 : 0;
+            pass.change = reply -> {
+                append.accept(reply);
+                if (pass.calls.size() == 320) {
+                    Assertions.assertNotNull(pass.manifests.remove(73L));
+                }
+            };
+            pass.run(0);
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+            Assertions.assertEquals(320, pass.calls.size(), "a failed final sample must never be retried");
+        }
+    }
+
+    @Test
+    void plateauBeforeTheLastSampleOrAboveOneStillStops() throws Exception {
+        EventPass first = movingBursts(0, 14, 8, 1, 1, 1);
+        first.run(0);
+        Assertions.assertNull(first.recovery.lastObservation(first.job).prepareActivation());
+        Assertions.assertEquals(310, first.calls.size());
+        EventPass larger = movingBursts(0, 39, 19, 10, 5, 5, 1);
+        larger.run(0);
+        Assertions.assertNull(larger.recovery.lastObservation(larger.job).prepareActivation());
+        Assertions.assertEquals(418, larger.calls.size());
+    }
+
+    @Test
     void shrinkingTailCannotRecoverFromFlatOrGrowingArrivals() throws Exception {
         for (int second : List.of(8, 9)) {
             EventPass pass = movingBursts(0, 8, second, 4, 2, 1);

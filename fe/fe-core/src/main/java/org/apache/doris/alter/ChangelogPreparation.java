@@ -2805,7 +2805,7 @@ public final class ChangelogPreparation {
                 CommitCheck interrupted = null;
                 CommitCheck unpublished = null;
                 while (true) {
-                    // When each confirmed suffix is strictly smaller, the last one or two
+                    // When confirmed suffixes converge, the last one or two
                     // writers can overtake a long scan even as it converges. Keep the original
                     // transaction bound and require a new, fully checked generation each time.
                     exhausted = ++refreshes > Verification.MAX_REFRESHES
@@ -2863,7 +2863,12 @@ public final class ChangelogPreparation {
                     break;
                 }
                 int growth = extension.ordered.size() - ready.ordered.size();
-                shrinking &= growth > 0 && growth < priorGrowth;
+                // A strictly decreasing sequence can reach one before the last sample.
+                // Only the fifth successful refresh may tie there. Neither an earlier
+                // plateau nor a missed observation may buy another refresh.
+                boolean lastSingleton = refreshes == Verification.MAX_SHRINKING_REFRESHES - 1
+                        && !yieldedForPublication && growth == 1 && priorGrowth == 1;
+                shrinking &= growth > 0 && (growth < priorGrowth || lastSingleton);
                 priorGrowth = growth;
                 advanced |= !ready.end.getUpper().equals(extension.end.getUpper());
                 if (extension.extendedEvidence != null) {
