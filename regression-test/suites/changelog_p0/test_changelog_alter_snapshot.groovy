@@ -90,4 +90,45 @@ suite("test_changelog_alter_snapshot", "changelog_alter,p2") {
         sql "SELECT k, v FROM ${table} ORDER BY k"
         result([[1, 10], [2, 30], [3, 50], [50001, 20], [50002, 40], [50003, 60]])
     }
+
+    // The same row must be absent immediately before its transaction. Neither
+    // partition may leak later commits through pushed-down predicates or counts.
+    long beforeFirst = point - 1
+    test {
+        sql "SELECT k, v FROM ${table} FOR VERSION AS OF ${beforeFirst} ORDER BY k"
+        result([[1, 10], [50001, 20]])
+    }
+    test {
+        sql "SELECT k FROM ${table} FOR VERSION AS OF ${point} WHERE v > 40"
+        result([])
+    }
+    test {
+        sql "SELECT COUNT(*) FROM ${table} FOR VERSION AS OF ${point}"
+        result([[4]])
+    }
+    test {
+        sql "SELECT MIN(k), MAX(k), SUM(v) FROM ${table} FOR VERSION AS OF ${point}"
+        result([[1, 50002, 100]])
+    }
+    def recent = sql """SELECT k, __DORIS_CHANGELOG_TSO__ FROM changelog("table" = "${table}") ORDER BY k"""
+    assertEquals([2, 3, 50002, 50003], recent.collect { it[0].toString().toInteger() })
+    long second = recent[1][1].toString().toLong()
+    assertTrue(second > point, "Non-increasing commit timestamp")
+    assertEquals([point, second, point, second], recent.collect { it[1].toString().toLong() })
+    test {
+        sql "SELECT k, v FROM ${table} FOR VERSION AS OF ${second - 1} ORDER BY k"
+        result([[1, 10], [2, 30], [50001, 20], [50002, 40]])
+    }
+    test {
+        sql "SELECT k, v FROM ${table} FOR VERSION AS OF ${second} ORDER BY k"
+        result([[1, 10], [2, 30], [3, 50], [50001, 20], [50002, 40], [50003, 60]])
+    }
+    test {
+        sql "SELECT COUNT(*) FROM ${table} FOR VERSION AS OF ${beforeFirst} WHERE k >= 50000"
+        result([[1]])
+    }
+    test {
+        sql "SELECT k, v FROM ${table} WHERE v > 40 ORDER BY k"
+        result([[3, 50], [50003, 60]])
+    }
 }

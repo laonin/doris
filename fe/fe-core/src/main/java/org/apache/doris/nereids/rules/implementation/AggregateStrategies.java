@@ -27,6 +27,7 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.annotation.DependsRules;
+import org.apache.doris.nereids.pattern.PatternDescriptor;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.analysis.NormalizeAggregate;
@@ -77,13 +78,20 @@ import javax.annotation.Nullable;
     FoldConstantRuleOnFE.class
 })
 public class AggregateStrategies implements ImplementationRuleFactory {
+    // A recording snapshot must filter rowsets by its time boundary before aggregation.
+    // Storage aggregation operates on the current base index, including later writes.
+    private PatternDescriptor<LogicalOlapScan> storageAggScan() {
+        return logicalOlapScan().when(scan ->
+                !(scan.getTable() instanceof OlapChangelogTableWrapper.RecordingSnapshot));
+    }
+
     @Override
     public List<Rule> buildRules() {
         return ImmutableList.of(
             RuleType.COUNT_ON_INDEX_WITHOUT_PROJECT.build(
                 logicalAggregate(
                     logicalFilter(
-                        logicalOlapScan().when(this::isDupOrMowKeyTable).when(this::isInvertedIndexEnabledOnTable)
+                        storageAggScan().when(this::isDupOrMowKeyTable).when(this::isInvertedIndexEnabledOnTable)
                     )
                 )
                 .when(agg -> enablePushDownCountOnIndex())
@@ -116,7 +124,7 @@ public class AggregateStrategies implements ImplementationRuleFactory {
                 logicalAggregate(
                     logicalProject(
                         logicalFilter(
-                            logicalOlapScan().when(this::isDupOrMowKeyTable).when(this::isInvertedIndexEnabledOnTable)
+                            storageAggScan().when(this::isDupOrMowKeyTable).when(this::isInvertedIndexEnabledOnTable)
                         )
                     )
                 )
@@ -150,7 +158,7 @@ public class AggregateStrategies implements ImplementationRuleFactory {
             RuleType.STORAGE_LAYER_AGGREGATE_MINMAX_ON_UNIQUE_WITHOUT_PROJECT.build(
                 logicalAggregate(
                         logicalFilter(
-                                logicalOlapScan().when(this::isUniqueKeyTable))
+                                storageAggScan().when(this::isUniqueKeyTable))
                                 .when(filter -> {
                                     if (filter.getConjuncts().size() != 1) {
                                         return false;
@@ -179,7 +187,7 @@ public class AggregateStrategies implements ImplementationRuleFactory {
                         })
             ),
             RuleType.STORAGE_LAYER_AGGREGATE_MINMAX_ON_UNIQUE.build(
-                    logicalAggregate(logicalProject(logicalFilter(logicalOlapScan().when(this::isUniqueKeyTable))
+                    logicalAggregate(logicalProject(logicalFilter(storageAggScan().when(this::isUniqueKeyTable))
                             .when(filter -> {
                                 if (filter.getConjuncts().size() != 1) {
                                     return false;
@@ -210,14 +218,14 @@ public class AggregateStrategies implements ImplementationRuleFactory {
             ),
             RuleType.STORAGE_LAYER_AGGREGATE_WITHOUT_PROJECT.build(
                 logicalAggregate(
-                    logicalOlapScan()
+                    storageAggScan()
                 )
                 .when(agg -> agg.isNormalized() && enablePushDownNoGroupAgg())
                 .thenApply(ctx -> storageLayerAggregate(ctx.root, null, ctx.root.child(), ctx.cascadesContext))
             ),
             RuleType.STORAGE_LAYER_WITH_PROJECT_NO_SLOT_REF.build(
                     logicalProject(
-                            logicalOlapScan()
+                            storageAggScan()
                     )
                     .thenApply(ctx -> {
                         LogicalProject<LogicalOlapScan> project = ctx.root;
@@ -228,7 +236,7 @@ public class AggregateStrategies implements ImplementationRuleFactory {
             RuleType.STORAGE_LAYER_AGGREGATE_WITH_PROJECT.build(
                 logicalAggregate(
                     logicalProject(
-                        logicalOlapScan()
+                        storageAggScan()
                     )
                 )
                 .when(agg -> agg.isNormalized() && enablePushDownNoGroupAgg())
