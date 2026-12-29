@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "storage/tablet/recording_range.h"
 #include "storage/tablet/staged_changelog_write.h"
 
 namespace doris::changelog_pair {
@@ -45,20 +46,28 @@ public:
     // Split only an unmodified DUP AS OF scan of this period. The result is indexed
     // by the caller's pinned reader list; the reader order need not be version order.
     // Native predicates stay on native rowsets. Nothing here supplies a column value.
-    enum class Route { BASELINE, STAGED, EXCLUDED, NATIVE };
-
-    struct Bound {
-        int64_t backend;
-        int64_t period;
-        int64_t start_tso;
-        int64_t exclusive;
-        int64_t version;
-    };
+    using Route = RecordingRoute;
+    using Bound = RecordingBound;
 
     static std::optional<std::vector<Route>> route(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
                                                    const ChangelogPairPB& decision, const Bound& bound,
                                                    const std::vector<RowsetMetaPB>& captured,
                                                    const Rows& events) {
+        return classify(db, family, decision, bound, captured, &events);
+    }
+
+    // A base scanner pins base readers only. Obtain the private event identities
+    // from the companion header at the very same sequence as the owner and rows.
+    static std::optional<std::vector<Route>> route(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
+                                                   const ChangelogPairPB& decision, const Bound& bound,
+                                                   const std::vector<RowsetMetaPB>& captured) {
+        return classify(db, family, decision, bound, captured, nullptr);
+    }
+
+private:
+    static std::optional<std::vector<Route>> classify(
+            rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family, const ChangelogPairPB& decision,
+            const Bound& bound, const std::vector<RowsetMetaPB>& captured, const Rows* events) {
         const auto& cut = decision.activation();
         if (!decision.IsInitialized() || !decision.has_activation() || bound.period <= 0 ||
             decision.period_id() != bound.period || bound.start_tso != cut.start_tso() ||
@@ -134,16 +143,17 @@ public:
         return routes;
     }
 
+public:
     static std::optional<RecordingPrefix> read(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family,
                                                 const ChangelogPairPB& decision, int64_t backend,
                                                 const Rows& sources, const Rows& events) {
-        return read_checked(db, family, decision, backend, sources, events, nullptr, 0);
+        return read_checked(db, family, decision, backend, sources, &events, nullptr, 0);
     }
 
 private:
     static std::optional<RecordingPrefix> read_checked(
             rocksdb::DB& db, rocksdb::ColumnFamilyHandle* family, const ChangelogPairPB& decision,
-            int64_t backend, const Rows& sources, const Rows& events, const Rows* baseline,
+            int64_t backend, const Rows& sources, const Rows* supplied, const Rows* baseline,
             int64_t exclusive) {
         if (!family || !decision.IsInitialized() || !decision.has_activation() ||
             decision.phase() != ChangelogPairPB::PUBLISHED || !valid(decision)) {
@@ -154,7 +164,7 @@ private:
             cut.committed() < cut.frozen() ||
             cut.committed() == std::numeric_limits<int64_t>::max() ||
             static_cast<uint64_t>(cut.committed() - cut.frozen()) != sources.size() ||
-            events.size() != sources.size()) {
+            (supplied && supplied->size() != sources.size())) {
             return std::nullopt;
         }
         rocksdb::ManagedSnapshot pinned(&db);
@@ -205,6 +215,26 @@ private:
             return std::nullopt;
         }
 
+        Rows installed;
+        if (!supplied) {
+            // Private events are installed with the companion header. Never
+            // recover missing receipts from stale entries or native compactions.
+            for (const auto& row : child.rs_metas()) {
+                if (cut.frozen() == cut.committed() || row.end_version() <= cut.frozen() ||
+                    row.start_version() > cut.committed()) {
+                    continue;
+                }
+                if (!row.has_start_version() || !row.has_end_version() ||
+                    row.start_version() != row.end_version() ||
+                    !installed.emplace(row.start_version(), &row).second) {
+                    return std::nullopt;
+                }
+            }
+            if (installed.size() != sources.size()) {
+                return std::nullopt;
+            }
+        }
+        const auto& events = supplied ? *supplied : installed;
         RecordingPrefix verified;
         verified._decision = decision.SerializeAsString();
         // The complete reader list must be backed by this exact snapshot. An
@@ -364,7 +394,6 @@ private:
         return verified;
     }
 
-private:
     RecordingPrefix() = default;
     std::string _decision;
     std::map<int64_t, int64_t> _order;

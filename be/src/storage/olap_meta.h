@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "common/status.h"
+#include "storage/tablet/recording_range.h"
 
 namespace rocksdb {
 class ColumnFamilyHandle;
@@ -41,6 +42,7 @@ namespace meta_snapshot {
 struct OptionalEntry;
 } // namespace meta_snapshot
 
+class ChangelogPairPB;
 class RowsetMetaPB;
 
 namespace changelog_pair {
@@ -71,6 +73,11 @@ public:
                         bool allow_checkpointed_rowset = false,
                         meta_snapshot::OptionalEntry* extra = nullptr,
                         meta_snapshot::OptionalEntry* preparation = nullptr);
+
+    Status route_recording_snapshot(const ChangelogPairPB& owner,
+                                    const changelog_pair::RecordingBound& bound,
+                                    const std::vector<RowsetMetaPB>& captured,
+                                    std::vector<changelog_pair::RecordingRoute>* routes);
 
     Status read_installed_event(const changelog_pair::InstalledLookup& lookup,
                                 RowsetMetaPB* result);

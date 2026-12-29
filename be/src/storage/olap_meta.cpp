@@ -43,6 +43,7 @@
 #include "runtime/runtime_profile.h"
 #include "storage/meta_snapshot.h"
 #include "storage/olap_define.h"
+#include "storage/tablet/recording_snapshot.h"
 #include "storage/tablet/staged_changelog_write.h"
 #include "util/defer_op.h"
 
@@ -171,6 +172,28 @@ Status OlapMeta::get_snapshot(ColumnFamilyIndex column_family_index,
         return Status::Error<META_GET_ERROR>("Unable to read metadata snapshot: {}",
                                              status.ToString());
     }
+    return Status::OK();
+}
+
+Status OlapMeta::route_recording_snapshot(const ChangelogPairPB& owner,
+                                          const changelog_pair::RecordingBound& bound,
+                                          const std::vector<RowsetMetaPB>& captured,
+                                          std::vector<changelog_pair::RecordingRoute>* routes) {
+    if (!routes || !routes->empty()) {
+        return Status::InvalidArgument("Expected a fresh recording snapshot result");
+    }
+    int64_t duration_ns = 0;
+    std::optional<std::vector<changelog_pair::RecordingRoute>> classified;
+    {
+        SCOPED_RAW_TIMER(&duration_ns);
+        classified = changelog_pair::RecordingPrefix::route(
+                *_db, get_handle(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX), owner, bound, captured);
+    }
+    g_meta_get_latency << (duration_ns / 1000);
+    if (!classified || classified->size() != captured.size()) {
+        return Status::Aborted("Unable to verify the installed recording period and snapshot rows");
+    }
+    *routes = std::move(*classified);
     return Status::OK();
 }
 
