@@ -12769,6 +12769,83 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void publicationDuringContinuationKeepsOnlyTheEarlierVisibleVersion() throws Exception {
+        publishDuringContinuation(1, false);
+    }
+
+    @Test
+    void publicationDuringContinuationOnLastReplicaKeepsTheVisibleVersion() throws Exception {
+        publishDuringContinuation(2, false);
+    }
+
+    @Test
+    void publicationDuringContinuationCannotSkipALostEarlierReceipt() throws Exception {
+        publishDuringContinuation(2, true);
+    }
+
+    private void publishDuringContinuation(int publishAt, boolean lose) throws Exception {
+        EventPass pass = new EventPass();
+        commitBase(pass.table, 4, 45);
+        pass.run(2);
+        var saved = pass.recovery.lastObservation(pass.job).cursor;
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), saved.getAfter());
+        Assertions.assertFalse(saved.isComplete());
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        pass.manifests.put(1172L, pass.published(1172, Map.of(4L, 44L), 502));
+        pass.table.getPartition(4).setVisibleVersionAndTime(44, 123470);
+        var next = pass.published(1173L, Map.of(4L, 45L), 503);
+        var probe = next.getProbe();
+        var manager = pass.env.getGlobalTransactionMgr();
+        var fresh = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.copyOf(pass.manifests));
+        Mockito.when(pass.check.getPendingWrites())
+                .thenReturn(Map.of(1173L, ChangelogWritePlan.Status.BE_UNVERIFIED));
+        Mockito.when(pass.check.getProbes()).thenReturn(Map.of(1173L, probe));
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenAnswer(call -> pass.manifests.containsKey(1173L)
+                        ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        Mockito.when(manager.inspectChangelogCommits(pass.job))
+                .thenAnswer(call -> pass.manifests.containsKey(1173L) ? fresh : pass.check);
+        Mockito.when(fresh.getPublished()).thenReturn(pass.manifests);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, fresh))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        var observations = new ArrayList<Long>();
+        pass.firstRead = reply -> {
+            if (reply.getObserved().getPlan().getWriteTxnId() == 1173L) {
+                observations.add(reply.getObserved().getBaseReplicaId());
+                if (observations.size() == publishAt) {
+                    Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                    try {
+                        pass.table.getPartition(4).setVisibleVersionAndTime(45, 123471);
+                        pass.manifests.put(1173L, next);
+                    } finally {
+                        pass.table.writeUnlock();
+                    }
+                }
+            }
+        };
+        pass.calls.clear();
+        pass.loseReplyAt = lose ? 2 : 0;
+        pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        Assertions.assertTrue(pass.manifests.containsKey(1173L));
+        var page = pass.recovery.lastObservation(pass.job);
+        Assertions.assertNull(page.prepareActivation());
+        Assertions.assertFalse(pass.table.hasChangelog());
+        Assertions.assertEquals(List.of(502L, 502L),
+                pass.calls.stream().map(TChangelogDeriveRequest::getEventTso).toList(),
+                "continuation discarded visible transaction");
+        Assertions.assertEquals(lose ? saved.getAfter() : Map.of(4L, 44L, 5L, 51L), page.cursor.getAfter());
+        Assertions.assertEquals(saved.getUpper(), page.cursor.getUpper());
+        pass.firstRead = reply -> {};
+        pass.loseReplyAt = 0;
+        pass.run(lose ? 2 : 1);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertEquals(10, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void shortContinuationInspectsOnlyTheNewTransactionUntilFinalVerification() throws Exception {
         verifyShortContinuation(false);
     }

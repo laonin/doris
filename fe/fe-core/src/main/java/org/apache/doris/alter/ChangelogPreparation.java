@@ -2784,11 +2784,11 @@ public final class ChangelogPreparation {
             // Unlike a final verification, ordinary paging can make progress before
             // every partition publishes its full frozen range.
             // A pending version can publish during the source RPCs. Reading that version
-            // against the original pending set would discard the whole first page.
-            // Bound this read by the original visibility. Only a new commit sample and
-            // independent inspection of the published tail can authorize the switch.
+            // against the original pending set would discard a whole page. This includes
+            // a continuation that has already verified the preceding range privately.
+            // The shortened page cannot certify the tail or authorize activation.
             boolean publishedDuringRead = advanced && status == CommitStatus.CHANGED
-                    && cursor.getAfter().equals(frozenVersions) && cursor.getUpper().equals(upper)
+                    && (cursor.getAfter().equals(frozenVersions) || continuation) && cursor.getUpper().equals(upper)
                     && !visibleThrough(cursor, sample) && Verification.canVerifyPrefix(check, true);
             Map<Long, CatchUpTarget> visibility = publishedDuringRead ? sample : current;
             ChangelogSourceWindow readable = cursor;
