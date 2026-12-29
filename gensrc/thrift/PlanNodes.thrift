@@ -90,6 +90,13 @@ enum TChangelogScanType {
   UNKNOWN = 4
 }
 
+// Installed DUP recording period. The AS OF upper bound is the scan's
+// exclusive end_tso. This marker requires a recording-aware reader.
+struct TRecordingSnapshot {
+  1: required i64 period_id
+  2: required i64 start_tso
+}
+
 struct TPaloScanRange {
   1: required list<Types.TNetworkAddress> hosts
   2: required string schema_hash
@@ -108,6 +115,7 @@ struct TPaloScanRange {
   // and exact scan-key bucket pruning. The count is not the selected tablet count.
   13: optional i32 bucket_seq
   14: optional i32 bucket_num
+  15: optional TRecordingSnapshot recording_snapshot
 }
 
 enum TFileFormatType {

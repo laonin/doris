@@ -51,6 +51,7 @@
 #include "service/backend_options.h"
 #include "storage/index/ann/ann_topn_runtime.h"
 #include "storage/storage_engine.h"
+#include "storage/tablet/recording_range.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/utils.h"
@@ -60,6 +61,37 @@ namespace doris {
 
 Status OlapScanLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     const TOlapScanNode& olap_scan_node = _parent->cast<OlapScanOperatorX>()._olap_scan_node;
+
+    // Validate the whole scan before a query-cache hit or bucket pruning
+    // can hide a tablet. Mixing snapshots could silently omit baseline rows.
+    const TPaloScanRange* recording = nullptr;
+    for (const auto& param : info.scan_ranges) {
+        const auto& range = param.scan_range.palo_scan_range;
+        if (!param.scan_range.__isset.palo_scan_range || !range.__isset.recording_snapshot) {
+            continue;
+        }
+        const auto& period = range.recording_snapshot;
+        if (period.period_id <= 0 || period.start_tso <= 0 || !range.__isset.end_tso ||
+            range.end_tso <= period.start_tso || range.__isset.start_tso ||
+            (range.__isset.changelog_scan_type && range.changelog_scan_type != TChangelogScanType::NONE) ||
+            (recording && (recording->recording_snapshot != period ||
+                           recording->end_tso != range.end_tso))) {
+            return Status::InvalidArgument("Inconsistent recording snapshot bounds");
+        }
+        recording = &range;
+    }
+    if (recording) {
+        if (config::is_cloud_mode() || state->skip_missing_version() ||
+            _parent->cast<OlapScanOperatorX>()._query_cache_runtime ||
+            (olap_scan_node.__isset.read_changelog && olap_scan_node.read_changelog) ||
+            olap_scan_node.__isset.score_sort_info || olap_scan_node.__isset.ann_sort_info ||
+            std::any_of(info.scan_ranges.begin(), info.scan_ranges.end(), [](const auto& param) {
+                return !param.scan_range.__isset.palo_scan_range ||
+                       !param.scan_range.palo_scan_range.__isset.recording_snapshot;
+            })) {
+            return Status::InvalidArgument("Expected a complete uncached local recording snapshot");
+        }
+    }
 
     if (olap_scan_node.__isset.score_sort_info && olap_scan_node.__isset.score_sort_limit) {
         const doris::TExpr& ordering_expr = olap_scan_node.score_sort_info.ordering_exprs.front();
@@ -835,7 +867,11 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
     };
     bool read_changelog =
             p._olap_scan_node.__isset.read_changelog && p._olap_scan_node.read_changelog;
-    bool has_tso_predicate = _scan_ranges[0]->__isset.start_tso || _scan_ranges[0]->__isset.end_tso;
+    const bool has_tso_predicate =
+            std::any_of(_scan_ranges.begin(), _scan_ranges.end(), [](const auto& range) {
+                return range->__isset.start_tso || range->__isset.end_tso ||
+                       range->__isset.recording_snapshot;
+            });
 
     // The flag of preagg's meaning is whether return pre agg data(or partial agg data)
     // PreAgg ON: The storage layer returns partially aggregated data without additional processing. (Fast data reading)
@@ -919,8 +955,25 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
             }
         }
         int64_t version = 0;
-        std::from_chars(palo_scan_range.version.data(),
-                        palo_scan_range.version.data() + palo_scan_range.version.size(), version);
+        const char* version_end = palo_scan_range.version.data() + palo_scan_range.version.size();
+        auto parsed = std::from_chars(palo_scan_range.version.data(), version_end, version);
+        TabletReadSource prefix;
+        TabletReadSource native;
+        const bool recording = palo_scan_range.__isset.recording_snapshot;
+        if (recording) {
+            auto tablet = std::dynamic_pointer_cast<Tablet>(_tablets[scan_range_idx].tablet);
+            if (!tablet || parsed.ec != std::errc() || parsed.ptr != version_end ||
+                version != _tablets[scan_range_idx].version || version <= 0 ||
+                tablet->tablet_id() != palo_scan_range.tablet_id ||
+                p._push_down_agg_type != TPushAggOp::NONE) {
+                return Status::InvalidArgument("Invalid recording snapshot scan source");
+            }
+            const auto& period = palo_scan_range.recording_snapshot;
+            changelog_pair::RecordingBound bound {BackendOptions::get_backend_id(), period.period_id,
+                                                   period.start_tso, palo_scan_range.end_tso, version};
+            RETURN_IF_ERROR(tablet->split_recording_snapshot(_read_sources[scan_range_idx], bound,
+                                                             &prefix, &native));
+        }
         const auto* ranges = tablet_key_ranges[scan_range_idx];
         int size_based_scanners_per_tablet = 1;
 
@@ -944,36 +997,50 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
             }
 
             COUNTER_UPDATE(_key_range_counter, scanner_ranges.size());
-            // `rs_reader` should not be shared by different scanners
-            for (auto& split : _read_sources[scan_range_idx].rs_splits) {
-                split.rs_reader = split.rs_reader->clone();
+            auto add_scanner = [&](TabletReadSource& source, bool apply_end) -> Status {
+                // `rs_reader` should not be shared by different scanners
+                for (auto& split : source.rs_splits) {
+                    split.rs_reader = split.rs_reader->clone();
+                }
+                auto scanner = OlapScanner::create_shared(
+                        this, OlapScanner::Params {
+                                      state(),
+                                      _scanner_profile.get(),
+                                      scanner_ranges,
+                                      _tablets[scan_range_idx].tablet,
+                                      version,
+                                      source,
+                                      {},
+                                      p._limit,
+                                      p._olap_scan_node.is_preaggregation,
+                                      read_changelog,
+                                      resolve_changelog_scan_type(palo_scan_range),
+                                      palo_scan_range.bucket_seq,
+                                      palo_scan_range.bucket_num,
+                                      palo_scan_range.__isset.start_tso
+                                              ? std::make_optional(palo_scan_range.start_tso)
+                                              : std::nullopt,
+                                      apply_end && palo_scan_range.__isset.end_tso
+                                              ? std::make_optional(palo_scan_range.end_tso)
+                                              : std::nullopt,
+                                      // Each scanner reads the tablet's entire read source.
+                                      nullptr,
+                              });
+                RETURN_IF_ERROR(scanner->init(state(), _conjuncts));
+                scanners->push_back(std::move(scanner));
+                return Status::OK();
+            };
+            if (recording) {
+                // Empty sources would make OlapScanner recapture the entire tablet.
+                if (!prefix.rs_splits.empty()) {
+                    RETURN_IF_ERROR(add_scanner(prefix, false));
+                }
+                if (!native.rs_splits.empty()) {
+                    RETURN_IF_ERROR(add_scanner(native, true));
+                }
+            } else {
+                RETURN_IF_ERROR(add_scanner(_read_sources[scan_range_idx], true));
             }
-            auto scanner = OlapScanner::create_shared(
-                    this, OlapScanner::Params {
-                                  state(),
-                                  _scanner_profile.get(),
-                                  scanner_ranges,
-                                  _tablets[scan_range_idx].tablet,
-                                  version,
-                                  _read_sources[scan_range_idx],
-                                  {},
-                                  p._limit,
-                                  p._olap_scan_node.is_preaggregation,
-                                  read_changelog,
-                                  resolve_changelog_scan_type(palo_scan_range),
-                                  palo_scan_range.bucket_seq,
-                                  palo_scan_range.bucket_num,
-                                  palo_scan_range.__isset.start_tso
-                                          ? std::make_optional(palo_scan_range.start_tso)
-                                          : std::nullopt,
-                                  palo_scan_range.__isset.end_tso
-                                          ? std::make_optional(palo_scan_range.end_tso)
-                                          : std::nullopt,
-                                  // Each scanner reads the tablet's entire read source.
-                                  nullptr,
-                          });
-            RETURN_IF_ERROR(scanner->init(state(), _conjuncts));
-            scanners->push_back(std::move(scanner));
         }
     }
     _tablets.clear();
