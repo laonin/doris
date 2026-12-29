@@ -5480,6 +5480,112 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void pendingInspectionUsesALaterMappedCommitOnAnIndependentPartitionAsABound() throws Exception {
+        checkIndependentBound("later");
+    }
+
+    @Test
+    void pendingInspectionDoesNotChaseNewerMappedWritesOnOtherPartitions() throws Exception {
+        checkIndependentBound("extend");
+    }
+
+    @Test
+    void pendingInspectionRechecksIdentityOfTheFirstIndependentBound() throws Exception {
+        checkIndependentBound("replace");
+    }
+
+    @Test
+    void pendingInspectionDoesNotUseAnIndependentTiedTimestamp() throws Exception {
+        checkIndependentBound("tie");
+    }
+
+    @Test
+    void pendingInspectionDoesNotUseAnErroredIndependentBound() throws Exception {
+        checkIndependentBound("error");
+    }
+
+    @Test
+    void pendingInspectionRejectsMissingIndependentBoundBeforeLaterCommit() throws Exception {
+        checkIndependentBound("gap");
+    }
+
+    @Test
+    void pendingInspectionDoesNotSkipATiedSecondBoundOnOtherPartition() throws Exception {
+        checkIndependentBound("secondTie");
+    }
+
+    private void checkIndependentBound(String mode) throws Exception {
+        var pass = new InstalledRecovery(false, true);
+        pass.declined = true;
+        pass.acknowledge = true;
+        pass.states.put(98L, pass.retained);
+        var other = pass.table.getPartition(5);
+        long firstTso = mode.equals("tie") ? 502 : 503;
+        var receipt = independentBound(pass, 101L, 52, firstTso);
+        if (mode.equals("error")) {
+            receipt.setErrorReplicas(Set.of(409L));
+        }
+        if (!mode.equals("gap")) {
+            pass.states.put(101L, receipt);
+        }
+        other.setNextVersion(53);
+        other.setVisibleVersionAndTime(52, 123462, firstTso);
+        Runnable append = () -> {
+            pass.states.put(102L, independentBound(pass, 102L, 53, 504));
+            other.setNextVersion(54);
+            other.setVisibleVersionAndTime(53, 123463, 504);
+        };
+        if (mode.equals("gap") || mode.equals("secondTie")) {
+            append.run();
+            if (mode.equals("secondTie")) {
+                pass.states.put(102L, independentBound(pass, 102L, 53, firstTso));
+            }
+        }
+        pass.afterRead = () -> {
+            if (pass.reads.size() == 2 && mode.equals("extend")) {
+                append.run();
+            } else if (pass.reads.size() == 2 && mode.equals("replace")) {
+                pass.states.put(101L, independentBound(pass, 101L, 52, firstTso));
+            }
+        };
+        var txns = pass.env.getGlobalTransactionMgr();
+        Mockito.doAnswer(call -> {
+            Assertions.assertTrue(pass.table.tryWriteLock(0, TimeUnit.MILLISECONDS));
+            pass.table.writeUnlock();
+            ChangelogSourceWindow cursor = call.getArgument(1);
+            Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), cursor.getAfter());
+            return ChangelogSourceFixture.inspectRetained(pass.job, cursor, pass.states);
+        }).when(txns).readChangelogWindow(Mockito.same(pass.job), Mockito.any());
+        Runnable visit = () -> pass.recovery.schedule(pass.env, Runnable::run,
+                (be, op) -> Assertions.fail("unexpected preparation"));
+        visit.run();
+        Assertions.assertTrue(pass.deliveries.isEmpty());
+        if (mode.equals("later") || mode.equals("extend")) {
+            Assertions.assertEquals(2, pass.reads.size(), "unrelated mapped commit hid the earlier event");
+            Assertions.assertTrue(pass.recovery.lastPass(pass.job).contains("transaction 98 on 2 replicas"));
+            visit.run();
+            Assertions.assertEquals(4, pass.reads.size());
+            Assertions.assertEquals(2, pass.deliveries.size());
+            Assertions.assertEquals(Set.of(409L, 410L), Set.copyOf(pass.deliveries));
+        } else {
+            Assertions.assertEquals(mode.equals("replace") ? 2 : 0, pass.reads.size(), "independent bound recheck");
+            Assertions.assertEquals("", pass.recovery.lastPass(pass.job));
+        }
+        var index = other.getIndex(pass.job.getPlacement().getIndexId());
+        for (var tablet : index.getTablets()) {
+            Assertions.assertTrue(tablet.getReplicas().stream().allMatch(replica -> replica.getVersion() == 51));
+        }
+    }
+
+    private TransactionState independentBound(InstalledRecovery pass, long id, long version, long tso) {
+        var state = writer(id);
+        state.registerWriteSchema(id, TxnWriteSchemaSnapshot.capture(pass.table, false));
+        state.refreshLoadedTableIndexesAfterVisible(pass.table);
+        ChangelogSourceFixture.publish(state, 2, Map.of(5L, version), tso);
+        return state;
+    }
+
+    @Test
     void pendingInspectionCrossesTwoMappedCommitsBeforeDelayedWrite() throws Exception {
         checkMappedPrefix("complete", 2);
     }

@@ -976,17 +976,31 @@ public final class ChangelogSourceWindow {
             throw new AnalysisException("No unique delayed source");
         }
         var source = result.ordered.values().iterator().next();
+        Map<Long, List<Predecessor>> observed = new HashMap<>();
         for (var e : preceding.entrySet()) {
-            long version = after.get(e.getKey());
-            for (var prior : e.getValue()) {
-                version++;
-                if (prior.tso >= source.getCommitTso() || retained.get(prior.txn) != prior.state
-                        || index.slots.containsKey(new Key(job.getTableId(), e.getKey(), version))) {
+            long id = e.getKey();
+            var receipts = e.getValue();
+            int count = 0;
+            for (var prior : receipts) {
+                count++;
+                long version = after.get(id) + count;
+                if (prior.tso == source.getCommitTso() || retained.get(prior.txn) != prior.state
+                        || index.slots.containsKey(new Key(job.getTableId(), id, version))) {
                     throw new AnalysisException("Native predecessor changed during inspection");
                 }
+                if (prior.tso > source.getCommitTso()) {
+                    if (source.getVersions().containsKey(id)) {
+                        throw new AnalysisException("Native predecessor overtook its delayed source");
+                    }
+                    // This partition did not take part in the delayed write. Pin the first
+                    // later receipt as an upper bound across reads, without chasing newer
+                    // arrivals or advancing the installed cursor on that partition.
+                    break;
+                }
             }
+            observed.put(id, count == receipts.size() ? receipts : List.copyOf(receipts.subList(0, count)));
         }
-        return new Batch(result.ordered, this, preceding);
+        return new Batch(result.ordered, this, observed);
     }
 
     Batch read(ChangelogSwitchInfo current, Index index, Map<Long, TransactionState> retained)
