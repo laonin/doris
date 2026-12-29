@@ -950,8 +950,9 @@ Status TxnManager::build_staged_changelog_events(
 
 // The first read and the check after building a draft must see fresh bytes. Within
 // this single install the parsed message is read-only between those two reads.
-// Reuse its decoding once, only on byte-for-byte equality. After appending a rowset,
-// always parse the actual readback, even if the old header is returned.
+// Reuse a decoded header only when the fresh bytes equal its exact encoding.
+// After append the comparison must use the newly serialized header, never the
+// pre-append bytes. A stale or changed readback is parsed and checked afresh.
 static bool decode_staged_header(std::string data, TabletMetaPB* disk, std::string* first) {
     if (first == nullptr) {
         return disk->ParseFromString(data);
@@ -1152,7 +1153,9 @@ Status TxnManager::install_staged_changelog_events(
                 std::vector<RowsetSharedPtr> removals;
                 RETURN_IF_ERROR(tablet->modify_rowsets(additions, removals));
                 TEST_SYNC_POINT_RETURN_WITH_VALUE("TxnManager::derive:after_save", Status::OK());
-                RETURN_IF_ERROR(staged_event_header(tablet.get(), pair, &disk, nullptr));
+                // disk still owns the protobuf just serialized into bytes. Read
+                // storage again and verify the live prefix even on an exact match.
+                RETURN_IF_ERROR(staged_event_header(tablet.get(), pair, &disk, &bytes));
                 RETURN_IF_ERROR(verify_event_prefix(tablet.get(), disk, pair, order, wanted,
                                                     &found));
                 if (!found.has_event_rowset_id()) {
