@@ -25,12 +25,15 @@
 #include <time.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <iterator>
 #include <limits>
 #include <list>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <ostream>
@@ -1417,6 +1420,59 @@ Status TxnManager::install_published_changelog_events(const PStagedChangelogWrit
     return Status::OK();
 }
 
+// Base-only history scans repeatedly inspect different rowsets against the same
+// large private tablet header. Reuse only an immutable protobuf decode of those
+// exact bytes. No transaction, placement, source, or authorization is cached.
+// Writers, private installs, replay and activation never enter this path.
+static std::shared_ptr<const TabletMetaPB> read_history_header(int64_t id,
+                                                               const std::string& bytes) {
+    struct Image {
+        google::protobuf::Arena arena;
+        TabletMetaPB* header = google::protobuf::Arena::CreateMessage<TabletMetaPB>(&arena);
+        std::string encoded;
+    };
+    // Bound retained data per backend, independent of tablet and worker counts.
+    // Hold the lock only to copy or exchange pointers. A busy slot is a miss.
+    static std::mutex lock;
+    static std::array<std::shared_ptr<const Image>, 2> images;
+    std::shared_ptr<const Image> previous;
+    {
+        std::unique_lock guard(lock, std::try_to_lock);
+        if (guard) {
+            for (const auto& image : images) {
+                if (image && image->header->tablet_id() == id) {
+                    previous = image;
+                    break;
+                }
+            }
+        }
+    }
+    if (previous && previous->encoded == bytes) {
+        return {previous, previous->header};
+    }
+    auto image = std::make_shared<Image>();
+    auto* header = image->header;
+    if (!header->ParseFromString(bytes)) {
+        return {};
+    }
+    constexpr size_t limit = 8 * 1024 * 1024;
+    if (header->tablet_id() == id && header->has_changelog_pair() &&
+        header->changelog_pair().phase() == ChangelogPairPB::PREPARED &&
+        image->arena.SpaceAllocated() + header->SpaceUsedLong() + bytes.size() <= limit) {
+        image->encoded = bytes;
+        std::shared_ptr<const Image> replacement = image;
+        std::unique_lock guard(lock, std::try_to_lock);
+        if (guard) {
+            auto& slot = images[0] && images[0]->header->tablet_id() == id ? images[0] : images[1];
+            slot.swap(replacement);
+            if (&slot == &images[1]) {
+                images[0].swap(images[1]);
+            }
+        }
+    }
+    return {image, header};
+}
+
 Status TxnManager::_inspect_staged_write(
         const PStagedChangelogWrite& plan, const ChangelogPairPB& pair, TPartitionId partition_id,
         int64_t version, int64_t commit_tso,
@@ -1534,23 +1590,33 @@ Status TxnManager::_inspect_staged_write(
     RETURN_IF_ERROR(meta->get_snapshot(ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, keys, partial,
                                        &values, pinned != nullptr, pinned ? &decision : nullptr,
                                        &preparation));
-    // Private inspections decode both complete headers at one sequence number. Release
-    // their nested rowsets together. Installed snapshots move out of this call, so keep
-    // those headers off the arena and preserve their original ownership.
+    // Re-read every key at one snapshot. Only an observational, base-only scan
+    // can share an immutable decode. The source and rowset are always local.
     google::protobuf::Arena arena;
     TabletMetaPB owner;
     TabletMetaPB prefix;
     auto& source = installed ? owner : *google::protobuf::Arena::CreateMessage<TabletMetaPB>(&arena);
-    auto& destination = private_header ? private_header->decoded
-                                       : installed ? prefix
-                                                   : *google::protobuf::Arena::CreateMessage<TabletMetaPB>(&arena);
-    RowsetMetaPB rows;
-    if (values.size() < 2 || !source.ParseFromString(values[0]) ||
-        !(private_header ? decode_staged_header(std::move(values[1]), &destination,
-                                                &private_header->encoded)
-                         : destination.ParseFromString(values[1]))) {
+    if (values.size() < 2 || !source.ParseFromString(values[0])) {
         return Status::Aborted("Unreadable staged changelog headers");
     }
+    auto& local = private_header ? private_header->decoded
+                                 : installed ? prefix
+                                             : *google::protobuf::Arena::CreateMessage<TabletMetaPB>(&arena);
+    std::shared_ptr<const TabletMetaPB> history;
+    if (pinned && commit_tso == -1 && !order && !private_header && !draft && !installed &&
+        !handoff && !pending_manifest && !verify_pending_lsns && values[1].size() >= 64 * 1024 &&
+        values[1].size() <= 2 * 1024 * 1024) {
+        history = read_history_header(pair.companion_tablet_id(), values[1]);
+        if (!history) {
+            return Status::Aborted("Unreadable staged changelog headers");
+        }
+    } else if (!(private_header ? decode_staged_header(std::move(values[1]), &local,
+                                                       &private_header->encoded)
+                                : local.ParseFromString(values[1]))) {
+        return Status::Aborted("Unreadable staged changelog headers");
+    }
+    const auto& destination = history ? *history : local;
+    RowsetMetaPB rows;
     if (!changelog_pair::project_inspection_preparation(preparation.value, pair, &source)) {
         return Status::Aborted("Conflicting staged changelog preparation");
     }
@@ -1710,7 +1776,7 @@ Status TxnManager::_inspect_staged_write(
         installed->base = std::move(base);
         installed->child = std::move(companion);
         installed->owner = std::move(source);
-        installed->prefix = std::move(destination);
+        installed->prefix = std::move(local);
         installed->input = std::move(rows);
     }
     *result = std::make_shared<const changelog_pair::StagedWriteSource>(std::move(*observed));
