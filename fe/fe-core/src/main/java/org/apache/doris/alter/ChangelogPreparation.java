@@ -3473,8 +3473,11 @@ public final class ChangelogPreparation {
                     }
                     return null;
                 }
-                if (canYield && interrupted == null && !ordered.isEmpty()
-                        && (delayed || fresh.getPendingWrites().containsValue(Status.COLLECTING)
+                // A first writer can arrive after the reverse read of an empty range.
+                // Give it the same bounded publication check as a nonempty prefix.
+                // An empty range still cannot follow an unrelated delayed commit.
+                if (canYield && interrupted == null && (delayed ? !ordered.isEmpty()
+                        : fresh.getPendingWrites().containsValue(Status.COLLECTING)
                                 || fresh.getPendingWrites().containsValue(Status.MAY_JOIN))) {
                     if (publicationChanged(env, table, job, epoch, fresh, tailReads)) {
                         observed.publicationReads = tailReads;

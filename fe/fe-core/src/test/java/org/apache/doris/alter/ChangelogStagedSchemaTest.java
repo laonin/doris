@@ -9895,6 +9895,121 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void firstCollectingWriterCanPublishAfterTheEmptyReverseRead() throws Exception {
+        firstPublication(ChangelogWritePlan.Status.COLLECTING, "visible");
+    }
+
+    @Test
+    void firstJoiningWriterCanPublishAfterTheEmptyReverseRead() throws Exception {
+        firstPublication(ChangelogWritePlan.Status.MAY_JOIN, "visible");
+    }
+
+    @Test
+    void firstPublicationStillNeedsTheLastEventReceipt() throws Exception {
+        firstPublication(ChangelogWritePlan.Status.COLLECTING, "lost");
+    }
+
+    @Test
+    void firstPublicationCannotOutwaitACollectingWriter() throws Exception {
+        firstPublication(ChangelogWritePlan.Status.COLLECTING, "unchanged");
+    }
+
+    @Test
+    void firstPublicationCannotCertifyAnUnchangedWindow() throws Exception {
+        firstPublication(ChangelogWritePlan.Status.MAY_JOIN, "empty");
+    }
+
+    @Test
+    void firstPublicationCannotCrossALeaderChange() throws Exception {
+        firstPublication(ChangelogWritePlan.Status.COLLECTING, "leader");
+    }
+
+    @Test
+    void firstPublicationNeedsAllVisiblePartitions() throws Exception {
+        firstPublication(ChangelogWritePlan.Status.MAY_JOIN, "partial");
+    }
+
+    @Test
+    void firstPublicationMustRecheckTheEndpoint() throws Exception {
+        firstPublication(ChangelogWritePlan.Status.COLLECTING, "restart");
+    }
+
+    @Test
+    void firstPublicationCannotUseAStaleSample() throws Exception {
+        firstPublication(ChangelogWritePlan.Status.MAY_JOIN, "stale");
+    }
+
+    private void firstPublication(ChangelogWritePlan.Status state, String mode) throws Exception {
+        var next = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        EventPass pass = firstArrival(true, !mode.equals("partial"), next);
+        var manager = pass.env.getGlobalTransactionMgr();
+        var pending = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        Mockito.when(pending.getPendingWrites()).thenReturn(Map.of(1172L, state));
+        var joined = new AtomicBoolean();
+        var probes = new AtomicLong();
+        var visits = new AtomicLong();
+        long epoch = pass.env.getEpoch();
+        pass.duringQuietCheck = () -> joined.set(true);
+        pass.loseReplyAt = mode.equals("lost") ? 4 : 0;
+        Mockito.doAnswer(call -> joined.get() ? ChangelogWritePlan.CommitStatus.CHANGED
+                : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED)
+                .when(manager).recheckChangelogCommits(pass.table, pass.check);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pending)).thenAnswer(call -> {
+            long count = probes.incrementAndGet();
+            Assertions.assertTrue(count <= 8);
+            if (count < 3 || mode.equals("unchanged")) {
+                return ChangelogWritePlan.CommitStatus.PENDING_WRITES;
+            }
+            if (mode.equals("leader")) {
+                Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+            }
+            return mode.equals("stale") ? ChangelogWritePlan.CommitStatus.STALE_JOB
+                    : ChangelogWritePlan.CommitStatus.CHANGED;
+        });
+        if (mode.equals("empty")) {
+            Mockito.when(next.getPublished()).thenReturn(Map.of());
+        }
+        Mockito.doAnswer(call -> {
+            if (!joined.get()) {
+                return pass.check;
+            }
+            if (visits.incrementAndGet() == 1) {
+                return pending;
+            }
+            Assertions.assertEquals(2, visits.get());
+            Assertions.assertTrue(probes.get() >= 3);
+            Assertions.assertFalse(mode.equals("unchanged") || mode.equals("stale"));
+            if (!mode.equals("empty")) {
+                // Both partitions commit together, outside any locks held by the private scan.
+                pass.appendCommitted.run();
+            }
+            if (mode.equals("restart")) {
+                pass.endpoint = () -> false;
+            }
+            return next;
+        }).when(manager).inspectChangelogCommits(pass.job);
+        var result = pass.observe();
+        Assertions.assertTrue(joined.get());
+        Assertions.assertEquals(2, pass.quietReplies.size());
+        if (mode.equals("visible") || mode.equals("lost")) {
+            Assertions.assertEquals(4, pass.calls.size(), "first publication was missed after the empty reverse read");
+            Assertions.assertEquals(4, new HashSet<>(pass.calls).size());
+            Assertions.assertEquals(2, visits.get());
+        }
+        if (mode.equals("visible")) {
+            Assertions.assertNotNull(result);
+            Assertions.assertNotNull(result.activation);
+            Assertions.assertEquals(Map.of(4L, 42L, 5L, 51L), result.activation.getCommitted());
+            Assertions.assertEquals(Map.of(4L, 502L, 5L, 502L), result.activation.getLastCommits());
+            Assertions.assertNotNull(result.prepareActivation());
+        } else if (result != null) {
+            Assertions.assertNull(result.activation);
+            Assertions.assertNull(result.prepareActivation());
+        }
+        Assertions.assertFalse(pass.table.hasChangelog());
+    }
+
+    @Test
     void collectingFirstWriterMayFinishDuringFrozenPrefixConfirmation() throws Exception {
         EventPass pass = firstArrival(true, true);
         collectingWriter(pass);
