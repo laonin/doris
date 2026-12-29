@@ -271,7 +271,9 @@ public class LocalTabletInvertedIndex extends TabletInvertedIndex {
 
     private static boolean matchesReportedBase(LocalReplica.FirstCompanionReport first, LocalReplica replica,
             TabletMeta meta, TTablet base) {
-        if (base == null || base.getTabletInfosSize() != 1 || first.path() <= 0
+        // The BE sends a 64-bit disk hash as a signed long. Only the two
+        // missing-path sentinels rejected during placement are invalid.
+        if (base == null || base.getTabletInfosSize() != 1 || first.path() == -1 || first.path() == 0
                 || replica.getPathHash() != first.path() || replica.isBad()
                 || replica.getState() != Replica.ReplicaState.NORMAL) {
             return false;

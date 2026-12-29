@@ -92,6 +92,10 @@ class ChangelogTabletRegistryTest {
 
     @BeforeEach
     void restorePreparedImage() throws Exception {
+        prepareAtPath(309);
+    }
+
+    private void prepareAtPath(long path) throws Exception {
         Column key = new Column("k", PrimitiveType.INT);
         key.setIsKey(true);
         key.setUniqueId(3);
@@ -114,7 +118,7 @@ class ChangelogTabletRegistryTest {
         for (long id : List.of(104L, 105L)) {
             LocalTablet tablet = new LocalTablet(id);
             LocalReplica replica = new LocalReplica(id + 100, 9, Replica.ReplicaState.NORMAL, 40, 42);
-            replica.setPathHash(309);
+            replica.setPathHash(path);
             tablet.addReplica(replica, true);
             base.addTablet(tablet, null, true);
         }
@@ -242,6 +246,33 @@ class ChangelogTabletRegistryTest {
         var base = Map.of(104L, fullReport(104, 204, 309));
         Assertions.assertTrue(missingFromReport(base).isEmpty(), "first full report omitted the staged companion");
         Assertions.assertEquals(Set.of(companion.getId()), missingFromReport(base));
+    }
+
+    @Test
+    void signedPathHashAllowsOneLateCompanionReport() throws Exception {
+        long path = Long.parseUnsignedLong("15499974856056196102");
+        prepareAtPath(path);
+        Tablet companion = registerLiveCompanion();
+        var base = Map.of(104L, fullReport(104, 204, path));
+        Assertions.assertTrue(missingFromReport(base).isEmpty(), "signed disk identity lost first report protection");
+        Assertions.assertEquals(Set.of(companion.getId()), missingFromReport(base));
+    }
+
+    @Test
+    void anotherSignedPathCannotDelayRecovery() throws Exception {
+        prepareAtPath(Long.MIN_VALUE);
+        Tablet companion = registerLiveCompanion();
+        var base = Map.of(104L, fullReport(104, 204, Long.MIN_VALUE + 1));
+        Assertions.assertEquals(Set.of(companion.getId()), missingFromReport(base));
+    }
+
+    @Test
+    void signedPathWithMissingHashCannotDelayRecovery() throws Exception {
+        prepareAtPath(Long.MIN_VALUE);
+        Tablet companion = registerLiveCompanion();
+        TTablet base = fullReport(104, 204, Long.MIN_VALUE);
+        base.getTabletInfos().get(0).unsetPathHash();
+        Assertions.assertEquals(Set.of(companion.getId()), missingFromReport(Map.of(104L, base)));
     }
 
     @Test
