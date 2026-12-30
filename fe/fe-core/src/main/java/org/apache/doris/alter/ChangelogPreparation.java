@@ -3463,7 +3463,9 @@ public final class ChangelogPreparation {
         // visible prefix with the same sealed dependencies. Neither sample certifies a cut.
         private boolean canFollowFirstScan(CommitCheck original, CommitCheck fresh) {
             var sealed = original.getPrecommitted();
-            return verifiedCut != null && !ordered.isEmpty() && delayedCursor == null
+            // A complete first page has no scheduling cut to retain. It still covers
+            // the entire visible range and must pass the same independent tail checks.
+            return !ordered.isEmpty() && end.isComplete() && delayedCursor == null
                     && original.getProbes().keySet().equals(sealed) && fresh.getProbes().keySet().equals(sealed)
                     && sealed.stream().allMatch(id -> sameProbe(original, fresh, id));
         }

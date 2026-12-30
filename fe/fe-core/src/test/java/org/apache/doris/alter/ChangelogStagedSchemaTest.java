@@ -10635,6 +10635,85 @@ class ChangelogStagedSchemaTest {
         Assertions.assertTrue(unknown.quietReplies.isEmpty());
     }
 
+    private EventPass pendingOnFirstPage(ChangelogWritePlan.Status state, boolean changes, boolean visible)
+            throws Exception {
+        EventPass pass = singlePageWithConcurrentCommit(visible);
+        pass.change = reply -> {};
+        var manager = pass.env.getGlobalTransactionMgr();
+        var pending = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        var next = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
+        Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of(1172L, state));
+        Mockito.when(pending.getPendingWrites()).thenReturn(Map.of(1172L, state));
+        Mockito.when(next.getPublished()).thenAnswer(call -> Map.copyOf(pass.manifests));
+        var waiting = ChangelogWritePlan.CommitStatus.PENDING_WRITES;
+        var changed = ChangelogWritePlan.CommitStatus.CHANGED;
+        int[] checks = {0};
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pass.check))
+                .thenAnswer(call -> pass.manifests.containsKey(1172L) ? changed : waiting);
+        Mockito.when(manager.recheckChangelogCommits(pass.table, pending)).thenAnswer(call -> {
+            Assertions.assertTrue(++checks[0] <= 8);
+            return changes && checks[0] >= 3 ? changed : waiting;
+        });
+        Mockito.when(manager.recheckChangelogCommits(pass.table, next))
+                .thenReturn(ChangelogWritePlan.CommitStatus.BE_UNVERIFIED);
+        Mockito.when(manager.inspectChangelogCommits(pass.job)).thenAnswer(call -> {
+            if (pass.manifests.containsKey(1172L)) {
+                return next;
+            }
+            if (pass.calls.size() < 6) {
+                return pass.check;
+            }
+            if (checks[0] == 0) {
+                return pending;
+            }
+            Assertions.assertTrue(changes && checks[0] >= 3);
+            pass.appendCommitted.run();
+            return next;
+        });
+        return pass;
+    }
+
+    @Test
+    void samePendingWriterCanPublishAfterTheFirstPage() throws Exception {
+        for (var state : List.of(ChangelogWritePlan.Status.MAY_JOIN, ChangelogWritePlan.Status.COLLECTING)) {
+            EventPass pass = pendingOnFirstPage(state, true, true);
+            var result = pass.observe();
+            Assertions.assertNotNull(result.activation, "did not follow the first page");
+            Assertions.assertEquals(Map.of(4L, 44L, 5L, 52L), result.activation.getCommitted());
+            Assertions.assertEquals(Map.of(4L, 502L, 5L, 502L), result.activation.getLastCommits());
+            Assertions.assertEquals(10, pass.calls.size());
+            Assertions.assertNotNull(result.prepareActivation());
+        }
+    }
+
+    @Test
+    void firstPagePublicationStillNeedsBothVisiblePartitions() throws Exception {
+        var state = ChangelogWritePlan.Status.COLLECTING;
+        EventPass waiting = pendingOnFirstPage(state, false, false);
+        Assertions.assertNull(waiting.observe().activation);
+        Assertions.assertEquals(6, waiting.calls.size());
+        EventPass hidden = pendingOnFirstPage(state, true, false);
+        Assertions.assertNull(hidden.observe().activation);
+        Assertions.assertTrue(hidden.manifests.containsKey(1172L), "did not follow the hidden commit");
+        Assertions.assertEquals(6, hidden.calls.size());
+        Assertions.assertEquals(51, hidden.table.getPartition(5).getVisibleVersion());
+    }
+
+    @Test
+    void firstPagePublicationCannotReuseOnePartitionAfterALostReply() throws Exception {
+        EventPass pass = pendingOnFirstPage(ChangelogWritePlan.Status.COLLECTING, true, true);
+        pass.loseReplyAt = 10;
+        Assertions.assertNull(pass.observe().activation);
+        Assertions.assertEquals(10, pass.calls.size(), "did not inspect both sides");
+        var before = List.copyOf(pass.calls);
+        pass.loseReplyAt = 0;
+        var replay = pass.observe();
+        Assertions.assertNotNull(replay.activation);
+        Assertions.assertEquals(before, pass.calls);
+        Assertions.assertEquals(20, pass.reads);
+        Assertions.assertNotNull(replay.prepareActivation());
+    }
+
     @Test
     void collectingWriterFinishingDuringDerivationNeedsIndependentTailReceipts() throws Exception {
         EventPass pass = singlePageWithConcurrentCommit(true);
