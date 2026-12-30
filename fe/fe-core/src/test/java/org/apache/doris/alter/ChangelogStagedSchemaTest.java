@@ -13882,6 +13882,91 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void shortenedHeadRetryKeepsSixCompleteTransactionsBeforeTheSameLostReply() throws Exception {
+        EventPass pass = stalledVisibleHead();
+        pass.run(6);
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(16, pass.calls.size());
+        Assertions.assertEquals(Map.of(4L, 47L, 5L, 51L), saved.cursor.getAfter());
+        Assertions.assertEquals(Map.of(4L, 65L, 5L, 51L), saved.cursor.getUpper());
+        Assertions.assertNull(saved.activation);
+        Assertions.assertNull(saved.prepareActivation());
+        pass.loseReplyAt = 0;
+        pass.run(17);
+        Assertions.assertEquals(506L, pass.calls.get(0).getEventTso());
+        Assertions.assertEquals(34, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.manifests.put(1065L, pass.published(1065, Map.of(4L, 65L), 523));
+        pass.table.getPartition(4).setVisibleVersionAndTime(65, 123480);
+        pass.run(1);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.loseReplyAt = 4;
+        pass.run(0);
+        Assertions.assertEquals(4, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.loseReplyAt = 0;
+        pass.run(0);
+        Assertions.assertEquals(100, pass.reads);
+        Assertions.assertEquals(50, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void shortenedHeadRetryKeepsTheOriginalUpperAfterAnotherCommit() throws Exception {
+        EventPass pass = stalledVisibleHead();
+        commitBase(pass.table, 4, 66);
+        pass.loseReplyAt = 6;
+        pass.run(1);
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(6, pass.calls.size());
+        Assertions.assertEquals(Map.of(4L, 42L, 5L, 51L), saved.cursor.getAfter());
+        Assertions.assertEquals(Map.of(4L, 65L, 5L, 51L), saved.cursor.getUpper());
+        Assertions.assertNull(saved.activation);
+    }
+
+    @Test
+    void shortenedHeadRetryCannotSplitItsFirstTransaction() throws Exception {
+        EventPass pass = stalledVisibleHead();
+        pass.loseReplyAt = 4;
+        pass.run(0);
+        Assertions.assertEquals(4, pass.calls.size());
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), saved.cursor.getAfter());
+        Assertions.assertNull(saved.activation);
+    }
+
+    @Test
+    void shortenedHeadRetryRechecksEachSourceAtTheSameVisibilityLimit() throws Exception {
+        EventPass pass = stalledVisibleHead();
+        pass.change = reply -> {
+            if (pass.calls.size() == 15) {
+                pass.manifests.remove(73L);
+            }
+        };
+        pass.run(0);
+        Assertions.assertEquals(16, pass.calls.size());
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), saved.cursor.getAfter());
+        Assertions.assertNull(saved.activation);
+    }
+
+    private EventPass stalledVisibleHead() throws Exception {
+        EventPass pass = new EventPass();
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        appendVisibleBurst(pass, 44, 64);
+        commitBase(pass.table, 4, 65);
+        // Both partitions of the first transaction and five more transactions
+        // are complete when the last replica of the seventh loses its reply.
+        pass.loseReplyAt = 16;
+        pass.run(0);
+        Assertions.assertEquals(16, pass.calls.size());
+        var first = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), first.cursor.getAfter());
+        Assertions.assertNull(first.activation);
+        return pass;
+    }
+
+    @Test
     void shortenedContinuationKeepsOnlyTheCheckedGroupAfterALostReply() throws Exception {
         EventPass pass = shortenedContinuation();
         pass.loseReplyAt = 34;

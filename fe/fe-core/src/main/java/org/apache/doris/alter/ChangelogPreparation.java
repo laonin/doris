@@ -2871,7 +2871,14 @@ public final class ChangelogPreparation {
                 // An unfinished publication limits which sources can be read, not the
                 // committed upper bound. A continuation can save an earlier complete
                 // group only after rereading that same visibility-limited window.
-                boolean segmented = (cursor == readable || continuation) && page.getOrdered().size() > 1;
+                // The first shortened page can repeatedly stop on the same missing reply.
+                // Only on a later visit to the same frozen head, schedule by transaction
+                // and independently reread the complete prefix before saving a position.
+                boolean stalledHead = cursor != readable && prior != null && cursor == prior.cursor
+                        && cursor.getAfter().equals(frozenVersions) && prior.derivedTransactions == 0
+                        && prior.requested > 0 && prior.requested == prior.acknowledged;
+                boolean segmented = (cursor == readable || continuation || stalledHead)
+                        && page.getOrdered().size() > 1;
                 // A short, interrupted private group can stall again on the next transaction.
                 // Keep using single transactions for scheduling only. Recheck every receipt.
                 boolean stalled = privatePage && prior != null && cursor == prior.cursor
@@ -2882,9 +2889,10 @@ public final class ChangelogPreparation {
                         && cursor == prior.cursor && prior.privatePageYielded;
                 int completed = derivePage(job, cut, page.getOrdered(), sender, endpoints,
                         () -> reads.sample(env, table, job, epoch, check), evidence,
-                        segmented ? reads : null, stalled, checkpointFirst);
+                        segmented ? reads : null, stalled || stalledHead, checkpointFirst);
                 boolean complete = completed == page.getOrdered().size();
-                ChangelogSourceWindow partial = !complete && completed > 0 && (privatePlacement || reads.pausedAtGroup)
+                ChangelogSourceWindow partial = !complete && completed > 0
+                        && (privatePlacement || stalledHead || reads.pausedAtGroup)
                         ? checkedPosition(env, job, readable, page, completed) : null;
                 if (!reads.current(env, table, job, epoch)) {
                     CatchUpPass retained = reads.deferred(env, epoch, job, prior);
