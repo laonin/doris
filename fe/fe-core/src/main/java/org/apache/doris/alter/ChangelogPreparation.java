@@ -3064,7 +3064,9 @@ public final class ChangelogPreparation {
             // yield discard all new receipts. Never retry activation or a replica RPC.
             if (activation == null) {
                 if (!reads.current(env, table, job, epoch)) {
-                    return reads.deferred(env, epoch, job, prior);
+                    // A writer can arrive during the reverse read, after all replicas replied.
+                    // On a moving head schedule its tail first. No receipt survives this visit.
+                    return reads.deferred(env, epoch, job, prior, verification != null);
                 }
             } else if (env.getEpoch() != epoch || !ChangelogStagedSchema.isCurrent(env, table, job)) {
                 return null;

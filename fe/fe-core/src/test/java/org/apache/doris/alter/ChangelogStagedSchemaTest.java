@@ -10455,6 +10455,75 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void reverseReaderYieldFollowsANewCommit() throws Exception {
+        interruptReverseRead("advance");
+    }
+
+    @Test
+    void reverseReaderYieldStillRequiresTheLastReply() throws Exception {
+        interruptReverseRead("lose");
+    }
+
+    @Test
+    void reverseReaderYieldRechecksAnUnchangedHead() throws Exception {
+        interruptReverseRead("same");
+    }
+
+    @Test
+    void reverseReaderYieldCannotCrossAnElection() throws Exception {
+        interruptReverseRead("leader");
+    }
+
+    @Test
+    void reverseReaderYieldCannotKeepAChangedEndpoint() throws Exception {
+        interruptReverseRead("restart");
+    }
+
+    private void interruptReverseRead(String mode) throws Exception {
+        EventPass pass = completedPrivateRange();
+        var previous = pass.recovery.lastObservation(pass.job);
+        long epoch = pass.env.getEpoch();
+        pass.starts.clear();
+        pass.calls.clear();
+        pass.reads = 0;
+        pass.prefixes = 0;
+        try (PendingWrite writer = new PendingWrite()) {
+            pass.afterWindow = () -> {
+                if (pass.starts.size() == 2) {
+                    Assertions.assertEquals(6, pass.calls.size());
+                    writer.begin(pass.table);
+                    if (mode.equals("leader")) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    } else if (mode.equals("restart")) {
+                        pass.endpoint = () -> false;
+                    }
+                }
+            };
+            pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+            Assertions.assertEquals(2, pass.starts.size());
+        }
+        pass.afterWindow = () -> {};
+        Assertions.assertFalse(pass.table.hasChangelog());
+        Assertions.assertEquals(3, pass.journal.size());
+        var saved = pass.recovery.lastObservation(pass.job);
+        if (mode.equals("leader") || mode.equals("restart")) {
+            Assertions.assertNull(saved);
+            return;
+        }
+        Assertions.assertNotNull(saved);
+        Assertions.assertSame(previous.cursor, saved.cursor);
+        Assertions.assertNull(saved.prepareActivation());
+        if (mode.equals("same")) {
+            pass.run(0);
+            Assertions.assertEquals(6, pass.calls.size());
+            Assertions.assertEquals(12, pass.reads);
+            Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+            return;
+        }
+        verifyTailAfterYield(pass, saved, mode.equals("lose"));
+    }
+
+    @Test
     void failedVerificationKeepsItsPositionWhenAnotherWriterArrives() throws Exception {
         interruptFailedVerification("retry");
     }
