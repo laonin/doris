@@ -1034,6 +1034,15 @@ struct FirstHandoff {
     int64_t through;
 };
 
+// Match the bounded pending-inspection page in ChangelogSourceWindow. A version
+// inside this page is only a candidate. The same snapshot must still prove every
+// intervening native pair and its publication slot, in commit order.
+inline bool in_first_handoff_page(int64_t committed, int64_t version) {
+    constexpr int64_t page_size = 128;
+    return committed >= 0 && version > committed && version != std::numeric_limits<int64_t>::max() &&
+           version - committed <= page_size;
+}
+
 // Check the pre-existing native suffix, including any event after the missing
 // one, at the very same sequence as the prefix and the delayed transaction.
 // Never replace a checkpoint. Competing writer registrations are a reason to
@@ -1048,7 +1057,7 @@ inline bool first_handoff_history(rocksdb::DB& db, rocksdb::ColumnFamilyHandle* 
         !matches(first.decision, pair) || !matches(base.changelog_pair(), pair) ||
         base.changelog_pair().phase() != ChangelogPairPB::PREPARED ||
         base.changelog_pair().has_activation() || base.changelog_tablet_id() != 0 ||
-        first.version <= cut.committed() || first.version - cut.committed() > 2 ||
+        !in_first_handoff_page(cut.committed(), first.version) ||
         first.through < first.version || first.through == std::numeric_limits<int64_t>::max() ||
         base.inc_rs_metas_size() || child.inc_rs_metas_size() ||
         base.in_restore_mode() || child.in_restore_mode()) {

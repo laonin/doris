@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <latch>
+#include <limits>
 #include <memory>
 #include <thread>
 
@@ -37,6 +38,22 @@
 
 namespace doris::changelog_pair {
 namespace {
+TEST(RecordingGroupsTest, BoundsDelayedHandoffByThePendingInspectionPage) {
+    constexpr int64_t cut = 350;
+    constexpr int64_t end = std::numeric_limits<int64_t>::max();
+    EXPECT_TRUE(in_first_handoff_page(cut, cut + 1));
+    EXPECT_TRUE(in_first_handoff_page(cut, cut + 2));
+    EXPECT_TRUE(in_first_handoff_page(cut, cut + 3));
+    EXPECT_TRUE(in_first_handoff_page(cut, cut + 128));
+    EXPECT_FALSE(in_first_handoff_page(cut, cut + 129));
+    EXPECT_FALSE(in_first_handoff_page(cut, cut));
+    EXPECT_FALSE(in_first_handoff_page(cut, cut - 1));
+    EXPECT_FALSE(in_first_handoff_page(-1, 1));
+    EXPECT_FALSE(in_first_handoff_page(std::numeric_limits<int64_t>::min(), end - 1));
+    EXPECT_FALSE(in_first_handoff_page(end - 1, end));
+    EXPECT_TRUE(in_first_handoff_page(end - 2, end - 1));
+}
+
 TEST(RecordingGroupsTest, PreservesOriginalReaderPositionsAndDropsExcludedRows) {
     using R = RecordingRoute;
     auto groups = RecordingGroups::split(

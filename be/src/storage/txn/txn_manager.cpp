@@ -1721,9 +1721,8 @@ Status TxnManager::_inspect_staged_write(
                          !source.changelog_pair().has_activation() && !source.changelog_tablet_id() &&
                          handoff->owner.has_activation() &&
                          handoff->owner.activation().backend_id() == inspection_backend &&
-                         version > handoff->owner.activation().committed() &&
-                         handoff->owner.activation().committed() >= 0 &&
-                         version - handoff->owner.activation().committed() <= 2;
+                         changelog_pair::in_first_handoff_page(
+                                 handoff->owner.activation().committed(), version);
     if (handoff &&
         (!observed || *observed != handoff->source ||
          (!opening && handoff->owner.SerializeAsString() !=
