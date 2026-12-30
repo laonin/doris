@@ -2636,17 +2636,19 @@ public final class ChangelogPreparation {
                 .anyMatch(entry -> entry.getValue() - frozenVersions.get(entry.getKey()) > Verification.PAGE_SIZE);
         boolean privatePage = verification == null && !cursor.isComplete() && visibleThrough(cursor, sample)
                 && (continuation || multiplePages);
-        // The rolling sample can include transactions covered by the frozen prefix.
-        // Count only event receipts against completePage's exact leg count. Keep the
-        // original manifest for conflict, order and partition checks in CommitCut.
+        // A continuation shortened by a pending publication cannot certify the head.
+        // Probe the pending writers and independently read each visible transaction.
+        // Only a later full verification may use historical receipts for activation.
+        boolean inspectHistory = !chunked && !deferHistory && !privatePage
+                && !(verification == null && continuation && !cursor.isComplete());
+        // Keep the full manifest for CommitCut. Count only receipts after the
+        // frozen prefix for completePage, including on the first quiet pass.
         Map<Long, Published> inspections = manifest;
-        // This also applies before the first new event. A quiet pass still
-        // confirms every prefix, including idle replicas, and rereads the window.
-        if (verification == null && !deferHistory && !privatePage) {
+        if (verification == null && inspectHistory) {
             inspections = new LinkedHashMap<>(manifest);
             inspections.values().removeIf(source -> Verification.beforeCut(source, job.getFrozenCut()));
         }
-        int published = chunked || deferHistory || privatePage ? 0 : ChangelogInspection.inspectPublished(
+        int published = !inspectHistory ? 0 : ChangelogInspection.inspectPublished(
                 env, table, job, check, sample, sender, evidence, inspections,
                 verification == null ? () -> env.getEpoch() == epoch && !job.expiredAt(System.currentTimeMillis())
                         : () -> reads.sample(env, table, job, epoch, check), reads, verification != null);

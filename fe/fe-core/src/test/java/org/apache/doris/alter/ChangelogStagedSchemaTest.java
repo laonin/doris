@@ -13712,6 +13712,64 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void visibilityLimitedContinuationReadsOnlyTheNewVisibleTransaction() throws Exception {
+        verifyVisibilityLimitedContinuation(false, false);
+    }
+
+    @Test
+    void visibilityLimitedContinuationCannotAdvanceOnALostReply() throws Exception {
+        verifyVisibilityLimitedContinuation(true, false);
+    }
+
+    @Test
+    void visibilityLimitedContinuationCannotHideACorruptEarlierSource() throws Exception {
+        verifyVisibilityLimitedContinuation(false, true);
+    }
+
+    private void verifyVisibilityLimitedContinuation(boolean lose, boolean corrupt) throws Exception {
+        EventPass pass = new EventPass();
+        commitBase(pass.table, 4, 45);
+        pass.run(2);
+        var prior = pass.recovery.lastObservation(pass.job).cursor;
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), prior.getAfter());
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        pass.manifests.put(1172L, pass.published(1172, Map.of(4L, 44L), 502));
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.copyOf(pass.manifests));
+        pass.table.getPartition(4).setVisibleVersionAndTime(44, 123470);
+        pass.loseReplyAt = lose ? 2 : 0;
+        pass.run(lose ? 0 : 1);
+        var page = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(2, pass.reads, "visibility-limited continuation rescanned rolling history");
+        Assertions.assertEquals(0, page.publishedSources);
+        Assertions.assertEquals(List.of(502L, 502L),
+                pass.calls.stream().map(TChangelogDeriveRequest::getEventTso).toList());
+        Assertions.assertEquals(lose ? prior.getAfter() : Map.of(4L, 44L, 5L, 51L), page.cursor.getAfter());
+        Assertions.assertEquals(prior.getUpper(), page.cursor.getUpper());
+        Assertions.assertNull(page.prepareActivation());
+
+        pass.loseReplyAt = 0;
+        pass.manifests.put(1173L, pass.published(1173, Map.of(4L, 45L), 503));
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.copyOf(pass.manifests));
+        pass.table.getPartition(4).setVisibleVersionAndTime(45, 123471);
+        pass.run(lose ? 2 : 1);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        if (corrupt) {
+            pass.firstRead = reply -> {
+                if (reply.getObserved().getPlan().getWriteTxnId() == 12) {
+                    reply.getObserved().getPlan().setJobId(-1);
+                }
+            };
+            pass.run(0);
+            Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+            pass.firstRead = reply -> {};
+        }
+        pass.run(0);
+        Assertions.assertEquals(20, pass.reads);
+        Assertions.assertEquals(10, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void shortContinuationInspectsOnlyTheNewTransactionUntilFinalVerification() throws Exception {
         verifyShortContinuation(false);
     }
