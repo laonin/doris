@@ -11305,6 +11305,60 @@ class ChangelogStagedSchemaTest {
         Assertions.assertNotNull(result.prepareActivation());
     }
 
+    private EventPass pendingAtVerificationStart(ChangelogWritePlan.Status state, boolean changes,
+            boolean revoke) throws Exception {
+        EventPass pass = transientWriter(state, changes, true, revoke);
+        Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of(1172L, state));
+        Mockito.when(pass.env.getGlobalTransactionMgr().recheckChangelogCommits(pass.table, pass.check))
+                .thenAnswer(call -> pass.manifests.containsKey(1172L)
+                        ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        return pass;
+    }
+
+    @Test
+    void samePendingWriterCanPublishAfterFullVerification() throws Exception {
+        for (var state : List.of(ChangelogWritePlan.Status.COLLECTING, ChangelogWritePlan.Status.MAY_JOIN)) {
+            EventPass pass = pendingAtVerificationStart(state, true, false);
+            pass.run(0);
+            var result = pass.recovery.lastObservation(pass.job);
+            Assertions.assertNotNull(result.activation);
+            Assertions.assertEquals(Map.of(4L, 172L, 5L, 51L), result.activation.getCommitted());
+            Assertions.assertEquals(Map.of(4L, 630L, 5L, 500L), result.activation.getLastCommits());
+            Assertions.assertEquals(264, pass.calls.size());
+            Assertions.assertNotNull(result.prepareActivation());
+        }
+    }
+
+    @Test
+    void samePendingWriterStillRequiresFreshTailReceipts() throws Exception {
+        var state = ChangelogWritePlan.Status.COLLECTING;
+        var waiting = ChangelogWritePlan.CommitStatus.PENDING_WRITES;
+        EventPass unchanged = pendingAtVerificationStart(state, false, false);
+        unchanged.run(0, waiting);
+        Assertions.assertNull(unchanged.recovery.lastObservation(unchanged.job).activation);
+        Assertions.assertEquals(262, unchanged.calls.size());
+        EventPass other = pendingAtVerificationStart(state, true, false);
+        Mockito.when(other.check.getPendingWrites()).thenReturn(Map.of(1173L, state));
+        other.run(0, waiting);
+        Assertions.assertFalse(other.manifests.containsKey(1172L));
+        Assertions.assertNull(other.recovery.lastObservation(other.job).activation);
+        EventPass lost = pendingAtVerificationStart(state, true, false);
+        lost.loseReplyAt = 264;
+        lost.run(0, waiting);
+        Assertions.assertNull(lost.recovery.lastObservation(lost.job).activation);
+        Assertions.assertEquals(264, lost.calls.size(), "missing fresh tail lookup");
+    }
+
+    @Test
+    void samePendingWriterCannotMaskARevokedPrefix() throws Exception {
+        EventPass revoked = pendingAtVerificationStart(ChangelogWritePlan.Status.MAY_JOIN, true, true);
+        revoked.run(0, ChangelogWritePlan.CommitStatus.PENDING_WRITES);
+        Assertions.assertTrue(revoked.manifests.containsKey(1172L), "tail did not publish");
+        Assertions.assertFalse(revoked.manifests.containsKey(73L));
+        Assertions.assertEquals(262, revoked.calls.size(), "must reject before deriving a broken extension");
+        Assertions.assertNull(revoked.recovery.lastObservation(revoked.job).activation);
+    }
+
     @Test
     void joiningWriterCanFinishBeforeTheLastTailRefresh() throws Exception {
         verifyPublishedWriter(ChangelogWritePlan.Status.MAY_JOIN);

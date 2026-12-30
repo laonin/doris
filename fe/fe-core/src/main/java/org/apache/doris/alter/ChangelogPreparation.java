@@ -3459,6 +3459,15 @@ public final class ChangelogPreparation {
             return true;
         }
 
+        // The first full scan can also end just before publication. Only follow a nonempty,
+        // visible prefix with the same sealed dependencies. Neither sample certifies a cut.
+        private boolean canFollowFirstScan(CommitCheck original, CommitCheck fresh) {
+            var sealed = original.getPrecommitted();
+            return verifiedCut != null && !ordered.isEmpty() && delayedCursor == null
+                    && original.getProbes().keySet().equals(sealed) && fresh.getProbes().keySet().equals(sealed)
+                    && sealed.stream().allMatch(id -> sameProbe(original, fresh, id));
+        }
+
         private static boolean samePendingTail(CommitCheck original, CommitCheck fresh, boolean delayed) {
             var pending = original.getPendingWrites();
             if (!pending.equals(fresh.getPendingWrites())
@@ -3535,8 +3544,8 @@ public final class ChangelogPreparation {
                     ? new CatchUpReads(table) : unpublished.publicationReads;
             // Compare the immutable pending sets before taking the table lock.
             boolean following = canYield && unpublished == null && interrupted == null
-                    && extendedEvidence != null && streams == null
-                    && samePendingTail(original, fresh, delayedCursor != null);
+                    && streams == null && samePendingTail(original, fresh, delayedCursor != null)
+                    && (extendedEvidence != null || canFollowFirstScan(original, fresh));
             Map<Long, CatchUpTarget> latest;
             while (true) {
                 if (!tailReads.sample(env, table, job, epoch, fresh)) {
@@ -3554,7 +3563,7 @@ public final class ChangelogPreparation {
                     }
                     var priorStatus = env.getGlobalTransactionMgr().recheckChangelogCommits(table, original);
                     if (priorStatus != CommitStatus.CHANGED) {
-                        // The previous extension can finish before the next writer commits
+                        // The current scan can finish before the next writer commits
                         // or publishes. Only the same pending tail can spend the single
                         // publication allowance. Neither observation constitutes evidence.
                         if (priorStatus != CommitStatus.PENDING_WRITES || !following
