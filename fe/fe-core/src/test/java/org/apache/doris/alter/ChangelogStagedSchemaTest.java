@@ -13261,6 +13261,97 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(Map.of(4L, 758L, 5L, 757L), result.activation.getLastCommits());
     }
 
+    private void appendVisibleBurst(EventPass pass, int first, int last) {
+        for (long version = first; version <= last; version++) {
+            long txn = version + 1000;
+            pass.manifests.put(txn, pass.published(txn, Map.of(4L, version), version + 458));
+        }
+        commitBase(pass.table, 4, last);
+        pass.table.getPartition(4).setVisibleVersionAndTime(last, 123460L + last);
+    }
+
+    @Test
+    void movingBurstDerivesTheTailBeforeReplayingTheOldRange() throws Exception {
+        EventPass pass = completedTwoPages();
+        appendVisibleBurst(pass, 172, 187);
+        pass.run(16);
+        Assertions.assertEquals(32, pass.reads);
+        Assertions.assertEquals(32, pass.calls.size());
+        Assertions.assertEquals(630L, pass.calls.get(0).getEventTso());
+        Assertions.assertEquals(645L, pass.calls.get(31).getEventTso());
+        var cursor = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(Map.of(4L, 187L, 5L, 51L), cursor.cursor.getAfter());
+        Assertions.assertNull(cursor.prepareActivation());
+        // Another equally large burst must not postpone the full verification again.
+        appendVisibleBurst(pass, 188, 203);
+        pass.run(0);
+        Assertions.assertEquals(326, pass.calls.size());
+        Assertions.assertEquals(652, pass.reads);
+        Assertions.assertEquals(500L, pass.calls.get(0).getEventTso());
+        Assertions.assertEquals(661L, pass.calls.get(325).getEventTso());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+    }
+
+    @Test
+    void movingBurstCannotRetainALostReplicaOrHideAnInvalidEarlierSource() throws Exception {
+        EventPass pass = completedTwoPages();
+        appendVisibleBurst(pass, 172, 187);
+        pass.loseReplyAt = 2;
+        pass.run(0);
+        Assertions.assertEquals(2, pass.calls.size());
+        Assertions.assertEquals(630L, pass.calls.get(0).getEventTso(), "expected private tail before history");
+        var failed = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(171L, failed.cursor.getAfter().get(4L));
+        Assertions.assertNull(failed.prepareActivation());
+        pass.loseReplyAt = 0;
+        pass.run(16);
+        Assertions.assertEquals(32, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+        pass.firstRead = reply -> {
+            if (reply.getObserved().getPlan().getWriteTxnId() == 12L) {
+                reply.getObserved().getPlan().setJobId(-1);
+            }
+        };
+        pass.run(0);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+        pass.firstRead = reply -> {};
+        pass.run(0);
+        Assertions.assertEquals(294, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+    }
+
+    @Test
+    void movingBurstRejectsAChangedTailBeforeTheFirstDerivation() throws Exception {
+        EventPass pass = completedTwoPages();
+        appendVisibleBurst(pass, 172, 187);
+        pass.afterWindow = () -> {
+            if (pass.starts.size() == 2) {
+                pass.manifests.put(1187L, pass.published(1187L, Map.of(4L, 187L), 646L));
+            }
+        };
+        pass.run(0);
+        Assertions.assertTrue(pass.calls.isEmpty(), "changed tail reached derivation");
+        var result = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(171L, result.cursor.getAfter().get(4L));
+        Assertions.assertNull(result.prepareActivation());
+    }
+
+    @Test
+    void movingBurstCountsSharedTransactionsJustOnce() throws Exception {
+        EventPass pass = completedTwoPages();
+        for (long i = 1; i <= 8; i++) {
+            long txn = 1171L + i;
+            pass.manifests.put(txn, pass.published(txn, Map.of(4L, 171L + i, 5L, 51L + i), 629L + i));
+        }
+        commitBase(pass.table, 4, 179);
+        commitBase(pass.table, 5, 59);
+        pass.table.getPartition(4).setVisibleVersionAndTime(179, 123472);
+        pass.table.getPartition(5).setVisibleVersionAndTime(59, 123472);
+        pass.run(0);
+        Assertions.assertEquals(294, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+    }
+
     @Test
     void oversizedVerificationStillLetsTheOrdinaryCursorProgress() throws Exception {
         EventPass pass = completedTwoPages();

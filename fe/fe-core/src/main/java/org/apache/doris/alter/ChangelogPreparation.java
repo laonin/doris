@@ -2071,6 +2071,7 @@ public final class ChangelogPreparation {
         final CommitStatus commitStatus;
         final boolean prefixAdvanced;
         private final boolean resumePrivatePage;
+        private final boolean deferredFullScan;
         // A verification interrupted by a writer can retain this exact object.
         // Give an advancing tail a turn before repeating the frozen history.
         private volatile boolean verificationYielded;
@@ -2093,7 +2094,7 @@ public final class ChangelogPreparation {
                 CommitStatus commitStatus, boolean prefixAdvanced, int unverifiedTransactions,
                 int observedSources, int publishedSources, int derivedTransactions, CommitCut cut,
                 ChangelogSourceWindow cursor, Map<Long, BooleanSupplier> pinned, ActivationDecision activation,
-                ActivationProof proof, boolean resumePrivatePage) {
+                ActivationProof proof, boolean resumePrivatePage, boolean deferredFullScan) {
             this.job = job;
             this.requested = requested;
             this.acknowledged = acknowledged;
@@ -2101,6 +2102,7 @@ public final class ChangelogPreparation {
             this.commitStatus = commitStatus;
             this.prefixAdvanced = prefixAdvanced;
             this.resumePrivatePage = resumePrivatePage;
+            this.deferredFullScan = deferredFullScan;
             this.unverifiedTransactions = unverifiedTransactions;
             this.observedSources = observedSources;
             this.publishedSources = publishedSources;
@@ -2548,12 +2550,22 @@ public final class ChangelogPreparation {
                 && prior.commitStatus == CommitStatus.PENDING_WRITES && !check.getPendingWrites().isEmpty()
                 && prior.cut.pendingWrites.equals(check.getPendingWrites());
         Verification verification = null;
+        Verification deferred = null;
         if (!awaitingWriter && cursor != null && cursor.isComplete()
                 && !cursor.getAfter().equals(job.getFrozenCut().getCommitted())
                 && (cursor.getAfter().equals(upper) || (prior.derivedTransactions > 0 && !prior.verificationYielded))
                 && canVerifyPrefix && sample.values().stream().allMatch(part -> part.committed == part.visible)) {
             verification = Verification.collect(env, table, job, epoch, check, cursor.getAfter(), upper, reads,
                     refreshPages);
+            // A burst can refill the last page faster than we replay its prefix. Give the
+            // new suffix one private turn. The next full scan still starts at the cut.
+            if (verification != null && refreshPages == 0 && !prior.deferredFullScan
+                    && prior.activation == null && prior.derivedTransactions > 0
+                    && verification.arrivals >= Math.max(Verification.PRIVATE_GROUP_SIZE, prior.derivedTransactions)
+                    && verification.ordered.size() - verification.arrivals >= Verification.PAGE_SIZE) {
+                deferred = verification;
+                verification = null;
+            }
         }
         // Never fall back to ordinary paging for an ambiguous refresh. Without a
         // complete bounded read there is no permission to inspect another replica.
@@ -2851,6 +2863,7 @@ public final class ChangelogPreparation {
             }
             ChangelogSourceWindow.Batch page = readable == null ? null : readWindow(env, job, readable);
             if (page != null && !page.getOrdered().isEmpty()
+                    && (deferred == null || deferred.matchesTail(page))
                     && page.getOrdered().keySet().stream().noneMatch(check.getPendingWrites()::containsKey)) {
                 // A first window can fit in one page but still outlast a foreground flush.
                 // Keep its original bounds and stop only at a complete group. No partial
@@ -3098,7 +3111,7 @@ public final class ChangelogPreparation {
                 activation == null ? pins : endpoints, activation, activation == null ? null
                         : new ActivationProof(env, table, staged, verifiedBy, sealed),
                 (awaitingHead && advanced && status == CommitStatus.CHANGED && !awaitingPublication(cursor, current))
-                        || (derived > 0 && reads.pausedAtGroup));
+                        || (derived > 0 && reads.pausedAtGroup), deferred != null);
     }
 
     // A separate, bounded verification pass. No page, receipt or endpoint from an earlier
@@ -3117,6 +3130,26 @@ public final class ChangelogPreparation {
         private final Map<Long, Published> ordered = new LinkedHashMap<>();
         private ChangelogSourceWindow end;
         private int legs;
+        private int arrivals;
+
+        // The original forward read proved the previous cursor split no transaction.
+        // Require the independent private page to contain exactly that ordered suffix.
+        private boolean matchesTail(ChangelogSourceWindow.Batch page) {
+            if (!page.getNext().isComplete() || !end.getAfter().equals(page.getNext().getAfter())
+                    || page.getOrdered().size() != arrivals) {
+                return false;
+            }
+            var expected = ordered.entrySet().iterator();
+            Iterators.advance(expected, ordered.size() - arrivals);
+            for (var entry : page.getOrdered().entrySet()) {
+                var prior = expected.next();
+                if (!entry.getKey().equals(prior.getKey())
+                        || !ChangelogInspection.sameSource(prior.getValue(), entry.getValue())) {
+                    return false;
+                }
+            }
+            return true;
+        }
 
         // A final page of a longer walk is not independently sufficient. Require
         // the original boundary, every ordered source and every inspected replica.
@@ -3236,7 +3269,6 @@ public final class ChangelogPreparation {
             result.end = ChangelogSourceWindow.freeze(job, frozenVersions, upper, frozen.getLowerBound());
             Map<Long, Long> through = new HashMap<>(frozenVersions);
             long last = frozen.getLowerBound() - 1;
-            int arrivals = 0;
             while (!result.end.isComplete()) {
                 // These are private forward reads. A writer between pages may use the remaining
                 // local read budget, shared with the replica checks. Never retry readWindow,
@@ -3281,10 +3313,10 @@ public final class ChangelogPreparation {
                         }
                         through.put(leg.getKey(), leg.getValue());
                     }
-                    if (scheduled && (arrived || arrivals > 0)) {
+                    if (scheduled && (arrived || result.arrivals > 0)) {
                         return null;
                     }
-                    if (arrived && ++arrivals > PAGE_SIZE) {
+                    if (arrived && ++result.arrivals > PAGE_SIZE) {
                         return null;
                     }
                 }
