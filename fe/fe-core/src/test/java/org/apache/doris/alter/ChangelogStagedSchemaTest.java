@@ -13967,6 +13967,85 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void shortenedContinuationRetryKeepsFifteenTransactionsBeforeTheLostReplica() throws Exception {
+        EventPass pass = stalledVisibleContinuation();
+        pass.run(15);
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(32, pass.calls.size());
+        Assertions.assertEquals(Map.of(4L, 58L, 5L, 51L), saved.cursor.getAfter());
+        Assertions.assertEquals(Map.of(4L, 65L, 5L, 51L), saved.cursor.getUpper());
+        Assertions.assertNull(saved.prepareActivation());
+        Assertions.assertNull(saved.activation);
+        pass.loseReplyAt = 0;
+        pass.run(6);
+        Assertions.assertEquals(517L, pass.calls.get(0).getEventTso());
+        Assertions.assertEquals(12, pass.calls.size());
+        pass.manifests.put(1065L, pass.published(1065, Map.of(4L, 65L), 523));
+        pass.table.getPartition(4).setVisibleVersionAndTime(65, 123480);
+        pass.run(1);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.loseReplyAt = 36;
+        pass.run(0);
+        Assertions.assertEquals(36, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.loseReplyAt = 0;
+        pass.run(0);
+        Assertions.assertEquals(100, pass.reads);
+        Assertions.assertEquals(50, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void shortenedContinuationRetryDoesNotFollowALaterCommit() throws Exception {
+        EventPass pass = stalledVisibleContinuation();
+        commitBase(pass.table, 4, 66);
+        pass.loseReplyAt = 6;
+        pass.run(2);
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(6, pass.calls.size());
+        Assertions.assertEquals(Map.of(4L, 45L, 5L, 51L), saved.cursor.getAfter());
+        Assertions.assertEquals(Map.of(4L, 65L, 5L, 51L), saved.cursor.getUpper());
+        Assertions.assertNull(saved.activation);
+    }
+
+    @Test
+    void shortenedContinuationRetryCannotKeepASingleReplica() throws Exception {
+        EventPass pass = stalledVisibleContinuation();
+        pass.loseReplyAt = 2;
+        pass.run(0);
+        Assertions.assertEquals(2, pass.calls.size());
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), saved.cursor.getAfter());
+        Assertions.assertNull(saved.activation);
+    }
+
+    @Test
+    void shortenedContinuationRetryCannotKeepAReplacedSource() throws Exception {
+        EventPass pass = stalledVisibleContinuation();
+        pass.change = reply -> {
+            if (pass.calls.size() == 31) {
+                pass.manifests.put(1044L, pass.published(1044, Map.of(4L, 44L), 499));
+            }
+        };
+        pass.run(0);
+        Assertions.assertEquals(32, pass.calls.size());
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), saved.cursor.getAfter());
+        Assertions.assertNull(saved.activation);
+    }
+
+    private EventPass stalledVisibleContinuation() throws Exception {
+        EventPass pass = shortenedContinuation();
+        pass.loseReplyAt = 32;
+        pass.run(0);
+        Assertions.assertEquals(32, pass.calls.size());
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), saved.cursor.getAfter());
+        Assertions.assertNull(saved.activation);
+        return pass;
+    }
+
+    @Test
     void shortenedContinuationKeepsOnlyTheCheckedGroupAfterALostReply() throws Exception {
         EventPass pass = shortenedContinuation();
         pass.loseReplyAt = 34;
