@@ -14351,6 +14351,89 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void retryOfPrivatePrefixInspectsOnlyTheOutstandingTransaction() throws Exception {
+        EventPass pass = missingContinuationPrefix();
+        pass.rejectPrefix = false;
+        pass.run(1);
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertEquals(2, pass.reads, "unexpected rolling scan after a missed prefix");
+        Assertions.assertEquals(2, pass.calls.size());
+        Assertions.assertEquals(502L, pass.calls.get(0).getEventTso());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+        // The private retry did not observe the earlier sources. The full pass must.
+        pass.firstRead = reply -> {
+            if (reply.getObserved().getPlan().getWriteTxnId() == 73) {
+                reply.getObserved().getPlan().setJobId(-1);
+            }
+        };
+        pass.run(0);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.firstRead = reply -> {};
+        pass.run(0);
+        Assertions.assertEquals(16, pass.reads);
+        Assertions.assertEquals(8, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void repeatedPrefixLossDoesNotRescanHistoryOrAdvanceTheCursor() throws Exception {
+        EventPass pass = missingContinuationPrefix();
+        var saved = pass.recovery.lastObservation(pass.job);
+        pass.run(0);
+        var missed = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertEquals(0, pass.reads, "unexpected rolling scan after a missed prefix");
+        Assertions.assertEquals(1, missed.acknowledged);
+        Assertions.assertSame(saved.cursor, missed.cursor);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        Assertions.assertNull(missed.prepareActivation());
+        pass.rejectPrefix = false;
+        pass.loseReplyAt = 2;
+        pass.run(0);
+        Assertions.assertEquals(2, pass.prefixes);
+        Assertions.assertEquals(2, pass.calls.size());
+        Assertions.assertEquals(2, pass.reads);
+        Assertions.assertSame(saved.cursor, pass.recovery.lastObservation(pass.job).cursor);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    private EventPass missingContinuationPrefix() throws Exception {
+        EventPass pass = new EventPass();
+        commitBase(pass.table, 4, 44);
+        pass.run(2);
+        var saved = pass.recovery.lastObservation(pass.job);
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        pass.manifests.put(1172L, pass.published(1172, Map.of(4L, 44L), 502));
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.copyOf(pass.manifests));
+        pass.table.getPartition(4).setVisibleVersionAndTime(44, 123470);
+        pass.rejectPrefix = true;
+        pass.run(0);
+        var missed = pass.recovery.lastObservation(pass.job);
+        Assertions.assertSame(saved.cursor, missed.cursor);
+        Assertions.assertEquals(2, missed.requested);
+        Assertions.assertEquals(1, missed.acknowledged);
+        Assertions.assertTrue(pass.calls.isEmpty());
+        Assertions.assertNull(missed.activation);
+        return pass;
+    }
+
+    @Test
+    void initialPrefixLossStillInspectsTheRollingSample() throws Exception {
+        EventPass pass = new EventPass();
+        pass.rejectPrefix = true;
+        for (int visit = 0; visit < 2; visit++) {
+            pass.run(0);
+            var missed = pass.recovery.lastObservation(pass.job);
+            Assertions.assertEquals(6, missed.publishedSources);
+            Assertions.assertEquals(6, pass.reads);
+            Assertions.assertEquals(1, missed.acknowledged);
+            Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), missed.cursor.getAfter());
+            Assertions.assertTrue(pass.calls.isEmpty());
+            Assertions.assertNull(missed.activation);
+        }
+    }
+
+    @Test
     void shortContinuationInspectsOnlyTheNewTransactionUntilFinalVerification() throws Exception {
         verifyShortContinuation(false);
     }

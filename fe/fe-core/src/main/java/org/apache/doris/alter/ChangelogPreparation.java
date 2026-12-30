@@ -2662,7 +2662,13 @@ public final class ChangelogPreparation {
                                 - frozenVersions.get(entry.getKey()) > Verification.PAGE_SIZE);
         boolean privatePlacement = privatePage || (verification == null && !cursor.isComplete()
                 && (continuation || longVisibleHead));
-        boolean inspectHistory = !chunked && !deferHistory && !privatePlacement;
+        // After a missed prefix, this continuation still cannot certify the head. Request
+        // every prefix again, but do not replay the rolling sample before the new attempts.
+        // A deferred head with no attempts and the final full verification still inspect it.
+        boolean retryPrivatePrefix = verification == null && !cursor.isComplete()
+                && prior != null && prior.cursor == cursor && prior.requested > prior.acknowledged
+                && !prior.pinned.isEmpty() && !cursor.getAfter().equals(frozenVersions);
+        boolean inspectHistory = !chunked && !deferHistory && !privatePlacement && !retryPrivatePrefix;
         // Keep the full manifest for CommitCut. Count only receipts after the
         // frozen prefix for completePage, including on the first quiet pass.
         Map<Long, Published> inspections = manifest;
