@@ -42,6 +42,7 @@ import java.util.function.LongUnaryOperator;
  */
 public final class ChangelogSourceWindow {
     private static final int PAGE_SIZE = 128;
+    private static final int PENDING_SAMPLE_LIMIT = PAGE_SIZE * 32;
 
     private final ChangelogSwitchInfo job;
     private final Map<Long, Long> after;
@@ -896,7 +897,9 @@ public final class ChangelogSourceWindow {
     private Map<Long, List<Predecessor>> predecessors(Index index, Map<Long, TransactionState> retained)
             throws AnalysisException {
         Map<Long, Long> through = new HashMap<>();
-        int remaining = PAGE_SIZE;
+        // A single commit may touch several partitions. Bound the work of locating
+        // each leg independently of the page limit on distinct transactions.
+        int remaining = PENDING_SAMPLE_LIMIT;
         for (var e : after.entrySet()) {
             long id = e.getKey();
             long end = e.getValue();
@@ -915,7 +918,8 @@ public final class ChangelogSourceWindow {
         }
         // Sample retained states once for the whole page, even for a multi-partition sink.
         Map<Key, Predecessor> receipts = new HashMap<>();
-        int budget = PAGE_SIZE * 32;
+        int budget = PENDING_SAMPLE_LIMIT;
+        Set<Long> commits = new HashSet<>();
         for (var entry : retained.entrySet()) {
             if (--budget < 0) {
                 throw new AnalysisException("Pending native observation exceeded its bounded sample");
@@ -943,6 +947,9 @@ public final class ChangelogSourceWindow {
                         || tso <= lastTso || tso > TSOTimestamp.MAX_REAL_TSO || retained.get(txn) != state
                         || receipts.putIfAbsent(key, new Predecessor(txn, tso, state)) != null) {
                     throw new AnalysisException("Incomplete or ambiguous native predecessor");
+                }
+                if (commits.add(txn) && commits.size() > PAGE_SIZE) {
+                    throw new AnalysisException("Too many pending native commits");
                 }
             }
         }

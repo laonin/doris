@@ -5727,6 +5727,21 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void pendingInspectionCountsCommitsInsteadOfPartitionLegs() throws Exception {
+        checkMappedPrefix("complete", 65);
+    }
+
+    @Test
+    void pendingInspectionIncludesDelayedCommitAtEndOfPage() throws Exception {
+        checkMappedPrefix("complete", 127);
+    }
+
+    @Test
+    void pendingInspectionStillRejectsALateMissingCommitAcrossPartitions() throws Exception {
+        checkMappedPrefix("lateGap", 127);
+    }
+
+    @Test
     void pendingInspectionNeverSkipsAStagedSourceOutsideThePage() throws Exception {
         checkMappedPrefix("limit", 128);
     }
@@ -5736,7 +5751,7 @@ class ChangelogStagedSchemaTest {
         pass.declined = true;
         pass.acknowledge = true;
         for (int pos = count; pos >= 1; pos--) {
-            if (pos == 2 && mode.equals("missing")) {
+            if ((pos == 2 && mode.equals("missing")) || (pos == 65 && mode.equals("lateGap"))) {
                 continue;
             }
             int copies = pos == 2 && mode.equals("duplicate") ? 2 : 1;
