@@ -1450,7 +1450,7 @@ Status TxnManager::install_published_changelog_events(const PStagedChangelogWrit
 // Base-only history scans repeatedly inspect different rowsets against the same
 // large private tablet header. Reuse only an immutable protobuf decode of those
 // exact bytes. No transaction, placement, source, or authorization is cached.
-// Only the history scan populates the slots. A private duplicate may look
+// Only the history scan populates the slots. Private inspection may look
 // up an exact match. The write path, replay and activation never populate them.
 static std::shared_ptr<const TabletMetaPB> read_history_header(int64_t id, const std::string& bytes,
                                                                bool lookup_only = false) {
@@ -1502,6 +1502,26 @@ static std::shared_ptr<const TabletMetaPB> read_history_header(int64_t id, const
         }
     }
     return {image, header};
+}
+
+// Reuse only a byte-for-byte match from the same private tablet. A possible
+// duplicate may borrow the image; an append needs its own mutable copy. The
+// locked read below still validates the exact bytes and the entire prefix.
+static std::shared_ptr<const TabletMetaPB> private_history_header(
+        int64_t id, int64_t version, std::string* bytes, TabletMetaPB* local,
+        std::string* encoded, std::shared_ptr<const TabletMetaPB>* observed) {
+    auto history = read_history_header(id, *bytes, true);
+    if (!history) {
+        return {};
+    }
+    if (history->rs_metas_size() > 0 &&
+        history->rs_metas(history->rs_metas_size() - 1).end_version() >= version) {
+        *observed = history;
+    } else {
+        local->CopyFrom(*history);
+    }
+    *encoded = std::move(*bytes);
+    return history;
 }
 
 Status TxnManager::_inspect_staged_write(
@@ -1644,16 +1664,8 @@ Status TxnManager::_inspect_staged_write(
     } else if (private_header && !draft && pinned && order && !handoff && !installed &&
                !pending_manifest && !verify_pending_lsns && values[1].size() >= 64 * 1024 &&
                values[1].size() <= 2 * 1024 * 1024) {
-        // Only an already covered version can be a duplicate. An unsorted last
-        // entry may miss this optimization, never authorize an event.
-        history = read_history_header(pair.companion_tablet_id(), values[1], true);
-        if (history && history->rs_metas_size() > 0 &&
-            history->rs_metas(history->rs_metas_size() - 1).end_version() >= version) {
-            private_header->observed = history;
-            private_header->encoded = std::move(values[1]);
-        } else {
-            history.reset();
-        }
+        history = private_history_header(pair.companion_tablet_id(), version, &values[1], &local,
+                                         &private_header->encoded, &private_header->observed);
     }
     if (!history && !(private_header ? decode_staged_header(std::move(values[1]), &local,
                                                              &private_header->encoded)
