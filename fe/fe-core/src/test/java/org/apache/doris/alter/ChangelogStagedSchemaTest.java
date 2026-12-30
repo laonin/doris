@@ -10537,7 +10537,41 @@ class ChangelogStagedSchemaTest {
         firstPublication(ChangelogWritePlan.Status.MAY_JOIN, "stale");
     }
 
+    @Test
+    void sameFirstCollectorMayPublishAfterTheEmptyReverseRead() throws Exception {
+        firstPublication(ChangelogWritePlan.Status.COLLECTING, "visible", true);
+    }
+
+    @Test
+    void sameFirstJoiningWriterMayPublishAfterTheEmptyReverseRead() throws Exception {
+        firstPublication(ChangelogWritePlan.Status.MAY_JOIN, "visible", true);
+    }
+
+    @Test
+    void sameFirstCollectorCannotSkipTheLastEventReceipt() throws Exception {
+        firstPublication(ChangelogWritePlan.Status.COLLECTING, "lost", true);
+    }
+
+    @Test
+    void sameFirstCollectorCannotAuthorizeAnUnchangedOrPartialRange() throws Exception {
+        for (String mode : List.of("unchanged", "empty", "partial")) {
+            firstPublication(ChangelogWritePlan.Status.COLLECTING, mode, true);
+        }
+    }
+
+    @Test
+    void sameFirstJoiningWriterCannotCrossAnIdentityChange() throws Exception {
+        for (String mode : List.of("stale", "leader", "restart")) {
+            firstPublication(ChangelogWritePlan.Status.MAY_JOIN, mode, true);
+        }
+    }
+
     private void firstPublication(ChangelogWritePlan.Status state, String mode) throws Exception {
+        firstPublication(state, mode, false);
+    }
+
+    private void firstPublication(ChangelogWritePlan.Status state, String mode, boolean presentAtCut)
+            throws Exception {
         var next = Mockito.mock(ChangelogWritePlan.CommitCheck.class);
         EventPass pass = firstArrival(true, !mode.equals("partial"), next);
         var manager = pass.env.getGlobalTransactionMgr();
@@ -10549,9 +10583,16 @@ class ChangelogStagedSchemaTest {
         long epoch = pass.env.getEpoch();
         pass.duringQuietCheck = () -> joined.set(true);
         pass.loseReplyAt = mode.equals("lost") ? 4 : 0;
-        Mockito.doAnswer(call -> joined.get() ? ChangelogWritePlan.CommitStatus.CHANGED
-                : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED)
-                .when(manager).recheckChangelogCommits(pass.table, pass.check);
+        if (presentAtCut) {
+            Mockito.when(pass.check.getPendingWrites()).thenReturn(Map.of(1172L, state));
+            Mockito.doAnswer(call -> probes.get() >= 3 && !mode.equals("unchanged")
+                    ? ChangelogWritePlan.CommitStatus.CHANGED : ChangelogWritePlan.CommitStatus.PENDING_WRITES)
+                    .when(manager).recheckChangelogCommits(pass.table, pass.check);
+        } else {
+            Mockito.doAnswer(call -> joined.get() ? ChangelogWritePlan.CommitStatus.CHANGED
+                    : ChangelogWritePlan.CommitStatus.BE_UNVERIFIED)
+                    .when(manager).recheckChangelogCommits(pass.table, pass.check);
+        }
         Mockito.when(manager.recheckChangelogCommits(pass.table, pending)).thenAnswer(call -> {
             long count = probes.incrementAndGet();
             Assertions.assertTrue(count <= 8);

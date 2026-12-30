@@ -2770,7 +2770,11 @@ public final class ChangelogPreparation {
         } else if (quiet && candidate && requested == acknowledged
                 && requested == job.getPlacement().getPairs().size()
                 && endpoints.keySet().equals(job.getPlacement().getPairs().keySet())
-                && (status == CommitStatus.CHANGED || (!advanced && mayOrder(status, check, sealed)))) {
+                && (status == CommitStatus.CHANGED || (!advanced && (mayOrder(status, check, sealed)
+                        || (status == CommitStatus.PENDING_WRITES && !inspectSealed
+                                && Verification.hasCollector(check)))))) {
+            // A collector still present at the reverse read may publish within the
+            // same private budget. It cannot pass mayOrder or certify the empty cut.
             // A commit can become visible during the first prefix RPC. Acknowledge only
             // the frozen range here. Any later version needs independent event receipts.
             CommitCut head = status == CommitStatus.CHANGED
@@ -3459,15 +3463,22 @@ public final class ChangelogPreparation {
             return true;
         }
 
-        // The first full scan can also end just before publication. Only follow a nonempty,
-        // visible prefix with the same sealed dependencies. Neither sample certifies a cut.
+        // The first full scan can end just before publication, including when the
+        // collector already existed at the empty cut. That cut was independently
+        // reread before extend(). Only a changed generation and a fully verified
+        // visible tail can supply evidence. Never wait for a writer under a lock.
         private boolean canFollowFirstScan(CommitCheck original, CommitCheck fresh) {
             var sealed = original.getPrecommitted();
             // A complete first page has no scheduling cut to retain. It still covers
             // the entire visible range and must pass the same independent tail checks.
-            return !ordered.isEmpty() && end.isComplete() && delayedCursor == null
+            return end.isComplete() && delayedCursor == null
                     && original.getProbes().keySet().equals(sealed) && fresh.getProbes().keySet().equals(sealed)
                     && sealed.stream().allMatch(id -> sameProbe(original, fresh, id));
+        }
+
+        private static boolean hasCollector(CommitCheck check) {
+            var pending = check.getPendingWrites();
+            return pending.containsValue(Status.COLLECTING) || pending.containsValue(Status.MAY_JOIN);
         }
 
         private static boolean samePendingTail(CommitCheck original, CommitCheck fresh, boolean delayed) {
@@ -3478,7 +3489,7 @@ public final class ChangelogPreparation {
                 return false;
             }
             if (!delayed) {
-                return pending.containsValue(Status.COLLECTING) || pending.containsValue(Status.MAY_JOIN);
+                return hasCollector(original);
             }
             // A visible extension can end just before an assigned version. Only follow
             // the same committed writers. A precommit by itself has no assigned version.
@@ -3651,8 +3662,7 @@ public final class ChangelogPreparation {
                 // Give it the same bounded publication check as a nonempty prefix.
                 // An empty range still cannot follow an unrelated delayed commit.
                 if (canYield && interrupted == null && (delayed ? !ordered.isEmpty()
-                        : fresh.getPendingWrites().containsValue(Status.COLLECTING)
-                                || fresh.getPendingWrites().containsValue(Status.MAY_JOIN))) {
+                        : hasCollector(fresh))) {
                     if (publicationChanged(env, table, job, epoch, fresh, tailReads)) {
                         observed.publicationReads = tailReads;
                     }
