@@ -2885,7 +2885,10 @@ public final class ChangelogPreparation {
                 boolean stalledShortPage = cursor != readable && prior != null && cursor == prior.cursor
                         && (continuation || cursor.getAfter().equals(frozenVersions)) && prior.derivedTransactions == 0
                         && prior.requested > 0 && prior.requested == prior.acknowledged;
-                boolean segmented = (cursor == readable || continuation || stalledShortPage)
+                // A pending tail can shorten a first page that cannot certify even
+                // the visible head. Preserve complete groups only after the same
+                // independent reread used for a private continuation.
+                boolean segmented = (cursor == readable || privatePlacement || stalledShortPage)
                         && page.getOrdered().size() > 1;
                 // A short, interrupted private group can stall again on the next transaction.
                 // Keep using single transactions for scheduling only. Recheck every receipt.

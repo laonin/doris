@@ -14145,6 +14145,83 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void privateFirstPageKeepsAWholeGroupBeforeALostReply() throws Exception {
+        EventPass pass = pendingAfterVisibleHead(170);
+        pass.loseReplyAt = 36;
+        pass.run(16);
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(36, pass.calls.size());
+        Assertions.assertEquals(Map.of(4L, 57L, 5L, 51L), saved.cursor.getAfter());
+        Assertions.assertEquals(Map.of(4L, 172L, 5L, 51L), saved.cursor.getUpper());
+        Assertions.assertNull(saved.prepareActivation());
+        pass.loseReplyAt = 0;
+        pass.run(113);
+        Assertions.assertEquals(516L, pass.calls.get(0).getEventTso());
+        Assertions.assertEquals(226, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        for (long version = 171; version <= 172; version++) {
+            long txn = version + 1000;
+            pass.manifests.put(txn, pass.published(txn, Map.of(4L, version), version + 458));
+        }
+        pass.table.getPartition(4).setVisibleVersionAndTime(172, 123480);
+        pass.run(2);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.loseReplyAt = 264;
+        pass.run(0);
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.loseReplyAt = 0;
+        pass.run(0);
+        Assertions.assertEquals(528, pass.reads);
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void privateFirstPageRetainsBothGroupsAtTheOriginalUpperBound() throws Exception {
+        EventPass pass = pendingAfterVisibleHead(171);
+        pass.loseReplyAt = 68;
+        pass.change = reply -> {
+            if (pass.calls.size() == 67) {
+                commitBase(pass.table, 4, 173);
+            }
+        };
+        pass.run(32);
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(68, pass.calls.size());
+        Assertions.assertEquals(Map.of(4L, 73L, 5L, 51L), saved.cursor.getAfter());
+        Assertions.assertEquals(Map.of(4L, 172L, 5L, 51L), saved.cursor.getUpper());
+        Assertions.assertNull(saved.activation);
+    }
+
+    @Test
+    void privateFirstPageRejectsAnIncompleteFirstGroup() throws Exception {
+        EventPass pass = pendingAfterVisibleHead(170);
+        pass.loseReplyAt = 34;
+        pass.run(0);
+        Assertions.assertEquals(34, pass.calls.size());
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), saved.cursor.getAfter());
+        Assertions.assertNull(saved.activation);
+    }
+
+    @Test
+    void privateFirstPageRechecksTheFirstSourceBeforeSavingAGroup() throws Exception {
+        EventPass pass = pendingAfterVisibleHead(171);
+        pass.loseReplyAt = 36;
+        pass.change = reply -> {
+            if (pass.calls.size() == 35) {
+                pass.manifests.remove(73L);
+            }
+        };
+        pass.run(0);
+        Assertions.assertEquals(36, pass.calls.size());
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), saved.cursor.getAfter());
+        Assertions.assertNull(saved.activation);
+    }
+
+    @Test
     void pendingTailAfterTwoVisiblePagesDoesNotDuplicateTheRollingScan() throws Exception {
         EventPass pass = pendingAfterVisibleHead(170);
         pass.run(128);
