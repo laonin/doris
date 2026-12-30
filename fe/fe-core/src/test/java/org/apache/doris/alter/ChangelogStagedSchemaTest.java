@@ -4886,6 +4886,16 @@ class ChangelogStagedSchemaTest {
         interruptPostRpcSample(1, "admission");
     }
 
+    @Test
+    void postRpcQueueFollowsNewTailAfterFirstPartition() throws Exception {
+        interruptPostRpcSample(1, "advance");
+    }
+
+    @Test
+    void postRpcQueueBeforeLastUnlockStillNeedsEveryReplica() throws Exception {
+        interruptPostRpcSample(2, "advanceLost");
+    }
+
     private void interruptPostRpcSample(int at, String mode) throws Exception {
         EventPass pass;
         boolean unfinished = mode.equals("unfinished");
@@ -4949,6 +4959,10 @@ class ChangelogStagedSchemaTest {
         }
         Assertions.assertSame(previous, saved, "queued writer erased prior position after prefix RPCs");
         Assertions.assertNull(saved.prepareActivation());
+        if (mode.equals("advance") || mode.equals("advanceLost")) {
+            verifyTailAfterYield(pass, saved, mode.equals("advanceLost"));
+            return;
+        }
         pass.starts.clear();
         if (unfinished) {
             pass.run(2);
@@ -10411,6 +10425,11 @@ class ChangelogStagedSchemaTest {
             return;
         }
 
+        verifyTailAfterYield(pass, saved, mode.equals("lose"));
+    }
+
+    private void verifyTailAfterYield(EventPass pass, ChangelogPreparation.CatchUpPass saved, boolean lose)
+            throws Exception {
         commitBase(pass.table, 5, 52);
         pass.table.getPartition(5).setVisibleVersionAndTime(52, 123472);
         pass.manifests.put(74L, pass.published(74, Map.of(5L, 52L), 502));
@@ -10427,11 +10446,11 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(1, caughtUp.derivedTransactions);
         Assertions.assertEquals(Map.of(4L, 43L, 5L, 52L), caughtUp.cursor.getAfter());
         Assertions.assertNull(caughtUp.prepareActivation());
-        pass.loseReplyAt = mode.equals("lose") ? 8 : 0;
+        pass.loseReplyAt = lose ? 8 : 0;
         pass.run(0);
         Assertions.assertEquals(8, pass.calls.size());
         Assertions.assertEquals(16, pass.reads);
-        Assertions.assertEquals(mode.equals("lose"),
+        Assertions.assertEquals(lose,
                 pass.recovery.lastObservation(pass.job).prepareActivation() == null);
     }
 

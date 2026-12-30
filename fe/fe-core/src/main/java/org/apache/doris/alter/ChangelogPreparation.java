@@ -495,7 +495,20 @@ public final class ChangelogPreparation {
         // Preserve only a private position from this exact intent. Returning the same
         // object also stops this visit from immediately retrying a page that yielded.
         private static CatchUpPass deferredPage(Env env, long epoch, ChangelogSwitchInfo job, CatchUpPass prior) {
-            return prior != null && prior.job == job && canRetainPosition(env, epoch, job, prior) ? prior : null;
+            return deferredPage(env, epoch, job, prior, false);
+        }
+
+        private static CatchUpPass deferredPage(Env env, long epoch, ChangelogSwitchInfo job, CatchUpPass prior,
+                boolean verifyingHistory) {
+            if (prior == null || prior.job != job || !canRetainPosition(env, epoch, job, prior)) {
+                return null;
+            }
+            // A failed lock probe and a writer queued during the partition walk both
+            // interrupt verification. Only schedule the new tail if the head advances.
+            if (verifyingHistory) {
+                prior.verificationYielded = true;
+            }
+            return prior;
         }
 
         private static boolean emptyRefresh(CatchUpPass pass) {
@@ -2464,13 +2477,7 @@ public final class ChangelogPreparation {
 
         CatchUpPass deferred(Env env, long epoch, ChangelogSwitchInfo job, CatchUpPass prior,
                 boolean verifyingHistory) {
-            CatchUpPass retained = yielded ? Recovery.deferredPage(env, epoch, job, prior) : null;
-            if (retained != null && verifyingHistory) {
-                // Source inspection and derivation belong to the same verification.
-                // Keep only the old position and fully recheck an unchanged range.
-                retained.verificationYielded = true;
-            }
-            return retained;
+            return yielded ? Recovery.deferredPage(env, epoch, job, prior, verifyingHistory) : null;
         }
 
         boolean sample(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch, CommitCheck check) {
@@ -2739,7 +2746,7 @@ public final class ChangelogPreparation {
             // A queued writer interrupted a partition walk. Discard all responses from
             // this pass, even if the writer has already left. Recheck only the old
             // position's endpoint pins and only after releasing the table lock.
-            return Recovery.deferredPage(env, epoch, job, prior);
+            return Recovery.deferredPage(env, epoch, job, prior, verification != null);
         }
         boolean advanced = false;
         for (Map.Entry<Long, CatchUpTarget> entry : sample.entrySet()) {
