@@ -2800,7 +2800,9 @@ public final class ChangelogPreparation {
                 }
             }
             if (!reads.current(env, table, job, epoch)) {
-                return reads.deferred(env, epoch, job, prior, ready == null);
+                // Even the last derivation reply precedes the reverse source check.
+                // A writer here interrupted verification regardless of the reply.
+                return reads.deferred(env, epoch, job, prior, true);
             }
         } else if (quiet && candidate && requested == acknowledged
                 && requested == job.getPlacement().getPairs().size()

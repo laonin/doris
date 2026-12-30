@@ -10461,11 +10461,40 @@ class ChangelogStagedSchemaTest {
         retryAfterBusyFullScan("restart", true);
     }
 
+    @Test
+    void writerOnLastDerivationFollowsOnlyANewTail() throws Exception {
+        retryAfterBusyFullScan("advance", false, 6);
+    }
+
+    @Test
+    void writerOnLastDerivationStillNeedsNewReceipts() throws Exception {
+        retryAfterBusyFullScan("lose", false, 6);
+    }
+
+    @Test
+    void writerOnLastDerivationRechecksAnUnchangedRange() throws Exception {
+        retryAfterBusyFullScan("same", false, 6);
+    }
+
+    @Test
+    void writerOnLastDerivationCannotCrossAnElection() throws Exception {
+        retryAfterBusyFullScan("leader", false, 6);
+    }
+
+    @Test
+    void writerOnLastDerivationCannotKeepAStaleEndpoint() throws Exception {
+        retryAfterBusyFullScan("restart", false, 6);
+    }
+
     private void retryAfterBusyFullScan(String mode) throws Exception {
         retryAfterBusyFullScan(mode, false);
     }
 
     private void retryAfterBusyFullScan(String mode, boolean duringInspection) throws Exception {
+        retryAfterBusyFullScan(mode, duringInspection, 4);
+    }
+
+    private void retryAfterBusyFullScan(String mode, boolean duringInspection, int replyNumber) throws Exception {
         EventPass pass = completedPrivateRange();
         var previous = pass.recovery.lastObservation(pass.job);
         long epoch = pass.env.getEpoch();
@@ -10487,13 +10516,13 @@ class ChangelogStagedSchemaTest {
                 pass.firstRead = reply -> interrupt.run();
             } else {
                 pass.change = reply -> {
-                    if (pass.calls.size() == 4) {
+                    if (pass.calls.size() == replyNumber) {
                         interrupt.run();
                     }
                 };
             }
             pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
-            Assertions.assertEquals(duringInspection ? 0 : 4, pass.calls.size());
+            Assertions.assertEquals(duringInspection ? 0 : replyNumber, pass.calls.size());
             if (duringInspection) {
                 Assertions.assertEquals(1, pass.reads);
                 Assertions.assertEquals(0, pass.prefixes);
