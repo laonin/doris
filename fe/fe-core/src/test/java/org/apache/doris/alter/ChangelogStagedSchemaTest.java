@@ -10715,6 +10715,55 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void preparedRecoveryDefersUntilPathReport() throws Exception {
+        checkPendingReplicaReport(true, false);
+    }
+
+    @Test
+    void preparedRecoveryDefersUntilSchemaReport() throws Exception {
+        checkPendingReplicaReport(false, true);
+    }
+
+    @Test
+    void preparedRecoveryRechecksPlacementAfterBothReports() throws Exception {
+        checkPendingReplicaReport(true, true);
+    }
+
+    private void checkPendingReplicaReport(boolean missingPath, boolean missingSchema) throws Exception {
+        QuietPass quiet = new QuietPass();
+        var job = quiet.observe().job;
+        var replica = quiet.table.getPartition(4).getBaseIndex().getTablet(104).getReplicaByBackendId(9);
+        long path = replica.getPathHash();
+        int hash = replica.getSchemaHash();
+        int journalSize = quiet.journal.size();
+        if (missingPath) {
+            replica.setPathHash(-1);
+        }
+        if (missingSchema) {
+            replica.setSchemaHash(-1);
+        }
+        quiet.replies.clear();
+        for (int visit = 0; visit < 2; visit++) {
+            var pass = Assertions.assertDoesNotThrow(() -> ChangelogPreparation.resume(
+                    quiet.env, quiet.table, quiet), "missing report must not cancel the frozen cut");
+            Assertions.assertTrue(pass == null || pass.activation == null);
+            Assertions.assertTrue(quiet.replies.isEmpty());
+            Assertions.assertSame(job, quiet.table.getChangelogSwitchIntent());
+            Assertions.assertEquals(journalSize, quiet.journal.size());
+            Assertions.assertFalse(quiet.table.hasChangelog());
+            if (missingPath && missingSchema) {
+                replica.setPathHash(path);
+            }
+        }
+        replica.setPathHash(path);
+        replica.setSchemaHash(hash);
+        var fresh = quiet.observe();
+        Assertions.assertSame(job, fresh.job);
+        Assertions.assertEquals(job.getPlacement().getPairs().keySet(), quiet.replies.keySet());
+        Assertions.assertNotNull(fresh.activation);
+    }
+
+    @Test
     void collectingWriterFinishingDuringDerivationNeedsIndependentTailReceipts() throws Exception {
         EventPass pass = singlePageWithConcurrentCommit(true);
         collectingWriter(pass);

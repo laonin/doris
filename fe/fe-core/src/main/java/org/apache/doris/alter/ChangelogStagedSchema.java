@@ -370,6 +370,14 @@ public final class ChangelogStagedSchema {
         }
     }
 
+    private boolean pendingReport(Replica replica, ReplicaPair saved) {
+        long path = replica.getPathHash();
+        return (path == -1 || replica.getSchemaHash() == -1)
+                && (path == -1 || path == saved.getPathHash())
+                && replicaReady(replica, partitionVersions.get(saved.getPartitionId()), saved.getReplicaId(),
+                        true, path);
+    }
+
     private long verifiedReplicaPath(Replica replica, long start, long replicaId, boolean replay)
             throws AnalysisException {
         // Reports can update the path independently of the table lock. Freeze the value checked here.
@@ -715,6 +723,14 @@ public final class ChangelogStagedSchema {
                         companion = saved.getCompanionId();
                     }
                     replicaId = saved.getReplicaId();
+                    // Local replicas lose report-only fields on FE replay. A missing
+                    // value cannot prove a move or authorize a request to the old disk.
+                    // Defer this live pass and recapture every partition after the report.
+                    if (yieldToWriters && !scan.replay && job.getState() == ChangelogSwitchInfo.State.PREPARED
+                            && saved.getPartitionId() == partitionId && saved.getBaseTabletId() == base.getId()
+                            && saved.getBackendId() == be && pendingReport(replica, saved)) {
+                        return null;
+                    }
                 } else {
                     if (companion == 0) {
                         companion = reservedIds.getAsLong();
