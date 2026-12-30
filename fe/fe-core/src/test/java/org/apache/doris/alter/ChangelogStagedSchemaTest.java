@@ -9466,8 +9466,38 @@ class ChangelogStagedSchemaTest {
         contendOnPostPrefixPartition(0, false, false, true);
     }
 
+    @Test
+    void resampledPrivatePageRetriesBeforeReadingItsFirstPartition() throws Exception {
+        contendOnPostPrefixPartition(0, true, false, false, true);
+    }
+
+    @Test
+    void resampledPrivatePageDoesNotRepeatItsFirstPartition() throws Exception {
+        contendOnPostPrefixPartition(1, true, false, false, true);
+    }
+
+    @Test
+    void resampledPrivatePageKeepsOnlyThePriorPositionOnExhaustion() throws Exception {
+        contendOnPostPrefixPartition(1, false, false, false, true);
+    }
+
+    @Test
+    void resampledPrivatePageDropsThePositionOnElection() throws Exception {
+        contendOnPostPrefixPartition(0, false, true, false, true);
+    }
+
+    @Test
+    void resampledPrivatePageDropsThePositionOnReplicaMove() throws Exception {
+        contendOnPostPrefixPartition(1, false, false, true, true);
+    }
+
     private void contendOnPostPrefixPartition(int partition, boolean brief, boolean stepDown, boolean moved)
             throws Exception {
+        contendOnPostPrefixPartition(partition, brief, stepDown, moved, false);
+    }
+
+    private void contendOnPostPrefixPartition(int partition, boolean brief, boolean stepDown, boolean moved,
+            boolean afterSample) throws Exception {
         var table = Mockito.spy(existingTable());
         EventPass pass = new EventPass(List.of(), false, false, table);
         populateTwoPages(pass);
@@ -9480,11 +9510,15 @@ class ChangelogStagedSchemaTest {
         pass.reads = 0;
         AtomicLong probes = new AtomicLong();
         AtomicLong misses = new AtomicLong();
-        // After two prefix replies the first probe checks the intent. The next
-        // two acquire the partitions in the rolling placement scan.
+        // Count only placement probes. Each of the two walks starts at the first
+        // partition, with a fresh commit sample separating them.
+        long target = (afterSample ? 2 : 0) + partition;
         Mockito.doAnswer(call -> {
-            if (pass.prefixes == 2 && probes.getAndIncrement() >= 1 + partition
-                    && misses.get() < (brief ? 1 : 6)) {
+            if (pass.prefixes == 2 && pass.calls.isEmpty()
+                    && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                            frame.getClassName().equals(ChangelogStagedSchema.class.getName())
+                                    && frame.getMethodName().equals("scanPlacement")))
+                    && probes.getAndIncrement() >= target && misses.get() < (brief ? 1 : 6)) {
                 try (PendingWrite writer = new PendingWrite()) {
                     writer.begin(table);
                     Assertions.assertFalse((boolean) call.callRealMethod());
@@ -9508,13 +9542,14 @@ class ChangelogStagedSchemaTest {
         Assertions.assertFalse(table.hasChangelog());
         Assertions.assertTrue(misses.get() > 0);
         if (stepDown || moved) {
-            Assertions.assertNull(saved);
+            Assertions.assertNull(saved, "untrusted position after private placement contention");
             Assertions.assertTrue(pass.calls.isEmpty());
             return;
         }
         if (brief) {
             Assertions.assertNotNull(saved, "a short post-prefix writer lost both replies");
-            Assertions.assertTrue(saved.cursor.isComplete());
+            Assertions.assertTrue(saved.cursor.isComplete(), "short writer interrupted private placement");
+            Assertions.assertEquals(5, probes.get(), "private placement repeated a partition");
             Assertions.assertEquals(1, misses.get());
         } else {
             Assertions.assertSame(previous, saved, "post-prefix writer erased the saved private page");

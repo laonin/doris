@@ -2822,7 +2822,13 @@ public final class ChangelogPreparation {
                 ready.end = cursor;
             }
         } else if (!quiet && candidate && cut.prefixDebt.isEmpty() && requested == acknowledged
-                && staged.checkRollingPlacement(table, job)) {
+                && (privatePage || staged.checkRollingPlacement(table, job))) {
+            // The commit sample separates two placement walks. A writer can win
+            // the next partition lock in either walk. Share the remaining budget
+            // only on private pages, before reading that partition or deriving rows.
+            if (privatePage && !staged.checkRollingPlacement(table, job, retryPartition)) {
+                return reads.deferred(env, epoch, job, prior);
+            }
             // Unlike a final verification, ordinary paging can make progress before
             // every partition publishes its full frozen range.
             // A pending version can publish during the source RPCs. Reading that version
