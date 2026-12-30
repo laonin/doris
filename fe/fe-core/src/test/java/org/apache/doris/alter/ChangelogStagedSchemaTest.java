@@ -8116,6 +8116,33 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void sharedTailFitsTwoPagesWithBothPartitionsAtTheLimit() throws Exception {
+        // 130 scheduled transactions plus 126 new ones. The last page can contain
+        // 128 transactions even though each new transaction advances two partitions.
+        movingPrivatePages(true, 0, false, 126, 262, 262);
+    }
+
+    @Test
+    void sharedTailFitsWithOnePartitionAndAnEarlierJointTransaction() throws Exception {
+        movingPrivatePages(false, 0, false, 126, 259, 259);
+    }
+
+    @Test
+    void sharedTailAboveTwoPagesMustDeferBeforeReplicaCalls() throws Exception {
+        movingPrivatePages(true, 0, false, 127, 262, 262);
+    }
+
+    @Test
+    void sharedTailWithoutTheLastReplicaCannotCertifyTheRange() throws Exception {
+        movingPrivatePages(true, 1028, false, 126, 262, 262);
+    }
+
+    @Test
+    void sharedTailCannotRetryAMissingPrivateReply() throws Exception {
+        movingPrivatePages(true, 262, false, 126, 259, 259);
+    }
+
+    @Test
     void largeMovingHistoryDefersItsFullRecheck() throws Exception {
         movingPrivatePages(false, 0, false, 127);
     }
@@ -8277,10 +8304,11 @@ class ChangelogStagedSchemaTest {
         Assertions.assertEquals(171 + count, pass.table.getPartition(4).getVisibleVersion());
         Assertions.assertFalse(pass.table.hasChangelog());
         Assertions.assertEquals(3, pass.journal.size());
-        if (expired || lose != 0 || count > 1 || pending == ChangelogWritePlan.Status.UNKNOWN
+        if (expired || lose != 0 || count > 126 || pending == ChangelogWritePlan.Status.UNKNOWN
                 || pending == ChangelogWritePlan.Status.LEGACY_OR_STALE) {
             Assertions.assertNull(result.prepareActivation());
-            Assertions.assertEquals(expired ? 4 : (lose == 0 ? 262 : lose), pass.calls.size());
+            Assertions.assertEquals(expired ? 4 : (lose == 0 ? 262 : lose), pass.calls.size(),
+                    "missing tail reply must be checked once");
             Assertions.assertEquals(lose >= 259 && lose <= 262 ? 169L : 171L, result.cursor.getAfter().get(4L));
             return;
         }
@@ -8288,9 +8316,11 @@ class ChangelogStagedSchemaTest {
         var first = Map.of(4L, 41L, 5L, 50L);
         var second = Map.of(4L, 169L, 5L, 51L);
         Assertions.assertEquals(List.of(first, second, first, second, second, first), pass.starts);
-        Assertions.assertEquals(262 + (both ? 266 : 264), pass.calls.size());
-        Assertions.assertEquals(Map.of(4L, 172L, 5L, both ? 52L : 51L), result.activation.getCommitted());
-        Assertions.assertEquals(Map.of(4L, 630L, 5L, both ? 630L : 500L), result.activation.getLastCommits());
+        Assertions.assertEquals(524 + count * (both ? 4 : 2), pass.calls.size());
+        Assertions.assertEquals(Map.of(4L, 171L + count, 5L, both ? 51L + count : 51L),
+                result.activation.getCommitted());
+        Assertions.assertEquals(Map.of(4L, 629L + count, 5L, both ? 629L + count : 500L),
+                result.activation.getLastCommits());
     }
 
     @Test

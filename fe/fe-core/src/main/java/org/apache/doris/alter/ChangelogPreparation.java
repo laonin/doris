@@ -520,23 +520,29 @@ public final class ChangelogPreparation {
                     || (pass.commitStatus == CommitStatus.PENDING_WRITES && pass.cut.pendingPrefix);
         }
 
-        // Charge the exact upper bound that catchUp will use, including unchanged
-        // partitions and the already read prefix. This is only a scheduling decision.
-        private static boolean overtakenRange(CatchUpPass pass, int pages, Map<Long, CatchUpTarget> targets) {
-            long remaining = (long) (MAX_PAGES_PER_VISIT - pages) * Verification.PAGE_SIZE;
+        // A page contains transactions. A single partition can rule out a refresh, but
+        // a sum of partition deltas can count one commit more than once. Return -1 to
+        // defer, 0 when the sum fits, or the page limit for an exact forward read.
+        private static int refreshPageLimit(CatchUpPass pass, int pages, Map<Long, CatchUpTarget> targets) {
+            int remaining = MAX_PAGES_PER_VISIT - pages;
+            long capacity = (long) remaining * Verification.PAGE_SIZE;
+            long total = 0;
             boolean moved = false;
             for (var part : targets.entrySet()) {
                 long id = part.getKey();
                 long committed = part.getValue().committed;
                 long after = pass.cursor.getAfter().get(id);
                 long versions = committed - pass.cut.committed.get(id);
-                if (versions < 0 || versions > remaining || part.getValue().visible != committed || committed < after) {
-                    return false;
+                if (versions < 0 || versions > capacity || part.getValue().visible != committed || committed < after) {
+                    return -1;
                 }
-                remaining -= versions;
+                total += versions;
                 moved |= committed > after;
             }
-            return moved;
+            if (!moved) {
+                return -1;
+            }
+            return total > capacity ? remaining : 0;
         }
 
         // matchesIntent also returns false on a failed tryReadLock. Record that
@@ -2460,7 +2466,7 @@ public final class ChangelogPreparation {
 
     private static CatchUpPass catchUp(Env env, OlapTable table, ChangelogSwitchInfo job,
             ChangelogStagedSchema staged, Map<Long, CatchUpTarget> sample, CatchUpPass prior,
-            long epoch, CommitCheck check, ChangelogStagedSchema.PairSender sender)
+            long epoch, CommitCheck check, ChangelogStagedSchema.PairSender sender, int refreshPages)
             throws AnalysisException, VerificationLimitExceeded {
         sender = sender.bind(table, job);
         CommitCut previous = prior == null ? null : prior.cut;
@@ -2523,7 +2529,13 @@ public final class ChangelogPreparation {
                 && !cursor.getAfter().equals(job.getFrozenCut().getCommitted())
                 && (cursor.getAfter().equals(upper) || prior.derivedTransactions > 0)
                 && canVerifyPrefix && sample.values().stream().allMatch(part -> part.committed == part.visible)) {
-            verification = Verification.collect(env, table, job, epoch, check, cursor.getAfter(), upper, reads);
+            verification = Verification.collect(env, table, job, epoch, check, cursor.getAfter(), upper, reads,
+                    refreshPages);
+        }
+        // Never fall back to ordinary paging for an ambiguous refresh. Without a
+        // complete bounded read there is no permission to inspect another replica.
+        if (refreshPages > 0 && verification == null) {
+            return Recovery.deferredPage(env, epoch, job, prior);
         }
         if (cursor == null) {
             cursor = ChangelogSourceWindow.freeze(job, job.getFrozenCut().getCommitted(), upper,
@@ -3158,8 +3170,8 @@ public final class ChangelogPreparation {
         }
 
         static Verification collect(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch,
-                CommitCheck check, Map<Long, Long> scheduledThrough, Map<Long, Long> upper, CatchUpReads reads)
-                throws AnalysisException {
+                CommitCheck check, Map<Long, Long> scheduledThrough, Map<Long, Long> upper, CatchUpReads reads,
+                int refreshPages) throws AnalysisException {
             var frozen = job.getFrozenCut();
             Map<Long, Long> frozenVersions = frozen.getCommitted();
             int required = requiredLegs(job, upper);
@@ -3186,7 +3198,8 @@ public final class ChangelogPreparation {
                 // These are private forward reads. A writer between pages may use the remaining
                 // local read budget, shared with the replica checks. Never retry readWindow,
                 // the final reverse scan, a failed receipt or admission.
-                if (result.ordered.size() >= changes || !reads.sample(env, table, job, epoch, check)) {
+                if ((refreshPages > 0 && result.windows.size() >= refreshPages)
+                        || result.ordered.size() >= changes || !reads.sample(env, table, job, epoch, check)) {
                     return null;
                 }
                 result.windows.add(result.end);
@@ -3704,7 +3717,7 @@ public final class ChangelogPreparation {
             if (unchanged && !reconcilePendingWriters(env, job, original, fresh)) {
                 return null;
             }
-            Verification next = collect(env, table, job, epoch, fresh, previous, upper, tailReads);
+            Verification next = collect(env, table, job, epoch, fresh, previous, upper, tailReads, 0);
             if (next == null || next.ordered.size() < ordered.size()
                     || unchanged != (next.ordered.size() == ordered.size())) {
                 return null;
@@ -4140,12 +4153,17 @@ public final class ChangelogPreparation {
                 if (targets == null) {
                     return Recovery.deferredPage(env, epoch, job, previous);
                 }
-                if (pages > 0 && previous.cursor.isComplete()
-                        && (!Verification.canVerifyPrefix(check)
-                                || !Recovery.overtakenRange(previous, pages, targets))) {
-                    return previous;
+                int refreshPages = 0;
+                if (pages > 0 && previous.cursor.isComplete()) {
+                    if (!Verification.canVerifyPrefix(check)) {
+                        return previous;
+                    }
+                    refreshPages = Recovery.refreshPageLimit(previous, pages, targets);
+                    if (refreshPages < 0) {
+                        return previous;
+                    }
                 }
-                return catchUp(env, table, job, staged, targets, previous, epoch, check, sender);
+                return catchUp(env, table, job, staged, targets, previous, epoch, check, sender, refreshPages);
             }
             prepared = staged.prepareAll(env, table, job, sender);
         } catch (VerificationLimitExceeded e) {
