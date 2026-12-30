@@ -2074,6 +2074,8 @@ public final class ChangelogPreparation {
         // A verification interrupted by a writer can retain this exact object.
         // Give an advancing tail a turn before repeating the frozen history.
         private volatile boolean verificationYielded;
+        // Scheduling only. Never carry a partially checked transaction into the next pass.
+        private volatile boolean privatePageYielded;
         final int unverifiedTransactions;
         final int observedSources;
         final int publishedSources;
@@ -2848,14 +2850,20 @@ public final class ChangelogPreparation {
                         && prior.derivedTransactions < Verification.PRIVATE_GROUP_SIZE
                         && (prior.derivedTransactions == 0 || !prior.resumePrivatePage)
                         && prior.requested > 0 && prior.requested == prior.acknowledged;
+                boolean checkpointFirst = segmented && privatePage && prior != null
+                        && cursor == prior.cursor && prior.privatePageYielded;
                 int completed = derivePage(job, cut, page.getOrdered(), sender, endpoints,
                         () -> reads.sample(env, table, job, epoch, check), evidence,
-                        segmented ? reads : null, stalled);
+                        segmented ? reads : null, stalled, checkpointFirst);
                 boolean complete = completed == page.getOrdered().size();
                 ChangelogSourceWindow partial = !complete && completed > 0 && (privatePage || reads.pausedAtGroup)
                         ? checkedPosition(env, job, cursor, page, completed) : null;
                 if (!reads.current(env, table, job, epoch)) {
-                    return reads.deferred(env, epoch, job, prior);
+                    CatchUpPass retained = reads.deferred(env, epoch, job, prior);
+                    if (retained != null && privatePage && segmented && cursor == retained.cursor && reads.sawWriter) {
+                        retained.privatePageYielded = true;
+                    }
+                    return retained;
                 }
                 // A private page can yield before reading a partition, using only the time
                 // left in this pass. Keep the final placement and activation checks one-shot.
@@ -3853,13 +3861,13 @@ public final class ChangelogPreparation {
     private static int derivePage(ChangelogSwitchInfo job, CommitCut cut, Map<Long, Published> ordered,
             ChangelogStagedSchema.PairSender sender, Map<Long, BooleanSupplier> endpoints,
             BooleanSupplier current, ChangelogInspection.Evidence evidence, CatchUpReads background,
-            boolean stalled) throws AnalysisException {
+            boolean stalled, boolean checkpointFirst) throws AnalysisException {
         if (background == null) {
             return ChangelogInspection.derive(job, cut, ordered, sender, endpoints, current, evidence)
                     ? ordered.size() : 0;
         }
         int completed = 0;
-        int groupSize = stalled ? 1 : Verification.PRIVATE_GROUP_SIZE;
+        int groupSize = stalled || checkpointFirst ? 1 : Verification.PRIVATE_GROUP_SIZE;
         Map<Long, Published> group = new LinkedHashMap<>();
         for (var entry : ordered.entrySet()) {
             group.put(entry.getKey(), entry.getValue());
@@ -3870,6 +3878,12 @@ public final class ChangelogPreparation {
                     break;
                 }
                 completed += confirmed;
+                // If a writer outlasted the final identity check, establish a fresh
+                // boundary before doing more RPCs. The ordinary page budget still applies.
+                if (checkpointFirst && completed < ordered.size()) {
+                    background.pausedAtGroup = true;
+                    break;
+                }
                 if (confirmed < group.size() || (completed < ordered.size() && background.pausePrivatePage())) {
                     break;
                 }

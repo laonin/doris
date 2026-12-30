@@ -7269,6 +7269,100 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void writerAfterDerivationBoundsTheNextPrivateAttempt() throws Exception {
+        interruptPrivateDerivation("resume");
+    }
+
+    @Test
+    void writerAfterDerivationStillNeedsFreshFinalReplies() throws Exception {
+        interruptPrivateDerivation("verify");
+    }
+
+    @Test
+    void writerAfterDerivationCannotSkipTheFirstMissingReply() throws Exception {
+        interruptPrivateDerivation("lose");
+    }
+
+    @Test
+    void writerAfterDerivationCannotAdvanceARevokedSource() throws Exception {
+        interruptPrivateDerivation("revoke");
+    }
+
+    @Test
+    void writerAfterDerivationCannotCrossLeaderTerms() throws Exception {
+        interruptPrivateDerivation("leader");
+    }
+
+    @Test
+    void writerAfterDerivationCannotKeepAnUnpinnedPosition() throws Exception {
+        interruptPrivateDerivation("pin");
+    }
+
+    private void interruptPrivateDerivation(String mode) throws Exception {
+        EventPass pass = remainingPrivateTransactions();
+        var prior = pass.recovery.lastObservation(pass.job);
+        long epoch = pass.env.getEpoch();
+        // Repeatedly let a real writer acquire the table after the second transaction.
+        // Only the next visit can recheck and save a smaller prefix before that point.
+        for (int i = 0; i < 2; ++i) {
+            pass.calls.clear();
+            pass.reads = 0;
+            pass.prefixes = 0;
+            pass.starts.clear();
+            pass.loseReplyAt = i == 1 && mode.equals("lose") ? 2 : 0;
+            try (PendingWrite writer = new PendingWrite()) {
+                pass.change = reply -> {
+                    if (pass.calls.size() == 4) {
+                        writer.begin(pass.table);
+                        if (mode.equals("leader")) {
+                            Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                        } else if (mode.equals("pin")) {
+                            pass.endpoint = () -> false;
+                        }
+                    }
+                };
+                if (i == 1 && mode.equals("revoke")) {
+                    pass.change = reply -> pass.manifests.remove(1170L);
+                }
+                pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+            }
+            Assertions.assertEquals(3, pass.journal.size());
+            Assertions.assertFalse(pass.table.hasChangelog());
+            var saved = pass.recovery.lastObservation(pass.job);
+            if (mode.equals("leader") || mode.equals("pin")) {
+                Assertions.assertNull(saved);
+                return;
+            }
+            Assertions.assertNotNull(saved);
+            Assertions.assertNull(saved.prepareActivation());
+            Assertions.assertEquals(prior.cursor.getAfter(), pass.starts.get(0));
+            if (i == 0) {
+                Assertions.assertEquals(4, pass.calls.size());
+                Assertions.assertSame(prior.cursor, saved.cursor);
+            } else if (mode.equals("lose") || mode.equals("revoke")) {
+                Assertions.assertEquals(prior.cursor.getAfter(), saved.cursor.getAfter());
+                return;
+            } else {
+                Assertions.assertEquals(170L, saved.cursor.getAfter().get(4L),
+                        "writer starved the same private position");
+                Assertions.assertEquals(200L, saved.cursor.getUpper().get(4L));
+                Assertions.assertEquals(1, saved.derivedTransactions);
+                Assertions.assertEquals(2, pass.calls.size());
+            }
+        }
+        pass.change = reply -> {};
+        pass.run(30);
+        Assertions.assertEquals(60, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+        pass.loseReplyAt = mode.equals("verify") ? 320 : 0;
+        pass.run(0);
+        Assertions.assertEquals(320, pass.calls.size());
+        Assertions.assertEquals(640, pass.reads);
+        Assertions.assertEquals(mode.equals("verify"),
+                pass.recovery.lastObservation(pass.job).prepareActivation() == null);
+    }
+
+    @Test
     void interruptedFinalPrivateGroupCannotSkipAMissingReplica() throws Exception {
         EventPass pass = remainingPrivateTransactions();
         pass.loseReplyAt = 32;
