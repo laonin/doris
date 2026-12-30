@@ -2639,8 +2639,10 @@ public final class ChangelogPreparation {
         // A continuation shortened by a pending publication cannot certify the head.
         // Probe the pending writers and independently read each visible transaction.
         // Only a later full verification may use historical receipts for activation.
-        boolean inspectHistory = !chunked && !deferHistory && !privatePage
-                && !(verification == null && continuation && !cursor.isComplete());
+        // A shortened continuation is also private for placement checks. Share only
+        // the remaining background read budget, without changing page boundaries.
+        boolean privatePlacement = privatePage || (verification == null && continuation && !cursor.isComplete());
+        boolean inspectHistory = !chunked && !deferHistory && !privatePlacement;
         // Keep the full manifest for CommitCut. Count only receipts after the
         // frozen prefix for completePage, including on the first quiet pass.
         Map<Long, Published> inspections = manifest;
@@ -2824,11 +2826,11 @@ public final class ChangelogPreparation {
                 ready.end = cursor;
             }
         } else if (!quiet && candidate && cut.prefixDebt.isEmpty() && requested == acknowledged
-                && (privatePage || staged.checkRollingPlacement(table, job))) {
+                && (privatePlacement || staged.checkRollingPlacement(table, job))) {
             // The commit sample separates two placement walks. A writer can win
             // the next partition lock in either walk. Share the remaining budget
             // only on private pages, before reading that partition or deriving rows.
-            if (privatePage && !staged.checkRollingPlacement(table, job, retryPartition)) {
+            if (privatePlacement && !staged.checkRollingPlacement(table, job, retryPartition)) {
                 return reads.deferred(env, epoch, job, prior);
             }
             // Unlike a final verification, ordinary paging can make progress before
@@ -2877,7 +2879,7 @@ public final class ChangelogPreparation {
                 }
                 // A private page can yield before reading a partition, using only the time
                 // left in this pass. Keep the final placement and activation checks one-shot.
-                BooleanSupplier retryPlacement = privatePage || partial != null ? reads : () -> false;
+                BooleanSupplier retryPlacement = privatePlacement || partial != null ? reads : () -> false;
                 if ((complete || partial != null) && staged.checkRollingPlacement(table, job, retryPlacement)
                         && pins.values().stream().allMatch(BooleanSupplier::getAsBoolean)
                         && endpoints.values().stream().allMatch(BooleanSupplier::getAsBoolean)

@@ -13712,6 +13712,85 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void visibleContinuationKeepsBothRepliesAcrossBriefPlacementContention() throws Exception {
+        verifyVisibleContinuationPlacement(true, false);
+    }
+
+    @Test
+    void visibleContinuationCannotOutliveAWriterAtPlacement() throws Exception {
+        verifyVisibleContinuationPlacement(false, false);
+    }
+
+    @Test
+    void visibleContinuationCannotKeepPlacementAcrossTerms() throws Exception {
+        verifyVisibleContinuationPlacement(true, true);
+    }
+
+    private void verifyVisibleContinuationPlacement(boolean release, boolean stepDown) throws Exception {
+        EventPass pass = new EventPass(List.of(), false, false, Mockito.spy(existingTable()));
+        commitBase(pass.table, 4, 45);
+        pass.run(2);
+        var prior = pass.recovery.lastObservation(pass.job).cursor;
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), prior.getAfter());
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        pass.manifests.put(1172L, pass.published(1172, Map.of(4L, 44L), 502));
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.copyOf(pass.manifests));
+        pass.table.getPartition(4).setVisibleVersionAndTime(44, 123470);
+        pass.calls.clear();
+        pass.reads = 0;
+        long epoch = pass.env.getEpoch();
+        var missed = new AtomicBoolean();
+        try (PendingWrite writer = new PendingWrite()) {
+            Mockito.doAnswer(call -> {
+                if (!missed.get() && pass.calls.size() == 2 && StackWalker.getInstance().walk(frames ->
+                        frames.anyMatch(frame -> frame.getClassName().equals(ChangelogStagedSchema.class.getName())
+                                && frame.getMethodName().equals("scanPlacement")))) {
+                    writer.begin(pass.table);
+                    Assertions.assertFalse((boolean) call.callRealMethod());
+                    missed.set(true);
+                    if (release) {
+                        writer.close();
+                    }
+                    if (stepDown) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    }
+                    return false;
+                }
+                return call.callRealMethod();
+            }).when(pass.table).tryReadLock(0, TimeUnit.MILLISECONDS);
+            pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        }
+        Assertions.assertTrue(missed.get());
+        Assertions.assertEquals(2, pass.reads);
+        Assertions.assertEquals(List.of(502L, 502L),
+                pass.calls.stream().map(TChangelogDeriveRequest::getEventTso).toList());
+        Assertions.assertEquals(2, new HashSet<>(pass.calls).size());
+        Assertions.assertEquals(3, pass.journal.size());
+        Assertions.assertFalse(pass.table.hasChangelog());
+        var last = pass.recovery.lastObservation(pass.job);
+        Assertions.assertTrue(last == null || last.activation == null);
+        if (!release || stepDown) {
+            Assertions.assertTrue(last == null || last.cursor == null || last.cursor.getAfter().get(4L) <= 43L);
+            return;
+        }
+        Assertions.assertNotNull(last);
+        Assertions.assertEquals(Map.of(4L, 44L, 5L, 51L), last.cursor.getAfter(),
+                "brief placement contention discarded the checked visible transaction");
+        Assertions.assertEquals(prior.getUpper(), last.cursor.getUpper());
+        pass.manifests.put(1173L, pass.published(1173, Map.of(4L, 45L), 503));
+        Mockito.when(pass.check.getPublished()).thenReturn(Map.copyOf(pass.manifests));
+        pass.table.getPartition(4).setVisibleVersionAndTime(45, 123471);
+        pass.run(1);
+        Assertions.assertEquals(List.of(503L, 503L),
+                pass.calls.stream().map(TChangelogDeriveRequest::getEventTso).toList());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.run(0);
+        Assertions.assertEquals(20, pass.reads);
+        Assertions.assertEquals(10, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
     void visibilityLimitedContinuationReadsOnlyTheNewVisibleTransaction() throws Exception {
         verifyVisibilityLimitedContinuation(false, false);
     }
