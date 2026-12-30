@@ -2459,7 +2459,18 @@ public final class ChangelogPreparation {
         // A writer can release the table before visit() sees it. Return only the previous
         // private page, never receipts from the interrupted scan or an admission candidate.
         CatchUpPass deferred(Env env, long epoch, ChangelogSwitchInfo job, CatchUpPass prior) {
-            return yielded ? Recovery.deferredPage(env, epoch, job, prior) : null;
+            return deferred(env, epoch, job, prior, false);
+        }
+
+        CatchUpPass deferred(Env env, long epoch, ChangelogSwitchInfo job, CatchUpPass prior,
+                boolean verifyingHistory) {
+            CatchUpPass retained = yielded ? Recovery.deferredPage(env, epoch, job, prior) : null;
+            if (retained != null && verifyingHistory) {
+                // Source inspection and derivation belong to the same verification.
+                // Keep only the old position and fully recheck an unchanged range.
+                retained.verificationYielded = true;
+            }
+            return retained;
         }
 
         boolean sample(Env env, OlapTable table, ChangelogSwitchInfo job, long epoch, CommitCheck check) {
@@ -2653,7 +2664,7 @@ public final class ChangelogPreparation {
                 continue;
             }
             if (!reads.current(env, table, job, epoch)) {
-                return reads.deferred(env, epoch, job, prior);
+                return reads.deferred(env, epoch, job, prior, verification != null);
             }
             // Use the visible prefix sampled before the first RPC. New commits belong to
             // the next pass. A lagging BE cannot make a different partition skip its turn.
@@ -2687,7 +2698,7 @@ public final class ChangelogPreparation {
             }
         }
         if (!reads.current(env, table, job, epoch)) {
-            return reads.deferred(env, epoch, job, prior);
+            return reads.deferred(env, epoch, job, prior, verification != null);
         }
         // Even a single first page still needs a commit sample and independent
         // derivation. A lock miss before entering a partition can spend what remains
@@ -2696,7 +2707,7 @@ public final class ChangelogPreparation {
                 || (candidate && !quiet && requested > 0 && requested == acknowledged);
         BooleanSupplier retryPartition = () -> scanning && env.getEpoch() == epoch && reads.getAsBoolean();
         if ((requested > 0 || sources > 0) && !staged.checkRollingPlacement(table, job, retryPartition)) {
-            return scanning ? reads.deferred(env, epoch, job, prior) : null;
+            return scanning ? reads.deferred(env, epoch, job, prior, verification != null) : null;
         }
         CommitStatus status;
         Map<Long, CatchUpTarget> current;
@@ -2721,7 +2732,7 @@ public final class ChangelogPreparation {
             // Before reading any partition, a queued writer wins just like a
             // failed tryReadLock. Recheck the generation after dropping the lock.
             if (!reads.getAsBoolean()) {
-                return reads.deferred(env, epoch, job, prior);
+                return reads.deferred(env, epoch, job, prior, verification != null);
             }
         }
         if (current == null) {
@@ -2760,7 +2771,7 @@ public final class ChangelogPreparation {
             CommitCut head = new CommitCut(epoch, cut.lowerBound, targets, confirmed, sample, check, manifest);
             if (candidate && head.completeOrder && head.prefixDebt.isEmpty() && requested == acknowledged) {
                 if (!staged.checkRollingPlacement(table, job, retryPartition)) {
-                    return reads.deferred(env, epoch, job, prior);
+                    return reads.deferred(env, epoch, job, prior, true);
                 }
                 BooleanSupplier currentCheck = () -> reads.sample(env, table, job, epoch, check);
                 if (chunked) {
@@ -2780,13 +2791,7 @@ public final class ChangelogPreparation {
                 }
             }
             if (!reads.current(env, table, job, epoch)) {
-                CatchUpPass retained = reads.deferred(env, epoch, job, prior);
-                if (retained != null && ready == null) {
-                    // Only the old cursor survives. Do not retry within this visit,
-                    // copy receipts or skip full verification of an unchanged range.
-                    retained.verificationYielded = true;
-                }
-                return retained;
+                return reads.deferred(env, epoch, job, prior, ready == null);
             }
         } else if (quiet && candidate && requested == acknowledged
                 && requested == job.getPlacement().getPairs().size()

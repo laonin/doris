@@ -10328,29 +10328,70 @@ class ChangelogStagedSchemaTest {
         retryAfterBusyFullScan("restart");
     }
 
+    @Test
+    void interruptedInspectionCatchesUpOnlyTheNewTail() throws Exception {
+        retryAfterBusyFullScan("advance", true);
+    }
+
+    @Test
+    void interruptedInspectionStillRequiresTheLastReplica() throws Exception {
+        retryAfterBusyFullScan("lose", true);
+    }
+
+    @Test
+    void interruptedInspectionRechecksAnUnchangedHead() throws Exception {
+        retryAfterBusyFullScan("same", true);
+    }
+
+    @Test
+    void interruptedInspectionLosesPositionOnElection() throws Exception {
+        retryAfterBusyFullScan("leader", true);
+    }
+
+    @Test
+    void interruptedInspectionLosesPositionOnRestart() throws Exception {
+        retryAfterBusyFullScan("restart", true);
+    }
+
     private void retryAfterBusyFullScan(String mode) throws Exception {
+        retryAfterBusyFullScan(mode, false);
+    }
+
+    private void retryAfterBusyFullScan(String mode, boolean duringInspection) throws Exception {
         EventPass pass = completedPrivateRange();
         var previous = pass.recovery.lastObservation(pass.job);
         long epoch = pass.env.getEpoch();
         pass.calls.clear();
         pass.reads = 0;
         pass.prefixes = 0;
-        // Finish all legs of the first transaction. Keep the table busy through
-        // the next inspection, the post-scan check and recovery's final probe.
+        // Interfere either with the first published source or with the subsequent
+        // derivation. Hold the lock through the final probe of this recovery visit.
         try (PendingWrite writer = new PendingWrite()) {
-            pass.change = reply -> {
-                if (pass.calls.size() == 4) {
-                    writer.begin(pass.table);
-                    if (mode.equals("leader")) {
-                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
-                    } else if (mode.equals("restart")) {
-                        pass.endpoint = () -> false;
-                    }
+            Runnable interrupt = () -> {
+                writer.begin(pass.table);
+                if (mode.equals("leader")) {
+                    Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                } else if (mode.equals("restart")) {
+                    pass.endpoint = () -> false;
                 }
             };
+            if (duringInspection) {
+                pass.firstRead = reply -> interrupt.run();
+            } else {
+                pass.change = reply -> {
+                    if (pass.calls.size() == 4) {
+                        interrupt.run();
+                    }
+                };
+            }
             pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
-            Assertions.assertEquals(4, pass.calls.size());
+            Assertions.assertEquals(duringInspection ? 0 : 4, pass.calls.size());
+            if (duringInspection) {
+                Assertions.assertEquals(1, pass.reads);
+                Assertions.assertEquals(0, pass.prefixes);
+            }
         }
+        pass.firstRead = reply -> {};
         var saved = pass.recovery.lastObservation(pass.job);
         Assertions.assertEquals(3, pass.journal.size());
         Assertions.assertFalse(pass.table.hasChangelog());
