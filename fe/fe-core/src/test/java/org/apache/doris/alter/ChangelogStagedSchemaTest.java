@@ -13882,6 +13882,105 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void shortenedContinuationKeepsOnlyTheCheckedGroupAfterALostReply() throws Exception {
+        EventPass pass = shortenedContinuation();
+        pass.loseReplyAt = 34;
+        pass.run(16);
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(34, pass.calls.size());
+        Assertions.assertEquals(Map.of(4L, 59L, 5L, 51L), saved.cursor.getAfter());
+        Assertions.assertEquals(Map.of(4L, 65L, 5L, 51L), saved.cursor.getUpper());
+        Assertions.assertNull(saved.prepareActivation());
+        Assertions.assertNull(saved.activation);
+
+        pass.loseReplyAt = 0;
+        pass.manifests.put(1065L, pass.published(1065, Map.of(4L, 65L), 523));
+        pass.table.getPartition(4).setVisibleVersionAndTime(65, 123480);
+        pass.run(6);
+        Assertions.assertEquals(518L, pass.calls.get(0).getEventTso());
+        Assertions.assertEquals(12, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        // A cursor is not evidence. The full verification must still visit the old head
+        // and decline activation on a lost reply from the last replica.
+        pass.loseReplyAt = 50;
+        pass.run(0);
+        Assertions.assertEquals(500L, pass.calls.get(0).getEventTso());
+        Assertions.assertEquals(50, pass.calls.size());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.loseReplyAt = 0;
+        pass.run(0);
+        Assertions.assertEquals(100, pass.reads);
+        Assertions.assertEquals(50, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void shortenedContinuationNeverSplitsTheNextTwoPartitionTransaction() throws Exception {
+        EventPass pass = new EventPass();
+        commitBase(pass.table, 4, 65);
+        commitBase(pass.table, 5, 73);
+        pass.run(1);
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        for (long v = 44; v <= 64; v++) {
+            pass.manifests.put(v + 1000, pass.published(v + 1000, Map.of(4L, v, 5L, v + 8), v + 458));
+        }
+        pass.table.getPartition(4).setVisibleVersionAndTime(64, 123470);
+        pass.table.getPartition(5).setVisibleVersionAndTime(72, 123471);
+        // Version 43 has two legs. The next fifteen transactions have four each.
+        pass.loseReplyAt = 66;
+        pass.run(16);
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(66, pass.calls.size());
+        Assertions.assertEquals(Map.of(4L, 58L, 5L, 66L), saved.cursor.getAfter());
+        Assertions.assertEquals(Map.of(4L, 65L, 5L, 73L), saved.cursor.getUpper());
+        Assertions.assertNull(saved.prepareActivation());
+        pass.loseReplyAt = 0;
+        pass.run(6);
+        Assertions.assertEquals(24, pass.calls.size());
+        Assertions.assertEquals(517L, pass.calls.get(0).getEventTso());
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    @Test
+    void shortenedContinuationCannotKeepAGroupAfterSourceReplacement() throws Exception {
+        EventPass pass = shortenedContinuation();
+        pass.loseReplyAt = 34;
+        pass.change = reply -> {
+            if (pass.calls.size() == 33) {
+                pass.manifests.put(1044L, pass.published(1044, Map.of(4L, 44L), 499));
+            }
+        };
+        pass.run(0);
+        Assertions.assertEquals(34, pass.calls.size());
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), saved.cursor.getAfter());
+        Assertions.assertNull(saved.activation);
+    }
+
+    @Test
+    void shortenedContinuationDiscardsAGroupMissingItsLastReplica() throws Exception {
+        EventPass pass = shortenedContinuation();
+        pass.loseReplyAt = 32;
+        pass.run(0);
+        Assertions.assertEquals(32, pass.calls.size());
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 51L), saved.cursor.getAfter());
+        Assertions.assertNull(saved.activation);
+    }
+
+    private EventPass shortenedContinuation() throws Exception {
+        EventPass pass = new EventPass();
+        commitBase(pass.table, 4, 65);
+        pass.run(2);
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        for (long v = 44; v <= 64; v++) {
+            pass.manifests.put(v + 1000, pass.published(v + 1000, Map.of(4L, v), v + 458));
+        }
+        pass.table.getPartition(4).setVisibleVersionAndTime(64, 123470);
+        return pass;
+    }
+
+    @Test
     void visibilityLimitedContinuationReadsOnlyTheNewVisibleTransaction() throws Exception {
         verifyVisibilityLimitedContinuation(false, false);
     }

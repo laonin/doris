@@ -2868,7 +2868,10 @@ public final class ChangelogPreparation {
                 // A first window can fit in one page but still outlast a foreground flush.
                 // Keep its original bounds and stop only at a complete group. No partial
                 // group, missing reply or visibility-limited read can certify this window.
-                boolean segmented = cursor == readable && page.getOrdered().size() > 1;
+                // An unfinished publication limits which sources can be read, not the
+                // committed upper bound. A continuation can save an earlier complete
+                // group only after rereading that same visibility-limited window.
+                boolean segmented = (cursor == readable || continuation) && page.getOrdered().size() > 1;
                 // A short, interrupted private group can stall again on the next transaction.
                 // Keep using single transactions for scheduling only. Recheck every receipt.
                 boolean stalled = privatePage && prior != null && cursor == prior.cursor
@@ -2881,8 +2884,8 @@ public final class ChangelogPreparation {
                         () -> reads.sample(env, table, job, epoch, check), evidence,
                         segmented ? reads : null, stalled, checkpointFirst);
                 boolean complete = completed == page.getOrdered().size();
-                ChangelogSourceWindow partial = !complete && completed > 0 && (privatePage || reads.pausedAtGroup)
-                        ? checkedPosition(env, job, cursor, page, completed) : null;
+                ChangelogSourceWindow partial = !complete && completed > 0 && (privatePlacement || reads.pausedAtGroup)
+                        ? checkedPosition(env, job, readable, page, completed) : null;
                 if (!reads.current(env, table, job, epoch)) {
                     CatchUpPass retained = reads.deferred(env, epoch, job, prior);
                     if (retained != null && privatePage && segmented && cursor == retained.cursor && reads.sawWriter) {
