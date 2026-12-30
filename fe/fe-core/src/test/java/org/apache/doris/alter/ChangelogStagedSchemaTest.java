@@ -14145,6 +14145,77 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void pendingTailAfterTwoVisiblePagesDoesNotDuplicateTheRollingScan() throws Exception {
+        EventPass pass = pendingAfterVisibleHead(170);
+        pass.run(128);
+        var firstPage = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(258, pass.calls.size());
+        Assertions.assertEquals(169L, firstPage.cursor.getAfter().get(4L));
+        Assertions.assertEquals(172L, firstPage.cursor.getUpper().get(4L));
+        Assertions.assertNull(firstPage.prepareActivation());
+        Assertions.assertEquals(258, pass.reads, "redundant rolling scan before private first page");
+        Assertions.assertEquals(0, firstPage.publishedSources);
+    }
+
+    @Test
+    void pendingTailCannotUseTheRollingSampleToFillAMissingReply() throws Exception {
+        EventPass pass = pendingAfterVisibleHead(171);
+        pass.loseReplyAt = 2;
+        pass.run(0);
+        var firstPage = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(2, pass.calls.size());
+        Assertions.assertEquals(pass.job.getFrozenCut().getCommitted(), firstPage.cursor.getAfter());
+        Assertions.assertNull(firstPage.activation);
+        Assertions.assertEquals(0, firstPage.publishedSources, "redundant rolling scan before private first page");
+    }
+
+    @Test
+    void exactlyOneVisiblePageStillInspectsTheRollingSample() throws Exception {
+        EventPass pass = pendingAfterVisibleHead(169);
+        pass.run(128);
+        var firstPage = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(6, firstPage.publishedSources);
+        Assertions.assertEquals(264, pass.reads);
+        Assertions.assertNull(firstPage.activation);
+    }
+
+    @Test
+    void finishingAPrivateVisibleHeadStillRechecksItsEarliestSource() throws Exception {
+        EventPass pass = pendingAfterVisibleHead(171);
+        pass.run(128);
+        pass.run(2);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.manifests.put(1172L, pass.published(1172, Map.of(4L, 172L), 630));
+        pass.table.getPartition(4).setVisibleVersionAndTime(172, 123480);
+        pass.run(1);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.firstRead = reply -> {
+            if (reply.getObserved().getPlan().getWriteTxnId() == 73) {
+                reply.getObserved().getPlan().setJobId(-1);
+            }
+        };
+        pass.run(0);
+        Assertions.assertNull(pass.recovery.lastObservation(pass.job).activation);
+        pass.firstRead = reply -> {};
+        pass.run(0);
+        Assertions.assertEquals(528, pass.reads);
+        Assertions.assertEquals(264, pass.calls.size());
+        Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).activation);
+    }
+
+    private EventPass pendingAfterVisibleHead(long visible) throws Exception {
+        EventPass pass = new EventPass();
+        pass.manifests = new HashMap<>(pass.check.getPublished());
+        for (long version = 44; version <= visible; version++) {
+            long txn = version + 1000;
+            pass.manifests.put(txn, pass.published(txn, Map.of(4L, version), version + 458));
+        }
+        commitBase(pass.table, 4, 172);
+        pass.table.getPartition(4).setVisibleVersionAndTime(visible, 123470);
+        return pass;
+    }
+
+    @Test
     void visibilityLimitedContinuationReadsOnlyTheNewVisibleTransaction() throws Exception {
         verifyVisibilityLimitedContinuation(false, false);
     }

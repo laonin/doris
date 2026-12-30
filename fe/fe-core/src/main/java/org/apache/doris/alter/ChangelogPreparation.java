@@ -2653,7 +2653,15 @@ public final class ChangelogPreparation {
         // Only a later full verification may use historical receipts for activation.
         // A shortened continuation is also private for placement checks. Share only
         // the remaining background read budget, without changing page boundaries.
-        boolean privatePlacement = privatePage || (verification == null && continuation && !cursor.isComplete());
+        // If one partition alone already has more visible versions than a page can
+        // hold, this first pass cannot certify even the visible head. Count only
+        // versions inside the retained window, never a newer live upper bound.
+        boolean longVisibleHead = multiplePages && cursor.getAfter().equals(frozenVersions)
+                && cursor.getUpper().entrySet().stream().anyMatch(entry ->
+                        Math.min(entry.getValue(), sample.get(entry.getKey()).visible)
+                                - frozenVersions.get(entry.getKey()) > Verification.PAGE_SIZE);
+        boolean privatePlacement = privatePage || (verification == null && !cursor.isComplete()
+                && (continuation || longVisibleHead));
         boolean inspectHistory = !chunked && !deferHistory && !privatePlacement;
         // Keep the full manifest for CommitCut. Count only receipts after the
         // frozen prefix for completePage, including on the first quiet pass.
