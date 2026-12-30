@@ -2058,6 +2058,9 @@ public final class ChangelogPreparation {
         final CommitStatus commitStatus;
         final boolean prefixAdvanced;
         private final boolean resumePrivatePage;
+        // A verification interrupted by a writer can retain this exact object.
+        // Give an advancing tail a turn before repeating the frozen history.
+        private volatile boolean verificationYielded;
         final int unverifiedTransactions;
         final int observedSources;
         final int publishedSources;
@@ -2527,7 +2530,7 @@ public final class ChangelogPreparation {
         Verification verification = null;
         if (!awaitingWriter && cursor != null && cursor.isComplete()
                 && !cursor.getAfter().equals(job.getFrozenCut().getCommitted())
-                && (cursor.getAfter().equals(upper) || prior.derivedTransactions > 0)
+                && (cursor.getAfter().equals(upper) || (prior.derivedTransactions > 0 && !prior.verificationYielded))
                 && canVerifyPrefix && sample.values().stream().allMatch(part -> part.committed == part.visible)) {
             verification = Verification.collect(env, table, job, epoch, check, cursor.getAfter(), upper, reads,
                     refreshPages);
@@ -2777,7 +2780,13 @@ public final class ChangelogPreparation {
                 }
             }
             if (!reads.current(env, table, job, epoch)) {
-                return reads.deferred(env, epoch, job, prior);
+                CatchUpPass retained = reads.deferred(env, epoch, job, prior);
+                if (retained != null && ready == null) {
+                    // Only the old cursor survives. Do not retry within this visit,
+                    // copy receipts or skip full verification of an unchanged range.
+                    retained.verificationYielded = true;
+                }
+                return retained;
             }
         } else if (quiet && candidate && requested == acknowledged
                 && requested == job.getPlacement().getPairs().size()

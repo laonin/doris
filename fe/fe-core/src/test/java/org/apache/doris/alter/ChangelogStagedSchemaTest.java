@@ -10304,6 +10304,97 @@ class ChangelogStagedSchemaTest {
     }
 
     @Test
+    void interruptedFullScanCatchesUpOnlyTheNewTailBeforeVerifyingAgain() throws Exception {
+        retryAfterBusyFullScan("advance");
+    }
+
+    @Test
+    void interruptedFullScanStillChecksTheLastReplicaAfterCatchingUp() throws Exception {
+        retryAfterBusyFullScan("lose");
+    }
+
+    @Test
+    void interruptedFullScanWithoutANewCommitReadsTheWholeRange() throws Exception {
+        retryAfterBusyFullScan("same");
+    }
+
+    @Test
+    void interruptedFullScanDiscardsTheCursorOnLeaderChange() throws Exception {
+        retryAfterBusyFullScan("leader");
+    }
+
+    @Test
+    void interruptedFullScanDiscardsTheCursorOnEndpointChange() throws Exception {
+        retryAfterBusyFullScan("restart");
+    }
+
+    private void retryAfterBusyFullScan(String mode) throws Exception {
+        EventPass pass = completedPrivateRange();
+        var previous = pass.recovery.lastObservation(pass.job);
+        long epoch = pass.env.getEpoch();
+        pass.calls.clear();
+        pass.reads = 0;
+        pass.prefixes = 0;
+        // Finish all legs of the first transaction. Keep the table busy through
+        // the next inspection, the post-scan check and recovery's final probe.
+        try (PendingWrite writer = new PendingWrite()) {
+            pass.change = reply -> {
+                if (pass.calls.size() == 4) {
+                    writer.begin(pass.table);
+                    if (mode.equals("leader")) {
+                        Mockito.when(pass.env.getEpoch()).thenReturn(epoch + 1);
+                    } else if (mode.equals("restart")) {
+                        pass.endpoint = () -> false;
+                    }
+                }
+            };
+            pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+            Assertions.assertEquals(4, pass.calls.size());
+        }
+        var saved = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(3, pass.journal.size());
+        Assertions.assertFalse(pass.table.hasChangelog());
+        if (mode.equals("leader") || mode.equals("restart")) {
+            Assertions.assertNull(saved);
+            return;
+        }
+        Assertions.assertNotNull(saved);
+        Assertions.assertSame(previous.cursor, saved.cursor);
+        Assertions.assertNull(saved.prepareActivation());
+        pass.change = reply -> {};
+        if (mode.equals("same")) {
+            pass.run(0);
+            Assertions.assertEquals(6, pass.calls.size());
+            Assertions.assertEquals(12, pass.reads);
+            Assertions.assertNotNull(pass.recovery.lastObservation(pass.job).prepareActivation());
+            return;
+        }
+
+        commitBase(pass.table, 5, 52);
+        pass.table.getPartition(5).setVisibleVersionAndTime(52, 123472);
+        pass.manifests.put(74L, pass.published(74, Map.of(5L, 52L), 502));
+        pass.starts.clear();
+        pass.calls.clear();
+        pass.reads = 0;
+        pass.prefixes = 0;
+        pass.recovery.schedule(pass.env, Runnable::run, pass, 0);
+        Assertions.assertEquals(saved.cursor.getAfter(), pass.starts.get(0),
+                "interrupted full scan replayed history ahead of the new tail");
+        Assertions.assertEquals(List.of(502L, 502L),
+                pass.calls.stream().map(TChangelogDeriveRequest::getEventTso).toList());
+        var caughtUp = pass.recovery.lastObservation(pass.job);
+        Assertions.assertEquals(1, caughtUp.derivedTransactions);
+        Assertions.assertEquals(Map.of(4L, 43L, 5L, 52L), caughtUp.cursor.getAfter());
+        Assertions.assertNull(caughtUp.prepareActivation());
+        pass.loseReplyAt = mode.equals("lose") ? 8 : 0;
+        pass.run(0);
+        Assertions.assertEquals(8, pass.calls.size());
+        Assertions.assertEquals(16, pass.reads);
+        Assertions.assertEquals(mode.equals("lose"),
+                pass.recovery.lastObservation(pass.job).prepareActivation() == null);
+    }
+
+    @Test
     void failedVerificationKeepsItsPositionWhenAnotherWriterArrives() throws Exception {
         interruptFailedVerification("retry");
     }
