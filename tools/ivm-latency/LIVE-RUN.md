@@ -30,7 +30,7 @@ for each round.
   80% insert, 15% update, 5% delete. Record the workload and manifest hashes.
 - TUMBLE 5 minutes and HOP 5 minutes with 1-minute step. Set out-of-order bound
   D to 30 seconds, grace G to 2 minutes, idle threshold I to 1 minute, and
-  finalization delay F to 5 minutes. Save the effective values and SQL.
+  maximum future skew F to 5 minutes. Save the effective values and SQL.
 - Confirm catch-up before warmup. Warm up 10 minutes and measure 30 minutes.
   Capture three separate rounds for each window, native first and then
   continuous. Run the no-view write control with equivalent resources,
