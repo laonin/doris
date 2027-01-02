@@ -59,6 +59,52 @@ class WindowSpecTest {
         Assertions.assertEquals(List.of(Long.MAX_VALUE - 1), oneMillis.windowStarts(Long.MAX_VALUE - 1));
     }
 
+    @Test
+    void expandsFiveMinuteHopExactlyFiveTimes() {
+        long event = Instant.parse("2026-01-02T10:05:00Z").toEpochMilli();
+        WindowSpec spec = new WindowSpec(300_000, 60_000, 5);
+        List<Long> expected = List.of(event - 240_000, event - 180_000, event - 120_000, event - 60_000, event);
+        List<Interval> candidates = List.of(
+                new Interval(event - 300_000, event),
+                new Interval(event - 240_000, event + 60_000),
+                new Interval(event - 180_000, event + 120_000),
+                new Interval(event - 120_000, event + 180_000),
+                new Interval(event - 60_000, event + 240_000),
+                new Interval(event, event + 300_000),
+                new Interval(event + 60_000, event + 360_000));
+        assertMatchesOracle(spec, candidates, event - 1, event, event + 1, event + 60_000);
+        List<Long> starts = spec.windowStarts(event);
+        Assertions.assertEquals(expected, starts);
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> starts.add(event));
+    }
+
+    @Test
+    void comparesNegativeAndPositiveHopMembershipToIndependentIntervals() {
+        WindowSpec spec = new WindowSpec(6, 2, 3);
+        List<Interval> candidates = List.of(
+                new Interval(-10, -4), new Interval(-8, -2), new Interval(-6, 0),
+                new Interval(-4, 2), new Interval(-2, 4), new Interval(0, 6),
+                new Interval(2, 8), new Interval(4, 10));
+        assertMatchesOracle(spec, candidates, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5);
+    }
+
+    @Test
+    void rejectsInvalidHopAndChecksBothBoundaryExtremes() {
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new WindowSpec(300_000, 0, 5));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new WindowSpec(300_000, -60_000, 5));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new WindowSpec(300_000, 120_000, 5));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new WindowSpec(3_600_000, 60_000, 10));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new WindowSpec(Long.MAX_VALUE, 1, 5));
+
+        WindowSpec spec = new WindowSpec(2, 1, 2);
+        Assertions.assertThrows(ArithmeticException.class, () -> spec.windowStarts(Long.MIN_VALUE));
+        Assertions.assertThrows(ArithmeticException.class, () -> spec.windowStarts(Long.MAX_VALUE - 1));
+        Assertions.assertEquals(List.of(Long.MIN_VALUE, Long.MIN_VALUE + 1),
+                spec.windowStarts(Long.MIN_VALUE + 1));
+        Assertions.assertEquals(List.of(Long.MAX_VALUE - 3, Long.MAX_VALUE - 2),
+                spec.windowStarts(Long.MAX_VALUE - 2));
+    }
+
     private static void assertMatchesOracle(WindowSpec spec, List<Interval> intervals, long... eventTimes) {
         for (long eventMillis : eventTimes) {
             List<Long> expected = WindowSnapshotOracle.recompute(

@@ -17,6 +17,7 @@
 
 package org.apache.doris.mtmv.ivm.window;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /** Fixed-duration windows aligned to the UTC Unix epoch, with half-open intervals. */
@@ -26,11 +27,14 @@ public record WindowSpec(long widthMillis, long slideMillis, int maxOverlap) {
         if (widthMillis <= 0 || slideMillis <= 0) {
             throw new IllegalArgumentException("Window width and slide must be positive");
         }
-        if (widthMillis != slideMillis) {
-            throw new IllegalArgumentException("TUMBLE window width and slide must be equal");
+        if (widthMillis % slideMillis != 0) {
+            throw new IllegalArgumentException("Window width must be a multiple of slide");
         }
         if (maxOverlap <= 0) {
             throw new IllegalArgumentException("Window overlap limit must be positive");
+        }
+        if (widthMillis / slideMillis > maxOverlap) {
+            throw new IllegalArgumentException("Window overlap exceeds limit " + maxOverlap);
         }
     }
 
@@ -40,8 +44,20 @@ public record WindowSpec(long widthMillis, long slideMillis, int maxOverlap) {
      * @throws ArithmeticException if any containing window boundary is outside the long range
      */
     public List<Long> windowStarts(long eventMillis) {
-        long start = Math.subtractExact(eventMillis, Math.floorMod(eventMillis, slideMillis));
-        Math.addExact(start, widthMillis);
-        return List.of(start);
+        long latest = Math.subtractExact(eventMillis, Math.floorMod(eventMillis, slideMillis));
+        // Check both extremes before allocating. All other starts and ends lie between them.
+        Math.addExact(latest, widthMillis);
+        long earliest = Math.subtractExact(latest, widthMillis - slideMillis);
+        if (earliest == latest) {
+            return List.of(latest);
+        }
+
+        int overlap = (int) (widthMillis / slideMillis);
+        List<Long> starts = new ArrayList<>(overlap);
+        for (long start = earliest; start < latest; start += slideMillis) {
+            starts.add(start);
+        }
+        starts.add(latest);
+        return List.copyOf(starts);
     }
 }
