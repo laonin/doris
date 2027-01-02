@@ -52,11 +52,19 @@ class WindowSourceReaderTest {
     private static final long END = TSOTimestamp.composePhysicalTimestamp(102);
     private static final Cut PRIOR = new Cut(1, 6, START - 1);
     private static final Topology TOPOLOGY = new Topology(1, 9, START, 2, 3, 1, 8,
-            Map.of(20L, new Layout("p0", Map.of(10L, 11L)), 21L, new Layout("p1", Map.of(12L, 13L))));
+            Map.of(20L, new Layout("p0", Map.of(10L, 11L, 14L, 15L)),
+                    21L, new Layout("p1", Map.of(12L, 13L)),
+                    22L, new Layout("initially_empty", Map.of(16L, 17L))));
+    private static final Snapshot OPEN = new Snapshot(TOPOLOGY, 1,
+            Map.of(20L, new Version(9, 50, START), 21L, new Version(3, 50, START),
+                    22L, new Version(1, 50, -1)), null, null);
+    private static final Snapshot CLOSE = new Snapshot(TOPOLOGY, 1,
+            Map.of(20L, new Version(11, 51, END), 21L, new Version(3, 50, START),
+                    22L, new Version(2, 51, END)), null, null);
 
     @Test
     void exactNativeSqlParsesOneDetailBranchPerPartition() {
-        String sql = WindowSourceReader.detailSql("source_db", "t", TOPOLOGY, START, END, 3, List.of("event time"));
+        String sql = WindowSourceReader.detailSql("source_db", "t", OPEN, START, END, 3, List.of("event time"));
         List<UnboundRelation> relations = new ArrayList<>();
         new NereidsParser().parseSingle(sql).foreach(node -> {
             if (node instanceof UnboundRelation relation) {
@@ -76,24 +84,38 @@ class WindowSourceReaderTest {
     }
 
     @Test
-    void rejectsPhysicalGapsDuplicateRoutesMixedVersionsAndWrongMode() throws Exception {
-        Snapshot snapshot = new Snapshot(TOPOLOGY, 1,
-                Map.of(20L, new Version(9, 50, START), 21L, new Version(3, 50, START)), null, null);
-        TScanRangeLocations p0 = route(11, 9, 1);
+    void acceptsACompletePartitionVersionBetweenBothFences() throws Exception {
+        WindowSourceReader.validateRanges(OPEN, CLOSE, START, END, Set.of(1L, 2L),
+                Map.of(20L, List.of(route(11, 9, 1), route(15, 9, 1)), 21L, List.of(route(13, 3, 2))));
+        WindowSourceReader.validateRanges(OPEN, CLOSE, START, END, Set.of(1L, 2L),
+                Map.of(20L, List.of(route(11, 10, 1), route(15, 10, 2)), 21L, List.of(route(13, 3, 2))));
+    }
+
+    @Test
+    void rejectsPhysicalGapsDuplicateRoutesMixedVersionsAndWrongMode() {
         TScanRangeLocations p1 = route(13, 3, 2);
-        WindowSourceReader.validateRanges(snapshot, START, END, Set.of(1L, 2L), List.of(p0, p1));
-        for (List<TScanRangeLocations> invalid : List.of(List.of(p0), List.of(p0, p1, p1),
-                List.of(p0, route(13, 2, 2)), List.of(p0, route(13, 3, 3)))) {
-            Assertions.assertThrows(UserException.class,
-                    () -> WindowSourceReader.validateRanges(snapshot, START, END, Set.of(1L, 2L), invalid));
+        for (List<TScanRangeLocations> invalid : List.of(List.of(route(11, 9, 1)),
+                List.of(route(11, 9, 1), route(11, 9, 1)),
+                List.of(route(11, 9, 1), route(15, 10, 1)),
+                List.of(route(11, 8, 1), route(15, 8, 1)),
+                List.of(route(11, 12, 1), route(15, 12, 1)),
+                List.of(route(11, 9, 1), route(15, 9, 3)),
+                List.of(route(11, 9, 1), route(13, 9, 1)))) {
+            assertRoutesRejected(Map.of(20L, invalid, 21L, List.of(p1)));
         }
+        List<TScanRangeLocations> p0 = List.of(route(11, 9, 1), route(15, 9, 1));
+        assertRoutesRejected(Map.of(20L, p0));
+        assertRoutesRejected(Map.of(20L, p0, 21L, List.of(p1), 22L, List.of(route(17, 2, 1))));
         p1.getScanRange().getPaloScanRange().setChangelogScanType(TChangelogScanType.MIN_DELTA);
-        Assertions.assertThrows(UserException.class,
-                () -> WindowSourceReader.validateRanges(snapshot, START, END, Set.of(1L, 2L), List.of(p0, p1)));
+        assertRoutesRejected(Map.of(20L, p0, 21L, List.of(p1)));
         p1.getScanRange().getPaloScanRange().setChangelogScanType(TChangelogScanType.DETAIL);
         p1.getScanRange().getPaloScanRange().setEndTso(END + 1);
+        assertRoutesRejected(Map.of(20L, p0, 21L, List.of(p1)));
+    }
+
+    private static void assertRoutesRejected(Map<Long, List<TScanRangeLocations>> ranges) {
         Assertions.assertThrows(UserException.class,
-                () -> WindowSourceReader.validateRanges(snapshot, START, END, Set.of(1L, 2L), List.of(p0, p1)));
+                () -> WindowSourceReader.validateRanges(OPEN, CLOSE, START, END, Set.of(1L, 2L), ranges));
     }
 
     @Test
@@ -143,7 +165,7 @@ class WindowSourceReaderTest {
         Assertions.assertThrows(IOException.class,
                 () -> rows.sendRow(packet("20", Long.toString(END), "5", "0", "1", "out of range")));
         Assertions.assertThrows(IOException.class,
-                () -> rows.sendRow(packet("22", Long.toString(START), "5", "0", "1", "wrong partition")));
+                () -> rows.sendRow(packet("23", Long.toString(START), "5", "0", "1", "wrong partition")));
         rows.sendRow(packet("20", Long.toString(START), "5", "0", "1", "first"));
         Assertions.assertThrows(IOException.class,
                 () -> rows.sendRow(packet("21", Long.toString(START), "5", "0", "1", "over cap")));
