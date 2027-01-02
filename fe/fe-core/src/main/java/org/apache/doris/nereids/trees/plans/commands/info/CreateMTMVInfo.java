@@ -59,6 +59,7 @@ import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer;
+import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.Definition;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowPolicy;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
@@ -154,31 +155,15 @@ public class CreateMTMVInfo extends CreateTableInfo {
      * analyze create table info
      */
     public void analyze(ConnectContext ctx) throws Exception {
-        // analyze table name
-        tableNameInfo.analyze(ctx.getNameSpaceContext());
-        if (!InternalCatalog.INTERNAL_CATALOG_NAME.equals(tableNameInfo.getCtl())) {
-            throw new AnalysisException("Only support creating asynchronous materialized views in internal catalog");
-        }
-        if (ctx.getSessionVariable().isInDebugMode()) {
-            throw new AnalysisException("Create materialized view fail, because is in debug mode");
-        }
-        try {
-            FeNameFormat.checkTableName(tableNameInfo.getTbl());
-        } catch (org.apache.doris.common.AnalysisException e) {
-            throw new AnalysisException(e.getMessage(), e);
-        }
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, tableNameInfo.getCtl(), tableNameInfo.getDb(),
-                tableNameInfo.getTbl(), PrivPredicate.CREATE)) {
-            String message = ErrorCode.ERR_TABLEACCESS_DENIED_ERROR.formatErrorMsg("CREATE",
-                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
-                    tableNameInfo.getDb() + ": " + tableNameInfo.getTbl());
-            throw new AnalysisException(message);
-        }
+        validateCreateTarget(ctx);
         analyzeProperties();
         Optional<ContinuousWindowPolicy> windowPolicy = ContinuousWindowPolicy.fromProperties(properties);
         if (windowPolicy.isPresent()) {
-            analyzeContinuousWindow(ctx, windowPolicy.get());
-            return;
+            validateContinuousWindow();
+            ContinuousWindowAnalyzer.analyze(ctx, logicalQuery, windowPolicy.get());
+            // Activation still requires source capability checks and atomic publication.
+            throw new AnalysisException("Continuous window IVM activation is unavailable: "
+                    + "native window source and publication capabilities are not enabled");
         }
         ContinuousWindowPolicy.removeDisabledOptIn(properties);
         if (isAutoRefresh()) {
@@ -233,7 +218,48 @@ public class CreateMTMVInfo extends CreateTableInfo {
         setTableInformation(ctx);
     }
 
-    private void analyzeContinuousWindow(ConnectContext ctx, ContinuousWindowPolicy policy) throws UserException {
+    /** Validates and binds the window definition for a read-only snapshot preview. */
+    public Definition analyzeWindowPreview(ConnectContext ctx) throws UserException {
+        validateCreateTarget(ctx);
+        analyzeProperties();
+        ContinuousWindowPolicy policy = ContinuousWindowPolicy.fromProperties(properties)
+                .orElseThrow(() -> new AnalysisException(
+                        "EXPLAIN CREATE MATERIALIZED VIEW requires ivm_window.enabled=true"));
+        validateContinuousWindow();
+        StatementContext original = ctx.getStatementContext();
+        // The window analyzer owns and closes its statement context.
+        ctx.setStatementContext(new StatementContext(ctx, original.getOriginStatement()));
+        try {
+            return ContinuousWindowAnalyzer.analyze(ctx, logicalQuery, policy);
+        } finally {
+            ctx.setStatementContext(original);
+        }
+    }
+
+    private void validateCreateTarget(ConnectContext ctx) {
+        // analyze table name
+        tableNameInfo.analyze(ctx.getNameSpaceContext());
+        if (!InternalCatalog.INTERNAL_CATALOG_NAME.equals(tableNameInfo.getCtl())) {
+            throw new AnalysisException("Only support creating asynchronous materialized views in internal catalog");
+        }
+        if (ctx.getSessionVariable().isInDebugMode()) {
+            throw new AnalysisException("Create materialized view fail, because is in debug mode");
+        }
+        try {
+            FeNameFormat.checkTableName(tableNameInfo.getTbl());
+        } catch (org.apache.doris.common.AnalysisException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, tableNameInfo.getCtl(), tableNameInfo.getDb(),
+                tableNameInfo.getTbl(), PrivPredicate.CREATE)) {
+            String message = ErrorCode.ERR_TABLEACCESS_DENIED_ERROR.formatErrorMsg("CREATE",
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
+                    tableNameInfo.getDb() + ": " + tableNameInfo.getTbl());
+            throw new AnalysisException(message);
+        }
+    }
+
+    private void validateContinuousWindow() {
         ContinuousWindowAnalyzer.validateRefresh(refreshInfo);
         if (mvPartitionDefinition.getPartitionType() != MTMVPartitionType.SELF_MANAGE
                 || !keys.isEmpty() || !simpleColumnDefinitions.isEmpty()) {
@@ -245,10 +271,6 @@ public class CreateMTMVInfo extends CreateTableInfo {
                 || mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_IVM_PARTITION_WINDOW_LIMIT)) {
             throw new AnalysisException("Continuous window IVM requires all source transactions and partitions");
         }
-        ContinuousWindowAnalyzer.analyze(ctx, logicalQuery, policy);
-        // Keep this gate until dedicated window planning, source capability checks, and atomic publication are wired.
-        throw new AnalysisException("Continuous window IVM activation is unavailable: "
-                + "native window source and publication capabilities are not enabled");
     }
 
     private void validateIvmOnlyProperties() {

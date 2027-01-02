@@ -35,9 +35,13 @@ import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.mtmv.ivm.window.WindowSnapshotPlan;
+import org.apache.doris.nereids.analyzer.UnboundResultSink;
+import org.apache.doris.nereids.trees.plans.Explainable;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateStreamInfo;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
@@ -56,7 +60,7 @@ import java.util.Set;
 /**
  * create multi table materialized view
  */
-public class CreateMTMVCommand extends Command implements ForwardWithSync {
+public class CreateMTMVCommand extends Command implements ForwardWithSync, Explainable {
 
     public static final Logger LOG = LogManager.getLogger(CreateMTMVCommand.class);
     private final CreateMTMVInfo createMTMVInfo;
@@ -67,6 +71,11 @@ public class CreateMTMVCommand extends Command implements ForwardWithSync {
     public CreateMTMVCommand(CreateMTMVInfo createMTMVInfo) {
         super(PlanType.CREATE_MTMV_COMMAND);
         this.createMTMVInfo = Objects.requireNonNull(createMTMVInfo, "require CreateMTMVInfo object");
+    }
+
+    @Override
+    public LogicalPlan getExplainPlan(ConnectContext ctx) throws UserException {
+        return new UnboundResultSink<>(WindowSnapshotPlan.build(createMTMVInfo.analyzeWindowPreview(ctx)));
     }
 
     @Override

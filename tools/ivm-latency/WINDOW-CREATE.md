@@ -1,9 +1,8 @@
-# Continuous window IVM CREATE validation
+# Continuous window IVM CREATE preview
 
 The native CREATE analyzer recognizes the opt-in settings below. An otherwise valid definition reaches
 the `Continuous window IVM activation is unavailable` error before the MV or any source stream is created.
-Activation requires native window planning, a verified source history, and atomic result and progress
-publication. Existing asynchronous materialized views can omit the namespace or specify
+Activation requires verified source history and atomic result and progress publication. Existing asynchronous materialized views can omit the namespace or specify
 `"ivm_window.enabled" = "false"` by itself.
 
 ## Supported definition
@@ -20,7 +19,7 @@ publication. Existing asynchronous materialized views can omit the namespace or 
 
 The grouped event-time projection names the window start in the window definition. Window end is start
 plus the configured width. The aggregate SELECT is a binding template for the dedicated window plan.
-For HOP, that plan must expand each source row across its containing windows before aggregation.
+For HOP, the plan expands each source row across its containing windows before aggregation.
 
 All keys below use the `ivm_window.` prefix and are required when enabled.
 
@@ -34,10 +33,15 @@ All keys below use the `ivm_window.` prefix and are required when enabled.
 
 ## Check the definitions
 
-In an isolated database on a build with table streams and row changelog support, create the source and
-submit each CREATE. Both receive the activation error above after policy and query analysis. Changing
-the HOP slide to 120000 fails earlier because it does not divide 300000. Omitting the time zone fails
-with `Continuous window policy requires ivm_window.time_zone`.
+In an isolated database on a build with table streams and row changelog support, create the source
+and run each EXPLAIN. The preview checks CREATE on the target and SELECT on the source, validates
+the window policy and query, and explains the full-source snapshot query. It scans no rows and
+creates no materialized view or source stream. The HOP plan includes an `explode_numbers` expansion.
+
+Use `EXPLAIN ANALYZED PLAN CREATE MATERIALIZED VIEW ...` to inspect the bound snapshot query.
+Changing the HOP slide to 120000 fails validation because it does not divide 300000. Omitting the time
+zone fails with `Continuous window policy requires ivm_window.time_zone`. Running either definition
+as an ordinary CREATE reaches the activation error above.
 
 ```sql
 CREATE TABLE orders (
@@ -55,7 +59,7 @@ PROPERTIES (
     "changelog.need_historical_value" = "true"
 );
 
-CREATE MATERIALIZED VIEW orders_tumble
+EXPLAIN CREATE MATERIALIZED VIEW orders_tumble
 BUILD DEFERRED REFRESH INCREMENTAL ON COMMIT
 PROPERTIES (
     "replication_num" = "1",
@@ -78,7 +82,7 @@ PROPERTIES (
 AS SELECT event_time AS window_start, account, COUNT(*) AS n, SUM(amount) AS revenue
 FROM orders GROUP BY event_time, account;
 
-CREATE MATERIALIZED VIEW orders_hop
+EXPLAIN CREATE MATERIALIZED VIEW orders_hop
 BUILD DEFERRED REFRESH INCREMENTAL ON COMMIT
 PROPERTIES (
     "replication_num" = "1",

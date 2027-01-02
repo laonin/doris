@@ -17,6 +17,7 @@
 
 package org.apache.doris.mtmv.ivm.window;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
@@ -28,13 +29,19 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateMTMVCommand;
+import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.qe.OriginStatement;
+import org.apache.doris.qe.QueryState;
+import org.apache.doris.qe.ResultSet;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
@@ -95,6 +102,95 @@ class ContinuousWindowAnalyzerTest extends TestWithFeService {
             Assertions.assertNull(db.getTableNullable("guarded_window"));
             Assertions.assertEquals(tablesBefore, db.getTables().size());
         }
+    }
+
+    @Test
+    void explainsRealWindowSnapshotPlansWithoutCreatingTables() throws Exception {
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException(DB);
+        int tablesBefore = db.getTables().size();
+        Map<String, String> options = ContinuousWindowPolicyTest.options();
+        String hopCreate = createSql("preview_hop", REFRESH, options, SELECT);
+        options.put("ivm_window.type", "TUMBLE");
+        options.put("ivm_window.slide_ms", "300000");
+        String tumbleCreate = createSql("preview_tumble", REFRESH, options, SELECT);
+
+        String hop = explainSql("EXPLAIN ANALYZED PLAN " + hopCreate);
+        String tumble = explainSql("EXPLAIN ANALYZED PLAN " + tumbleCreate);
+        Assertions.assertTrue(hop.contains("explode_numbers(5)"), hop);
+        Assertions.assertFalse(tumble.contains("explode_numbers"), tumble);
+        for (String analyzed : List.of(hop, tumble)) {
+            Assertions.assertTrue(analyzed.contains("orders") && analyzed.contains("sum("), analyzed);
+            Assertions.assertTrue(analyzed.contains("milliseconds_diff") && analyzed.contains("milliseconds_add"),
+                    analyzed);
+        }
+
+        // Physical planning can replace the fixture's empty scan with an empty relation.
+        for (String create : List.of(hopCreate, tumbleCreate)) {
+            String physical = explainSql("EXPLAIN " + create);
+            Assertions.assertTrue(physical.contains("result sink") && physical.contains("window_start"), physical);
+        }
+        Assertions.assertNull(db.getTableNullable("preview_hop"));
+        Assertions.assertNull(db.getTableNullable("preview_tumble"));
+        Assertions.assertEquals(tablesBefore, db.getTables().size());
+    }
+
+    @Test
+    void explainRequiresWindowOptInAndRestoresContextOnBindingFailure() {
+        assertExplainRejected(Map.of(), SELECT, "requires ivm_window.enabled=true");
+        assertExplainRejected(Map.of("ivm_window.enabled", "false"), SELECT, "requires ivm_window.enabled=true");
+        assertExplainRejected(ContinuousWindowPolicyTest.options(),
+                SELECT.replace("FROM orders", "FROM nullable_events"), "non-nullable");
+    }
+
+    @Test
+    void explainRequiresCreateAndSourceSelectPrivileges() throws Exception {
+        String user = "window_preview_user";
+        addUser(user, true);
+        String sql = "EXPLAIN " + createSql("preview_priv", REFRESH, ContinuousWindowPolicyTest.options(), SELECT);
+        UserIdentity original = connectContext.getCurrentUserIdentity();
+        try {
+            useUser(user);
+            String createDenied = getSQLPlanOrErrorMsg(sql);
+            Assertions.assertTrue(createDenied.contains("CREATE command denied"), createDenied);
+            connectContext.setCurrentUserIdentity(original);
+            grantPriv("GRANT CREATE_PRIV ON " + DB + ".* TO '" + user + "'");
+            useUser(user);
+            String selectDenied = getSQLPlanOrErrorMsg(sql);
+            Assertions.assertTrue(selectDenied.contains("Select_priv") && selectDenied.contains("orders"), selectDenied);
+            connectContext.setCurrentUserIdentity(original);
+            grantPriv("GRANT SELECT_PRIV ON " + DB + ".orders TO '" + user + "'");
+            useUser(user);
+            String allowed = explainSql(sql);
+            Assertions.assertTrue(allowed.contains("explode_numbers"), allowed);
+        } finally {
+            connectContext.setCurrentUserIdentity(original);
+        }
+    }
+
+    private String explainSql(String sql) throws Exception {
+        connectContext.getState().reset();
+        List<List<String>> rows = new ArrayList<>();
+        StmtExecutor executor = new StmtExecutor(connectContext, sql) {
+            @Override
+            public void sendResultSet(ResultSet resultSet) {
+                rows.addAll(resultSet.getResultRows());
+            }
+        };
+        executor.execute();
+        Assertions.assertNotEquals(QueryState.MysqlStateType.ERR, connectContext.getState().getStateType(),
+                connectContext.getState()::getErrorMessage);
+        return rows.stream().map(row -> row.get(0)).collect(Collectors.joining("\n")).toLowerCase(Locale.ROOT);
+    }
+
+    private void assertExplainRejected(Map<String, String> options, String select, String message) {
+        String sql = "EXPLAIN " + createSql("bad_preview", REFRESH, options, select);
+        resetContext(sql);
+        StatementContext original = connectContext.getStatementContext();
+        ExplainCommand command = Assertions.assertInstanceOf(ExplainCommand.class, new NereidsParser().parseSingle(sql));
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> command.run(connectContext, null));
+        Assertions.assertTrue(error.getMessage().contains(message), error::getMessage);
+        Assertions.assertSame(original, connectContext.getStatementContext());
     }
 
     @Test
