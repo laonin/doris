@@ -44,6 +44,60 @@ class WindowRefreshLoopTest {
     }
 
     @Test
+    void cannotRelinquishAnUnacknowledgedAttemptAsClean() {
+        WindowPendingInsert pending = Mockito.mock(WindowPendingInsert.class);
+        WindowRefreshLoop loop = new WindowRefreshLoop(50, (previous, ready, now) -> {
+            throw pending;
+        });
+        start(loop).run();
+        Assertions.assertTrue(loop.drain().isCompletedExceptionally());
+    }
+
+    @Test
+    void lostAcknowledgementPollsOnlyTheOriginalReceipt() throws Exception {
+        WindowPendingInsert pending = Mockito.mock(WindowPendingInsert.class);
+        Snapshot next = Mockito.mock(Snapshot.class);
+        Mockito.when(pending.recover(null)).thenReturn(Optional.empty()).thenReturn(Optional.of(next));
+        Mockito.when(pending.isResolved()).thenReturn(false, true);
+        AtomicInteger polls = new AtomicInteger();
+        WindowRefreshLoop loop = new WindowRefreshLoop(50, (previous, ready, now) -> {
+            if (polls.incrementAndGet() == 1) {
+                throw pending;
+            }
+            Assertions.assertSame(next, previous);
+            return Optional.empty();
+        });
+        Runnable timer = start(loop);
+        timer.run();
+        timer.run();
+        Assertions.assertTrue(loop.visible().isEmpty());
+        timer.run();
+        Assertions.assertSame(next, loop.visible().orElseThrow());
+        Assertions.assertEquals(1, polls.get());
+        timer.run();
+        Assertions.assertEquals(2, polls.get());
+        Mockito.verify(pending, Mockito.times(2)).recover(null);
+        Assertions.assertTrue(loop.failure().isEmpty());
+    }
+
+    @Test
+    void unresolvedAttemptStopsWithoutResubmission() throws Exception {
+        WindowPendingInsert pending = Mockito.mock(WindowPendingInsert.class);
+        Mockito.when(pending.recover(null)).thenThrow(new IllegalStateException("unknown"));
+        AtomicInteger polls = new AtomicInteger();
+        WindowRefreshLoop loop = new WindowRefreshLoop(50, (previous, ready, now) -> {
+            polls.incrementAndGet();
+            throw pending;
+        });
+        Runnable timer = start(loop);
+        timer.run();
+        timer.run();
+        timer.run();
+        Assertions.assertEquals(1, polls.get());
+        Assertions.assertTrue(loop.failure().isPresent());
+    }
+
+    @Test
     void lostFinalNotificationIsRecoveredWithoutReplayingThePreviousBatch() {
         Snapshot first = Mockito.mock(Snapshot.class);
         Snapshot second = Mockito.mock(Snapshot.class);

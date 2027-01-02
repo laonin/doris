@@ -93,7 +93,8 @@ public class IvmIncrRefreshManager {
         }
         view.validateIvmRefreshStart(version);
         validateInitialTarget(view, definition, topology);
-        return Optional.of(Snapshot.first(topology, batch, insertWindow(context, definition, batch, epoch, 0)));
+        WindowCommit visible = insertWindow(context, definition, topology, batch, epoch, 0);
+        return Optional.of(Snapshot.first(topology, batch, visible));
     }
 
     static void validateInitialTarget(MTMV view, Definition definition, Topology topology) {
@@ -150,12 +151,13 @@ public class IvmIncrRefreshManager {
             return Optional.of(snapshot.advance(batch, view.publishWindowProgress(batch, epoch,
                     snapshot.checkpoint().transactionId())));
         }
-        WindowCommit visible = insertWindow(context, definition, batch, epoch, snapshot.checkpoint().transactionId());
+        WindowCommit visible = insertWindow(context, definition, snapshot.topology(), batch, epoch,
+                snapshot.checkpoint().transactionId());
         return Optional.of(snapshot.advance(batch, visible));
     }
 
     private static WindowCommit insertWindow(IvmIncrRefreshContext context, Definition definition,
-            Candidate<String> batch, long epoch, long previous) throws Exception {
+            Topology topology, Candidate<String> batch, long epoch, long previous) throws Exception {
         MTMV view = context.getMtmv();
         WindowResultListener listener = new WindowResultListener(view, batch, epoch, previous);
         StatementContext statement = new StatementContext(context.getConnectContext(),
@@ -164,11 +166,19 @@ public class IvmIncrRefreshManager {
         InsertIntoTableCommand insert = WindowResultPlan.build(view, definition, batch);
         insert.setInsertExecutorListener(listener);
         try {
-            MTMVPlanUtil.executeCommand(context.getConnectContext(), insert, statement,
-                    context.getAuditStmt(), context.getExecutorConsumer());
+            try {
+                MTMVPlanUtil.executeCommand(context.getConnectContext(), insert, statement,
+                        context.getAuditStmt(), context.getExecutorConsumer());
+            } finally {
+                context.getQueryIdConsumer().accept(DebugUtil.printId(context.getConnectContext().queryId()));
+            }
             return listener.requireVisible();
-        } finally {
-            context.getQueryIdConsumer().accept(DebugUtil.printId(context.getConnectContext().queryId()));
+        } catch (Exception e) {
+            var bound = listener.attempt();
+            if (bound.isEmpty()) {
+                throw e;
+            }
+            throw new WindowPendingInsert(view, topology, batch, bound.get(), e);
         }
     }
 

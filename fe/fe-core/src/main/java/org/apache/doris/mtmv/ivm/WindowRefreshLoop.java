@@ -55,6 +55,7 @@ public final class WindowRefreshLoop implements AutoCloseable {
     private final CompletableFuture<Void> drained = new CompletableFuture<>();
     private final long started = System.nanoTime();
     private long lastPublication;
+    private WindowPendingInsert pending;
     private volatile Snapshot snapshot;
     private volatile Exception failure;
     private volatile boolean closed;
@@ -128,12 +129,23 @@ public final class WindowRefreshLoop implements AutoCloseable {
         try {
             if (!closed) {
                 long now = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
-                Optional<Snapshot> next = poll.run(snapshot, lastPublication, now);
+                Optional<Snapshot> next;
+                if (pending == null) {
+                    next = poll.run(snapshot, lastPublication, now);
+                } else {
+                    next = pending.recover(snapshot);
+                    if (pending.isResolved()) {
+                        pending = null;
+                    }
+                }
                 if (next.isPresent()) {
                     snapshot = next.get();
                     lastPublication = now;
                 }
             }
+        } catch (WindowPendingInsert e) {
+            // Poll only the original receipt on the next wake-up, never run a second INSERT in this tick.
+            pending = e;
         } catch (Exception e) {
             // A failed insert may already be committed. Never submit a blind retry.
             stopOnFailure(e);
@@ -143,8 +155,16 @@ public final class WindowRefreshLoop implements AutoCloseable {
         } finally {
             running.set(false);
             if (closed) {
-                drained.complete(null);
+                finishDrain();
             }
+        }
+    }
+
+    private void finishDrain() {
+        if (pending != null) {
+            drained.completeExceptionally(pending);
+        } else {
+            drained.complete(null);
         }
     }
 
@@ -178,7 +198,7 @@ public final class WindowRefreshLoop implements AutoCloseable {
             timer.cancel(false);
         }
         if (!running.get()) {
-            drained.complete(null);
+            finishDrain();
         }
     }
 
