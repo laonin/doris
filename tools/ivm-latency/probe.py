@@ -164,6 +164,9 @@ def main():
     live.add_argument("manifest", type=Path)
     live.add_argument("relation", help="Qualified database.published_view")
     live.add_argument("--client-file", required=True, help="Existing MySQL client option file")
+    live.add_argument("--host", help="FE host when omitted from the client file")
+    live.add_argument("--port", type=int, help="FE query port when omitted from the client file")
+    live.add_argument("--user", help="MySQL user when omitted from the client file")
     live.add_argument("--timeout-ms", type=int, default=2000)
     report = commands.add_parser("report")
     report.add_argument("manifest", type=Path)
@@ -180,7 +183,8 @@ def main():
         if args.timeout_ms < 500:
             parser.error("--timeout-ms must be at least 500")
         relation = ".".join(f"`{part}`" for part in args.relation.split("."))
-        with pymysql.connect(read_default_file=args.client_file, autocommit=True,
+        with pymysql.connect(read_default_file=args.client_file, host=args.host, port=args.port or 0,
+                             user=args.user, autocommit=True,
                              read_timeout=args.timeout_ms / 1000) as connection:
             with connection.cursor() as cursor:
                 if wall_ms() > samples[0]["scheduled_ms"]:

@@ -54,7 +54,9 @@ HOP. Reconcile all window starts and non-probe rows against a fixed snapshot
 separately.
 
 Start with the existing PyMySQL client and a locally configured MySQL client
-option file before the first measured slot.
+option file before the first measured slot. When the file omits connection
+details, pass `--host`, `--port` and `--user` to `collect` as needed. Keep
+credentials in the client file.
 
 ```sh
 python3 probe.py collect samples.json ivm_db.published_window --client-file "$CLIENT_FILE" > capture.json
