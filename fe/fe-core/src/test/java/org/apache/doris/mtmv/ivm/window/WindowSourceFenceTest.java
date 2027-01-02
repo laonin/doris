@@ -50,6 +50,7 @@ import org.mockito.Mockito;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 class WindowSourceFenceTest {
@@ -176,15 +177,24 @@ class WindowSourceFenceTest {
 
     @Test
     void nativeDrainClosesExactUpperTsoAndRechecksRetentionAfterRead() throws Exception {
-        exerciseDrain(false);
+        exerciseDrain(Scenario.DETAIL);
     }
 
     @Test
     void freshCompanionRequiresARealBoundaryAndCannotBeRecreatedFromAnOffset() throws Exception {
-        exerciseDrain(true);
+        exerciseDrain(Scenario.EMPTY);
     }
 
-    private void exerciseDrain(boolean bootstrap) throws Exception {
+    @Test
+    void durableResumeRequiresExactLayoutRetainedTailAndFreshReaderEpochs() throws Exception {
+        exerciseDrain(Scenario.RESUME);
+    }
+
+    private enum Scenario {
+        DETAIL, EMPTY, RESUME
+    }
+
+    private void exerciseDrain(Scenario scenario) throws Exception {
         OlapTable table = source(20);
         Database db = Mockito.mock(Database.class);
         InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
@@ -220,8 +230,12 @@ class WindowSourceFenceTest {
             mockEnv.when(Env::getCurrentEnv).thenReturn(master);
             mockEnv.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
             mockEnv.when(Env::getCurrentGlobalTransactionMgr).thenReturn(transactions);
-            if (bootstrap) {
+            if (scenario == Scenario.EMPTY) {
                 assertEmptyStart(db, table, clock);
+                return;
+            }
+            if (scenario == Scenario.RESUME) {
+                assertResume(db, table, clock, master, reader);
                 return;
             }
             var topology = WindowSourceFence.captureTopology(db, table);
@@ -261,6 +275,76 @@ class WindowSourceFenceTest {
         }
     }
 
+    private static void assertResume(Database db, OlapTable table, TSOService clock, Env master, Backend reader)
+            throws Exception {
+        var topology = capture(table).topology();
+        String identity = WindowSourceIdentity.of(topology);
+        var checkpoint = checkpoint(1, START, 20, 20, identity);
+        Assertions.assertEquals(topology, WindowSourceFence.resume(db, table, checkpoint));
+        Partition partition = table.getPartitions().iterator().next();
+        Mockito.when(partition.getVisibleVersion()).thenReturn(3L);
+        Mockito.when(partition.getTso()).thenReturn(END);
+        Assertions.assertEquals(topology, WindowSourceFence.resume(db, table, checkpoint));
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.resume(db, table, checkpoint(1, START, 20, 20, null)));
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.resume(db, table, checkpoint(99, START, 20, 20, identity)));
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.resume(db, table, checkpoint(1, START, 22, 22, identity)));
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.resume(db, table, checkpoint(1, START, 20, 22, identity)));
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.resume(db, table, checkpoint(1, NOW + 1, 20, 20, identity)));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> WindowSourceFence.resume(db, table, checkpoint(1, START - 2, 20, 20, identity)));
+
+        assertRejectedResumeChanges(db, table, clock, master, reader, checkpoint);
+
+        Mockito.when(table.getChangelogPeriodId()).thenReturn(0L);
+        Mockito.when(table.getChangelogPeriodStartTso()).thenReturn(0L);
+        String creationIdentity = WindowSourceIdentity.of(capture(table).topology());
+        UserException zero = Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.resume(db, table, checkpoint(1, START, 20, 20, creationIdentity)));
+        Assertions.assertTrue(zero.getMessage().contains("positive recorded"));
+    }
+
+    private static void assertRejectedResumeChanges(Database db, OlapTable table, TSOService clock, Env master,
+            Backend reader, WindowCommit checkpoint) throws Exception {
+        Mockito.when(table.getChangelogIndexMeta().getSchemaHash()).thenReturn(12);
+        Assertions.assertThrows(UserException.class, () -> WindowSourceFence.resume(db, table, checkpoint));
+        Mockito.when(table.getChangelogIndexMeta().getSchemaHash()).thenReturn(0);
+        Mockito.when(reader.supportsRecordingSnapshot()).thenReturn(false);
+        Assertions.assertThrows(UserException.class, () -> WindowSourceFence.resume(db, table, checkpoint));
+        Mockito.when(reader.supportsRecordingSnapshot()).thenReturn(true);
+        Mockito.when(reader.getProcessEpoch()).thenReturn(100L, 100L, 101L, 101L);
+        Assertions.assertThrows(UserException.class, () -> WindowSourceFence.resume(db, table, checkpoint));
+        Mockito.when(reader.getProcessEpoch()).thenReturn(100L);
+        Mockito.when(master.getEpoch()).thenReturn(0L, 1L);
+        Assertions.assertThrows(UserException.class, () -> WindowSourceFence.resume(db, table, checkpoint));
+        Mockito.when(master.getEpoch()).thenReturn(0L);
+
+        var property = table.getTableProperty();
+        Mockito.when(property.getProperties()).thenReturn(Map.of(
+                PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS, "10",
+                TableProperty.CHANGELOG_EXPIRED_THROUGH, Long.toString(START)));
+        WindowSourceFence.resume(db, table, checkpoint);
+        Mockito.when(property.getProperties()).thenReturn(Map.of(
+                PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS, "10",
+                TableProperty.CHANGELOG_EXPIRED_THROUGH, Long.toString(START + 1)));
+        Assertions.assertThrows(AnalysisException.class, () -> WindowSourceFence.resume(db, table, checkpoint));
+        Mockito.when(property.getProperties()).thenReturn(Map.of(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS, "10"));
+        Mockito.when(clock.getTSO()).thenReturn(NOW, TSOTimestamp.composePhysicalTimestamp(1_100_000));
+        Assertions.assertThrows(AnalysisException.class, () -> WindowSourceFence.resume(db, table, checkpoint));
+        Mockito.when(clock.getTSO()).thenReturn(NOW);
+    }
+
+    private static WindowCommit checkpoint(long tableId, long tso, long partitionId, long generation,
+            String identity) {
+        WatermarkState state = WatermarkState.empty().registerPartition(partitionId, generation, 0);
+        return new WindowCommit(5, 10, 0, 0, 0, new WindowProgress(new Cut(tableId, 1, tso), state),
+                WindowRepairState.restore(1, tso, Set.of()), identity);
+    }
+
     private static void assertEmptyStart(Database db, OlapTable table, TSOService clock) throws Exception {
         Mockito.when(table.getChangelogPeriodId()).thenReturn(0L);
         Mockito.when(table.getChangelogPeriodStartTso()).thenReturn(0L);
@@ -286,6 +370,7 @@ class WindowSourceFenceTest {
         Mockito.when(partition.getTso()).thenReturn(END - 1);
         Mockito.when(partition.hasEmptyChangelogPeriod(0)).thenReturn(false);
         var observed = capture(table);
+        Assertions.assertEquals(WindowSourceIdentity.of(observed.topology()), WindowSourceIdentity.of(original));
         var cut = new Cut(1, 6, START);
         WindowSourceFence exact = WindowSourceFence.open(db, table, original, cut, END - 1, 1000);
         Assertions.assertTrue(exact.matchesEmptyRead(table, START + 1, END));

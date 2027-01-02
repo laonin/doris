@@ -26,10 +26,13 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.zip.CRC32C;
 
 /**
@@ -38,8 +41,11 @@ import java.util.zip.CRC32C;
  * A string group is the lossless canonical representation of the single grouping column.
  */
 public record WindowCommit(long viewId, long transactionId, long previousTransactionId, long epoch,
-        long previousTso, WindowProgress next, WindowRepairState<String> repairs) {
-    private static final int VERSION = 1;
+        long previousTso, WindowProgress next, WindowRepairState<String> repairs, String sourceIdentity) {
+    private static final int LEGACY_VERSION = 1;
+    private static final int IDENTITY_VERSION = 2;
+    private static final int IDENTITY_BYTES = 64;
+    private static final Pattern IDENTITY = Pattern.compile("[0-9a-f]{" + IDENTITY_BYTES + "}");
     private static final int MAX_PARTITIONS = 4096;
     private static final int MAX_KEYS = 4096;
     private static final int MAX_GROUP_LENGTH = 1024;
@@ -48,7 +54,16 @@ public record WindowCommit(long viewId, long transactionId, long previousTransac
             .comparing(Key<String>::group, Comparator.nullsFirst(Comparator.naturalOrder()))
             .thenComparingLong(Key::startMillis).thenComparingLong(Key::endMillis);
 
+    /** Legacy callers continue to emit the original, identity-free v1 record. */
+    public WindowCommit(long viewId, long transactionId, long previousTransactionId, long epoch,
+            long previousTso, WindowProgress next, WindowRepairState<String> repairs) {
+        this(viewId, transactionId, previousTransactionId, epoch, previousTso, next, repairs, null);
+    }
+
     public WindowCommit {
+        if (sourceIdentity != null && !IDENTITY.matcher(sourceIdentity).matches()) {
+            throw new IllegalArgumentException("Invalid window source identity");
+        }
         Cut cut = next.cut();
         if (viewId <= 0 || transactionId <= 0 || previousTransactionId < 0 || transactionId == previousTransactionId
                 || epoch < 0 || previousTso < 0 || previousTso >= cut.throughTso()
@@ -73,6 +88,9 @@ public record WindowCommit(long viewId, long transactionId, long previousTransac
                 || next.cut().viewGeneration() != cut.viewGeneration()) {
             throw new IllegalStateException("Stale window publisher or discontinuous source");
         }
+        if (!Objects.equals(sourceIdentity, previous.sourceIdentity)) {
+            throw new IllegalStateException("Window source identity changed");
+        }
         WatermarkState oldState = previous.next.state();
         WatermarkState newState = next.state();
         if (oldState.watermarkMillis().isPresent() && (newState.watermarkMillis().isEmpty()
@@ -93,12 +111,15 @@ public record WindowCommit(long viewId, long transactionId, long previousTransac
     public String encode() throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
-        out.writeByte(VERSION);
+        out.writeByte(sourceIdentity == null ? LEGACY_VERSION : IDENTITY_VERSION);
         out.writeLong(viewId);
         out.writeLong(transactionId);
         out.writeLong(previousTransactionId);
         out.writeLong(epoch);
         out.writeLong(previousTso);
+        if (sourceIdentity != null) {
+            out.write(sourceIdentity.getBytes(StandardCharsets.US_ASCII));
+        }
         next.write(out, MAX_PARTITIONS);
         int remaining = MAX_KEYS;
         for (Component<String> component : repairs.components()) {
@@ -148,7 +169,8 @@ public record WindowCommit(long viewId, long transactionId, long previousTransac
             CRC32C checksum = new CRC32C();
             checksum.update(bytes, 0, bytes.length - Integer.BYTES);
             DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
-            if (in.readUnsignedByte() != VERSION) {
+            int version = in.readUnsignedByte();
+            if (version != LEGACY_VERSION && version != IDENTITY_VERSION) {
                 throw new IOException("Unsupported window publication version");
             }
             long viewId = in.readLong();
@@ -156,6 +178,15 @@ public record WindowCommit(long viewId, long transactionId, long previousTransac
             long previous = in.readLong();
             long epoch = in.readLong();
             long previousTso = in.readLong();
+            String sourceIdentity = null;
+            if (version == IDENTITY_VERSION) {
+                byte[] identity = new byte[IDENTITY_BYTES];
+                in.readFully(identity);
+                sourceIdentity = new String(identity, StandardCharsets.US_ASCII);
+                if (!IDENTITY.matcher(sourceIdentity).matches()) {
+                    throw new IOException("Invalid window source identity");
+                }
+            }
             WindowProgress progress = WindowProgress.read(in, MAX_PARTITIONS);
             Set<Component<String>> components = readComponents(in);
             if (in.readInt() != (int) checksum.getValue() || in.available() != 0) {
@@ -163,7 +194,7 @@ public record WindowCommit(long viewId, long transactionId, long previousTransac
             }
             Cut cut = progress.cut();
             WindowCommit result = new WindowCommit(viewId, txn, previous, epoch, previousTso, progress,
-                    WindowRepairState.restore(cut.viewGeneration(), cut.throughTso(), components));
+                    WindowRepairState.restore(cut.viewGeneration(), cut.throughTso(), components), sourceIdentity);
             if (!result.encode().equals(value)) {
                 throw new IOException("Non-canonical window publication");
             }

@@ -25,10 +25,12 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Base64;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.zip.CRC32C;
 
 class WindowCommitTest {
     private static WindowCommit commit(long txn, long prev, long from, long to, long generation, long wm) {
@@ -47,6 +49,70 @@ class WindowCommitTest {
         Assertions.assertEquals(original.next(), restored.next());
         Assertions.assertEquals(original.repairs().components(), restored.repairs().components());
         Assertions.assertEquals(original.encode(), restored.encode());
+    }
+
+    @Test
+    void legacyConstructorKeepsTheOriginalV1Bytes() throws Exception {
+        String golden = "AQAAAAAAAAAJAAAAAAAAABUAAAAAAAAAAAAAAAAAAAAHAAAAAAAAAAABAAAAAAAAAAwAAAAAAAAAAgAAAAAAAABQAQA"
+                + "AAAAAAAACAAAAAQAAAAAAAAADAAAAAAAAAAEBAAAAAAAAAGQAAAAAAAAAABQAAAACAAAAAAAAAAEAAAAAAAAAUAAAAA"
+                + "IA//////////sAAAAAAAAAAAEAC+mbtsCA7aC97biAAAAAAAAAAAEAAAAAAAAABAAAAAAAAAACAAAAAAAAAAIAAAABA"
+                + "QAAAAAAAAAAAAEAAAAAAAAABNy2PBg=";
+        WindowCommit legacy = commit(21, 0, 0, 80, 1, 2);
+        Assertions.assertEquals(golden, legacy.encode());
+        WindowCommit restored = WindowCommit.decode(golden);
+        Assertions.assertNull(restored.sourceIdentity());
+        Assertions.assertEquals(golden, restored.encode());
+    }
+
+    @Test
+    void v2RoundTripsExactlyOneCanonicalIdentity() throws Exception {
+        WindowCommit legacy = commit(21, 0, 0, 80, 1, 2);
+        WindowCommit current = withIdentity(legacy, "0a".repeat(32));
+        String payload = current.encode();
+        WindowCommit restored = WindowCommit.decode(payload);
+        Assertions.assertEquals(2, Base64.getDecoder().decode(payload)[0]);
+        Assertions.assertEquals(current.sourceIdentity(), restored.sourceIdentity());
+        Assertions.assertEquals(current.next(), restored.next());
+        Assertions.assertEquals(current.repairs().components(), restored.repairs().components());
+        Assertions.assertEquals(payload, restored.encode());
+        for (String invalid : new String[] {"", "a".repeat(63), "0A".repeat(32), "z".repeat(64)}) {
+            Assertions.assertThrows(IllegalArgumentException.class, () -> withIdentity(legacy, invalid));
+        }
+
+        byte[] uppercase = Base64.getDecoder().decode(payload);
+        uppercase[1 + 5 * Long.BYTES] = 'A';
+        Assertions.assertThrows(IOException.class, () -> WindowCommit.decode(withChecksum(uppercase)));
+        byte[] missingIdentity = Base64.getDecoder().decode(legacy.encode());
+        missingIdentity[0] = 2;
+        Assertions.assertThrows(IOException.class, () -> WindowCommit.decode(withChecksum(missingIdentity)));
+    }
+
+    @Test
+    void predecessorCannotChangeIdentityOrCrossFormats() {
+        WindowCommit legacy = commit(21, 0, 0, 80, 1, 2);
+        WindowCommit next = commit(22, 21, 80, 85, 1, 5);
+        WindowCommit durable = withIdentity(legacy, "a".repeat(64));
+        WindowCommit nextDurable = withIdentity(next, durable.sourceIdentity());
+        durable.checkPredecessor(null);
+        nextDurable.checkPredecessor(durable);
+        next.checkPredecessor(legacy);
+        Assertions.assertThrows(IllegalStateException.class, () -> next.checkPredecessor(durable));
+        Assertions.assertThrows(IllegalStateException.class, () -> nextDurable.checkPredecessor(legacy));
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> withIdentity(next, "b".repeat(64)).checkPredecessor(durable));
+    }
+
+    private static WindowCommit withIdentity(WindowCommit original, String identity) {
+        return new WindowCommit(original.viewId(), original.transactionId(), original.previousTransactionId(),
+                original.epoch(), original.previousTso(), original.next(), original.repairs(), identity);
+    }
+
+    private static String withChecksum(byte[] bytes) {
+        CRC32C checksum = new CRC32C();
+        int size = bytes.length - Integer.BYTES;
+        checksum.update(bytes, 0, size);
+        ByteBuffer.wrap(bytes).putInt(size, (int) checksum.getValue());
+        return Base64.getEncoder().encodeToString(bytes);
     }
 
     @Test

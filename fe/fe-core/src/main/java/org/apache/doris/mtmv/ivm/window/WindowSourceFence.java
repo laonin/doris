@@ -148,6 +148,47 @@ public final class WindowSourceFence {
         return topology;
     }
 
+    /**
+     * Revalidate a durable checkpoint against the current classic master and recorded source.
+     * Returns the current layout without a process-local bootstrap witness.
+     */
+    public static Topology resume(Database db, OlapTable table, WindowCommit checkpoint) throws UserException {
+        Cut cut = checkpoint.next().cut();
+        if (checkpoint.sourceIdentity() == null || cut.sourceTableId() != table.getId()
+                || cut.throughTso() >= TSOTimestamp.MAX_REAL_TSO) {
+            throw new UserException("Window resume requires a durable source identity and a valid retained cut");
+        }
+        Env env = Env.getCurrentEnv();
+        long term = env.getEpoch();
+        validateMaster(env, term);
+        long start = TSOTimestamp.nextTso(cut.throughTso());
+        long reference = env.getTSOService().getTSO();
+        if (cut.throughTso() > reference) {
+            throw new UserException("Window resume cut is ahead of the master TSO");
+        }
+
+        Snapshot before = capture(env, db, table, start, null, reference);
+        Topology topology = before.topology();
+        if (topology.periodId() <= 0) {
+            throw new UserException("Window resume requires a positive recorded source period");
+        }
+        var partitions = checkpoint.next().state().partitions();
+        if (!topology.partitions().keySet().equals(partitions.keySet())
+                || partitions.entrySet().stream().anyMatch(entry -> entry.getKey() != entry.getValue().generation())
+                || !checkpoint.sourceIdentity().equals(WindowSourceIdentity.of(topology))) {
+            throw new UserException("Window resume checkpoint does not match the recorded source layout");
+        }
+
+        Map<Long, Long> epochs = backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster());
+        Snapshot after = capture(env, db, table, start, null, env.getTSOService().getTSO());
+        validateLayout(before, after);
+        if (!epochs.equals(backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster()))) {
+            throw new UserException("Window readers changed while validating the resume checkpoint");
+        }
+        validateMaster(env, term);
+        return after.topology();
+    }
+
     /** Establish an initial cut only while every base and changelog companion is still pristine. */
     public static Topology captureEmptyStart(Database db, OlapTable table, long timeoutMs) throws UserException {
         Env env = Env.getCurrentEnv();
