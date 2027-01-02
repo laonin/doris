@@ -43,6 +43,20 @@ public final class WindowCatalogRecovery {
         }
     }
 
+    /** Heartbeat capability observations are transient and are never inferred from a replayed image. */
+    static final class ReadersPending extends Exception {
+        ReadersPending() {
+            super("Waiting for live window reader capability heartbeats");
+        }
+    }
+
+    static void requireReaders(Env env) throws Exception {
+        var backends = env.getClusterInfo().getAllBackendsByAllCluster();
+        if (backends.isEmpty() || backends.values().stream().anyMatch(be -> !be.supportsCreateTimeRecordingRead())) {
+            throw new ReadersPending();
+        }
+    }
+
     private WindowCatalogRecovery() {
     }
 
@@ -51,6 +65,8 @@ public final class WindowCatalogRecovery {
         long epoch = env.getEpoch();
         long schema = view.getSchemaChangeVersion();
         checkOwner(env, viewDb, view, epoch, schema);
+        // This readiness check cannot authorize a numbered period. The full source fence still checks it.
+        requireReaders(env);
         ConnectContext previous = ConnectContext.get();
         try {
             ConnectContext ctx = MTMVPlanUtil.createMTMVRefreshContext(view,

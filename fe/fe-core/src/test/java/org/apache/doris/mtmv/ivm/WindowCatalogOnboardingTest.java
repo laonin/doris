@@ -116,6 +116,26 @@ class WindowCatalogOnboardingTest {
     }
 
     @Test
+    void replayWaitsForFreshHeartbeatsAndBoundsUnsupportedReaderRetries() throws Exception {
+        MTMV view = addView(VIEW_ID, VIEW_NAME, true);
+        try (var recovery = Mockito.mockStatic(WindowCatalogRecovery.class)) {
+            simulateRecovery(recovery, view).thenThrow(new WindowCatalogRecovery.ReadersPending());
+            service.onCatalogCreate(view);
+            service.reconcile();
+            work.remove().run();
+            service.reconcile();
+            Assertions.assertTrue(work.isEmpty());
+            now.set(TimeUnit.SECONDS.toNanos(31));
+            service.reconcile();
+            work.remove().run();
+            now.set(TimeUnit.SECONDS.toNanos(35));
+            service.reconcile();
+            Assertions.assertTrue(work.isEmpty());
+            verifyRecovery(recovery, view, 2);
+        }
+    }
+
+    @Test
     void postCreateQueuesOffThreadAndOnlyPendingGetsRetried() {
         MTMV waiting = addView(VIEW_ID, VIEW_NAME, true);
         MTMV broken = addView(VIEW_ID + 1, "broken_mv", true);

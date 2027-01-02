@@ -80,7 +80,7 @@ public final class WindowRefreshService implements EventListener {
         }
     }
 
-    private record CatalogCandidate(MTMV view, long schemaVersion) {
+    private record CatalogCandidate(MTMV view, long schemaVersion, long enqueuedAt) {
     }
 
     private record Generation(long id, boolean started) {
@@ -273,7 +273,7 @@ public final class WindowRefreshService implements EventListener {
         if (!isCurrentMaster() || view.isDropped || !MTMVUtil.isContinuousWindow(view)) {
             return false;
         }
-        CatalogCandidate candidate = new CatalogCandidate(view, view.getSchemaChangeVersion());
+        CatalogCandidate candidate = new CatalogCandidate(view, view.getSchemaChangeVersion(), clock.getAsLong());
         synchronized (this) {
             if (!isCurrentMaster() || view.isDropped) {
                 return false;
@@ -364,6 +364,13 @@ public final class WindowRefreshService implements EventListener {
             // Both a completed registration and a definitive skip are terminal for this catalog generation.
             WindowCatalogRecovery.register(env, db, view, CATALOG_TIMEOUT_MILLIS,
                     id -> LOG.debug("Window refresh view {} query {}", view.getId(), id));
+        } catch (WindowCatalogRecovery.ReadersPending e) {
+            pending = clock.getAsLong() - candidate.enqueuedAt()
+                    < TimeUnit.MILLISECONDS.toNanos(CATALOG_TIMEOUT_MILLIS);
+            if (!pending) {
+                LOG.warn("Window catalog recovery stopped awaiting live reader capabilities for view {}",
+                        view.getId());
+            }
         } catch (WindowCatalogRecovery.Pending e) {
             pending = true;
             LOG.debug("Window catalog recovery is awaiting visibility for view {}", view.getId(), e);
