@@ -20,6 +20,8 @@ package org.apache.doris.mtmv.ivm.window;
 import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.Key;
 import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.Row;
 import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.State;
+import org.apache.doris.mtmv.ivm.window.WindowRefreshBatch.Candidate;
+import org.apache.doris.mtmv.ivm.window.WindowRefreshBatch.Replacement;
 import org.apache.doris.mtmv.ivm.window.WindowRefreshInput.Snapshot;
 import org.apache.doris.mtmv.ivm.window.WindowSourceFence.Layout;
 import org.apache.doris.mtmv.ivm.window.WindowSourceFence.Topology;
@@ -37,6 +39,7 @@ import java.time.format.DateTimeParseException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 class WindowRefreshInputTest {
@@ -84,6 +87,30 @@ class WindowRefreshInputTest {
         Assertions.assertEquals(12, batch.next().cut().throughTso());
         Assertions.assertEquals(8, snapshot.checkpoint().next().cut().throughTso());
         Assertions.assertTrue(snapshot.groups().isEmpty());
+    }
+
+    @Test
+    void onlyVisibleMatchingPublicationAdvancesCachedGroups() {
+        ContinuousWindowPolicy policy = ContinuousWindowPolicy.fromProperties(
+                ContinuousWindowPolicyTest.options()).orElseThrow();
+        Snapshot start = initial();
+        Candidate<String> batch = WindowRefreshInput.stage(List.of(insert()), policy, start, 18, 2, 0, 50)
+                .orElseThrow();
+        WindowCommit visible = new WindowCommit(3, 10, 9, 1, 8, batch.next(), batch.repairs());
+        Snapshot updated = start.advance(batch, visible);
+        Assertions.assertEquals(5, updated.groups().size());
+        Assertions.assertTrue(start.groups().isEmpty());
+        Assertions.assertThrows(IllegalStateException.class, () -> updated.advance(batch, visible));
+        Snapshot inconsistent = new Snapshot(start.topology(), start.checkpoint(), updated.groups());
+        Assertions.assertThrows(IllegalStateException.class, () -> inconsistent.advance(batch, visible));
+        Key<String> key = updated.groups().keySet().iterator().next();
+        WindowProgress end = new WindowProgress(new Cut(1, 2, 16), batch.next().state());
+        WindowRepairState<String> repairs = WindowRepairState.restore(2, 16, Set.of());
+        var removal = new Replacement(Optional.of(updated.groups().get(key)), Optional.empty());
+        var deleted = new Candidate<>(batch.next(), end, repairs, Map.of(key, removal), 1);
+        WindowCommit confirmed = new WindowCommit(3, 12, 10, 1, 12, end, repairs);
+        Assertions.assertFalse(updated.advance(deleted, confirmed).groups().containsKey(key));
+        Assertions.assertTrue(updated.groups().containsKey(key));
     }
 
     @Test

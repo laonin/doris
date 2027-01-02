@@ -41,6 +41,7 @@ import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.ResolverStyle;
 import java.time.temporal.ChronoField;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -67,6 +68,25 @@ public final class WindowRefreshInput {
                             .anyMatch(e -> e.getKey() != e.getValue().generation())) {
                 throw new IllegalArgumentException("Window snapshot has a different source or partition layout");
             }
+        }
+
+        /** Apply only the rows that were acknowledged by this exact visible publication. */
+        public Snapshot advance(Candidate<String> batch, WindowCommit visible) {
+            visible.checkPredecessor(checkpoint);
+            if (!checkpoint.next().equals(batch.expected()) || !visible.next().equals(batch.next())
+                    || !visible.repairs().components().equals(batch.repairs().components())
+                    || visible.repairs().generation() != batch.repairs().generation()
+                    || visible.repairs().classifiedThroughTso() != batch.repairs().classifiedThroughTso()) {
+                throw new IllegalStateException("Window publication differs from the staged batch");
+            }
+            Map<Key<String>, State> next = new HashMap<>(groups);
+            batch.replacements().forEach((key, value) -> {
+                if (!value.before().equals(Optional.ofNullable(groups.get(key)))) {
+                    throw new IllegalStateException("Result changed since reading the window snapshot");
+                }
+                value.after().ifPresentOrElse(state -> next.put(key, state), () -> next.remove(key));
+            });
+            return new Snapshot(topology, visible, next);
         }
     }
 
