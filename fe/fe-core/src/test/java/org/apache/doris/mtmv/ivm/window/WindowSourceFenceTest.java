@@ -33,6 +33,10 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.ivm.window.WindowSourceFence.Layout;
+import org.apache.doris.mtmv.ivm.window.WindowSourceFence.Snapshot;
+import org.apache.doris.mtmv.ivm.window.WindowSourceFence.Topology;
+import org.apache.doris.mtmv.ivm.window.WindowSourceFence.Version;
 import org.apache.doris.mtmv.ivm.window.WindowTransactionReplay.Cut;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.system.Backend;
@@ -163,6 +167,37 @@ class WindowSourceFenceTest {
                 TableProperty.CHANGELOG_EXPIRED_THROUGH, Long.toString(START - 1)));
         Assertions.assertThrows(UserException.class,
                 () -> WindowSourceFence.validateAdvance(before, capture(table), END));
+    }
+
+    private static Snapshot reanchorVector(Map<Long, Version> versions) {
+        var layout = new Topology(1, 0, 0, 2, 3, 1, 8, Map.of(
+                10L, new Layout("a", Map.of(11L, 12L)), 20L, new Layout("b", Map.of(21L, 22L))));
+        return new Snapshot(layout, 1, versions, new ChangelogConfig(), null);
+    }
+
+    @Test
+    void rejectsMatchingButIncompleteReanchorVectors() {
+        var valid = new Version(5, 10, END);
+        for (var versions : List.of(Map.of(10L, valid), Map.of(20L, valid),
+                Map.of(10L, valid, 30L, valid), Map.of(10L, valid, 20L, new Version(0, 10, -1)))) {
+            var both = reanchorVector(versions);
+            Assertions.assertThrows(UserException.class,
+                    () -> WindowSourceFence.validateReanchorVersions(both, both, END), versions::toString);
+        }
+    }
+
+    @Test
+    void verifiesEveryReanchoredPartitionAtTheInclusiveCut() throws Exception {
+        var empty = new Version(Partition.PARTITION_INIT_VERSION, -1, -1);
+        var pinned = reanchorVector(Map.of(10L, new Version(5, -1, -1), 20L, empty));
+        var live = reanchorVector(Map.of(10L, new Version(5, 10, END), 20L, empty));
+        WindowSourceFence.validateReanchorVersions(pinned, live, END);
+        for (var invalid : List.of(new Version(5, 10, END + 1), new Version(5, 10, 0),
+                new Version(5, 10, -1), new Version(6, 10, END))) {
+            var changed = reanchorVector(Map.of(10L, invalid, 20L, empty));
+            Assertions.assertThrows(UserException.class,
+                    () -> WindowSourceFence.validateReanchorVersions(pinned, changed, END), invalid::toString);
+        }
     }
 
     @Test

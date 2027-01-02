@@ -313,15 +313,21 @@ public final class WindowSourceFence {
 
     static void validateReanchorVersions(Snapshot pinned, Snapshot current, long cut) throws UserException {
         validateLayout(pinned, current);
-        if (!pinned.versions().keySet().equals(current.versions().keySet())) {
+        // Matching vectors alone cannot prove that both cover the declared layout.
+        Set<Long> partitions = pinned.topology().partitions().keySet();
+        if (partitions.isEmpty() || pinned.versions().size() != partitions.size()
+                || current.versions().size() != partitions.size()) {
             throw new UserException("Window reanchor partition versions are incomplete");
         }
-        for (var entry : current.versions().entrySet()) {
-            Version version = entry.getValue();
-            if (version.number() != pinned.versions().get(entry.getKey()).number()
-                    || (version.number() > Partition.PARTITION_INIT_VERSION
+        for (long id : partitions) {
+            Version target = pinned.versions().get(id);
+            Version version = current.versions().get(id);
+            if (target == null || version == null || version.number() < Partition.PARTITION_INIT_VERSION) {
+                throw new UserException("Missing or invalid window reanchor partition version: " + id);
+            }
+            if (version.number() != target.number() || (version.number() > Partition.PARTITION_INIT_VERSION
                     && (version.tso() <= 0 || version.tso() > cut))) {
-                throw new UserException("Window reanchor source advanced past the checkpoint: " + entry.getKey());
+                throw new UserException("Window reanchor source advanced past the checkpoint: " + id);
             }
         }
     }
