@@ -25,6 +25,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.mtmv.ivm.window.WindowCommit;
 import org.apache.doris.persist.ChangelogSwitchInfo;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -330,6 +331,21 @@ public class TransactionState implements Writable, GsonPostProcessable {
     @Setter
     @SerializedName(value = "sui")
     private List<TableStreamUpdateInfo> streamUpdateInfos;
+
+    @SerializedName("windowCommit")
+    private volatile String windowCommit;
+
+    public synchronized void attachWindowCommit(WindowCommit commit) throws IOException {
+        if (transactionStatus != TransactionStatus.PREPARE || windowCommit != null || subTxnIds != null
+                || commit.transactionId() != transactionId || !List.of(commit.viewId()).equals(tableIdList)) {
+            throw new IllegalStateException("Window publication requires its own prepared result transaction");
+        }
+        windowCommit = commit.encode();
+    }
+
+    String getWindowCommit() {
+        return windowCommit;
+    }
 
     // Actual write transaction id (including subtransactions) -> table -> prepared schema.
     @SerializedName("writeSchemas")
