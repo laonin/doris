@@ -92,3 +92,46 @@ for each round.
 
 This protocol is preparation for live execution. Calibration, baseline capture
 and performance numbers require operator measurements.
+
+## Isolated baseline smoke evidence
+
+This was a short loopback run against baseline `3f36fd4a` on WSL Ubuntu 24.04,
+with concurrent FE compilation. The test used one master FE and a disposable
+one-bucket, replication-one duplicate-key table in `ivm_latency`. It used no
+materialized view. The numbers describe this smoke only.
+
+To repeat the checks, use the existing client option file in the isolated
+namespace, with the FE address supplied separately if needed.
+
+1. Create a disposable table with `BIGINT` columns `window_ms`, `group_id`,
+   `version`, and `amount`, keyed by `(window_ms, group_id)`. Before and after
+   the checks, bracket 12 successive `SELECT UNIX_TIMESTAMP(NOW(3))` calls
+   with client wall-clock nanoseconds. In this baseline, `SHOW FRONTENDS`
+   identified the connected FE as the master, and the query plan contained
+   a folded `NOW(3)` literal. For each sample, subtract the client receive
+   time from the returned timestamp for the lower offset and subtract client
+   send time for the upper offset. Pad each endpoint by 1 ms for granularity
+   and keep the outer range.
+2. Send eight sequential labeled `INSERT ... WITH LABEL ... VALUES`
+   statements of 100 rows each from an autocommit connection. Time client
+   send through successful acknowledgement with a monotonic clock. Check
+   the transaction by ID using `SHOW TRANSACTION FROM ivm_latency`.
+3. Schedule two initially absent keys for the same slot and a 500 ms deadline.
+   Once the collector has finished an empty SELECT, insert one matching
+   row from a second connection. Leave the other key absent. Check the
+   collector's observations, poll costs and active-poll gaps. Separately
+   query 20 already-present keys together in 20 successive batches through
+   the same readback function with both caches disabled.
+
+| Check | Observation |
+| --- | --- |
+| Fresh reads and deadlines | Session flags for SQL cache, query cache and autocommit were 0, 0 and 1. The newly inserted row became visible on a fresh SELECT and the absent key timed out. The production CLI repeated both outcomes on the same baseline with explicit host, port and user. |
+| Active polls (37) | Client query/fetch cost P50/P95/P99/max 12.595/23.721/28.248/28.248 ms. Start gaps 13/24/28/28 ms. The 10 ms cadence was not met. |
+| Ready-key calibration (20 SELECTs, 20 keys each) | Client query/fetch and verification cost P50/P95/P99/max 13.465/15.123/15.712/15.712 ms. |
+| No-view writes (8 acknowledgements, 800 rows) | Client acknowledgement P50/P95/P99/max 56.747/79.225/79.225/79.225 ms. This is a sequential insert-only smoke, with no fixed-rate replay or server-commit latency. |
+| Sampled clock range | FE minus client ranged from −17.390 to +1.770 ms before the checks and −11.804 to +1.501 ms afterward, with the 1 ms padding included. These are query-bracket ranges at the sampled times, not a continuous clock guarantee. |
+| Commit-time evidence | The labeled transaction was VISIBLE. `SHOW TRANSACTION` returned second-resolution `CommitTime`. It could not supply genuine millisecond commit input, so no commit-to-read visibility score was produced. |
+
+The smoke excluded steady-state ingest, full-load query overhead, clock drift
+tracking, fixed-snapshot reconciliation and MV refresh. The observations cannot
+establish the 500 ms or 100 ms targets.
