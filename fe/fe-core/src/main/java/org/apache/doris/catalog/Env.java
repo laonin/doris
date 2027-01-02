@@ -169,6 +169,7 @@ import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVService;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.mtmv.ivm.WindowRefreshService;
 import org.apache.doris.mysql.authenticate.AuthenticateType;
 import org.apache.doris.mysql.authenticate.AuthenticatorManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -597,6 +598,7 @@ public class Env {
     private WorkloadGroupChecker workloadGroupCheckerThread;
 
     private MTMVService mtmvService;
+    private final WindowRefreshService windowRefreshService;
     private EventProcessor eventProcessor;
 
     private InsertOverwriteManager insertOverwriteManager;
@@ -902,7 +904,8 @@ public class Env {
                 "TopicPublisher", Config.publish_topic_info_interval_ms, systemInfo);
         this.workloadGroupCheckerThread = new WorkloadGroupChecker();
         this.mtmvService = new MTMVService();
-        this.eventProcessor = new EventProcessor(mtmvService);
+        this.windowRefreshService = new WindowRefreshService(this);
+        this.eventProcessor = new EventProcessor(mtmvService, windowRefreshService);
         this.insertOverwriteManager = new InsertOverwriteManager();
         this.dnsCache = new DNSCache();
         // A host that moved to a new IP must not keep RPC channels to the old one.
@@ -1032,6 +1035,10 @@ public class Env {
 
     public MTMVService getMtmvService() {
         return mtmvService;
+    }
+
+    public WindowRefreshService getWindowRefreshService() {
+        return windowRefreshService;
     }
 
     public EventProcessor getEventProcessor() {
@@ -3650,6 +3657,9 @@ public class Env {
                             break;
                         }
                         case MASTER: {
+                            // Close the window admission gate before exiting this master term.
+                            isReady.set(false);
+                            windowRefreshService.stop();
                             // exit if master changed to any other type
                             String msg = "transfer FE type from MASTER to " + newType.name() + ". exit";
                             LOG.error(msg);
@@ -3672,12 +3682,7 @@ public class Env {
                         LOG.info("skip committing incomplete FE type transfer from {} to {}", feType, newType);
                         continue;
                     }
-                    feType = newType;
-                    // INIT -> UNKNOWN is a completed no-op, not a completed startup initialization.
-                    if (newType == FrontendNodeType.MASTER || newType == FrontendNodeType.FOLLOWER
-                            || newType == FrontendNodeType.OBSERVER) {
-                        startupInitialized = true;
-                    }
+                    completeFeTypeTransfer(newType);
                     LOG.info("finished to transfer FE type to {}", feType);
                 }
             } // end runOneCycle
@@ -3685,6 +3690,18 @@ public class Env {
 
         stateListener.setMetaContext(metaContext);
         return stateListener;
+    }
+
+    void completeFeTypeTransfer(FrontendNodeType newType) {
+        feType = newType;
+        // INIT -> UNKNOWN is a completed no-op, not a completed startup initialization.
+        if (newType == FrontendNodeType.MASTER || newType == FrontendNodeType.FOLLOWER
+                || newType == FrontendNodeType.OBSERVER) {
+            startupInitialized = true;
+        }
+        if (newType == FrontendNodeType.MASTER && Config.isNotCloudMode()) {
+            windowRefreshService.start();
+        }
     }
 
     public synchronized boolean replayJournal(long toJournalId) {
