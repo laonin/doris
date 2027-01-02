@@ -36,6 +36,7 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.ivm.window.WindowTransactionReplay.Cut;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.system.Backend;
+import org.apache.doris.system.BackendHbResponse;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
 import org.apache.doris.tso.TSOService;
@@ -55,6 +56,32 @@ class WindowSourceFenceTest {
     private static final long NOW = TSOTimestamp.composePhysicalTimestamp(1_000_000);
     private static final long START = TSOTimestamp.composePhysicalTimestamp(998_000);
     private static final long END = TSOTimestamp.composePhysicalTimestamp(999_000);
+
+    @Test
+    void readerHeartbeatAloneCannotAuthorizeOnlineChangelog() {
+        Backend be = new Backend(9, "localhost", 9050);
+        BackendHbResponse heartbeat = new BackendHbResponse(9, 9060, 8040, 8060, System.currentTimeMillis(),
+                11, "new", "mix", 0, 0, false, 0);
+        heartbeat.setRecordingSnapshotSupported(true);
+        be.handleHbResponse(heartbeat, false);
+        Assertions.assertTrue(be.supportsCreateTimeRecordingRead());
+        Assertions.assertFalse(be.supportsRecordingSnapshot());
+        Assertions.assertFalse(be.supportsOnlineChangelog());
+        be.handleHbResponse(heartbeat, true);
+        Assertions.assertFalse(be.supportsCreateTimeRecordingRead());
+        heartbeat.setOnlineChangelogSupported(true);
+        be.handleHbResponse(heartbeat, false);
+        Assertions.assertTrue(be.supportsRecordingSnapshot());
+        heartbeat.setRecordingSnapshotSupported(false);
+        be.handleHbResponse(heartbeat, false);
+        Assertions.assertFalse(be.supportsCreateTimeRecordingRead());
+        Assertions.assertFalse(be.supportsRecordingSnapshot());
+        BackendHbResponse stale = new BackendHbResponse(9, 9060, 8040, 8060, 1,
+                11, "old", "mix", 0, 0, false, 0);
+        stale.setRecordingSnapshotSupported(true);
+        be.handleHbResponse(stale, false);
+        Assertions.assertFalse(be.supportsCreateTimeRecordingRead());
+    }
 
     @Test
     void rejectsExpiredOrWrongPeriodStartEvenWithAnIntactLayout() throws Exception {
@@ -217,6 +244,7 @@ class WindowSourceFenceTest {
         Mockito.when(backend.getId()).thenReturn(id);
         Mockito.when(backend.getProcessEpoch()).thenReturn(epoch);
         Mockito.when(backend.supportsRecordingSnapshot()).thenReturn(supportsRecording);
+        Mockito.when(backend.supportsCreateTimeRecordingRead()).thenReturn(supportsRecording);
         return backend;
     }
 

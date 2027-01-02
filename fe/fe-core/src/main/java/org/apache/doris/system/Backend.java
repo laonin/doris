@@ -176,6 +176,7 @@ public class Backend implements Writable {
 
     private transient volatile long onlineChangelogHeartbeatMs;
     private transient volatile long recordingSnapshotEpoch;
+    private transient volatile long recordingHeartbeatMs;
 
     public Backend() {
         this.host = "";
@@ -593,6 +594,15 @@ public class Backend implements Writable {
                 && epoch == recordingSnapshotEpoch;
     }
 
+    /** Read support alone is insufficient for switching or reading a numbered online recording. */
+    public boolean supportsCreateTimeRecordingRead() {
+        long epoch = recordingSnapshotEpoch;
+        long at = recordingHeartbeatMs;
+        long now = System.currentTimeMillis();
+        return epoch > 0 && epoch == getProcessEpoch() && isAlive() && at > 0 && at <= now
+                && now - at <= 3_000L * Config.heartbeat_interval_second && epoch == recordingSnapshotEpoch;
+    }
+
     public boolean supportsOnlineChangelog() {
         long at = onlineChangelogHeartbeatMs;
         long now = System.currentTimeMillis();
@@ -942,8 +952,9 @@ public class Backend implements Writable {
         // Revoke before changing the heartbeat timestamp, including on a downgrade.
         recordingSnapshotEpoch = 0;
         onlineChangelogHeartbeatMs = hbResponse.onlineChangelogHeartbeat(isReplay);
-        if (onlineChangelogHeartbeatMs > 0 && hbResponse.isRecordingSnapshotSupported()
+        if (!isReplay && hbResponse.getStatus() == HbStatus.OK && hbResponse.isRecordingSnapshotSupported()
                 && hbResponse.getBeId() == getId() && hbResponse.getBeStartTime() > 0) {
+            recordingHeartbeatMs = hbResponse.getHbTime();
             recordingSnapshotEpoch = hbResponse.getBeStartTime();
         }
         long previousCapabilityTime = fileEncryptionHeartbeatTimeMs;

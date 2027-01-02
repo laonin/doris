@@ -142,7 +142,7 @@ public final class WindowSourceFence {
         if (timeoutMs <= 0) {
             throw new IllegalArgumentException("Invalid window bootstrap timeout");
         }
-        Map<Long, Long> epochs = backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster());
+        Map<Long, Long> epochs = backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster(), true);
         long cut = env.getTSOService().getTSO();
         Snapshot before = capture(env, db, table, null, null, cut);
         TimeBasedChangeVisibleWaiter.ChangeReadFence visible = TimeBasedChangeVisibleWaiter.acquireFenceOnMaster(
@@ -152,7 +152,7 @@ public final class WindowSourceFence {
         validateMaster(env, term);
         Topology t = after.topology();
         if (cut <= 0 || cut >= TSOTimestamp.MAX_REAL_TSO || visible.getCurrentTso() < cut || t.periodId() != 0
-                || !epochs.equals(backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster()))
+                || !epochs.equals(backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster(), true))
                 || after.versions().values().stream().anyMatch(v -> v.number() != Partition.PARTITION_INIT_VERSION)) {
             throw new UserException("A stable empty window source at creation is required");
         }
@@ -190,7 +190,8 @@ public final class WindowSourceFence {
         // Check eligibility before waiting. Take the version snapshot only after the drain.
         Snapshot before = capture(env, db, table, start, end, env.getTSOService().getTSO());
         validateOrigin(expected, table, term, previous.throughTso(), before);
-        Map<Long, Long> epochs = backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster());
+        Map<Long, Long> epochs = backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster(),
+                expected.periodId() == 0);
         TimeBasedChangeVisibleWaiter.ChangeReadFence visible = TimeBasedChangeVisibleWaiter.acquireFenceOnMaster(
                 Map.of(db.getId(), List.of(table.getId())), TSOTimestamp.extractPhysicalTime(throughTso),
                 visibilityTimeoutMs, true);
@@ -212,7 +213,8 @@ public final class WindowSourceFence {
         // bounds the cutoff any backend in this term could have used during the scan.
         Snapshot after = capture(env, db, table, startTso, endTso, env.getTSOService().getTSO());
         validateStable(snapshot, after);
-        if (!backendEpochs.equals(backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster()))) {
+        if (!backendEpochs.equals(backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster(),
+                snapshot.topology().periodId() == 0))) {
             throw new UserException("Window source backend membership or process epoch changed");
         }
         validateMaster(env, term);
@@ -242,6 +244,11 @@ public final class WindowSourceFence {
     }
 
     static Map<Long, Long> backendEpochs(Map<Long, Backend> backends) throws UserException {
+        return backendEpochs(backends, false);
+    }
+
+    private static Map<Long, Long> backendEpochs(Map<Long, Backend> backends, boolean fromCreation)
+            throws UserException {
         if (backends.isEmpty()) {
             throw new UserException("Window source has no backends");
         }
@@ -249,7 +256,9 @@ public final class WindowSourceFence {
         for (Backend backend : backends.values()) {
             long epoch = backend.getProcessEpoch();
             // Require the current recorded-reader generation even if a given BE is not picked.
-            if (epoch <= 0 || !backend.supportsRecordingSnapshot() || backend.getProcessEpoch() != epoch) {
+            boolean supported = fromCreation ? backend.supportsCreateTimeRecordingRead()
+                    : backend.supportsRecordingSnapshot();
+            if (epoch <= 0 || !supported || backend.getProcessEpoch() != epoch) {
                 throw new UserException("Window source has an unsupported or restarting backend " + backend.getId());
             }
             epochs.put(backend.getId(), epoch);
