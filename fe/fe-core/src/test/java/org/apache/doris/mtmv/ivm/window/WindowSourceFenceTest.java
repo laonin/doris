@@ -103,6 +103,15 @@ class WindowSourceFenceTest {
 
     @Test
     void nativeDrainClosesExactUpperTsoAndRechecksRetentionAfterRead() throws Exception {
+        exerciseDrain(false);
+    }
+
+    @Test
+    void freshCompanionRequiresARealBoundaryAndCannotBeRecreatedFromAnOffset() throws Exception {
+        exerciseDrain(true);
+    }
+
+    private void exerciseDrain(boolean bootstrap) throws Exception {
         OlapTable table = source(20);
         Database db = Mockito.mock(Database.class);
         InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
@@ -138,6 +147,10 @@ class WindowSourceFenceTest {
             mockEnv.when(Env::getCurrentEnv).thenReturn(master);
             mockEnv.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
             mockEnv.when(Env::getCurrentGlobalTransactionMgr).thenReturn(transactions);
+            if (bootstrap) {
+                assertEmptyStart(db, table, clock);
+                return;
+            }
             var topology = WindowSourceFence.captureTopology(db, table);
             Cut previous = new Cut(1, 6, START - 1);
             WindowSourceFence fence = WindowSourceFence.open(db, table, topology, previous, END - 1, 1000);
@@ -153,6 +166,50 @@ class WindowSourceFenceTest {
         } finally {
             Config.enable_feature_changelog = enabled;
         }
+    }
+
+    private static void assertEmptyStart(Database db, OlapTable table, TSOService clock) throws Exception {
+        Mockito.when(table.getChangelogPeriodId()).thenReturn(0L);
+        Mockito.when(table.getChangelogPeriodStartTso()).thenReturn(0L);
+        Mockito.when(clock.getTSO()).thenReturn(START);
+        Assertions.assertThrows(UserException.class, () -> WindowSourceFence.captureTopology(db, table));
+        Assertions.assertThrows(UserException.class, () -> WindowSourceFence.captureEmptyStart(db, table, 1000));
+
+        Partition partition = table.getPartitions().iterator().next();
+        Mockito.when(partition.getVisibleVersion()).thenReturn(1L);
+        Mockito.when(partition.getCommittedVersion()).thenReturn(1L);
+        Mockito.when(partition.getTso()).thenReturn(-1L);
+        Assertions.assertThrows(UserException.class, () -> WindowSourceFence.captureEmptyStart(db, table, 1000));
+        Mockito.when(partition.hasEmptyChangelogPeriod(0)).thenReturn(true);
+        Mockito.when(partition.getCommittedVersion()).thenReturn(2L);
+        Assertions.assertThrows(UserException.class, () -> WindowSourceFence.captureEmptyStart(db, table, 1000));
+        Mockito.when(partition.getCommittedVersion()).thenReturn(1L);
+        var original = WindowSourceFence.captureEmptyStart(db, table, 1000);
+        Assertions.assertEquals(START, original.emptyStartTso());
+
+        Mockito.when(clock.getTSO()).thenReturn(NOW);
+        Mockito.when(partition.getVisibleVersion()).thenReturn(2L);
+        Mockito.when(partition.getCommittedVersion()).thenReturn(2L);
+        Mockito.when(partition.getTso()).thenReturn(END - 1);
+        Mockito.when(partition.hasEmptyChangelogPeriod(0)).thenReturn(false);
+        var observed = capture(table);
+        var cut = new Cut(1, 6, START);
+        WindowSourceFence exact = WindowSourceFence.open(db, table, original, cut, END - 1, 1000);
+        Assertions.assertTrue(exact.matchesEmptyRead(table, START + 1, END));
+        Assertions.assertFalse(exact.matchesEmptyRead(table, START, END));
+        Assertions.assertFalse(exact.matchesEmptyRead(table, START + 1, null));
+        Assertions.assertFalse(WindowSourceReader.matchesEmptyRead(null, table, START + 1, END));
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.open(db, table, observed.topology(), cut, END - 1, 1000));
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.validateOrigin(original, table, 0, START - 1, observed));
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.validateOrigin(original, table, 1, START, observed));
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.validateOrigin(original, source(20), 0, START, observed));
+        Mockito.when(table.getPartitionTopologyVersion()).thenReturn(2L);
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.open(db, table, original, cut, END - 1, 1000));
     }
 
     private static Backend backend(long id, long epoch, boolean supportsRecording) {

@@ -125,7 +125,7 @@ public final class WindowSourceReader {
                 maxImages, columns);
         DetailRows<K> rows = new DetailRows<>(topology, fence.startTso(), fence.endTso(), columns.size(), maxImages,
                 decoder);
-        List<ScanNode> scans = execute(owner, sql, rows);
+        List<ScanNode> scans = execute(owner, sql, rows, fence);
         validateScans(table, fence, scans);
         fence.validateAfterRead();
         return rows.complete(previous, throughTso);
@@ -169,7 +169,22 @@ public final class WindowSourceReader {
                 .collect(Collectors.joining(" UNION ALL ")) + " LIMIT " + ((long) maxImages + 1);
     }
 
-    private static List<ScanNode> execute(ConnectContext owner, String sql, ResultSender output) throws Exception {
+    /** Exact period-zero positions are valid only within this reader's witnessed, bounded query. */
+    private static final class DetailContext extends StatementContext {
+        private final WindowSourceFence fence;
+
+        private DetailContext(ConnectContext context, OriginStatement origin, WindowSourceFence fence) {
+            super(context, origin);
+            this.fence = fence;
+        }
+    }
+
+    public static boolean matchesEmptyRead(StatementContext context, OlapTable source, long start, Long end) {
+        return context instanceof DetailContext detail && detail.fence.matchesEmptyRead(source, start, end);
+    }
+
+    private static List<ScanNode> execute(ConnectContext owner, String sql, ResultSender output,
+            WindowSourceFence fence) throws Exception {
         ConnectContext context = owner.createInternalQueryContext();
         SessionVariable session = new SessionVariable();
         session.setQueryTimeoutS(owner.getExecTimeoutS());
@@ -184,7 +199,7 @@ public final class WindowSourceReader {
         ConnectContext prior = ConnectContext.get();
         context.setThreadLocalInfo();
         OriginStatement origin = new OriginStatement(sql, 0);
-        try (StatementContext statement = new StatementContext(context, origin)) {
+        try (StatementContext statement = new DetailContext(context, origin, fence)) {
             LogicalPlanAdapter plan = new LogicalPlanAdapter(new NereidsParser().parseSingle(sql), statement);
             plan.setOrigStmt(origin);
             StmtExecutor executor = new StmtExecutor(context, plan);

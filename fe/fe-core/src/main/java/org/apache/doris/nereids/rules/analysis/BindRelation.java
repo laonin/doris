@@ -59,6 +59,7 @@ import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenSysExternalTable;
 import org.apache.doris.datasource.systable.SysTableResolver;
 import org.apache.doris.mtmv.MTMVRelatedTableIf;
+import org.apache.doris.mtmv.ivm.window.WindowSourceReader;
 import org.apache.doris.nereids.CTEContext;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.SqlCacheContext;
@@ -301,7 +302,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 throw new AnalysisException("INCR requires named parameters for a recorded period");
             }
             boolean exact = params.getMapParams().containsKey(START_TSO);
-            Pair<Long, Long> requested = parseTimestampRange(params, originTable);
+            Pair<Long, Long> requested = parseTimestampRange(params, originTable,
+                    cascadesContext.getStatementContext());
             Pair<Long, Long> timestampRange = resolveChangelogRange(requested, originTable,
                     exact || changeScanType == StreamScanType.MIN_DELTA,
                     cascadesContext.getStatementContext());
@@ -918,7 +920,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
         }
     }
 
-    private Pair<Long, Long> parseTimestampRange(TableScanParams scanParams, OlapTable table) {
+    private Pair<Long, Long> parseTimestampRange(TableScanParams scanParams, OlapTable table,
+            StatementContext statement) {
         Map<String, String> params = scanParams.getMapParams();
         // A checkpoint must keep both the recording period and logical counter.
         // Never reinterpret a raw TSO as milliseconds or silently clip an expired cursor.
@@ -931,7 +934,9 @@ public class BindRelation extends OneAnalysisRuleFactory {
             long period = parsePosition(params, PERIOD_ID);
             long start = parsePosition(params, START_TSO);
             Long end = params.containsKey(END_TSO) ? parsePosition(params, END_TSO) : null;
-            if (period <= 0 || period != table.getChangelogPeriodId()) {
+            // Ordinary SQL cannot establish continuity for the original unnumbered period.
+            if (period != table.getChangelogPeriodId() || (period == 0
+                    && !WindowSourceReader.matchesEmptyRead(statement, table, start, end))) {
                 throw new AnalysisException("Changelog period mismatch. Re-snapshot the table: period_id="
                         + table.getChangelogPeriodId() + ", period_start_tso=" + table.getChangelogPeriodStartTso()
                         + ", requested_period_id=" + period + ", start_tso=" + start + ", end_tso=" + end);
