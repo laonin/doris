@@ -29,6 +29,7 @@ import org.apache.doris.qe.ConnectContext;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -202,23 +203,31 @@ public final class WindowRefreshLoop implements AutoCloseable {
         }
     }
 
-    private static Optional<Snapshot> read(MTMV view, Definition definition, Database db, Topology topology,
-            long timeoutMs, Consumer<String> queryIds, Snapshot previous, long ready, long now) throws Exception {
-        long last = previous == null ? topology.emptyStartTso() : previous.checkpoint().next().cut().throughTso();
-        OlapTable source = definition.source();
-        if (!source.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-            return Optional.empty();
+    static OptionalLong nextBoundary(OlapTable source, Topology topology, Snapshot previous) {
+        if (previous == null && topology.hasBaseSnapshot()) {
+            // A populated base is already work. It must not depend on a later commit to wake the loop.
+            return OptionalLong.of(topology.bootstrapTso());
         }
-        long through;
+        long last = previous == null ? topology.emptyStartTso() : previous.checkpoint().next().cut().throughTso();
+        if (!source.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            return OptionalLong.empty();
+        }
         try {
             // This cheap probe is only a wake-up hint. The actual scan drains and certifies all partitions.
-            through = source.getPartitions().stream().mapToLong(Partition::getTso).max().orElse(-1L);
+            long through = source.getPartitions().stream().mapToLong(Partition::getTso).max().orElse(-1L);
+            return through > last ? OptionalLong.of(through) : OptionalLong.empty();
         } finally {
             source.readUnlock();
         }
-        if (through <= last) {
+    }
+
+    private static Optional<Snapshot> read(MTMV view, Definition definition, Database db, Topology topology,
+            long timeoutMs, Consumer<String> queryIds, Snapshot previous, long ready, long now) throws Exception {
+        OptionalLong boundary = nextBoundary(definition.source(), topology, previous);
+        if (boundary.isEmpty()) {
             return Optional.empty();
         }
+        long through = boundary.getAsLong();
         ConnectContext prior = ConnectContext.get();
         try {
             ConnectContext ctx = MTMVPlanUtil.createMTMVRefreshContext(view,

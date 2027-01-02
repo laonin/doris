@@ -17,14 +17,19 @@
 
 package org.apache.doris.mtmv.ivm;
 
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.mtmv.ivm.window.WindowRefreshInput.Snapshot;
+import org.apache.doris.mtmv.ivm.window.WindowSourceFence.Topology;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
+import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -41,6 +46,26 @@ class WindowRefreshLoopTest {
                 Mockito.eq(50L), Mockito.eq(50L), Mockito.eq(TimeUnit.MILLISECONDS));
         loop.start(executor);
         return timer.getValue();
+    }
+
+    @Test
+    void populatedBaseStartsWithoutFurtherWritesAndDoesNotConsumeTheTail() {
+        Topology topology = Mockito.mock(Topology.class);
+        OlapTable source = Mockito.mock(OlapTable.class);
+        Mockito.when(topology.hasBaseSnapshot()).thenReturn(true);
+        Mockito.when(topology.bootstrapTso()).thenReturn(80L);
+        Assertions.assertEquals(OptionalLong.of(80), WindowRefreshLoop.nextBoundary(source, topology, null));
+        Mockito.verifyNoInteractions(source);
+        Snapshot previous = Mockito.mock(Snapshot.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(previous.checkpoint().next().cut().throughTso()).thenReturn(80L);
+        Mockito.when(source.tryReadLock(0, TimeUnit.MILLISECONDS)).thenReturn(true);
+        Partition partition = Mockito.mock(Partition.class);
+        Mockito.when(source.getPartitions()).thenReturn(List.of(partition));
+        Mockito.when(partition.getTso()).thenReturn(79L, 80L, 81L);
+        Assertions.assertTrue(WindowRefreshLoop.nextBoundary(source, topology, previous).isEmpty());
+        Assertions.assertTrue(WindowRefreshLoop.nextBoundary(source, topology, previous).isEmpty());
+        Assertions.assertEquals(OptionalLong.of(81), WindowRefreshLoop.nextBoundary(source, topology, previous));
+        Mockito.verify(source, Mockito.times(3)).readUnlock();
     }
 
     @Test
