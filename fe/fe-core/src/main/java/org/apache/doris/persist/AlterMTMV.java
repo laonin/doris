@@ -72,6 +72,26 @@ public class AlterMTMV implements Writable {
     @SerializedName("mps")
     private boolean mergePartitionStates;
 
+    @SerializedName("windowDbId")
+    private long windowDbId;
+    @SerializedName("windowCommit")
+    private String windowCommit;
+
+    public static AlterMTMV windowProgress(TableNameInfo mvName, long dbId, String commit) {
+        AlterMTMV operation = new AlterMTMV(mvName, MTMVAlterOpType.PUBLISH_WINDOW_PROGRESS);
+        operation.windowDbId = dbId;
+        operation.windowCommit = Objects.requireNonNull(commit, "require window progress commit");
+        return operation;
+    }
+
+    public long getWindowDbId() {
+        return windowDbId;
+    }
+
+    public String getWindowCommit() {
+        return windowCommit;
+    }
+
     public AlterMTMV(TableNameInfo mvName, MTMVRefreshInfo refreshInfo, MTMVAlterOpType opType) {
         this.mvName = Objects.requireNonNull(mvName, "require mvName object");
         this.refreshInfo = Objects.requireNonNull(refreshInfo, "require refreshInfo object");

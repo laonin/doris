@@ -61,7 +61,9 @@ import org.apache.doris.mtmv.ivm.IvmRefreshMethod;
 import org.apache.doris.mtmv.ivm.IvmRefreshSummary;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mtmv.ivm.agg.IvmAggStateKey;
+import org.apache.doris.mtmv.ivm.window.WindowCommit;
 import org.apache.doris.mtmv.ivm.window.WindowPublication;
+import org.apache.doris.mtmv.ivm.window.WindowRefreshBatch;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.rules.analysis.SessionVarGuardRewriter;
 import org.apache.doris.persist.AlterMTMV;
@@ -922,6 +924,92 @@ public class MTMV extends OlapTable {
         windowPublication = publication;
     }
 
+    /**
+     * Publish a complete zero-replacement batch for an established window checkpoint.
+     * Result commits and progress edits reserve the same predecessor under the table write lock.
+     */
+    public WindowCommit publishWindowProgress(WindowRefreshBatch.Candidate<String> batch, long epoch,
+            long previousTxn) throws Exception {
+        if (batch.consumed() <= 0 || !batch.replacements().isEmpty()) {
+            throw new IllegalArgumentException("Window progress requires a nonempty batch with zero replacements");
+        }
+        if (isWriteLockHeldByCurrentThread() || rwLock.getReadHoldCount() != 0
+                || mvRwLock.isWriteLockedByCurrentThread() || mvRwLock.getReadHoldCount() != 0) {
+            throw new IllegalStateException("Window progress must be submitted outside view locks");
+        }
+        Env env = Env.getCurrentEnv();
+        checkWindowProgressLeader(env, epoch);
+        Database db = env.getInternalCatalog().getDbNullable(getQualifiedDbName());
+        if (db == null || db.isWriteLockHeldByCurrentThread()) {
+            throw new IllegalStateException("Window progress requires a registered view and an unlocked caller");
+        }
+
+        // The generator can journal a new ID range, so allocate before taking metadata locks.
+        long transactionId = env.getGlobalTransactionMgr().getNextTransactionId();
+        WindowCommit commit = new WindowCommit(getId(), transactionId, previousTxn, epoch,
+                batch.expected().cut().throughTso(), batch.next(), batch.repairs());
+        String payload = commit.encode();
+        WindowPublication previous;
+        WindowPublication next;
+        EditLogItem item;
+        db.readLock();
+        try {
+            // Follow DB -> table order, without waiting on a busy table under the DB lock.
+            if (!tryWriteLock(0, TimeUnit.MILLISECONDS)) {
+                throw new IllegalStateException("Window progress target is busy");
+            }
+            try {
+                previous = windowPublication;
+                WindowCommit visible = previous == null ? null : previous.visible();
+                if (db.isDropped() || isDropped || db.getTableNullable(getId()) != this || !isIvm()
+                        || visible == null || visible.transactionId() != previousTxn
+                        || !visible.next().equals(batch.expected())) {
+                    throw new IllegalStateException("Window progress target or predecessor changed");
+                }
+                next = previous.advanceProgress(payload, getId());
+                checkWindowProgressLeader(env, epoch);
+                item = submitAlterLog(AlterMTMV.windowProgress(
+                        new TableNameInfo(db.getFullName(), getName()), db.getId(), payload));
+                previous.reserveProgress();
+            } finally {
+                writeUnlock();
+            }
+        } finally {
+            db.readUnlock();
+        }
+        item.await();
+        writeLock();
+        try {
+            // The edit precedes any later DROP. Finish on this object even if it was recycled.
+            if (windowPublication != previous) {
+                throw new IllegalStateException("Window progress reservation was replaced");
+            }
+            installWindowPublication(next);
+        } finally {
+            writeUnlock();
+        }
+        checkWindowProgressLeader(env, epoch);
+        return commit;
+    }
+
+    private static void checkWindowProgressLeader(Env env, long epoch) {
+        if (Config.isCloudMode() || !env.isMaster() || !env.isReady() || env.getEpoch() != epoch) {
+            throw new IllegalStateException("Window progress requires the current ready master epoch");
+        }
+    }
+
+    public void replayWindowProgress(String payload) {
+        writeLock();
+        try {
+            if (!isIvm() || windowPublication == null) {
+                throw new IllegalStateException("Missing window checkpoint for progress replay");
+            }
+            installWindowPublication(windowPublication.advanceProgress(payload, getId()));
+        } finally {
+            writeUnlock();
+        }
+    }
+
     // ALTER_IVM_INFO replay applies a detached snapshot here. Live IVM changes submit their journal
     // from the mutating method so mutation and journal enqueue stay under the same MV write lock.
     public void alterIvmInfo(IvmInfo ivmInfo) {
@@ -1698,7 +1786,7 @@ public class MTMV extends OlapTable {
     }
 
     private EditLogItem submitAlterLog(AlterMTMV alterMTMV) {
-        // Callers hold the MV write lock so journal order matches metadata mutation order.
+        // Callers hold the write lock guarding this metadata, so journal order matches mutation order.
         return Env.getCurrentEnv().getEditLog().submitEdit(OperationType.OP_ALTER_MTMV, alterMTMV);
     }
 

@@ -22,7 +22,7 @@ import com.google.gson.annotations.SerializedName;
 import java.io.IOException;
 
 /**
- * Immutable catalog image. A COMMITTED transaction reserves its predecessor across
+ * Catalog image. A COMMITTED transaction reserves its predecessor across
  * restarts, but its progress is not a read boundary until the result becomes VISIBLE.
  */
 public final class WindowPublication {
@@ -30,6 +30,8 @@ public final class WindowPublication {
     private final String visible;
     @SerializedName("pending")
     private final String pending;
+    // The edit log is the only durable copy of a progress-only reservation.
+    private transient volatile boolean progressReserved;
 
     private WindowPublication(String visible, String pending) {
         this.visible = visible;
@@ -45,11 +47,11 @@ public final class WindowPublication {
     }
 
     public boolean publishing() {
-        return pending != null;
+        return pending != null || progressReserved;
     }
 
     public void checkNext(WindowCommit commit) {
-        if (pending != null) {
+        if (publishing()) {
             throw new IllegalStateException("Previous window transaction is still publishing");
         }
         commit.checkPredecessor(visible());
@@ -76,6 +78,25 @@ public final class WindowPublication {
         }
         checkNext(commit);
         return new WindowPublication(visible, payload);
+    }
+
+    /** Preview the single-record transition under the view write lock. */
+    public WindowPublication advanceProgress(String payload, long viewId) {
+        WindowCommit commit = parse(payload);
+        if (commit.viewId() != viewId || commit.transactionId() <= commit.previousTransactionId()
+                || visible == null) {
+            throw new IllegalStateException("Window progress requires an existing checkpoint for the same view");
+        }
+        if (payload.equals(visible)) {
+            return this;
+        }
+        checkNext(commit);
+        return new WindowPublication(payload, null);
+    }
+
+    /** Called under the view write lock after enqueuing a validated progress edit. */
+    public void reserveProgress() {
+        progressReserved = true;
     }
 
     public static WindowCommit parse(String encoded) {
