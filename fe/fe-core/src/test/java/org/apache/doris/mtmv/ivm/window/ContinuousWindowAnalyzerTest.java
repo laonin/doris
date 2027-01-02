@@ -18,10 +18,18 @@
 package org.apache.doris.mtmv.ivm.window;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.OlapTableFactory;
+import org.apache.doris.catalog.SinglePartitionInfo;
+import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.mtmv.ivm.agg.IvmAggStateKey;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.Definition;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.OutputKind;
 import org.apache.doris.nereids.StatementContext;
@@ -30,12 +38,17 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateMTMVInfo;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -103,6 +116,135 @@ class ContinuousWindowAnalyzerTest extends TestWithFeService {
             Assertions.assertNull(db.getTableNullable("guarded_window"));
             Assertions.assertEquals(tablesBefore, db.getTables().size());
         }
+    }
+
+    @Test
+    void preparesNativeDescriptorAndRebindsPersistedSql() throws Exception {
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException(DB);
+        int before = db.getTables().size();
+        for (ContinuousWindowPolicy.Kind kind : ContinuousWindowPolicy.Kind.values()) {
+            Map<String, String> options = ContinuousWindowPolicyTest.options();
+            options.remove("ivm_window.enabled");
+            options.put("IVM_WINDOW.ENABLED", " TRUE ");
+            options.put("ivm_window.type", kind.name().toLowerCase(Locale.ROOT));
+            options.put("ivm_window.time_zone", "Z");
+            if (kind == ContinuousWindowPolicy.Kind.TUMBLE) {
+                options.put("ivm_window.slide_ms", "0300000");
+            }
+            // Put SUM before COUNT to verify that SUM state follows declaration order.
+            String query = "SELECT o.event_time AS win, o.account AS grp, SUM(o.amount) AS total, COUNT(*) AS n"
+                    + " FROM orders o GROUP BY o.event_time, o.account";
+            String sql = createSql("prepared_window", REFRESH, options, query);
+            resetContext(sql);
+            StatementContext original = connectContext.getStatementContext();
+            CreateMTMVCommand command = Assertions.assertInstanceOf(CreateMTMVCommand.class,
+                    new NereidsParser().parseSingle(sql));
+            CreateMTMVInfo info = command.getCreateMTMVInfo();
+            Definition prepared = info.prepareContinuousWindow(connectContext).orElseThrow();
+            Assertions.assertSame(original, connectContext.getStatementContext());
+            Assertions.assertEquals(kind, prepared.policy().kind());
+            Assertions.assertEquals("UTC", info.getMvProperties().get("ivm_window.time_zone"));
+            Assertions.assertEquals("true", info.getMvProperties().get("ivm_window.enabled"));
+            Assertions.assertEquals("false", info.getMvProperties().get(PropertyAnalyzer.PROPERTIES_USE_FOR_REWRITE));
+            Assertions.assertFalse(info.getMvProperties().containsKey("IVM_WINDOW.ENABLED"));
+            Assertions.assertEquals("1", info.getProperties().get("replication_num"));
+            Assertions.assertTrue(info.getProperties().keySet().stream().noneMatch(
+                    key -> key.toLowerCase(Locale.ROOT).startsWith("ivm_window.")));
+
+            MTMV restored = restore(buildUnregisteredView(info));
+            Assertions.assertTrue(restored.isIvmUniqueKeysTable());
+            Assertions.assertTrue(restored.isUniqKeyMergeOnWrite());
+            Assertions.assertFalse(restored.isUseForRewrite());
+            Assertions.assertEquals(info.getMvProperties(), restored.getMvProperties());
+            Assertions.assertEquals(info.getProperties(), restored.getTableProperty().getProperties());
+            Assertions.assertTrue(restored.getColumn(Column.IVM_ROW_ID_COL).isKey());
+            Assertions.assertFalse(restored.getColumn(IvmUtil.ivmAggHiddenColumnName(
+                    0, IvmAggStateKey.COUNT.name())).isVisible());
+            Assertions.assertEquals(List.of("win", "grp", "total", "n"),
+                    restored.getBaseSchema(false).stream().map(Column::getName).toList());
+
+            // The qualified defining SQL must rebind even if no default database is selected.
+            connectContext.setDatabase("");
+            Definition rebound;
+            try {
+                rebound = ContinuousWindowAnalyzer.rebind(connectContext, restored);
+            } finally {
+                connectContext.setDatabase(DB);
+            }
+            Assertions.assertSame(original, connectContext.getStatementContext());
+            Assertions.assertSame(connectContext, ConnectContext.get());
+            Assertions.assertEquals(prepared.policy(), rebound.policy());
+            Assertions.assertSame(prepared.source(), rebound.source());
+            Assertions.assertEquals(prepared.outputs().stream().map(ContinuousWindowAnalyzer.Output::name).toList(),
+                    rebound.outputs().stream().map(ContinuousWindowAnalyzer.Output::name).toList());
+
+            AnalysisException guard = Assertions.assertThrows(AnalysisException.class,
+                    () -> command.run(connectContext, null));
+            Assertions.assertTrue(guard.getMessage().contains("activation is unavailable"), guard::getMessage);
+        }
+        Assertions.assertNull(db.getTableNullable("prepared_window"));
+        Assertions.assertEquals(before, db.getTables().size());
+    }
+
+    @Test
+    void rejectsMalformedRestoredPolicySqlAndSourceGeneration() throws Exception {
+        String sql = createSql("invalid_restore", REFRESH, ContinuousWindowPolicyTest.options(), SELECT);
+        resetContext(sql);
+        CreateMTMVInfo info = ((CreateMTMVCommand) new NereidsParser().parseSingle(sql)).getCreateMTMVInfo();
+        info.prepareContinuousWindow(connectContext).orElseThrow();
+        MTMV restored = restore(buildUnregisteredView(info));
+
+        Map<String, String> saved = new TreeMap<>(restored.getMvProperties());
+        restored.getMvProperties().remove("ivm_window.slide_ms");
+        assertRebindRejected(restored, "requires ivm_window.slide_ms");
+        restored.getMvProperties().putAll(saved);
+        restored.getMvProperties().put("ivm_window.enabled", "false");
+        assertRebindRejected(restored, "ivm_window.enabled");
+        restored.getMvProperties().putAll(saved);
+
+        String savedSql = restored.getQuerySql();
+        restored.setQuerySql("SELECT 1");
+        assertRebindRejected(restored, "single SELECT with GROUP BY");
+        restored.setQuerySql(SELECT.replace(" AS window_start", " AS other_start"));
+        assertRebindRejected(restored, "does not match stored column other_start");
+        restored.setQuerySql(SELECT.replace(", SUM(amount) AS revenue", ""));
+        assertRebindRejected(restored, "output count does not match stored columns");
+        restored.setQuerySql(savedSql);
+
+        JsonObject image = GsonUtils.GSON.toJsonTree(restored).getAsJsonObject();
+        JsonObject dependency = image.getAsJsonObject("r").getAsJsonArray("bt").get(0).getAsJsonObject();
+        dependency.addProperty("ti", dependency.get("ti").getAsLong() + 1);
+        assertRebindRejected(GsonUtils.GSON.fromJson(image, MTMV.class), "source binding or table generation changed");
+    }
+
+    private static MTMV buildUnregisteredView(CreateMTMVInfo info) throws Exception {
+        List<Column> schema = info.getColumns();
+        MTMV view = (MTMV) new OlapTableFactory().init(TableType.MATERIALIZED_VIEW, false)
+                .withTableId(42)
+                .withTableName(info.getTableName())
+                .withSchema(schema)
+                .withKeysType(info.getKeysDesc().getKeysType())
+                .withPartitionInfo(new SinglePartitionInfo())
+                .withDistributionInfo(info.getDistributionDesc().toDistributionInfo(schema))
+                .withExtraParams(info)
+                .build();
+        view.setBaseIndexId(43);
+        view.setIndexMeta(43, info.getTableName(), schema, 0, 0, (short) 1, TStorageType.COLUMN,
+                info.getKeysDesc().getKeysType());
+        view.setTableProperty(new TableProperty(new TreeMap<>(info.getProperties())));
+        return view;
+    }
+
+    private static MTMV restore(MTMV view) {
+        return GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(view), MTMV.class);
+    }
+
+    private void assertRebindRejected(MTMV restored, String expected) {
+        StatementContext original = connectContext.getStatementContext();
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> ContinuousWindowAnalyzer.rebind(connectContext, restored));
+        Assertions.assertTrue(error.getMessage().contains(expected), error::getMessage);
+        Assertions.assertSame(original, connectContext.getStatementContext());
     }
 
     @Test
@@ -199,6 +341,18 @@ class ContinuousWindowAnalyzerTest extends TestWithFeService {
         Map<String, String> options = ContinuousWindowPolicyTest.options();
         options.remove("ivm_window.time_zone");
         assertRejected(createSql("bad_window", REFRESH, options, SELECT), "requires ivm_window.time_zone");
+        options = ContinuousWindowPolicyTest.options();
+        options.put("IVM_WINDOW.ENABLED", "true");
+        assertRejected(createSql("bad_window", REFRESH, options, SELECT), "Duplicate continuous window property");
+        options = ContinuousWindowPolicyTest.options();
+        options.put("ivm_window.enabled", "false");
+        assertRejected(createSql("bad_window", REFRESH, options, SELECT), "must be true to set");
+        options = ContinuousWindowPolicyTest.options();
+        options.put("use_for_rewrite", "true");
+        assertRejected(createSql("bad_window", REFRESH, options, SELECT), "do not support use_for_rewrite=true");
+        options.remove("use_for_rewrite");
+        options.put("function_column.sequence_col", "n");
+        assertRejected(createSql("bad_window", REFRESH, options, SELECT), "manages its own sequence column");
         for (String refresh : List.of("REFRESH AUTO ON COMMIT", "REFRESH COMPLETE ON COMMIT",
                 "REFRESH INCREMENTAL FALLBACK ON COMMIT", "REFRESH INCREMENTAL ON MANUAL")) {
             assertRejected(createSql("bad_window", refresh, ContinuousWindowPolicyTest.options(), SELECT),
@@ -271,12 +425,16 @@ class ContinuousWindowAnalyzerTest extends TestWithFeService {
     void ordinaryIncrementalCreateWithAbsentOrDisabledPolicy() throws Exception {
         runCreate(createSql("ordinary_implicit", "REFRESH INCREMENTAL ON MANUAL", Map.of(), SELECT));
         runCreate(createSql("ordinary_disabled", "REFRESH INCREMENTAL ON MANUAL",
-                Map.of("ivm_window.enabled", "false"), SELECT));
+                Map.of("IVM_WINDOW.ENABLED", " FALSE "), SELECT));
         Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException(DB);
         for (String name : List.of("ordinary_implicit", "ordinary_disabled")) {
             MTMV mv = Assertions.assertInstanceOf(MTMV.class, db.getTableNullable(name));
             Assertions.assertTrue(mv.isIvm());
-            Assertions.assertFalse(mv.getMvProperties().containsKey("ivm_window.enabled"));
+            Assertions.assertTrue(mv.getMvProperties().keySet().stream().noneMatch(
+                    key -> key.toLowerCase(Locale.ROOT).startsWith("ivm_window.")));
+            Assertions.assertTrue(mv.getTableProperty().getProperties().keySet().stream().noneMatch(
+                    key -> key.toLowerCase(Locale.ROOT).startsWith("ivm_window.")));
+            assertRebindRejected(mv, "no enabled continuous window policy");
         }
         String alter = "ALTER MATERIALIZED VIEW ordinary_disabled SET ('ivm_window.enabled' = 'true')";
         resetContext(alter);

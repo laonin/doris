@@ -21,6 +21,7 @@ import org.apache.doris.analysis.AllPartitionDesc;
 import org.apache.doris.analysis.ListPartitionDesc;
 import org.apache.doris.analysis.PartitionDesc;
 import org.apache.doris.analysis.RangePartitionDesc;
+import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
@@ -58,8 +59,11 @@ import org.apache.doris.mtmv.ivm.IvmException;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.mtmv.ivm.agg.IvmAggStateKey;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.Definition;
+import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.Output;
+import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.OutputKind;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowPolicy;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
@@ -76,6 +80,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.LargeIntType;
+import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.ConnectContext;
 
@@ -84,6 +89,7 @@ import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -105,6 +111,9 @@ public class CreateMTMVInfo extends CreateTableInfo {
 
     private String querySql;
     private Map<String, String> mvProperties = Maps.newHashMap();
+    // Keep the opt-in after removing it from OLAP properties. Re-analysis must still reach the activation gate.
+    private Optional<ContinuousWindowPolicy> windowPolicy = Optional.empty();
+    private Definition preparedWindow;
     private final MTMVRefreshInfo refreshInfo;
     private MTMVRelation relation;
     private MTMVPartitionInfo mvPartitionInfo;
@@ -155,18 +164,13 @@ public class CreateMTMVInfo extends CreateTableInfo {
      * analyze create table info
      */
     public void analyze(ConnectContext ctx) throws Exception {
-        validateCreateTarget(ctx);
-        analyzeProperties();
-        Optional<ContinuousWindowPolicy> windowPolicy = ContinuousWindowPolicy.fromProperties(properties);
-        if (windowPolicy.isPresent()) {
-            validateContinuousWindow();
-            Definition definition = ContinuousWindowAnalyzer.analyze(ctx, logicalQuery, windowPolicy.get());
-            ContinuousWindowAnalyzer.validateRuntimeSource(definition);
+        Optional<Definition> window = prepareContinuousWindow(ctx);
+        if (window.isPresent()) {
+            ContinuousWindowAnalyzer.validateRuntimeSource(window.get());
             // An ordinary IVM must never be created if the native owner cannot be recovered.
             throw new AnalysisException("Continuous window IVM activation is unavailable: "
                     + "initial snapshot and continuous recovery are not enabled");
         }
-        ContinuousWindowPolicy.removeDisabledOptIn(properties);
         if (isAutoRefresh()) {
             // AUTO probes IVM as an optimization. If IVM analysis cannot support
             // the query, creation may still succeed as a regular MTMV.
@@ -182,6 +186,94 @@ public class CreateMTMVInfo extends CreateTableInfo {
         validateIvmOnlyProperties();
         this.partitionDesc = generatePartitionDesc(ctx);
 
+        prepareTableDescriptor();
+        rewriteQuerySql(ctx);
+        setTableInformation(ctx);
+    }
+
+    /**
+     * Analyze CREATE options and prepare native metadata for an opted-in window definition.
+     * This does not establish a recoverable runtime boundary or authorize publication.
+     */
+    public Optional<Definition> prepareContinuousWindow(ConnectContext ctx) throws UserException {
+        validateCreateTarget(ctx);
+        analyzeCreateProperties();
+        if (windowPolicy.isEmpty()) {
+            return Optional.empty();
+        }
+        if (preparedWindow != null) {
+            return Optional.of(preparedWindow);
+        }
+        validateContinuousWindow();
+        Definition definition = ContinuousWindowAnalyzer.analyze(ctx, logicalQuery, windowPolicy.get());
+        ContinuousWindowAnalyzer.validateRuntimeDefinition(definition);
+
+        // The defining SELECT is a binding template. Ordinary IVM rewrite must not substitute this MV for it.
+        if ("true".equalsIgnoreCase(mvProperties.get(PropertyAnalyzer.PROPERTIES_USE_FOR_REWRITE))) {
+            throw new AnalysisException("Continuous window materialized views do not support use_for_rewrite=true");
+        }
+
+        String sequencePrefix = PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + ".";
+        if (PropertyAnalyzer.hasSeqMapping(properties)
+                || properties.containsKey(sequencePrefix + PropertyAnalyzer.PROPERTIES_SEQUENCE_COL)
+                || properties.containsKey(sequencePrefix + PropertyAnalyzer.PROPERTIES_SEQUENCE_TYPE)) {
+            throw new AnalysisException("Continuous window IVM manages its own sequence column");
+        }
+
+        StatementContext original = ctx.getStatementContext();
+        try (StatementContext statement = new StatementContext(ctx,
+                original == null ? null : original.getOriginStatement())) {
+            ctx.setStatementContext(statement);
+            rewriteQuerySql(ctx);
+        } finally {
+            ctx.setStatementContext(original);
+        }
+
+        Set<TableIf> source = Set.of(definition.source());
+        relation = MTMVPlanUtil.generateMTMVRelation(source, source);
+        mvPartitionInfo = new MTMVPartitionInfo(MTMVPartitionType.SELF_MANAGE);
+        prepareWindowColumns(definition);
+        prepareTableDescriptor();
+        setTableInformation(ctx);
+        mvProperties.put(PropertyAnalyzer.PROPERTIES_USE_FOR_REWRITE, "false");
+        mvProperties.putAll(definition.policy().toProperties());
+        preparedWindow = definition;
+        return Optional.of(definition);
+    }
+
+    private void prepareWindowColumns(Definition definition) {
+        ColumnDefinition rowId = IvmUtil.newIvmRowIdColumnDefinition(LargeIntType.INSTANCE, false);
+        rowId.setIsKey(true);
+        List<ColumnDefinition> windowColumns = new ArrayList<>();
+        windowColumns.add(rowId);
+        int aggregateOrdinal = 0;
+        String sumCountName = null;
+        for (Output output : definition.outputs()) {
+            windowColumns.add(new ColumnDefinition(output.name(), output.type(), false, AggregateType.NONE,
+                    output.nullable(), Optional.empty(), ""));
+            if (output.kind() == OutputKind.SUM) {
+                sumCountName = IvmUtil.ivmAggHiddenColumnName(aggregateOrdinal++, IvmAggStateKey.COUNT.name());
+            } else if (output.kind() == OutputKind.COUNT) {
+                aggregateOrdinal++;
+            }
+        }
+        windowColumns.add(IvmUtil.newIvmAggHiddenColumnDefinition(Column.IVM_AGG_COUNT_COL, BigIntType.INSTANCE,
+                false));
+        if (sumCountName != null) {
+            windowColumns.add(IvmUtil.newIvmAggHiddenColumnDefinition(sumCountName, BigIntType.INSTANCE, false));
+        }
+        windowColumns.add(IvmUtil.newIvmAggHiddenColumnDefinition(Column.IVM_DML_FACTOR_COL, TinyIntType.INSTANCE,
+                false));
+        windowColumns.stream().filter(column -> !column.isKey())
+                .forEach(column -> column.setAggType(AggregateType.NONE));
+        columns = windowColumns;
+        keys = List.of(Column.IVM_ROW_ID_COL);
+        properties = addOlapHiddenColumns(columns, KeysType.UNIQUE_KEYS, true, properties);
+        properties.put(PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "." + PropertyAnalyzer.PROPERTIES_SEQUENCE_TYPE,
+                BigIntType.INSTANCE.toCatalogDataType().toSql());
+    }
+
+    private void prepareTableDescriptor() {
         if (properties == null) {
             properties = Maps.newHashMap();
         }
@@ -213,28 +305,21 @@ public class CreateMTMVInfo extends CreateTableInfo {
         refreshInfo.validate();
 
         analyzeProperties();
-        rewriteQuerySql(ctx);
-
-        // set CreateTableInfo information
-        setTableInformation(ctx);
     }
 
     /** Validates and binds the window definition for a read-only snapshot preview. */
     public Definition analyzeWindowPreview(ConnectContext ctx) throws UserException {
         validateCreateTarget(ctx);
-        analyzeProperties();
-        ContinuousWindowPolicy policy = ContinuousWindowPolicy.fromProperties(properties)
-                .orElseThrow(() -> new AnalysisException(
-                        "EXPLAIN CREATE MATERIALIZED VIEW requires ivm_window.enabled=true"));
+        analyzeCreateProperties();
+        ContinuousWindowPolicy policy = windowPolicy.orElseThrow(() -> new AnalysisException(
+                "EXPLAIN CREATE MATERIALIZED VIEW requires ivm_window.enabled=true"));
         validateContinuousWindow();
-        StatementContext original = ctx.getStatementContext();
-        // The window analyzer owns and closes its statement context.
-        ctx.setStatementContext(new StatementContext(ctx, original.getOriginStatement()));
-        try {
-            return ContinuousWindowAnalyzer.analyze(ctx, logicalQuery, policy);
-        } finally {
-            ctx.setStatementContext(original);
-        }
+        return ContinuousWindowAnalyzer.analyze(ctx, logicalQuery, policy);
+    }
+
+    private void analyzeCreateProperties() {
+        windowPolicy = ContinuousWindowPolicy.extractFromCreateProperties(properties).or(() -> windowPolicy);
+        analyzeProperties();
     }
 
     private void validateCreateTarget(ConnectContext ctx) {
@@ -267,11 +352,7 @@ public class CreateMTMVInfo extends CreateTableInfo {
             throw new AnalysisException("Continuous window IVM does not support PARTITION BY, "
                     + "explicit keys, or a view column list");
         }
-        if (mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES)
-                || mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_PARTITION_SYNC_LIMIT)
-                || mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_IVM_PARTITION_WINDOW_LIMIT)) {
-            throw new AnalysisException("Continuous window IVM requires all source transactions and partitions");
-        }
+        ContinuousWindowAnalyzer.validateSourceScope(mvProperties);
     }
 
     private void validateIvmOnlyProperties() {
