@@ -124,27 +124,35 @@ public final class WindowTransactionReplay {
     private static <K> Step<K> prepareOne(Transaction<K> transaction, WatermarkState progress,
             EventTimePolicy policy, WindowSpec spec) {
         Map<Long, OptionalLong> maxima = new HashMap<>();
-        Map<ImageId, List<Image<K>>> groups = new HashMap<>();
         for (Image<K> image : transaction.images()) {
             Partition partition = image.partition();
             WatermarkState.PartitionProgress current = progress.partitions().get(partition.id());
             if (current == null || current.generation() != partition.generation()) {
                 throw new IllegalArgumentException("Unrecognized source partition " + partition);
             }
-            groups.computeIfAbsent(new ImageId(partition, image.lsn()), ignored -> new ArrayList<>()).add(image);
             maxima.putIfAbsent(partition.id(), OptionalLong.empty());
             if (image.operation() == Operation.INSERT || image.operation() == Operation.UPDATE_AFTER) {
                 long event = image.row().eventMillis();
                 maxima.compute(partition.id(), (id, old) -> OptionalLong.of(Math.max(event, old.orElse(event))));
             }
         }
-        List<Change<K>> changes = new ArrayList<>();
-        for (List<Image<K>> group : groups.values()) {
-            changes.add(decode(group));
-        }
+        List<Change<K>> changes = decodeImages(transaction);
         WatermarkState next = progress.commitTransaction(policy, transaction.referenceMillis(), maxima);
         return new Step<>(transaction.next(), progress.watermarkMillis(), next,
                 WindowAggregateDelta.compute(spec, changes));
+    }
+
+    static <K> void validateImages(Transaction<K> transaction) {
+        decodeImages(transaction);
+    }
+
+    private static <K> List<Change<K>> decodeImages(Transaction<K> transaction) {
+        Map<ImageId, List<Image<K>>> groups = new HashMap<>();
+        for (Image<K> image : transaction.images()) {
+            groups.computeIfAbsent(new ImageId(image.partition(), image.lsn()), ignored -> new ArrayList<>())
+                    .add(image);
+        }
+        return groups.values().stream().map(WindowTransactionReplay::decode).toList();
     }
 
     private static <K> Change<K> decode(List<Image<K>> images) {

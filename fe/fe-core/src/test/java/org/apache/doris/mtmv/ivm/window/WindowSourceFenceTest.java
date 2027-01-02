@@ -18,6 +18,8 @@
 package org.apache.doris.mtmv.ivm.window;
 
 import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndexMeta;
@@ -27,18 +29,27 @@ import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.ivm.window.WindowTransactionReplay.Cut;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.system.Backend;
+import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.transaction.GlobalTransactionMgrIface;
+import org.apache.doris.tso.TSOService;
 import org.apache.doris.tso.TSOTimestamp;
 
+import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 class WindowSourceFenceTest {
     private static final long NOW = TSOTimestamp.composePhysicalTimestamp(1_000_000);
@@ -88,6 +99,60 @@ class WindowSourceFenceTest {
         Assertions.assertThrows(UserException.class, () -> WindowSourceFence.backendEpochs(Map.of(10L, current, 11L, old)));
         Mockito.when(current.getProcessEpoch()).thenReturn(100L, 102L);
         Assertions.assertThrows(UserException.class, () -> WindowSourceFence.backendEpochs(Map.of(10L, current)));
+    }
+
+    @Test
+    void nativeDrainClosesExactUpperTsoAndRechecksRetentionAfterRead() throws Exception {
+        OlapTable table = source(20);
+        Database db = Mockito.mock(Database.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Env master = Mockito.mock(Env.class);
+        TSOService clock = Mockito.mock(TSOService.class);
+        SystemInfoService cluster = Mockito.mock(SystemInfoService.class);
+        GlobalTransactionMgrIface transactions = Mockito.mock(GlobalTransactionMgrIface.class);
+        Mockito.when(table.getName()).thenReturn("t");
+        Mockito.when(table.tryReadLock(Mockito.anyLong(), Mockito.eq(TimeUnit.MILLISECONDS))).thenReturn(true);
+        Mockito.when(db.getId()).thenReturn(7L);
+        Mockito.when(db.getTableNullable(1L)).thenReturn(table);
+        Mockito.when(db.getTableNullable("t")).thenReturn(table);
+        Mockito.when(db.getTablesOnIdOrderIfExist(List.of(1L))).thenReturn(List.of(table));
+        Mockito.when(catalog.getDbNullable(7L)).thenReturn(db);
+        Mockito.when(catalog.getDbOrMetaException(7L)).thenReturn(db);
+        Mockito.when(master.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(master.isMaster()).thenReturn(true);
+        Mockito.when(master.isReady()).thenReturn(true);
+        Mockito.when(master.getTSOService()).thenReturn(clock);
+        Mockito.when(clock.getTSO()).thenReturn(NOW);
+        Mockito.when(clock.getStatusSnapshot()).thenReturn(new TSOService.TSOStatusSnapshot(true, NOW, 1_001_000));
+        Mockito.when(master.getClusterInfo()).thenReturn(cluster);
+        Backend reader = backend(10, 100, true);
+        Mockito.when(cluster.getAllBackendsByAllCluster()).thenReturn(ImmutableMap.of(10L, reader));
+        Mockito.when(transactions.getTransactionIdWatermark()).thenReturn(30L);
+        Mockito.when(transactions.isPreviousTransactionsFinished(30L, 7L, List.of(1L))).thenReturn(true);
+
+        boolean enabled = Config.enable_feature_changelog;
+        Config.enable_feature_changelog = true;
+        try (MockedStatic<Env> mockEnv = Mockito.mockStatic(Env.class);
+                MockedStatic<Config> mockConfig = Mockito.mockStatic(Config.class)) {
+            mockConfig.when(Config::isCloudMode).thenReturn(false);
+            mockEnv.when(Env::getCurrentEnv).thenReturn(master);
+            mockEnv.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            mockEnv.when(Env::getCurrentGlobalTransactionMgr).thenReturn(transactions);
+            var topology = WindowSourceFence.captureTopology(db, table);
+            Cut previous = new Cut(1, 6, START - 1);
+            WindowSourceFence fence = WindowSourceFence.open(db, table, topology, previous, END - 1, 1000);
+            Assertions.assertEquals(START, fence.startTso());
+            Assertions.assertEquals(END, fence.endTso());
+            Mockito.verify(transactions).isPreviousTransactionsFinished(30L, 7L, List.of(1L));
+            fence.validateAfterRead();
+
+            Assertions.assertThrows(UserException.class,
+                    () -> WindowSourceFence.open(db, table, topology, previous, NOW + 1, 1000));
+            Mockito.when(clock.getTSO()).thenReturn(TSOTimestamp.composePhysicalTimestamp(1_100_000));
+            Assertions.assertThrows(AnalysisException.class, fence::validateAfterRead);
+        } finally {
+            Config.enable_feature_changelog = enabled;
+        }
     }
 
     private static Backend backend(long id, long epoch, boolean supportsRecording) {
