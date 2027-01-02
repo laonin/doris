@@ -1593,11 +1593,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
-    public Command visitCreateMTMV(CreateMTMVContext ctx) {
+    public LogicalPlan visitCreateMTMV(CreateMTMVContext ctx) {
         if (ctx.buildMode() == null && ctx.refreshPolicy() == null && ctx.refreshTrigger() == null
                 && ctx.cols == null && ctx.keys == null
                 && ctx.HASH() == null && ctx.RANDOM() == null && ctx.BUCKETS() == null) {
-            return visitCreateSyncMvCommand(ctx);
+            return withExplain(visitCreateSyncMvCommand(ctx), ctx.explain());
         }
 
         List<String> nameParts = visitMultipartIdentifier(ctx.mvName);
@@ -1624,7 +1624,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         String comment = ctx.STRING_LITERAL() == null ? "" : LogicalPlanBuilderAssistant.escapeBackSlash(
                 ctx.STRING_LITERAL().getText().substring(1, ctx.STRING_LITERAL().getText().length() - 1));
 
-        return new CreateMTMVCommand(new CreateMTMVInfo(ctx.EXISTS() != null, new TableNameInfo(nameParts),
+        CreateMTMVInfo info = new CreateMTMVInfo(ctx.EXISTS() != null, new TableNameInfo(nameParts),
                 ctx.keys != null ? visitIdentifierList(ctx.keys) : ImmutableList.of(),
                 comment,
                 desc, properties, logicalPlan, querySql,
@@ -1633,7 +1633,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 ctx.cols == null ? Lists.newArrayList() : visitSimpleColumnDefs(ctx.cols),
                 visitMTMVPartitionInfo(ctx.mvPartition()),
                 ConnectContextUtil.getAffectQueryResultInPlanVariables(ConnectContext.get())
-        ));
+        );
+        return withExplain(new CreateMTMVCommand(info), ctx.explain());
     }
 
     private Command visitCreateSyncMvCommand(CreateMTMVContext ctx) {
