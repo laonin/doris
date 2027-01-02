@@ -22,6 +22,7 @@ import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.Key;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 
@@ -46,6 +47,10 @@ public final class WindowRepairState<K> {
 
     /** Transaction decision and the state that must accompany its publication. */
     public record Decision<K>(Action action, WindowRepairState<K> state) {
+    }
+
+    /** A repair attempt scoped to the view generation and the exact component it read. */
+    public record Attempt<K>(long generation, Component<K> component) {
     }
 
     private final long generation;
@@ -130,5 +135,33 @@ public final class WindowRepairState<K> {
         next.removeAll(touched);
         next.add(new Component<>(mergedKeys, earliestCommitTso, commitTso));
         return new Decision<>(Action.DEFER, new WindowRepairState<>(generation, commitTso, Set.copyOf(next)));
+    }
+
+    /** Captures a component before reading its repair snapshot. */
+    public Attempt<K> beginRepair(Component<K> component) {
+        if (!components.contains(component)) {
+            throw new IllegalArgumentException("Repair must start from a current component");
+        }
+        return new Attempt<>(generation, component);
+    }
+
+    /**
+     * Proposes clearing a component after a successful recomputation. The caller supplies a validated source cut
+     * through which the replacement is complete, or an empty cut for failure, including history expiry.
+     * Run against current state and publish the returned state atomically with the replacement under the same
+     * generation and publication fence. An empty result requires retaining the pending state.
+     */
+    public Optional<WindowRepairState<K>> tryComplete(Attempt<K> attempt, OptionalLong validatedCutTso) {
+        Component<K> component = attempt.component();
+        if (attempt.generation() != generation || !components.contains(component) || validatedCutTso.isEmpty()) {
+            return Optional.empty();
+        }
+        long cut = validatedCutTso.getAsLong();
+        if (cut < component.latestCommitTso() || cut > classifiedThroughTso) {
+            return Optional.empty();
+        }
+        Set<Component<K>> next = new HashSet<>(components);
+        next.remove(component);
+        return Optional.of(new WindowRepairState<>(generation, classifiedThroughTso, Set.copyOf(next)));
     }
 }
