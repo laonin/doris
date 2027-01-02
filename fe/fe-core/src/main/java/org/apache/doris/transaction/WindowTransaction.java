@@ -89,6 +89,11 @@ final class WindowTransaction {
 
     record Transition(MTMV view, WindowPublication next) {
         void install() {
+            // Only a new COMMITTED reservation consumes a sequence prefix. Replaying the same
+            // journal record (even across a restored MTMV image) must never consume another.
+            if (next.publishing() && next != view.getWindowPublication()) {
+                view.getIvmInfo().advanceSequencePrefix();
+            }
             view.installWindowPublication(next);
         }
     }

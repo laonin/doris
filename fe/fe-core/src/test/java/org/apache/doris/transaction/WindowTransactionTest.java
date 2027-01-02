@@ -100,6 +100,30 @@ class WindowTransactionTest {
     }
 
     @Test
+    void consumesOneSequencePrefixPerReservationEvenWithReplay() throws Exception {
+        MTMV mv = new MTMV();
+        mv.setId(3);
+        mv.getIvmInfo().setEnableIvm(true);
+        String first = commit(20, 0, 0, 8).encode();
+        String second = commit(21, 20, 8, 15).encode();
+        mv.writeLock();
+        try {
+            long prefix = mv.getNextSequencePrefix();
+            WindowPublication state = WindowPublication.empty().advance(first, 20, 3, false);
+            new WindowTransaction.Transition(mv, state).install();
+            Assertions.assertEquals(prefix + 1, mv.getNextSequencePrefix());
+            new WindowTransaction.Transition(mv, state.advance(first, 20, 3, false)).install();
+            WindowPublication published = state.advance(first, 20, 3, true);
+            new WindowTransaction.Transition(mv, published).install();
+            Assertions.assertEquals(prefix + 1, mv.getNextSequencePrefix());
+            new WindowTransaction.Transition(mv, published.advance(second, 21, 3, false)).install();
+            Assertions.assertEquals(prefix + 2, mv.getNextSequencePrefix());
+        } finally {
+            mv.writeUnlock();
+        }
+    }
+
+    @Test
     void catalogImagePreservesReservationUntilMatchingVisibleRecord() throws Exception {
         WindowPublication clean = WindowPublication.empty();
         String first = commit(20, 0, 0, 8).encode();
