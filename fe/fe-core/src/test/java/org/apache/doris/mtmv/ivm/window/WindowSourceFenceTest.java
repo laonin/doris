@@ -58,6 +58,21 @@ class WindowSourceFenceTest {
     private static final long END = TSOTimestamp.composePhysicalTimestamp(999_000);
 
     @Test
+    void newerVisibleVersionDoesNotMoveTheCapturedBaseBoundary() throws Exception {
+        OlapTable table = source(20);
+        var snapshot = capture(table);
+        Assertions.assertTrue(WindowSourceFence.visibleAtCut(Map.of(20L, 2L), snapshot, START));
+        Assertions.assertFalse(WindowSourceFence.visibleAtCut(Map.of(20L, 3L), snapshot, START));
+        Assertions.assertTrue(WindowSourceFence.visibleAtCut(Map.of(20L, 1L), snapshot, START - 1));
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.visibleAtCut(Map.of(20L, 2L), snapshot, START - 1));
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.visibleAtCut(Map.of(20L, 1L), snapshot, START));
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.visibleAtCut(Map.of(21L, 2L), snapshot, START));
+    }
+
+    @Test
     void readerHeartbeatAloneCannotAuthorizeOnlineChangelog() {
         Backend be = new Backend(9, "localhost", 9050);
         BackendHbResponse heartbeat = new BackendHbResponse(9, 9060, 8040, 8060, System.currentTimeMillis(),
@@ -185,6 +200,19 @@ class WindowSourceFenceTest {
             Assertions.assertEquals(END, fence.endTso());
             Mockito.verify(transactions).isPreviousTransactionsFinished(30L, 7L, List.of(1L));
             fence.validateAfterRead();
+
+            Partition partition = table.getPartitions().iterator().next();
+            Mockito.when(partition.getCommittedVersion()).thenReturn(2L);
+            Mockito.when(clock.tryChangelogLowerBound(master)).thenReturn(END);
+            var baseline = WindowSourceFence.captureBaseStart(db, table, 1000);
+            Assertions.assertEquals(END - 1, baseline.bootstrapTso());
+            Assertions.assertThrows(IllegalStateException.class, baseline::emptyStartTso);
+            Mockito.when(partition.getVisibleVersion()).thenReturn(3L);
+            Mockito.when(partition.getTso()).thenReturn(END);
+            var pinned = WindowSourceFence.verifyBaseStart(db, table, baseline);
+            Assertions.assertEquals(2, pinned.versions().get(20L).number());
+            Mockito.when(partition.getVisibleVersion()).thenReturn(2L);
+            Mockito.when(partition.getTso()).thenReturn(START);
 
             Assertions.assertThrows(UserException.class,
                     () -> WindowSourceFence.open(db, table, topology, previous, NOW + 1, 1000));

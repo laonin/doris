@@ -56,7 +56,7 @@ public final class WindowSourceFence {
 
     /** Keep this with the initial snapshot and subsequent checkpoints. */
     public record Topology(long tableId, long periodId, long periodStartTso, long baseIndexId, long changelogIndexId,
-            int baseSchemaVersion, int changelogSchemaHash, Map<Long, Layout> partitions, EmptyOrigin origin) {
+            int baseSchemaVersion, int changelogSchemaHash, Map<Long, Layout> partitions, SourceOrigin origin) {
         public Topology {
             partitions = Map.copyOf(partitions);
         }
@@ -67,8 +67,19 @@ public final class WindowSourceFence {
                     changelogSchemaHash, partitions, null);
         }
 
-        public long emptyStartTso() {
+        public long bootstrapTso() {
             if (origin == null) {
+                throw new IllegalStateException("Missing window bootstrap proof");
+            }
+            return origin.cut;
+        }
+
+        public boolean hasBaseSnapshot() {
+            return origin != null && origin.readers != null;
+        }
+
+        public long emptyStartTso() {
+            if (origin == null || hasBaseSnapshot()) {
                 throw new IllegalStateException("No empty window source witness");
             }
             return origin.cut;
@@ -81,13 +92,16 @@ public final class WindowSourceFence {
     }
 
     /** Process-local proof. Never reconstruct it from a recorded offset or a table name. */
-    public static final class EmptyOrigin {
+    public static final class SourceOrigin {
         private final OlapTable table;
         private final long term;
         private final long cut;
         private final Snapshot initial;
 
-        private EmptyOrigin(OlapTable table, long term, long cut, Snapshot initial) {
+        private final Map<Long, Long> readers;
+
+        private SourceOrigin(OlapTable table, long term, long cut, Snapshot initial, Map<Long, Long> readers) {
+            this.readers = readers;
             this.table = table;
             this.term = term;
             this.cut = cut;
@@ -157,15 +171,136 @@ public final class WindowSourceFence {
             throw new UserException("A stable empty window source at creation is required");
         }
         return new Topology(t.tableId(), 0, 0, t.baseIndexId(), t.changelogIndexId(), t.baseSchemaVersion(),
-                t.changelogSchemaHash(), t.partitions(), new EmptyOrigin(table, term, cut, after));
+                t.changelogSchemaHash(), t.partitions(), new SourceOrigin(table, term, cut, after, null));
+    }
+
+    /**
+     * Capture a cut in the same commit order as native transactions. The clock observation
+     * and partition committed versions share one metadata sample. Only the reader retries.
+     * Waiting for visibility and scanning rowsets must both happen outside the table lock.
+     */
+    public static Topology captureBaseStart(Database db, OlapTable table, long timeoutMs) throws UserException {
+        if (timeoutMs <= 0) {
+            throw new IllegalArgumentException("Invalid window snapshot timeout");
+        }
+        Env env = Env.getCurrentEnv();
+        long term = env.getEpoch();
+        validateMaster(env, term);
+        long started = System.nanoTime();
+        long budget = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        Snapshot layout = captureForBase(env, db, table, null, started, budget);
+        Topology t = layout.topology();
+        Map<Long, Long> readers = backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster(), t.periodId() == 0);
+        Map<Long, Long> targets = new HashMap<>();
+        long lower = -1;
+        while (lower <= 0) {
+            if (table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+                try {
+                    targets.clear();
+                    for (Partition partition : table.getPartitions()) {
+                        long committed = partition.getCommittedVersion();
+                        if (committed < partition.getVisibleVersion()
+                                || targets.put(partition.getId(), committed) != null) {
+                            throw new UserException("Invalid window committed version vector");
+                        }
+                    }
+                    lower = env.getTSOService().tryChangelogLowerBound(env);
+                } finally {
+                    table.readUnlock();
+                }
+            }
+            if (lower <= 0) {
+                waitForSnapshot(started, budget);
+            }
+        }
+        if (lower <= 1 || lower > TSOTimestamp.MAX_REAL_TSO || !targets.keySet().equals(t.partitions().keySet())) {
+            throw new UserException("Source layout or master clock changed before the window cut");
+        }
+        // The lower bound is the first possible TSO of a later commit, not an allocated transaction ID.
+        long cut = lower - 1;
+        while (true) {
+            validateMaster(env, term);
+            Snapshot current = captureForBase(env, db, table, lower, started, budget);
+            validateLayout(layout, current);
+            if (visibleAtCut(targets, current, cut)) {
+                Map<Long, Version> pins = new HashMap<>();
+                targets.forEach((id, version) -> pins.put(id, new Version(version, -1, -1)));
+                Snapshot pinned = new Snapshot(t, layout.topologyVersion(), Map.copyOf(pins),
+                        layout.retention(), layout.expiredThrough());
+                SourceOrigin origin = new SourceOrigin(table, term, cut, pinned, readers);
+                Topology result = new Topology(t.tableId(), t.periodId(), t.periodStartTso(), t.baseIndexId(),
+                        t.changelogIndexId(), t.baseSchemaVersion(), t.changelogSchemaHash(), t.partitions(), origin);
+                verifyBaseStart(db, table, result);
+                return result;
+            }
+            waitForSnapshot(started, budget);
+        }
+    }
+
+    private static void waitForSnapshot(long started, long budget) throws UserException {
+        if (System.nanoTime() - started >= budget) {
+            throw new UserException("Window bootstrap timed out before the committed versions became visible");
+        }
+        try {
+            Thread.sleep(5);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new UserException("Interrupted while waiting for window versions");
+        }
+    }
+
+    static boolean visibleAtCut(Map<Long, Long> targets, Snapshot current, long cut) throws UserException {
+        if (!targets.keySet().equals(current.versions().keySet())) {
+            throw new UserException("Missing partition at window cut");
+        }
+        boolean ready = true;
+        for (var entry : targets.entrySet()) {
+            Version seen = current.versions().get(entry.getKey());
+            long target = entry.getValue();
+            if (seen.number() < target) {
+                ready = false;
+            } else if (seen.number() > target ? seen.tso() <= cut : seen.tso() > cut) {
+                throw new UserException("Visible source version disagrees with the window cut");
+            }
+        }
+        return ready;
+    }
+
+    /** Check the same layout, recording period and retained tail on both sides of the native scan. */
+    static Snapshot verifyBaseStart(Database db, OlapTable table, Topology topology) throws UserException {
+        SourceOrigin origin = topology.origin();
+        if (!topology.hasBaseSnapshot() || table != origin.table
+                || !origin.initial.topology().equals(topology.layout())) {
+            throw new UserException("Unverified window base snapshot");
+        }
+        Env env = Env.getCurrentEnv();
+        validateMaster(env, origin.term);
+        Snapshot after = captureForBase(env, db, table, TSOTimestamp.nextTso(origin.cut),
+                System.nanoTime(), TimeUnit.SECONDS.toNanos(1));
+        validateLayout(origin.initial, after);
+        for (var pin : origin.initial.versions().entrySet()) {
+            Version actual = after.versions().get(pin.getKey());
+            long target = pin.getValue().number();
+            if (actual == null || actual.number() < target
+                    || (actual.number() > target ? actual.tso() <= origin.cut : actual.tso() > origin.cut)) {
+                throw new UserException("Base snapshot no longer has a consistent window boundary");
+            }
+        }
+        if (!origin.readers.equals(backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster(),
+                topology.periodId() == 0))) {
+            throw new UserException("Window readers changed while scanning the base snapshot");
+        }
+        validateMaster(env, origin.term);
+        return origin.initial;
     }
 
     static void validateOrigin(Topology topology, OlapTable table, long term, long previousTso, Snapshot current)
             throws UserException {
         validateTopology(topology.layout(), current.topology());
-        EmptyOrigin origin = topology.origin();
-        if (topology.periodId() == 0 && (origin == null || origin.table != table || origin.term != term
-                || previousTso < origin.cut || !origin.initial.topology().equals(current.topology())
+        SourceOrigin origin = topology.origin();
+        if ((topology.periodId() == 0 || origin != null) && (origin == null || origin.table != table
+                || origin.term != term || previousTso < origin.cut
+                || !origin.initial.topology().equals(current.topology())
                 || origin.initial.topologyVersion() != current.topologyVersion())) {
             throw new UserException("Missing or stale empty window source witness");
         }
@@ -268,21 +403,39 @@ public final class WindowSourceFence {
 
     private static Snapshot capture(Env env, Database db, OlapTable table, Long start, Long end, long referenceTso)
             throws UserException {
-        if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-            throw new UserException("Window source metadata is busy");
+        return capture(env, db, table, start, end, referenceTso, false, 0, 0);
+    }
+
+    private static Snapshot captureForBase(Env env, Database db, OlapTable table, Long start, long started,
+            long budget) throws UserException {
+        return capture(env, db, table, start, null, env.getTSOService().getTSO(), true, started, budget);
+    }
+
+    private static Snapshot capture(Env env, Database db, OlapTable table, Long start, Long end, long referenceTso,
+            boolean base, long started, long budget) throws UserException {
+        while (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            if (!base) {
+                throw new UserException("Window source metadata is busy");
+            }
+            waitForSnapshot(started, budget);
         }
         try {
             if (env.getInternalCatalog().getDbNullable(db.getId()) != db || db.isDropped()
                     || db.getTableNullable(table.getId()) != table || db.getTableNullable(table.getName()) != table) {
                 throw new UserException("Window source table identity changed");
             }
-            return captureLocked(table, start, end, referenceTso);
+            return captureLocked(table, start, end, referenceTso, base);
         } finally {
             table.readUnlock();
         }
     }
 
     static Snapshot captureLocked(OlapTable table, Long start, Long end, long referenceTso) throws UserException {
+        return captureLocked(table, start, end, referenceTso, false);
+    }
+
+    private static Snapshot captureLocked(OlapTable table, Long start, Long end, long referenceTso, boolean base)
+            throws UserException {
         if (table.getType() != Table.TableType.OLAP || table.isTemporary() || table.hasRowTtl()
                 || table.getState() != OlapTable.OlapTableState.NORMAL || !table.getAllTempPartitions().isEmpty()
                 || !table.hasChangelog() || table.isLegacyChangelog() || !table.hasChangelogTtl()
@@ -308,7 +461,8 @@ public final class WindowSourceFence {
             long version = partition.getVisibleVersion();
             long tso = partition.getTso();
             if (partition.getState() != Partition.PartitionState.NORMAL || version < Partition.PARTITION_INIT_VERSION
-                    || (version == Partition.PARTITION_INIT_VERSION && partition.getCommittedVersion() != version)
+                    || (!base && version == Partition.PARTITION_INIT_VERSION
+                            && partition.getCommittedVersion() != version)
                     || ((version == Partition.PARTITION_INIT_VERSION || tso < periodStart)
                             && !partition.hasEmptyChangelogPeriod(period))) {
                 throw new UserException("Window source partition has no verified visible version: " + id);
@@ -356,8 +510,15 @@ public final class WindowSourceFence {
     }
 
     static void validateStable(Snapshot before, Snapshot after) throws UserException {
+        if (!before.versions().equals(after.versions())) {
+            throw new UserException("Window source versions changed during DETAIL read");
+        }
+        validateLayout(before, after);
+    }
+
+    private static void validateLayout(Snapshot before, Snapshot after) throws UserException {
         validateTopology(before.topology(), after.topology());
-        if (before.topologyVersion() != after.topologyVersion() || !before.versions().equals(after.versions())
+        if (before.topologyVersion() != after.topologyVersion()
                 || !before.retention().equals(after.retention())
                 || !Objects.equals(before.expiredThrough(), after.expiredThrough())) {
             throw new UserException("Window source versions or retention changed during DETAIL read");
