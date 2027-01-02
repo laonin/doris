@@ -308,6 +308,7 @@ public class MTMVService implements EventListener {
 
     public void dropJob(MTMV mtmv, boolean isReplay) {
         jobManager.dropJob(mtmv, isReplay);
+        Env.getCurrentEnv().getWindowRefreshService().onCatalogDrop(mtmv);
     }
 
     public void alterJob(MTMV mtmv, boolean isReplay) {
@@ -322,5 +323,6 @@ public class MTMVService implements EventListener {
         for (MTMVHookService mtmvHookService : hooks.values()) {
             mtmvHookService.postCreateMTMV(mtmv);
         }
+        Env.getCurrentEnv().getWindowRefreshService().onCatalogCreate(mtmv);
     }
 }

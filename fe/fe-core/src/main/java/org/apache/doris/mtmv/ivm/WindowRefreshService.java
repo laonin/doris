@@ -26,6 +26,7 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.event.DataChangeEvent;
 import org.apache.doris.event.Event;
 import org.apache.doris.event.EventListener;
+import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.Definition;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowPolicy;
 import org.apache.doris.mtmv.ivm.window.WindowRefreshInput.Snapshot;
@@ -37,7 +38,10 @@ import org.apache.logging.log4j.Logger;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -59,6 +63,10 @@ import java.util.function.LongSupplier;
 public final class WindowRefreshService implements EventListener {
     private static final Logger LOG = LogManager.getLogger(WindowRefreshService.class);
     private static final long RECONCILE_MILLIS = 100;
+    private static final int CATALOG_SCAN_BUDGET = 128;
+    private static final int MAX_CATALOG_PENDING = 256;
+    private static final long CATALOG_TIMEOUT_MILLIS = TimeUnit.SECONDS.toMillis(30);
+    private static final long CATALOG_RETRY_NANOS = TimeUnit.SECONDS.toNanos(1);
 
     @FunctionalInterface
     interface OwnerFactory {
@@ -66,10 +74,13 @@ public final class WindowRefreshService implements EventListener {
     }
 
     record Registration(long viewId, long generation, long sourceId, BooleanSupplier current, OwnerFactory factory,
-            boolean bootstrap) {
+            boolean bootstrap, MTMV view, long schemaVersion) {
         Registration(long viewId, long generation, long sourceId, BooleanSupplier current, OwnerFactory factory) {
-            this(viewId, generation, sourceId, current, factory, false);
+            this(viewId, generation, sourceId, current, factory, false, null, -1);
         }
+    }
+
+    private record CatalogCandidate(MTMV view, long schemaVersion) {
     }
 
     private record Generation(long id, boolean started) {
@@ -98,6 +109,13 @@ public final class WindowRefreshService implements EventListener {
     private final Map<Long, Owner> owners = new ConcurrentHashMap<>();
     private final Map<Long, Generation> latestGeneration = new HashMap<>();
     private final Map<Long, Long> quarantined = new ConcurrentHashMap<>();
+    // Deduplicate discovery and post-create by catalog object and schema version, including terminal outcomes.
+    private final Map<Long, CatalogCandidate> catalogCandidates = new HashMap<>();
+    private final Map<CatalogCandidate, Long> catalogPending = new LinkedHashMap<>();
+    private final ThreadLocal<CatalogCandidate> catalogAttempt = new ThreadLocal<>();
+    private CatalogCandidate catalogInFlight;
+    private Iterator<Database> discoveryDatabases;
+    private Iterator<Table> discoveryTables = Collections.emptyIterator();
     private volatile Map<Long, List<WindowRefreshLoop>> wakeups = Map.of();
     private volatile long masterEpoch = -1;
     private volatile boolean stopped;
@@ -171,7 +189,7 @@ public final class WindowRefreshService implements EventListener {
                     }
                     return WindowRefreshLoop.resume(view, definition, sourceDb, restored, timeoutMs,
                             queryIds, admitted);
-                }));
+                }, false, view, schemaVersion));
     }
 
     /**
@@ -214,7 +232,7 @@ public final class WindowRefreshService implements EventListener {
                     }
                     // The constructor rechecks the pristine target after the source topology read.
                     return new WindowRefreshLoop(view, definition, sourceDb, topology, timeoutMs, queryIds);
-                }, true));
+                }, true, view, schemaVersion));
         if (accepted) {
             requestReconcile();
         }
@@ -224,6 +242,160 @@ public final class WindowRefreshService implements EventListener {
     private boolean hasCatalogIdentity(Database db, Table table) {
         return env.getInternalCatalog().getDbNullable(db.getId()) == db && !db.isDropped()
                 && db.getTableNullable(table.getId()) == table && db.getTableNullable(table.getName()) == table;
+    }
+
+    /** Called after CREATE has released its catalog locks and recorded the table. */
+    public void onCatalogCreate(MTMV view) {
+        if (enqueueCatalogView(view, false)) {
+            requestReconcile();
+        }
+    }
+
+    /** Revoke only this catalog object. This hook can run under DROP's metadata locks. */
+    public synchronized void onCatalogDrop(MTMV view) {
+        long viewId = view.getId();
+        CatalogCandidate candidate = catalogCandidates.get(viewId);
+        if (candidate != null && candidate.view() == view) {
+            catalogCandidates.remove(viewId);
+            catalogPending.remove(candidate);
+        }
+        Registration registration = desired.get(viewId);
+        if (registration != null && registration.view() == view) {
+            desired.remove(viewId, registration);
+        }
+        Owner owner = owners.get(viewId);
+        if (owner != null && owner.registration.view() == view) {
+            owner.loop.close();
+        }
+    }
+
+    private boolean enqueueCatalogView(MTMV view, boolean discovery) {
+        if (!isCurrentMaster() || view.isDropped || !MTMVUtil.isContinuousWindow(view)) {
+            return false;
+        }
+        CatalogCandidate candidate = new CatalogCandidate(view, view.getSchemaChangeVersion());
+        synchronized (this) {
+            if (!isCurrentMaster() || view.isDropped) {
+                return false;
+            }
+            long viewId = view.getId();
+            CatalogCandidate previous = catalogCandidates.get(viewId);
+            if (previous != null && previous.view() == view && previous.schemaVersion() >= candidate.schemaVersion()) {
+                return false;
+            }
+            // Leave one slot available for the discovery cursor even if CREATE enqueues concurrently.
+            int limit = discovery ? MAX_CATALOG_PENDING : MAX_CATALOG_PENDING - 1;
+            if (catalogQueueSize() >= limit && !catalogPending.containsKey(previous)) {
+                LOG.warn("Window catalog onboarding queue is full at view {}", viewId);
+                return false;
+            }
+            catalogPending.remove(previous);
+            catalogCandidates.put(viewId, candidate);
+            catalogPending.put(candidate, clock.getAsLong());
+            return true;
+        }
+    }
+
+    private int catalogQueueSize() {
+        return catalogPending.size() + (catalogInFlight == null ? 0 : 1);
+    }
+
+    /** A single bounded pass over the replayed internal catalog, with CREATE covering live additions. */
+    private void discoverCatalogViews() {
+        if (discoveryDatabases == null) {
+            discoveryDatabases = env.getInternalCatalog().getDbs().iterator();
+        }
+        for (int i = 0; i < CATALOG_SCAN_BUDGET; i++) {
+            synchronized (this) {
+                if (stopped || catalogQueueSize() >= MAX_CATALOG_PENDING) {
+                    return;
+                }
+            }
+            if (discoveryTables.hasNext()) {
+                if (discoveryTables.next() instanceof MTMV view) {
+                    enqueueCatalogView(view, true);
+                }
+            } else if (discoveryDatabases.hasNext()) {
+                discoveryTables = discoveryDatabases.next().getIdToTableRef().values().iterator();
+            } else {
+                discoveryDatabases = Collections.emptyIterator();
+                discoveryTables = Collections.emptyIterator();
+                return;
+            }
+        }
+    }
+
+    /** Use at most one shared worker for recovery so catalog IO does not occupy the coordinator. */
+    private synchronized void scheduleCatalogRecovery() {
+        if (!isCurrentMaster() || catalogInFlight != null) {
+            return;
+        }
+        long now = clock.getAsLong();
+        Iterator<Map.Entry<CatalogCandidate, Long>> candidates = catalogPending.entrySet().iterator();
+        while (candidates.hasNext()) {
+            Map.Entry<CatalogCandidate, Long> next = candidates.next();
+            if (now - next.getValue() < 0) {
+                continue;
+            }
+            CatalogCandidate candidate = next.getKey();
+            candidates.remove();
+            catalogInFlight = candidate;
+            try {
+                workers.execute(() -> recoverCatalogView(candidate));
+            } catch (RejectedExecutionException e) {
+                catalogInFlight = null;
+                LOG.warn("Window catalog recovery could not queue view {}", candidate.view().getId(), e);
+            }
+            return;
+        }
+    }
+
+    private void recoverCatalogView(CatalogCandidate candidate) {
+        MTMV view = candidate.view();
+        boolean pending = false;
+        try {
+            Database db = env.getInternalCatalog().getDbNullable(view.getQualifiedDbName());
+            if (!catalogCandidateCurrent(candidate) || db == null || !currentCatalogTarget(db, view)
+                    || view.getSchemaChangeVersion() != candidate.schemaVersion()
+                    || !catalogCandidateCurrent(candidate)) {
+                return;
+            }
+            catalogAttempt.set(candidate);
+            // Both a completed registration and a definitive skip are terminal for this catalog generation.
+            WindowCatalogRecovery.register(env, db, view, CATALOG_TIMEOUT_MILLIS,
+                    id -> LOG.debug("Window refresh view {} query {}", view.getId(), id));
+        } catch (WindowCatalogRecovery.Pending e) {
+            pending = true;
+            LOG.debug("Window catalog recovery is awaiting visibility for view {}", view.getId(), e);
+        } catch (Exception e) {
+            LOG.warn("Window catalog recovery stopped for view {}", view.getId(), e);
+        } finally {
+            catalogAttempt.remove();
+            finishCatalogAttempt(candidate, pending);
+        }
+    }
+
+    private boolean currentCatalogTarget(Database db, MTMV view) {
+        // CREATE installs the object and journals it while holding this database's write lock.
+        // Fence that work here, then release the lock before any recovery or owner creation.
+        db.readLock();
+        try {
+            return hasCatalogIdentity(db, view);
+        } finally {
+            db.readUnlock();
+        }
+    }
+
+    private synchronized boolean catalogCandidateCurrent(CatalogCandidate candidate) {
+        return isCurrentMaster() && !candidate.view().isDropped
+                && catalogCandidates.get(candidate.view().getId()) == candidate;
+    }
+
+    private synchronized void finishCatalogAttempt(CatalogCandidate candidate, boolean pending) {
+        catalogInFlight = null;
+        if (pending && catalogCandidateCurrent(candidate)) {
+            catalogPending.put(candidate, clock.getAsLong() + CATALOG_RETRY_NANOS);
+        }
     }
 
     private void requestReconcile() {
@@ -255,6 +427,11 @@ public final class WindowRefreshService implements EventListener {
         long viewId = registration.viewId();
         long generation = registration.generation();
         if (!isCurrentMaster() || generation <= 0 || quarantined.containsKey(viewId)) {
+            return false;
+        }
+        CatalogCandidate attempt = catalogAttempt.get();
+        if (attempt != null && (!catalogCandidateCurrent(attempt) || attempt.view() != registration.view()
+                || attempt.schemaVersion() != registration.schemaVersion())) {
             return false;
         }
         Generation latest = latestGeneration.get(viewId);
@@ -320,6 +497,8 @@ public final class WindowRefreshService implements EventListener {
                 }
             }
             publishWakeups();
+            discoverCatalogViews();
+            scheduleCatalogRecovery();
         } finally {
             reconcileLock.unlock();
         }
@@ -431,6 +610,8 @@ public final class WindowRefreshService implements EventListener {
         stopped = true;
         wakeups = Map.of();
         desired.clear();
+        catalogCandidates.clear();
+        catalogPending.clear();
         owners.values().forEach(owner -> owner.loop.close());
         owners.clear();
         coordinator.shutdown();

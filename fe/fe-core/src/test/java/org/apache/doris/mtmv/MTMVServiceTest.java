@@ -29,6 +29,7 @@ import org.apache.doris.event.ReplacePartitionEvent;
 import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshTrigger;
+import org.apache.doris.mtmv.ivm.WindowRefreshService;
 
 import com.google.common.collect.Sets;
 import org.junit.jupiter.api.Assertions;
@@ -62,6 +63,28 @@ public class MTMVServiceTest {
         Mockito.when(refreshInfo.getRefreshTriggerInfo()).thenReturn(triggerInfo);
         Mockito.when(triggerInfo.getRefreshTrigger()).thenReturn(trigger);
         return mv;
+    }
+
+    @Test
+    public void testWindowCatalogHooksFollowCreateAndDrop() {
+        Env env = Mockito.mock(Env.class);
+        WindowRefreshService windows = Mockito.mock(WindowRefreshService.class);
+        MTMVJobManager jobs = Mockito.mock(MTMVJobManager.class);
+        MTMVService service = new MTMVService(Mockito.mock(MTMVRelationManager.class), jobs);
+        MTMV mv = Mockito.mock(MTMV.class);
+        Mockito.when(env.getWindowRefreshService()).thenReturn(windows);
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            service.postCreateMTMV(mv);
+            Mockito.verify(jobs).postCreateMTMV(mv);
+            Mockito.verify(windows).onCatalogCreate(mv);
+
+            service.unregisterMTMV(mv);
+            Mockito.verify(windows, Mockito.never()).onCatalogDrop(mv);
+            service.dropJob(mv, true);
+            Mockito.verify(jobs).dropJob(mv, true);
+            Mockito.verify(windows).onCatalogDrop(mv);
+        }
     }
 
     @Test

@@ -80,6 +80,7 @@ class WindowRefreshServiceTest {
     @BeforeEach
     void startMaster() {
         Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(env.getInternalCatalog()).thenReturn(Mockito.mock(InternalCatalog.class));
         Mockito.when(env.isMaster()).thenAnswer(ignored -> master.get());
         Mockito.when(env.getEpoch()).thenAnswer(ignored -> epoch.get());
         Mockito.verifyNoInteractions(coordinator, workers);
