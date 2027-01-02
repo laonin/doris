@@ -120,6 +120,31 @@ class ContinuousWindowAnalyzerTest extends TestWithFeService {
     }
 
     @Test
+    void nativeCatalogPersistsThePreparedPolicyWithoutSessionOverrides() throws Exception {
+        // Exercise the catalog writer separately from CREATE admission in this isolated FE.
+        // The default backend fixture has no numbered recording and must still reject public activation.
+        String name = "catalog_window_binding";
+        String sql = createSql(name, REFRESH, ContinuousWindowPolicyTest.options(), SELECT);
+        resetContext(sql);
+        CreateMTMVInfo info = ((CreateMTMVCommand) new NereidsParser().parseSingle(sql)).getCreateMTMVInfo();
+        Definition prepared = info.prepareContinuousWindow(connectContext).orElseThrow();
+        Assertions.assertFalse(Env.getCurrentEnv().createTable(info));
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException(DB);
+        MTMV registered = Assertions.assertInstanceOf(MTMV.class, db.getTableNullable(name));
+        MTMV restored = restore(registered);
+        Assertions.assertEquals(prepared.policy(),
+                ContinuousWindowPolicy.fromProperties(restored.getMvProperties()).orElseThrow());
+        Assertions.assertFalse(restored.isUseForRewrite());
+        Assertions.assertNull(restored.getWindowPublication());
+        resetContext("SELECT 1");
+        Definition rebound = ContinuousWindowAnalyzer.rebind(connectContext, restored);
+        Assertions.assertEquals(prepared.policy(), rebound.policy());
+        Assertions.assertSame(prepared.source(), rebound.source());
+        Assertions.assertEquals(prepared.outputs().stream().map(ContinuousWindowAnalyzer.Output::name).toList(),
+                rebound.outputs().stream().map(ContinuousWindowAnalyzer.Output::name).toList());
+    }
+
+    @Test
     void preparesNativeDescriptorAndRebindsPersistedSql() throws Exception {
         Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException(DB);
         int before = db.getTables().size();
