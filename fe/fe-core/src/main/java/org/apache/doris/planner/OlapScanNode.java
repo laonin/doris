@@ -68,6 +68,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.mtmv.ivm.window.WindowBaseReader;
 import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.trees.plans.ScoreRangeInfo;
@@ -126,6 +127,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -551,11 +553,16 @@ public class OlapScanNode extends ScanNode {
 
     private void addScanRangeLocations(Partition partition,
             List<Tablet> tablets, Map<Long, Set<Long>> backendAlivePathHashs) throws UserException {
+        ConnectContext context = ConnectContext.get();
+        OptionalLong pinned = context == null ? OptionalLong.empty() : WindowBaseReader.pinnedVersion(
+                context.getStatementContext(), olapTable, selectedIndexId, partition.getId());
         long visibleVersion = Partition.PARTITION_INIT_VERSION;
-
-        // For cloud mode, set scan range visible version in Coordinator.exec so that we could
-        // assign a snapshot version of all partitions.
-        if (!(Config.isCloudMode() && Config.enable_cloud_snapshot_version)) {
+        if (pinned.isPresent()) {
+            visibleVersion = pinned.getAsLong();
+            isPreAggregation = false;
+            reasonOfPreAggregation = "Pinned window base scan";
+        } else if (!(Config.isCloudMode() && Config.enable_cloud_snapshot_version)) {
+            // In cloud mode the coordinator can assign the version to all ranges together.
             visibleVersion = partition.getVisibleVersion();
         }
         // for non-cloud mode. for cloud mode see `updateScanRangeVersions`
@@ -567,7 +574,6 @@ public class OlapScanNode extends ScanNode {
                 && changelogBinding.hasRecordingPeriod());
         int useFixReplica = -1;
         boolean skipMissingVersion = false;
-        ConnectContext context = ConnectContext.get();
         ComputeGroup computeGroup = null;
         if (context != null) {
             computeGroup = context.getComputeGroupSafely();
@@ -578,6 +584,10 @@ public class OlapScanNode extends ScanNode {
             }
             // A checkpoint covers every selected bucket at the partition version. The BE can
             // also skip missing versions, so changing only the FE replica selection is insufficient.
+            if (pinned.isPresent() && (context.getSessionVariable().skipMissingVersion
+                    || context.getSessionVariable().skipBadTablet)) {
+                throw new UserException("Pinned window base scans cannot skip versions or tablets");
+            }
             if (recordedChangelog && context.getSessionVariable().skipMissingVersion) {
                 throw new UserException("Changelog scans with a recording period cannot use skip_missing_version");
             }
