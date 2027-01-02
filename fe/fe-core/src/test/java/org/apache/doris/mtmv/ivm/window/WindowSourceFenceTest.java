@@ -1,0 +1,154 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.mtmv.ivm.window;
+
+import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.MaterializedIndexMeta;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.RandomDistributionInfo;
+import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.TableProperty;
+import org.apache.doris.catalog.Tablet;
+import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.system.Backend;
+import org.apache.doris.tso.TSOTimestamp;
+
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+
+import java.util.List;
+import java.util.Map;
+
+class WindowSourceFenceTest {
+    private static final long NOW = TSOTimestamp.composePhysicalTimestamp(1_000_000);
+    private static final long START = TSOTimestamp.composePhysicalTimestamp(998_000);
+    private static final long END = TSOTimestamp.composePhysicalTimestamp(999_000);
+
+    @Test
+    void rejectsExpiredOrWrongPeriodStartEvenWithAnIntactLayout() throws Exception {
+        OlapTable table = source(20);
+        Assertions.assertEquals(Map.of(10L, 11L), capture(table).topology().partitions().get(20L).baseToChangelogTablet());
+        Assertions.assertThrows(AnalysisException.class,
+                () -> WindowSourceFence.captureLocked(table, START - 1, END, NOW));
+        Mockito.when(table.getTableProperty().getProperties()).thenReturn(Map.of(
+                PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS, "10",
+                TableProperty.CHANGELOG_EXPIRED_THROUGH, Long.toString(START)));
+        Assertions.assertThrows(AnalysisException.class, () -> capture(table));
+    }
+
+    @Test
+    void rejectsMissingBucketAndNonReciprocalPair() throws Exception {
+        OlapTable table = source(20);
+        Partition partition = table.getPartitions().iterator().next();
+        MaterializedIndex index = partition.getIndex(3);
+        Tablet companion = index.getTablets().get(0);
+        Mockito.when(index.getTablets()).thenReturn(List.of());
+        Assertions.assertThrows(UserException.class, () -> capture(table));
+        Mockito.when(index.getTablets()).thenReturn(List.of(companion));
+        Mockito.when(companion.getChangelogBaseTabletId()).thenReturn(12L);
+        Assertions.assertThrows(UserException.class, () -> capture(table));
+    }
+
+    @Test
+    void detectsPartitionReplacementAndVersionChange() throws Exception {
+        OlapTable table = source(20);
+        WindowSourceFence.Snapshot previous = capture(table);
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.validateTopology(previous.topology(), capture(source(21)).topology()));
+        Mockito.when(table.getPartitions().iterator().next().getVisibleVersion()).thenReturn(3L);
+        Assertions.assertThrows(UserException.class, () -> WindowSourceFence.validateStable(previous, capture(table)));
+    }
+
+    @Test
+    void rejectsMixedBackendGenerations() throws Exception {
+        Backend current = backend(10, 100, true);
+        Backend old = backend(11, 101, false);
+        Assertions.assertEquals(Map.of(10L, 100L), WindowSourceFence.backendEpochs(Map.of(10L, current)));
+        Assertions.assertThrows(UserException.class, () -> WindowSourceFence.backendEpochs(Map.of(10L, current, 11L, old)));
+        Mockito.when(current.getProcessEpoch()).thenReturn(100L, 102L);
+        Assertions.assertThrows(UserException.class, () -> WindowSourceFence.backendEpochs(Map.of(10L, current)));
+    }
+
+    private static Backend backend(long id, long epoch, boolean supportsRecording) {
+        Backend backend = Mockito.mock(Backend.class);
+        Mockito.when(backend.getId()).thenReturn(id);
+        Mockito.when(backend.getProcessEpoch()).thenReturn(epoch);
+        Mockito.when(backend.supportsRecordingSnapshot()).thenReturn(supportsRecording);
+        return backend;
+    }
+
+    static WindowSourceFence.Snapshot capture(OlapTable table) throws UserException {
+        return WindowSourceFence.captureLocked(table, START, END, NOW);
+    }
+
+    static OlapTable source(long partitionId) throws Exception {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.getId()).thenReturn(1L);
+        Mockito.when(table.getType()).thenReturn(Table.TableType.OLAP);
+        Mockito.when(table.getState()).thenReturn(OlapTable.OlapTableState.NORMAL);
+        Mockito.when(table.getKeysType()).thenReturn(KeysType.DUP_KEYS);
+        Mockito.when(table.isDupKeysOrMergeOnWrite()).thenReturn(true);
+        Mockito.when(table.hasChangelog()).thenReturn(true);
+        Mockito.when(table.hasChangelogTtl()).thenReturn(true);
+        Mockito.when(table.getChangelogPeriodId()).thenReturn(9L);
+        Mockito.when(table.getChangelogPeriodStartTso()).thenReturn(START);
+        ChangelogConfig config = new ChangelogConfig();
+        config.applyExplicitTtl(10);
+        Mockito.when(table.getChangelogConfig()).thenReturn(config);
+        TableProperty property = Mockito.mock(TableProperty.class);
+        Mockito.when(property.getProperties()).thenReturn(Map.of(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS, "10"));
+        Mockito.when(table.getTableProperty()).thenReturn(property);
+        MaterializedIndexMeta meta = Mockito.mock(MaterializedIndexMeta.class);
+        Mockito.when(meta.getIndexId()).thenReturn(3L);
+        Mockito.when(meta.isChangelogIndex()).thenReturn(true);
+        Mockito.when(table.getChangelogIndexMeta()).thenReturn(meta);
+        Mockito.when(table.getBaseIndexId()).thenReturn(2L);
+
+        Tablet base = Mockito.mock(Tablet.class);
+        Mockito.when(base.getId()).thenReturn(10L);
+        Mockito.when(base.hasChangelogTabletId()).thenReturn(true);
+        Mockito.when(base.getChangelogTabletId()).thenReturn(11L);
+        Tablet companion = Mockito.mock(Tablet.class);
+        Mockito.when(companion.getId()).thenReturn(11L);
+        Mockito.when(companion.hasChangelogBaseTabletId()).thenReturn(true);
+        Mockito.when(companion.getChangelogBaseTabletId()).thenReturn(10L);
+        MaterializedIndex baseIndex = Mockito.mock(MaterializedIndex.class);
+        Mockito.when(baseIndex.getId()).thenReturn(2L);
+        Mockito.when(baseIndex.getTablets()).thenReturn(List.of(base));
+        MaterializedIndex changelogIndex = Mockito.mock(MaterializedIndex.class);
+        Mockito.when(changelogIndex.isChangelog()).thenReturn(true);
+        Mockito.when(changelogIndex.getTablets()).thenReturn(List.of(companion));
+        Partition partition = Mockito.mock(Partition.class);
+        Mockito.when(partition.getId()).thenReturn(partitionId);
+        Mockito.when(partition.getName()).thenReturn("p");
+        Mockito.when(partition.getState()).thenReturn(Partition.PartitionState.NORMAL);
+        Mockito.when(partition.getVisibleVersion()).thenReturn(2L);
+        Mockito.when(partition.getTso()).thenReturn(START);
+        Mockito.when(partition.getDistributionInfo()).thenReturn(new RandomDistributionInfo(1));
+        Mockito.when(partition.getBaseIndex()).thenReturn(baseIndex);
+        Mockito.when(partition.getIndex(3)).thenReturn(changelogIndex);
+        Mockito.when(table.getPartitions()).thenReturn(List.of(partition));
+        return table;
+    }
+}
