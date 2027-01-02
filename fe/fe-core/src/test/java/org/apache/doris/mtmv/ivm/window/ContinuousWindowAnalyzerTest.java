@@ -98,7 +98,8 @@ class ContinuousWindowAnalyzerTest extends TestWithFeService {
 
             Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException(DB);
             int tablesBefore = db.getTables().size();
-            assertRejected(createSql("guarded_window", REFRESH, options, SELECT), "activation is unavailable");
+            assertRejected(createSql("guarded_window", REFRESH, options, SELECT),
+                    "exact DETAIL requires a positive recording period");
             Assertions.assertNull(db.getTableNullable("guarded_window"));
             Assertions.assertEquals(tablesBefore, db.getTables().size());
         }
@@ -257,13 +258,13 @@ class ContinuousWindowAnalyzerTest extends TestWithFeService {
     }
 
     @Test
-    void acceptsCountOnlyAndQualifiedInputsWithIntegerSum() {
+    void distinguishesAnalyzableQueriesFromUnsupportedIncrementalGroupLayouts() {
         assertRejected(createSql("guarded_window", REFRESH, ContinuousWindowPolicyTest.options(),
                 "SELECT event_time AS window_start, COUNT(*) AS n FROM orders GROUP BY event_time"),
-                "activation is unavailable");
+                "one integral or bounded VARCHAR group key");
         assertRejected(createSql("guarded_window", REFRESH, ContinuousWindowPolicyTest.options(),
                 "SELECT o.event_time AS window_start, COUNT(*) AS n, SUM(o.id) AS total"
-                + " FROM orders o GROUP BY o.event_time"), "activation is unavailable");
+                + " FROM orders o GROUP BY o.event_time"), "one integral or bounded VARCHAR group key");
     }
 
     @Test

@@ -160,10 +160,8 @@ public class CreateMTMVInfo extends CreateTableInfo {
         Optional<ContinuousWindowPolicy> windowPolicy = ContinuousWindowPolicy.fromProperties(properties);
         if (windowPolicy.isPresent()) {
             validateContinuousWindow();
-            ContinuousWindowAnalyzer.analyze(ctx, logicalQuery, windowPolicy.get());
-            // Activation still requires source capability checks and atomic publication.
-            throw new AnalysisException("Continuous window IVM activation is unavailable: "
-                    + "native window source and publication capabilities are not enabled");
+            Definition definition = ContinuousWindowAnalyzer.analyze(ctx, logicalQuery, windowPolicy.get());
+            ContinuousWindowAnalyzer.validateActivation(definition);
         }
         ContinuousWindowPolicy.removeDisabledOptIn(properties);
         if (isAutoRefresh()) {

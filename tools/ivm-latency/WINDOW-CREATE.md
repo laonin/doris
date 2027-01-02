@@ -2,7 +2,13 @@
 
 The native CREATE analyzer recognizes the opt-in settings below. An otherwise valid definition reaches
 the `Continuous window IVM activation is unavailable` error before the MV or any source stream is created.
-Activation requires verified source history and atomic result and progress publication. Existing asynchronous materialized views can omit the namespace or specify
+The error identifies the first failed runtime check. The writer accepts one integral or bounded
+VARCHAR group key. Exact DETAIL scans require a positive recording period, complete history and
+recording-snapshot support on every backend. A source that records changes from CREATE with period
+zero can be previewed but cannot establish this exact boundary. A successful preview does not certify
+these runtime requirements. Activation remains disabled pending initial snapshot and recovery validation.
+
+Existing asynchronous materialized views can omit the namespace or specify
 `"ivm_window.enabled" = "false"` by itself.
 
 ## Supported definition

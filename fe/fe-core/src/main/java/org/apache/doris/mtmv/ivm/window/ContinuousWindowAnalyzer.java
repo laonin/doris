@@ -18,6 +18,8 @@
 package org.apache.doris.mtmv.ivm.window;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf.TableType;
@@ -58,6 +60,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.qe.ConnectContext;
 
 import java.util.ArrayList;
@@ -85,9 +88,40 @@ public final class ContinuousWindowAnalyzer {
         public Definition {
             outputs = List.copyOf(outputs);
         }
+
+        /** The snapshot planner can preview additional layouts that the incremental writer cannot encode. */
+        public Output runtimeGroup() {
+            List<Output> groups = outputs.stream().filter(o -> o.kind() == OutputKind.GROUP_KEY).toList();
+            if (groups.size() != 1 || !(groups.get(0).type().isIntegralType()
+                    || (groups.get(0).type() instanceof VarcharType varchar && varchar.getLen() > 0))) {
+                throw new AnalysisException("Window result requires one integral or bounded VARCHAR group key");
+            }
+            return groups.get(0);
+        }
     }
 
     private ContinuousWindowAnalyzer() {
+    }
+
+    /** Validate the runtime without creating a stream, scheduling work or changing the source. */
+    public static void validateActivation(Definition definition) {
+        String prefix = "Continuous window IVM activation is unavailable: ";
+        try {
+            definition.runtimeGroup();
+            OlapTable source = definition.source();
+            if (source.getChangelogPeriodId() <= 0) {
+                throw new AnalysisException("exact DETAIL requires a positive recording period; "
+                        + "the source has no verifiable recording boundary");
+            }
+            if (!(source.getDatabase() instanceof Database db)) {
+                throw new AnalysisException("window source database is unavailable");
+            }
+            WindowSourceFence.captureTopology(db, source);
+            WindowSourceFence.backendEpochs(Env.getCurrentSystemInfo().getAllBackendsByAllCluster());
+        } catch (UserException | AnalysisException e) {
+            throw new AnalysisException(prefix + e.getMessage(), e);
+        }
+        throw new AnalysisException(prefix + "initial snapshot and continuous recovery are not enabled");
     }
 
     public static void validateRefresh(MTMVRefreshInfo refreshInfo) {

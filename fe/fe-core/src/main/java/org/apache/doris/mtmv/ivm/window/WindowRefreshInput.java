@@ -29,7 +29,6 @@ import org.apache.doris.mtmv.ivm.window.WindowRefreshBatch.Queued;
 import org.apache.doris.mtmv.ivm.window.WindowSourceFence.Topology;
 import org.apache.doris.mtmv.ivm.window.WindowTransactionReplay.Transaction;
 import org.apache.doris.nereids.types.DecimalV3Type;
-import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.qe.ConnectContext;
 
 import java.math.BigDecimal;
@@ -93,14 +92,10 @@ public final class WindowRefreshInput {
     public static Optional<Candidate<String>> read(ConnectContext owner, Database db, Definition definition,
             Snapshot snapshot, long throughTso, long timeoutMs, long readyAtMillis, long nowMillis) throws Exception {
         ContinuousWindowPolicy policy = definition.policy();
-        List<Output> groups = definition.outputs().stream().filter(o -> o.kind() == OutputKind.GROUP_KEY).toList();
-        if (groups.size() != 1 || !(groups.get(0).type().isIntegralType()
-                || groups.get(0).type() instanceof VarcharType)) {
-            throw new IllegalArgumentException("Window result requires one integral or VARCHAR key");
-        }
+        Output group = definition.runtimeGroup();
         List<String> columns = new ArrayList<>();
         columns.add(definition.eventTime().getOriginalColumn().orElseThrow().getName());
-        columns.add(inputName(groups.get(0)));
+        columns.add(inputName(group));
         Optional<Output> sum = definition.outputs().stream().filter(o -> o.kind() == OutputKind.SUM).findFirst();
         sum.ifPresent(o -> columns.add(inputName(o)));
         int precision = 39;
