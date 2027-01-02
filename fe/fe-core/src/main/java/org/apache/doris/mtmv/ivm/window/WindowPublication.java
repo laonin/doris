@@ -46,6 +46,14 @@ public final class WindowPublication {
         return visible == null ? null : parse(visible);
     }
 
+    String pendingPayload() {
+        return pending;
+    }
+
+    boolean isVisible(String payload) {
+        return payload.equals(visible);
+    }
+
     public boolean publishing() {
         return pending != null || progressReserved;
     }

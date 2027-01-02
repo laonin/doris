@@ -63,6 +63,8 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -185,6 +187,14 @@ public final class WindowSourceReader {
 
     private static List<ScanNode> execute(ConnectContext owner, String sql, ResultSender output,
             WindowSourceFence fence) throws Exception {
+        // The native waiter already closed the exact upper TSO.
+        return execute(owner, sql, output, (context, origin) -> new DetailContext(context, origin, fence),
+                session -> session.setEnableEventualConsistentChange(true));
+    }
+
+    static List<ScanNode> execute(ConnectContext owner, String sql, ResultSender output,
+            BiFunction<ConnectContext, OriginStatement, StatementContext> statementFactory,
+            Consumer<SessionVariable> configureSession) throws Exception {
         ConnectContext context = owner.createInternalQueryContext();
         SessionVariable session = new SessionVariable();
         session.setQueryTimeoutS(owner.getExecTimeoutS());
@@ -192,14 +202,12 @@ public final class WindowSourceReader {
         session.setEnableMaterializedViewRewrite(false);
         session.setEnableQueryCache(false);
         session.setEnableSqlCache(false);
-        // The exact upper TSO has already been closed by the native master waiter. Avoid
-        // a second, open-ended drain when planning the raw TSO form of the INCR clause.
-        session.setEnableEventualConsistentChange(true);
+        configureSession.accept(session);
         context.setSessionVariable(session);
         ConnectContext prior = ConnectContext.get();
         context.setThreadLocalInfo();
         OriginStatement origin = new OriginStatement(sql, 0);
-        try (StatementContext statement = new DetailContext(context, origin, fence)) {
+        try (StatementContext statement = statementFactory.apply(context, origin)) {
             LogicalPlanAdapter plan = new LogicalPlanAdapter(new NereidsParser().parseSingle(sql), statement);
             plan.setOrigStmt(origin);
             StmtExecutor executor = new StmtExecutor(context, plan);

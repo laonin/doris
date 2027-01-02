@@ -30,6 +30,7 @@ import org.apache.doris.task.LoadEtlTask;
 import org.apache.doris.transaction.TransactionState;
 
 import java.util.Map;
+import java.util.Optional;
 
 /** Bind a staged batch to the statement-owned result transaction before its native commit. */
 public final class WindowResultListener implements InsertExecutorListener {
@@ -38,7 +39,7 @@ public final class WindowResultListener implements InsertExecutorListener {
     private final long previousTxn;
     private final long epoch;
     private final long sequence;
-    private long transactionId;
+    private volatile WindowRecovery.Attempt attempt;
 
     public WindowResultListener(MTMV view, Candidate<String> batch, long epoch, long previousTxn) {
         this.view = view;
@@ -87,7 +88,7 @@ public final class WindowResultListener implements InsertExecutorListener {
     }
 
     void attach(TransactionState txn, Map<String, String> counters) throws Exception {
-        if (transactionId != 0
+        if (attempt != null
                 || batch.replacements().size() != Long.parseLong(counters.getOrDefault(
                         LoadEtlTask.DPP_NORMAL_ALL, "-1"))
                 || Long.parseLong(counters.getOrDefault(LoadEtlTask.DPP_ABNORMAL_ALL, "-1")) != 0
@@ -102,15 +103,23 @@ public final class WindowResultListener implements InsertExecutorListener {
             }
             WindowCommit commit = new WindowCommit(view.getId(), txn.getTransactionId(), previousTxn, epoch,
                     batch.expected().cut().throughTso(), batch.next(), batch.repairs());
+            WindowRecovery.Attempt bound = new WindowRecovery.Attempt(txn.getDbId(), batch.expected(), commit);
             txn.attachWindowCommit(commit);
-            transactionId = txn.getTransactionId();
+            attempt = bound;
         } finally {
             view.readUnlock();
         }
     }
 
+    /** The caller must retain a bound attempt when acknowledgement or visibility is uncertain. */
+    public Optional<WindowRecovery.Attempt> attempt() {
+        return Optional.ofNullable(attempt);
+    }
+
     /** A successful INSERT response can mean COMMITTED with visibility still pending. */
     public WindowCommit requireVisible() {
+        WindowRecovery.Attempt bound = attempt;
+        long transactionId = bound == null ? 0 : bound.checkpoint().transactionId();
         view.readLock();
         try {
             WindowPublication state = view.getWindowPublication();
