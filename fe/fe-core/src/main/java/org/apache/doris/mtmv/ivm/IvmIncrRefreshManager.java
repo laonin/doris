@@ -93,11 +93,12 @@ public class IvmIncrRefreshManager {
             return Optional.empty();
         }
         Candidate<String> batch = pending.get();
-        if (batch.replacements().isEmpty()) {
-            // A no-op insert owns no result transaction. Do not lose a late repair or watermark advance.
-            throw new IllegalStateException("Window batch requires a progress-only publication");
-        }
         view.validateIvmRefreshStart(version);
+        if (batch.replacements().isEmpty()) {
+            // A deferred repair or a net-zero delta still consumes input. Do not emit a synthetic CDC row.
+            return Optional.of(snapshot.advance(batch, view.publishWindowProgress(batch, epoch,
+                    snapshot.checkpoint().transactionId())));
+        }
         WindowResultListener listener = new WindowResultListener(view, batch, epoch,
                 snapshot.checkpoint().transactionId());
         StatementContext statement = new StatementContext(context.getConnectContext(),

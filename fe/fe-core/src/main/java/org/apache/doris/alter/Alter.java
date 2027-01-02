@@ -51,12 +51,14 @@ import org.apache.doris.common.util.PropertyAnalyzer.RewriteProperty;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mtmv.MTMVAlterOpType;
 import org.apache.doris.mtmv.MTMVHookService;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVPropertyUtil;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.mtmv.ivm.window.WindowPublication;
 import org.apache.doris.nereids.trees.plans.commands.AlterSystemCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBinding;
@@ -1408,6 +1410,19 @@ public class Alter {
     }
 
     public void processAlterMTMV(AlterMTMV alterMTMV, boolean isReplay) {
+        if (alterMTMV.getOpType() == MTMVAlterOpType.PUBLISH_WINDOW_PROGRESS) {
+            if (!isReplay) {
+                throw new IllegalStateException("Window progress must be published through the view");
+            }
+            long viewId = WindowPublication.parse(alterMTMV.getWindowCommit()).viewId();
+            Database db = Env.getCurrentInternalCatalog().getDbNullable(alterMTMV.getWindowDbId());
+            Table table = db == null ? null : db.getTableNullable(viewId);
+            if (!(table instanceof MTMV view)) {
+                throw new IllegalStateException("Missing view " + viewId + " for window progress replay");
+            }
+            view.replayWindowProgress(alterMTMV.getWindowCommit());
+            return;
+        }
         TableNameInfo tbl = alterMTMV.getMvName();
         MTMV mtmv = null;
         // ALTER_REFRESH_INFO and ALTER_STATUS journal themselves from inside the MV write lock that

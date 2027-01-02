@@ -17,6 +17,13 @@
 
 package org.apache.doris.mtmv.ivm.window;
 
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.mtmv.ivm.IvmIncrRefreshContext;
+import org.apache.doris.mtmv.ivm.IvmIncrRefreshManager;
+import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.Definition;
 import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.Key;
 import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.Row;
 import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.State;
@@ -33,6 +40,8 @@ import org.apache.doris.mtmv.ivm.window.WindowTransactionReplay.Transaction;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.math.BigDecimal;
 import java.time.format.DateTimeParseException;
@@ -57,6 +66,52 @@ class WindowRefreshInputTest {
         Row<String> row = WindowRefreshInput.decode(List.of("1970-01-01 00:01:00.001", "甲", "1.25"), true);
         return new Transaction<>(START, new Cut(1, 2, 12), 60001, Map.of(PART, 1),
                 List.of(new Image<>(PART, 17, Operation.INSERT, row)));
+    }
+
+    @Test
+    void refreshManagerPublishesOnlyMetadataForConsumedInputWithNoResultChanges() throws Exception {
+        Snapshot start = initial();
+        var options = ContinuousWindowPolicyTest.options();
+        OlapTable source = Mockito.mock(OlapTable.class);
+        Mockito.when(source.getId()).thenReturn(1L);
+        Definition definition = new Definition(ContinuousWindowPolicy.fromProperties(options).orElseThrow(),
+                source, null, List.of());
+        Database db = Mockito.mock(Database.class);
+        WindowProgress end = new WindowProgress(new Cut(1, 2, 12), start.checkpoint().next().state());
+        Candidate<String> batch = new Candidate<>(start.checkpoint().next(), end,
+                WindowRepairState.restore(2, 12, Set.of()), Map.of(), 1);
+        WindowCommit visible = new WindowCommit(3, 10, 9, 1, 8, end, batch.repairs());
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.getEpoch()).thenReturn(1L);
+        MTMV view = Mockito.mock(MTMV.class);
+        Mockito.when(view.getId()).thenReturn(3L);
+        Mockito.when(view.getMvProperties()).thenReturn(options);
+        Mockito.when(view.isIvmUniqueKeysTable()).thenReturn(true);
+        WindowPublication pub = Mockito.mock(WindowPublication.class);
+        Mockito.when(pub.visible()).thenReturn(start.checkpoint());
+        Mockito.when(view.getWindowPublication()).thenReturn(pub);
+        Mockito.when(view.publishWindowProgress(batch, 1, 9)).thenReturn(visible)
+                .thenThrow(new IllegalStateException("journal unavailable"));
+        IvmIncrRefreshContext context = Mockito.mock(IvmIncrRefreshContext.class);
+        Mockito.when(context.getMtmv()).thenReturn(view);
+        Mockito.when(context.getAuditStmt()).thenReturn("REFRESH");
+        Mockito.when(context.getQueryIdConsumer()).thenReturn(id -> Assertions.fail("Unexpected result DML"));
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class);
+                MockedStatic<WindowRefreshInput> input = Mockito.mockStatic(WindowRefreshInput.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            input.when(() -> WindowRefreshInput.read(null, db, definition, start, 12, 100, 0, 50))
+                    .thenReturn(Optional.of(batch));
+            IvmIncrRefreshManager manager = new IvmIncrRefreshManager();
+            Snapshot next = manager.refreshWindow(context, definition, db, start, 12, 100, 0, 50).orElseThrow();
+            Assertions.assertEquals(visible, next.checkpoint());
+            Assertions.assertEquals(start.groups(), next.groups());
+            Assertions.assertThrows(IllegalStateException.class,
+                    () -> manager.refreshWindow(context, definition, db, start, 12, 100, 0, 50));
+            Assertions.assertEquals(8, start.checkpoint().next().cut().throughTso());
+            Mockito.verify(view, Mockito.never()).getNextSequencePrefix();
+        }
     }
 
     @Test
