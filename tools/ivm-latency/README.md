@@ -104,3 +104,51 @@ wrong values, commit correlation, and nearest rank. In the CLI case with
 target fails. Local fixtures and SQLite verify the tooling logic. Live Doris
 compatibility, commit extraction, clock alignment, and latency remain to be
 checked on a cluster.
+
+## Native result and checkpoint publication regression
+
+Run this on a disposable, network-isolated shared-nothing Doris instance with
+one FE and one BE, changelog enabled, and the FE started with
+`enable_debug_points = true`. The commit failure injection can affect any
+commit on that FE while armed. Give the test exclusive use of the instance.
+Use a private INI file with a `[client]` section and unquoted `port`, `user`
+and `password` entries for a local FE administrator. Both clients connect on
+loopback. Each invocation creates and retains a fresh fixture database.
+
+```sh
+python3 tools/ivm-latency/native_publication.py \
+    --defaults-file "$CLIENT_FILE" --fe-http-port "$FE_HTTP_PORT"
+```
+
+The writer uses two `INSERT ... SELECT` statements in one native transaction
+in the same database. A second connection reads the two tables in one SQL
+statement so a result and checkpoint mismatch fails the test. A third
+connection reads the result table's own `DETAIL` changelog. Strict DETAIL can
+wait for an open transaction and reach its visibility timeout. The test uses
+eventual-consistent DETAIL to inspect only currently visible rows while a
+transaction is open or publication is paused. It checks strict DETAIL again
+when all transactions have finished. The update must produce the before and
+after images at the same TSO. Explicit rollback and an injected parent COMMIT
+failure must preserve the previous result, checkpoint and changelog.
+
+### Applicability to incremental MTMV
+
+The regular incremental refresh in `IvmIncrRefreshManager` builds a
+single-target `InsertIntoTableCommand` under the internal MTMV context.
+`InsertIntoTableCommand` can choose `OlapTxnInsertExecutor` with an active
+transaction, which makes it a candidate for a coordinator that stages both
+writes in the same transaction. The existing refresh uses
+`OlapInsertExecutor` to commit its result directly. Its stream updates travel
+with that commit and the classic transaction manager advances those offsets
+at `COMMITTED`, before table visibility. Those offsets alone cannot serve as
+the jointly visible checkpoint tested here. Internal refresh authorization,
+stream-offset checks and the sink's hidden-column and delete semantics still
+need to be exercised end to end. Complete and partition refresh use
+`UpdateMvByPartitionCommand` and the overwrite path, which requires separate
+validation.
+
+The fixture verifies the native publication path on ordinary merge-on-write
+tables in one shared-nothing FE and BE. Activation of continuous MTMV requires
+live evidence for the integrated sink and subscriber. The fixture leaves
+multi-FE replay, multi-BE failures, writer fencing, retry after a lost COMMIT
+response and cross-statement snapshot consistency outside its coverage.

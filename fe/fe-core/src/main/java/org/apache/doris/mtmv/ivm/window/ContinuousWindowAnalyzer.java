@@ -1,0 +1,291 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.mtmv.ivm.window;
+
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.stream.BaseTableStream.StreamScanType;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
+import org.apache.doris.common.UserException;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
+import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshTrigger;
+import org.apache.doris.mtmv.MTMVRefreshInfo;
+import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundRelation;
+import org.apache.doris.nereids.analyzer.UnboundResultSink;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
+import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCheckPolicy;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.qe.ConnectContext;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+/** Binds a continuous window definition without ordinary IVM normalization or physical planning. */
+public final class ContinuousWindowAnalyzer {
+    public enum OutputKind {
+        WINDOW_START, GROUP_KEY, COUNT, SUM
+    }
+
+    /** A result column in SELECT order, with its source input when applicable. */
+    public record Output(OutputKind kind, String name, DataType type, Optional<SlotReference> input) {
+    }
+
+    /** Bindings for a dedicated window plan. Source and history capabilities need runtime revalidation. */
+    public record Definition(ContinuousWindowPolicy policy, OlapTable source, SlotReference eventTime,
+            List<Output> outputs) {
+        public Definition {
+            outputs = List.copyOf(outputs);
+        }
+    }
+
+    private ContinuousWindowAnalyzer() {
+    }
+
+    public static void validateRefresh(MTMVRefreshInfo refreshInfo) {
+        if (refreshInfo.getRefreshMethod() != RefreshMethod.INCREMENTAL || refreshInfo.allowFallback()
+                || refreshInfo.getRefreshTriggerInfo().getRefreshTrigger() != RefreshTrigger.COMMIT) {
+            throw new AnalysisException("Continuous window IVM requires REFRESH INCREMENTAL ON COMMIT"
+                    + " without FALLBACK");
+        }
+    }
+
+    public static Definition analyze(ConnectContext ctx, LogicalPlan query, ContinuousWindowPolicy policy)
+            throws UserException {
+        validateQueryShape(query);
+        try (StatementContext statementContext = ctx.getStatementContext()) {
+            NereidsPlanner planner = new NereidsPlanner(statementContext);
+            Plan bound = planner.planWithLock(new UnboundResultSink<>(query),
+                    PhysicalProperties.ANY, ExplainLevel.ANALYZED_PLAN);
+            if (!statementContext.getHints().isEmpty()) {
+                throw new AnalysisException("Continuous window IVM does not support query hints");
+            }
+            return bind(bound, policy);
+        }
+    }
+
+    private static void validateQueryShape(LogicalPlan query) {
+        LogicalAggregate<?> aggregate = requireAggregate(query);
+        Plan relation = unwrapAlias(aggregate.child());
+        if (relation instanceof LogicalCheckPolicy<?>) {
+            relation = unwrapAlias(relation.child(0));
+        }
+        if (!(relation instanceof UnboundRelation)) {
+            throw new AnalysisException("Continuous window IVM requires a single internal OLAP base table");
+        }
+    }
+
+    private static LogicalAggregate<?> requireAggregate(Plan query) {
+        if (!(query instanceof LogicalAggregate<?> aggregate) || aggregate.getSourceRepeat().isPresent()) {
+            throw new AnalysisException("Continuous window IVM requires a single SELECT with GROUP BY");
+        }
+        return aggregate;
+    }
+
+    private static Expression unalias(NamedExpression expression) {
+        return expression instanceof Alias ? expression.child(0) : expression;
+    }
+
+    private static Plan unwrapAlias(Plan plan) {
+        return plan instanceof LogicalSubQueryAlias<?> ? plan.child(0) : plan;
+    }
+
+    private static Definition bind(Plan plan, ContinuousWindowPolicy policy) {
+        Plan query = plan instanceof LogicalSink<?> ? plan.child(0) : plan;
+        LogicalAggregate<?> aggregate = requireAggregate(query instanceof LogicalProject<?> ? query.child(0) : query);
+        Plan input = aggregate.child();
+        Plan relation = input;
+        // Nereids inserts a pruning projection and the MOW delete-sign filter while binding a direct scan.
+        if (relation instanceof LogicalProject<?>) {
+            relation = relation.child(0);
+        }
+        relation = unwrapAlias(relation);
+        if (relation instanceof LogicalFilter<?> filter && isDeleteSignFilter(filter)) {
+            relation = filter.child();
+        }
+        if (!(relation instanceof LogicalOlapScan scan) || scan instanceof LogicalOlapTableStreamScan
+                || scan.getQualifier().isEmpty()
+                || !InternalCatalog.INTERNAL_CATALOG_NAME.equals(scan.getQualifier().get(0))
+                || scan.getTable().getType() != TableType.OLAP) {
+            throw new AnalysisException("Continuous window IVM requires a single internal OLAP base table");
+        }
+        if (!scan.getManuallySpecifiedPartitions().isEmpty() || !scan.getManuallySpecifiedTabletIds().isEmpty()
+                || scan.isIndexSelected() || scan.getTableSample().isPresent() || scan.getScanParams().isPresent()
+                || !scan.getHints().isEmpty()) {
+            throw new AnalysisException("Continuous window IVM requires an unrestricted base table scan");
+        }
+        OlapTable source = scan.getTable();
+        validateSource(source);
+        SlotReference eventTime = scan.getOutput().stream()
+                .filter(SlotReference.class::isInstance)
+                .map(SlotReference.class::cast)
+                .filter(slot -> slot.getOriginalColumn().filter(Column::isVisible)
+                        .map(column -> column.getName().equalsIgnoreCase(policy.eventTimeColumn())).orElse(false))
+                .findFirst()
+                .orElseThrow(() -> new AnalysisException("ivm_window.event_time_column must name a base column: "
+                        + policy.eventTimeColumn()));
+        validateEventTime(eventTime, policy);
+        Set<Slot> grouping = new HashSet<>();
+        for (Expression expr : aggregate.getGroupByExpressions()) {
+            SlotReference slot = requireBaseColumn(expr, input, "GROUP BY");
+            if (!slot.equals(eventTime) && !isGroupKeyType(slot.getDataType())) {
+                throw new AnalysisException("Unsupported continuous window GROUP BY type: " + slot.getDataType());
+            }
+            if (!grouping.add(slot)) {
+                throw new AnalysisException("Continuous window GROUP BY columns must be unique");
+            }
+        }
+        if (!grouping.contains(eventTime)) {
+            throw new AnalysisException("Continuous window GROUP BY must include ivm_window.event_time_column");
+        }
+        List<Output> outputs = bindOutputs(query, aggregate, input, eventTime, grouping);
+        return new Definition(policy, source, eventTime, outputs);
+    }
+
+    private static boolean isDeleteSignFilter(LogicalFilter<?> filter) {
+        if (filter.getConjuncts().size() != 1) {
+            return false;
+        }
+        Expression predicate = filter.getConjuncts().iterator().next();
+        return predicate instanceof EqualTo equalTo
+                && equalTo.left() instanceof SlotReference slot && Column.DELETE_SIGN.equals(slot.getName())
+                && equalTo.right() instanceof TinyIntLiteral zero && zero.getLongValue() == 0;
+    }
+
+    private static void validateSource(OlapTable source) {
+        if (source.isTemporary() || !source.isUniqKeyMergeOnWrite()
+                || (source.getKeysType() != KeysType.UNIQUE_KEYS && source.getKeysType() != KeysType.PRIMARY_KEYS)) {
+            throw new AnalysisException("Continuous window IVM requires a permanent merge-on-write base table");
+        }
+        if (!Config.enable_table_stream) {
+            throw new AnalysisException("Continuous window IVM requires enable_table_stream");
+        }
+        try {
+            source.checkAsTableStreamBaseTable(StreamScanType.DETAIL);
+        } catch (DdlException e) {
+            throw new AnalysisException("Continuous window IVM cannot read the source changelog: " + e.getMessage(), e);
+        }
+        if (!source.getChangelogConfig().getNeedHistoricalValue()) {
+            throw new AnalysisException("Continuous window IVM requires changelog.need_historical_value=true");
+        }
+    }
+
+    private static void validateEventTime(SlotReference eventTime, ContinuousWindowPolicy policy) {
+        DataType type = eventTime.getDataType();
+        int scale = type instanceof DateTimeV2Type dateTime ? dateTime.getScale() : -1;
+        try {
+            EventTimePolicy.validateColumn(eventTime.nullable(), type.isDateTimeV2Type(), scale, policy.timeZone());
+        } catch (IllegalArgumentException e) {
+            throw new AnalysisException("Invalid ivm_window.event_time_column " + policy.eventTimeColumn()
+                    + ": " + e.getMessage(), e);
+        }
+    }
+
+    private static List<Output> bindOutputs(Plan query, LogicalAggregate<?> aggregate, Plan input,
+            SlotReference eventTime, Set<Slot> unprojectedGrouping) {
+        List<NamedExpression> projection = aggregate.getOutputExpressions();
+        Map<ExprId, Expression> aggregateOutputs = new HashMap<>();
+        if (query instanceof LogicalProject<?> project) {
+            for (NamedExpression output : projection) {
+                aggregateOutputs.put(output.getExprId(), unalias(output));
+            }
+            projection = project.getProjects();
+        }
+        List<Output> outputs = new ArrayList<>();
+        Set<String> names = new HashSet<>();
+        boolean hasCount = false;
+        boolean hasSum = false;
+        for (NamedExpression output : projection) {
+            String name = output.getName();
+            if (!names.add(name.toLowerCase(Locale.ROOT))) {
+                throw new AnalysisException("Duplicate continuous window output column: " + name);
+            }
+            Expression expr = unalias(output);
+            if (expr instanceof SlotReference slot) {
+                expr = aggregateOutputs.getOrDefault(slot.getExprId(), slot);
+            }
+            if (expr instanceof SlotReference slot && unprojectedGrouping.remove(slot)) {
+                OutputKind kind = slot.equals(eventTime) ? OutputKind.WINDOW_START : OutputKind.GROUP_KEY;
+                outputs.add(new Output(kind, name, slot.getDataType(), Optional.of(slot)));
+            } else if (expr instanceof Count count && count.isStar() && !count.isDistinct() && !hasCount) {
+                hasCount = true;
+                outputs.add(new Output(OutputKind.COUNT, name, count.getDataType(), Optional.empty()));
+            } else if (expr instanceof Sum sum && !sum.isDistinct() && !hasSum) {
+                SlotReference slot = requireBaseColumn(sum.child(), input, "SUM");
+                if (!slot.getDataType().isDecimalV3Type() && !slot.getDataType().isIntegralType()) {
+                    throw new AnalysisException("Continuous window SUM requires an exact integer or DECIMAL column");
+                }
+                hasSum = true;
+                outputs.add(new Output(OutputKind.SUM, name, sum.getDataType(), Optional.of(slot)));
+            } else {
+                throw new AnalysisException("Continuous window SELECT supports each grouping column once, "
+                        + "one COUNT(*), and at most one exact SUM(column)");
+            }
+        }
+        if (!hasCount || !unprojectedGrouping.isEmpty()) {
+            throw new AnalysisException("Continuous window SELECT must project every GROUP BY column and COUNT(*)");
+        }
+        return outputs;
+    }
+
+    private static SlotReference requireBaseColumn(Expression expr, Plan input, String clause) {
+        if (expr instanceof SlotReference slot && input.getOutputSet().contains(slot)
+                && slot.getOriginalColumn().filter(Column::isVisible).isPresent() && slot.getSubPath().isEmpty()) {
+            return slot;
+        }
+        throw new AnalysisException("Continuous window " + clause + " requires direct base columns");
+    }
+
+    private static boolean isGroupKeyType(DataType type) {
+        return type.isIntegralType() || type.isBooleanType() || type.isDecimalV3Type()
+                || type.isCharType() || type.isVarcharType() || type.isDateLikeType();
+    }
+}

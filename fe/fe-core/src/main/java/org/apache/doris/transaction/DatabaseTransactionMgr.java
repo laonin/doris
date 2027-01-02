@@ -911,6 +911,12 @@ public class DatabaseTransactionMgr {
         return true;
     }
 
+    private static void checkOrdinaryTarget(Table table) throws TransactionCommitFailedException {
+        if (table instanceof MTMV view && view.getWindowPublication() != null) {
+            throw new TransactionCommitFailedException("Window result requires a matching checkpoint");
+        }
+    }
+
     private boolean checkTransactionStateBeforeCommit(Database db, List<Table> tableList, long transactionId,
             boolean is2PC, TransactionState transactionState) throws UserException {
         if (!checkTransactionStatusBeforeCommit(transactionId, is2PC, transactionState)) {
@@ -942,6 +948,21 @@ public class DatabaseTransactionMgr {
                                             + " old schema sucessfully .");
                         }
                     }
+                }
+            }
+        }
+        // Final 2PC commit has no tableList. Its prepared table IDs are already on the transaction.
+        if (transactionState.getWindowCommit() != null && (is2PC || transactionState.getSubTxnIds() != null)) {
+            throw new TransactionCommitFailedException("Window publication requires a single-phase result");
+        }
+        if (transactionState.getWindowCommit() == null) {
+            if (is2PC) {
+                for (Long id : transactionState.getIdToTableCommitInfos().keySet()) {
+                    checkOrdinaryTarget(db.getTableNullable(id));
+                }
+            } else {
+                for (Table table : tableList) {
+                    checkOrdinaryTarget(table);
                 }
             }
         }
@@ -1028,6 +1049,9 @@ public class DatabaseTransactionMgr {
                 // Recheck under the same monitor as the transition: TSO allocation may race with abort.
                 if (!checkTransactionStatusBeforeCommit(transactionId, is2PC, transactionState)) {
                     return;
+                }
+                if (transactionState.getWindowCommit() != null) {
+                    WindowTransaction.validate(transactionState, tableList, tableToPartition, env.getEpoch(), is2PC);
                 }
                 if (is2PC) {
                     unprotectedCommitTransaction2PC(transactionState, db, commitTSO);
@@ -1438,6 +1462,9 @@ public class DatabaseTransactionMgr {
                 if (publishResult == PublishResult.FAILED) {
                     return;
                 }
+            }
+            if (transactionState.getWindowCommit() != null) {
+                WindowTransaction.prepare(transactionState, db, true);
             }
             boolean txnOperated = false;
             EditLog.EditLogItem logItem = null;
@@ -2922,12 +2949,16 @@ public class DatabaseTransactionMgr {
     }
 
     private void updateCatalogAfterCommitted(TransactionState transactionState, Database db, boolean isReplay) {
+        WindowTransaction.Transition window = WindowTransaction.prepare(transactionState, db, false);
         if (transactionState.getSubTxnIds() != null) {
             List<TableCommitInfo> tableCommitInfos = transactionState.getSubTxnTableCommitInfos();
             updatePartitionNextVersion(transactionState, db, isReplay, tableCommitInfos);
         } else {
             updatePartitionNextVersion(transactionState, db, isReplay,
                     Lists.newArrayList(transactionState.getIdToTableCommitInfos().values()));
+        }
+        if (window != null) {
+            window.install();
         }
         // update table stream offset if necessary
         if (!CollectionUtils.isEmpty(transactionState.getStreamUpdateInfos())) {
@@ -3046,6 +3077,7 @@ public class DatabaseTransactionMgr {
 
     private boolean updateCatalogAfterVisible(TransactionState transactionState, Database db,
             Map<Long, Long> partitionVisibleVersions, Map<Long, Set<Long>> backendPartitions, boolean isReplay) {
+        WindowTransaction.Transition window = WindowTransaction.prepare(transactionState, db, true);
         Set<Long> errorReplicaIds = transactionState.getErrorReplicas();
         AnalysisManager analysisManager = Env.getCurrentEnv().getAnalysisManager();
         List<Long> newPartitionLoadedTableIds = new ArrayList<>();
@@ -3219,6 +3251,9 @@ public class DatabaseTransactionMgr {
                 continue;
             }
             table.updateVisibleVersionAndTime(version, versionTime);
+        }
+        if (window != null) {
+            window.install();
         }
         analysisManager.setNewPartitionLoaded(newPartitionLoadedTableIds);
         analysisManager.updateUpdatedRows(transactionState.getTableIdToTabletDeltaRows(),

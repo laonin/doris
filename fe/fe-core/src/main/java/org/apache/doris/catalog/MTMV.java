@@ -61,6 +61,7 @@ import org.apache.doris.mtmv.ivm.IvmRefreshMethod;
 import org.apache.doris.mtmv.ivm.IvmRefreshSummary;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mtmv.ivm.agg.IvmAggStateKey;
+import org.apache.doris.mtmv.ivm.window.WindowPublication;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.rules.analysis.SessionVarGuardRewriter;
 import org.apache.doris.persist.AlterMTMV;
@@ -117,6 +118,10 @@ public class MTMV extends OlapTable {
     private MTMVRefreshSnapshot refreshSnapshot = new MTMVRefreshSnapshot();
     @SerializedName("ii")
     private volatile IvmInfo ivmInfo = new IvmInfo();
+
+    // Persisted separately from the IvmInfo snapshots that refresh tasks replace.
+    @SerializedName("windowPublication")
+    private volatile WindowPublication windowPublication;
     /**
      * The refresh epoch of every MV partition, keyed by MV partition name.
      *
@@ -903,6 +908,18 @@ public class MTMV extends OlapTable {
      */
     public IvmInfo getIvmInfo() {
         return ivmInfo;
+    }
+
+    /** Read under the same table lock as the result version when selecting a refresh snapshot. */
+    public WindowPublication getWindowPublication() {
+        return windowPublication;
+    }
+
+    public void installWindowPublication(WindowPublication publication) {
+        if (!isWriteLockHeldByCurrentThread() || publication == null) {
+            throw new IllegalStateException("Window publication requires the MV write lock");
+        }
+        windowPublication = publication;
     }
 
     // ALTER_IVM_INFO replay applies a detached snapshot here. Live IVM changes submit their journal

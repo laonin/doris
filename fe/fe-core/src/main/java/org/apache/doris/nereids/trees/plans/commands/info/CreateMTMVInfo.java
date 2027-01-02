@@ -58,6 +58,8 @@ import org.apache.doris.mtmv.ivm.IvmException;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer;
+import org.apache.doris.mtmv.ivm.window.ContinuousWindowPolicy;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
@@ -173,6 +175,12 @@ public class CreateMTMVInfo extends CreateTableInfo {
             throw new AnalysisException(message);
         }
         analyzeProperties();
+        Optional<ContinuousWindowPolicy> windowPolicy = ContinuousWindowPolicy.fromProperties(properties);
+        if (windowPolicy.isPresent()) {
+            analyzeContinuousWindow(ctx, windowPolicy.get());
+            return;
+        }
+        ContinuousWindowPolicy.removeDisabledOptIn(properties);
         if (isAutoRefresh()) {
             // AUTO probes IVM as an optimization. If IVM analysis cannot support
             // the query, creation may still succeed as a regular MTMV.
@@ -223,6 +231,24 @@ public class CreateMTMVInfo extends CreateTableInfo {
 
         // set CreateTableInfo information
         setTableInformation(ctx);
+    }
+
+    private void analyzeContinuousWindow(ConnectContext ctx, ContinuousWindowPolicy policy) throws UserException {
+        ContinuousWindowAnalyzer.validateRefresh(refreshInfo);
+        if (mvPartitionDefinition.getPartitionType() != MTMVPartitionType.SELF_MANAGE
+                || !keys.isEmpty() || !simpleColumnDefinitions.isEmpty()) {
+            throw new AnalysisException("Continuous window IVM does not support PARTITION BY, "
+                    + "explicit keys, or a view column list");
+        }
+        if (mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES)
+                || mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_PARTITION_SYNC_LIMIT)
+                || mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_IVM_PARTITION_WINDOW_LIMIT)) {
+            throw new AnalysisException("Continuous window IVM requires all source transactions and partitions");
+        }
+        ContinuousWindowAnalyzer.analyze(ctx, logicalQuery, policy);
+        // Keep this gate until dedicated window planning, source capability checks, and atomic publication are wired.
+        throw new AnalysisException("Continuous window IVM activation is unavailable: "
+                + "native window source and publication capabilities are not enabled");
     }
 
     private void validateIvmOnlyProperties() {
