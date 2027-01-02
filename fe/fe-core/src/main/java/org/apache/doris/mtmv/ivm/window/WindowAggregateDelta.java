@@ -82,7 +82,7 @@ public final class WindowAggregateDelta {
             Objects.requireNonNull(sum, "Window sum delta");
         }
 
-        private Delta plus(Delta other) {
+        Delta plus(Delta other) {
             return new Delta(Math.addExact(count, other.count), Math.addExact(nonNullCount, other.nonNullCount),
                     sum.add(other.sum));
         }

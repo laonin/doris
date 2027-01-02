@@ -21,11 +21,13 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.Definition;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.Output;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.OutputKind;
+import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.Delta;
 import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.Key;
 import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.Row;
 import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.State;
 import org.apache.doris.mtmv.ivm.window.WindowRefreshBatch.Candidate;
 import org.apache.doris.mtmv.ivm.window.WindowRefreshBatch.Queued;
+import org.apache.doris.mtmv.ivm.window.WindowRefreshBatch.Replacement;
 import org.apache.doris.mtmv.ivm.window.WindowSourceFence.Topology;
 import org.apache.doris.mtmv.ivm.window.WindowTransactionReplay.Cut;
 import org.apache.doris.mtmv.ivm.window.WindowTransactionReplay.Transaction;
@@ -81,8 +83,11 @@ public final class WindowRefreshInput {
 
         public static Snapshot first(Topology topology, Candidate<String> batch, WindowCommit visible) {
             visible.checkPredecessor(null);
-            if (batch.next().cut().throughTso() <= topology.emptyStartTso()
-                    || batch.next().cut().viewGeneration() != visible.viewId()) {
+            long through = batch.next().cut().throughTso();
+            boolean invalidStart = topology.hasBaseSnapshot()
+                    ? through != topology.bootstrapTso() || batch.consumed() != 0
+                    : through <= topology.emptyStartTso() || batch.consumed() <= 0;
+            if (invalidStart || batch.next().cut().viewGeneration() != visible.viewId()) {
                 throw new IllegalStateException("Window bootstrap does not match the first visible publication");
             }
             return install(topology, emptyProgress(topology, visible.viewId(), 0), Map.of(), batch, visible);
@@ -116,12 +121,45 @@ public final class WindowRefreshInput {
 
     private static WindowProgress emptyProgress(Topology topology, long generation, long through) {
         Map<Long, WatermarkState.PartitionProgress> parts = new HashMap<>();
-        long registered = TSOTimestamp.extractPhysicalTime(topology.emptyStartTso());
+        long registered = TSOTimestamp.extractPhysicalTime(
+                topology.hasBaseSnapshot() ? topology.bootstrapTso() : topology.emptyStartTso());
         for (long id : topology.partitions().keySet()) {
             parts.put(id, new WatermarkState.PartitionProgress(id, OptionalLong.empty(), false, registered));
         }
         return new WindowProgress(new Cut(topology.tableId(), generation, through),
                 new WatermarkState(OptionalLong.empty(), parts));
+    }
+
+    /** A snapshot consumes no DETAIL transactions. Its first successor starts strictly after the certified cut. */
+    static Candidate<String> stageBase(Topology topology, long generation, ContinuousWindowPolicy policy,
+            Map<Long, Map<Key<String>, State>> partitions, Map<Long, OptionalLong> maxima, int precision, int scale) {
+        if (!topology.hasBaseSnapshot() || !topology.partitions().keySet().equals(partitions.keySet())
+                || !partitions.keySet().equals(maxima.keySet())) {
+            throw new IllegalStateException("Incomplete window base partition coverage");
+        }
+        long through = topology.bootstrapTso();
+        WindowProgress start = emptyProgress(topology, generation, 0);
+        WatermarkState progress = start.state().commitTransaction(policy.eventTime(),
+                TSOTimestamp.extractPhysicalTime(through), maxima);
+        Map<Key<String>, Delta> totals = new HashMap<>();
+        for (var partition : partitions.entrySet()) {
+            if (partition.getValue().isEmpty() != maxima.get(partition.getKey()).isEmpty()) {
+                throw new IllegalStateException("Window partition progress disagrees with its baseline");
+            }
+            for (var row : partition.getValue().entrySet()) {
+                State state = row.getValue();
+                BigDecimal sum = state.sum() == null ? BigDecimal.ZERO : state.sum();
+                totals.merge(row.getKey(), new Delta(state.count(), state.nonNullCount(), sum), Delta::plus);
+                if (totals.size() > policy.maxStateKeys()) {
+                    throw new IllegalStateException("Window base exceeds max_state_keys");
+                }
+            }
+        }
+        Map<Key<String>, Replacement> rows = new HashMap<>();
+        totals.forEach((key, delta) -> rows.put(key, new Replacement(Optional.empty(),
+                delta.applyTo(null, precision, scale))));
+        WindowProgress next = new WindowProgress(new Cut(topology.tableId(), generation, through), progress);
+        return new Candidate<>(start, next, WindowRepairState.restore(generation, through, Set.of()), rows, 0);
     }
 
     /** Read from the witnessed cut. The first journal entry has no predecessor transaction. */
