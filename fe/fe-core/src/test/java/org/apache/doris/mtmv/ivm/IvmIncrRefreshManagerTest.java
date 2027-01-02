@@ -22,6 +22,7 @@ import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.mtmv.MTMVPlanUtil;
+import org.apache.doris.mtmv.ivm.window.WindowPublication;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -41,6 +42,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class IvmIncrRefreshManagerTest {
+
+    @Test
+    void windowResultsCannotFallBackToOrdinaryRefresh() {
+        MTMV view = mockMtmv();
+        Mockito.when(view.getWindowPublication()).thenReturn(WindowPublication.empty());
+        IvmIncrRefreshContext context = new IvmIncrRefreshContext(view, new ConnectContext(), "window",
+                id -> { }, null);
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> new IvmIncrRefreshManager().doRefresh(context));
+    }
 
     @Test
     public void testRefreshContextRejectsNulls() {
