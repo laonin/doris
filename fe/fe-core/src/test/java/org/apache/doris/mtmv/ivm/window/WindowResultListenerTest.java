@@ -67,11 +67,17 @@ class WindowResultListenerTest {
         Candidate<String> batch = candidate(0);
         WindowResultListener listener = new WindowResultListener(view, batch, 6, 0);
         TransactionState txn = txn();
+        Assertions.assertTrue(listener.attempt().isEmpty());
         Assertions.assertThrows(IllegalStateException.class, () -> listener.attach(txn, Map.of()));
         Assertions.assertThrows(IllegalStateException.class, () -> listener.attach(txn, counters(1, 0, 0)));
         Assertions.assertThrows(IllegalStateException.class, () -> listener.attach(txn, counters(2, 1, 0)));
         Assertions.assertThrows(IllegalStateException.class, () -> listener.attach(txn, counters(2, 0, 1)));
         listener.attach(txn, counters(2, 0, 0));
+        WindowRecovery.Attempt attempt = listener.attempt().orElseThrow();
+        Assertions.assertEquals(txn.getDbId(), attempt.databaseId());
+        Assertions.assertEquals(batch.expected(), attempt.predecessor());
+        Assertions.assertEquals(txn.getTransactionId(), attempt.checkpoint().transactionId());
+        Assertions.assertEquals(batch.next(), attempt.checkpoint().next());
         Assertions.assertThrows(IllegalStateException.class, () -> listener.attach(txn(), counters(2, 0, 0)));
         Assertions.assertThrows(IllegalStateException.class, listener::requireVisible);
         String payload = new WindowCommit(3, 11, 0, 6, 0, batch.next(), batch.repairs()).encode();
