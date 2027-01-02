@@ -17,6 +17,8 @@
 
 package org.apache.doris.mtmv.ivm;
 
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DebugUtil;
@@ -25,6 +27,13 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVPlanUtil;
+import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.Definition;
+import org.apache.doris.mtmv.ivm.window.ContinuousWindowPolicy;
+import org.apache.doris.mtmv.ivm.window.WindowPublication;
+import org.apache.doris.mtmv.ivm.window.WindowRefreshBatch.Candidate;
+import org.apache.doris.mtmv.ivm.window.WindowRefreshInput;
+import org.apache.doris.mtmv.ivm.window.WindowRefreshInput.Snapshot;
+import org.apache.doris.mtmv.ivm.window.WindowResultListener;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
@@ -60,11 +69,79 @@ public class IvmIncrRefreshManager {
     public IvmIncrRefreshManager() {
     }
 
+    /**
+     * Execute a timer or commit wake-up against a previously verified visible snapshot.
+     * No ordinary IVM fallback is valid here: its MIN_DELTA scan loses event-time history.
+     * The caller retains the predecessor until this method returns its visible successor.
+     */
+    public Optional<Snapshot> refreshWindow(IvmIncrRefreshContext context, Definition definition,
+            Database sourceDb, Snapshot snapshot, long throughTso, long timeoutMs,
+            long readyAtMillis, long nowMillis) throws Exception {
+        MTMV view = context.getMtmv();
+        Env env = Env.getCurrentEnv();
+        long epoch = env.getEpoch();
+        if (!env.isMaster() || !env.isReady() || context.getAuditStmt() == null
+                || context.getQueryIdConsumer() == null || timeoutMs <= 0 || readyAtMillis < 0
+                || nowMillis < readyAtMillis) {
+            throw new IllegalStateException("Invalid window refresh owner or wake-up");
+        }
+        long version = view.getSchemaChangeVersion();
+        validateWindowSnapshot(view, definition, snapshot);
+        Optional<Candidate<String>> pending = WindowRefreshInput.read(context.getConnectContext(), sourceDb,
+                definition, snapshot, throughTso, timeoutMs, readyAtMillis, nowMillis);
+        if (pending.isEmpty()) {
+            return Optional.empty();
+        }
+        Candidate<String> batch = pending.get();
+        if (batch.replacements().isEmpty()) {
+            // A no-op insert owns no result transaction. Do not lose a late repair or watermark advance.
+            throw new IllegalStateException("Window batch requires a progress-only publication");
+        }
+        view.validateIvmRefreshStart(version);
+        WindowResultListener listener = new WindowResultListener(view, batch, epoch,
+                snapshot.checkpoint().transactionId());
+        StatementContext statement = new StatementContext(context.getConnectContext(),
+                new OriginStatement(view.getQuerySql(), 0));
+        context.getConnectContext().setStatementContext(statement);
+        InsertIntoTableCommand insert = WindowResultPlan.build(view, definition, batch);
+        insert.setInsertExecutorListener(listener);
+        try {
+            MTMVPlanUtil.executeCommand(context.getConnectContext(), insert, statement,
+                    context.getAuditStmt(), context.getExecutorConsumer());
+            return Optional.of(snapshot.advance(batch, listener.requireVisible()));
+        } finally {
+            context.getQueryIdConsumer().accept(DebugUtil.printId(context.getConnectContext().queryId()));
+        }
+    }
+
+    static void validateWindowSnapshot(MTMV view, Definition definition, Snapshot snapshot) throws Exception {
+        if (view.getId() != snapshot.checkpoint().viewId() || !view.isIvmUniqueKeysTable()
+                || definition.source().getId() != snapshot.topology().tableId()
+                || !ContinuousWindowPolicy.fromProperties(view.getMvProperties()).equals(
+                        Optional.of(definition.policy()))) {
+            throw new IllegalStateException("Window definition or source generation changed");
+        }
+        view.readLock();
+        try {
+            WindowPublication publication = view.getWindowPublication();
+            if (publication == null || publication.publishing() || publication.visible() == null
+                    || !snapshot.checkpoint().encode().equals(publication.visible().encode())) {
+                throw new IllegalStateException("Window snapshot is not the latest visible result");
+            }
+        } finally {
+            view.readUnlock();
+        }
+    }
+
     public IvmIncrRefreshResult doRefresh(IvmIncrRefreshContext context) throws Exception {
         Objects.requireNonNull(context, "context can not be null");
         MTMV mtmv = context.getMtmv();
         Objects.requireNonNull(context.getAuditStmt(), "auditStmt can not be null");
         Objects.requireNonNull(context.getQueryIdConsumer(), "queryIdConsumer can not be null");
+        if (mtmv.getWindowPublication() != null
+                || ContinuousWindowPolicy.fromProperties(mtmv.getMvProperties()).isPresent()) {
+            throw new IllegalStateException("A continuous window cannot use an ordinary incremental refresh");
+        }
         String forceFallbackReason = DebugPointUtil.getDebugParamOrDefault(
                 DEBUG_POINT_FORCE_FALLBACK_REASON, "reason", "");
         if (!forceFallbackReason.isEmpty()) {
