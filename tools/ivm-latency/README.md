@@ -84,7 +84,9 @@ after actual commit counts as a timeout. A response before commit is invalid.
 The report uses query fetch completion as the endpoint. It reports P50, P95,
 P99 and maximum in milliseconds. Nearest rank includes the entire manifest,
 with missing, timed-out and invalid samples contributing `"infinity"`. Failure
-records include the label and available transaction metadata. Target flags
+records include the label and available transaction metadata. The report
+preserves readback statuses and counts independently of missing commit
+evidence. Target flags
 require complete evidence and compare P99 plus the supplied clock error
 bound with 500 ms and 100 ms. The report exits 1 when the 500 ms flag fails.
 Whole-run acceptance also requires the live protocol's validity checks.

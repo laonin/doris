@@ -95,6 +95,9 @@ def collect(cursor, relation, samples, timeout_ms):
                               batch_size=len(pending)))
             for pair, observation in observations.items():
                 sample = pending.pop(pair)
+                if (observation["status"] == "visible"
+                        and observation["completed_ms"] > sample["scheduled_ms"] + timeout_ms):
+                    observation["status"] = "timeout"
                 results[sample["label"]] = observation
         delay = INTERVAL_MS / 1000 - (time.monotonic_ns() - tick) / 1_000_000_000
         if delay > 0 and (remaining or pending):
@@ -122,11 +125,14 @@ def score(samples, capture, commits, clock_error_ms):
     points = []
     failures = []
     counts = Counter()
+    read_counts = Counter()
     for sample in samples:
         label = sample["label"]
         commit = commits.get(label)
         observation = capture["results"].get(label, {})
-        status = observation.get("status", "missing_read")
+        read_status = observation.get("status", "missing_read")
+        read_counts[read_status] += 1
+        status = read_status
         latency = float("inf")
         if status == "visible" and commit is not None:
             elapsed = observation["completed_ms"] - commit["commit_ms"]
@@ -144,13 +150,14 @@ def score(samples, capture, commits, clock_error_ms):
             failures.append(dict(label=label, window_ms=sample["window_ms"], group_id=sample["group_id"],
                                  txn_id=commit["txn_id"] if commit else None,
                                  commit_ms=commit["commit_ms"] if commit else None,
-                                 completed_ms=observation.get("completed_ms"), status=status))
+                                 completed_ms=observation.get("completed_ms"), status=status,
+                                 read_status=read_status))
         points.append(latency)
     points.sort()
     stats = {f"p{p}": points[(p * len(points) + 99) // 100 - 1] for p in (50, 95, 99)}
     stats["max"] = points[-1]
     valid = counts["visible"] + counts["timeout"] == len(points)
-    return dict(samples=len(points), counts=dict(counts), failures=failures,
+    return dict(samples=len(points), counts=dict(counts), read_counts=dict(read_counts), failures=failures,
                 latency_ms={k: "infinity" if v == float("inf") else v for k, v in stats.items()},
                 clock_error_ms=clock_error_ms,
                 pass_500ms=valid and stats["p99"] + clock_error_ms <= 500,

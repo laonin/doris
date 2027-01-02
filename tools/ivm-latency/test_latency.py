@@ -126,6 +126,20 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(capture["results"], {"tx": {"status": "timeout"}})
 
 
+    def test_correct_read_completing_after_deadline_times_out(self):
+        cursor = Mock()
+        cursor.fetchall.return_value = [(0, 100, 9, 55)]
+        sample = dict(label="tx", scheduled_ms=1000, window_ms=0, group_id=100, version=9, amount=55)
+        with patch.object(probe, "wall_ms", side_effect=[1000, 1501]):
+            capture = probe.collect(cursor, "db.mv", [sample], 500)
+        self.assertEqual(capture["results"], {"tx": {"status": "timeout", "completed_ms": 1501}})
+        report = probe.score([sample], capture, {}, 0)
+        self.assertEqual(report["counts"], {"missing_commit": 1})
+        self.assertEqual(report["read_counts"], {"timeout": 1})
+        self.assertEqual(report["failures"][0]["read_status"], "timeout")
+        self.assertEqual(report["latency_ms"]["p99"], "infinity")
+
+
 class ReportTest(unittest.TestCase):
     def fixture(self, size):
         samples = [dict(label=f"tx{i}", scheduled_ms=1000, window_ms=0, group_id=i) for i in range(size)]
