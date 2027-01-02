@@ -21,6 +21,7 @@ import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
@@ -32,9 +33,16 @@ import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
+import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.Definition;
+import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.Key;
+import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.State;
 import org.apache.doris.mtmv.ivm.window.WindowTransactionReplay.Cut;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.TimeBasedChangeVisibleWaiter;
+import org.apache.doris.rpc.RpcException;
 import org.apache.doris.system.Backend;
+import org.apache.doris.transaction.TableCommitInfo;
+import org.apache.doris.transaction.TxnWriteSchemaSnapshot;
 import org.apache.doris.tso.TSOTimestamp;
 
 import java.util.HashMap;
@@ -68,18 +76,22 @@ public final class WindowSourceFence {
         }
 
         public long bootstrapTso() {
-            if (origin == null) {
+            if (origin == null || isReanchored()) {
                 throw new IllegalStateException("Missing window bootstrap proof");
             }
             return origin.cut;
         }
 
         public boolean hasBaseSnapshot() {
-            return origin != null && origin.readers != null;
+            return origin != null && origin.readers != null && !isReanchored();
+        }
+
+        public boolean isReanchored() {
+            return origin != null && origin.reanchor != null;
         }
 
         public long emptyStartTso() {
-            if (origin == null || hasBaseSnapshot()) {
+            if (origin == null || hasBaseSnapshot() || isReanchored()) {
                 throw new IllegalStateException("No empty window source witness");
             }
             return origin.cut;
@@ -99,13 +111,26 @@ public final class WindowSourceFence {
         private final Snapshot initial;
 
         private final Map<Long, Long> readers;
+        private final Reanchor reanchor;
 
         private SourceOrigin(OlapTable table, long term, long cut, Snapshot initial, Map<Long, Long> readers) {
+            this(table, term, cut, initial, readers, null);
+        }
+
+        private SourceOrigin(OlapTable table, long term, long cut, Snapshot initial, Map<Long, Long> readers,
+                Reanchor reanchor) {
             this.readers = readers;
+            this.reanchor = reanchor;
             this.table = table;
             this.term = term;
             this.cut = cut;
             this.initial = initial;
+        }
+    }
+
+    private record Reanchor(MTMV view, WindowCommit checkpoint, String payload, Map<Key<String>, State> groups) {
+        private Reanchor {
+            groups = Map.copyOf(groups);
         }
     }
 
@@ -187,6 +212,157 @@ public final class WindowSourceFence {
         }
         validateMaster(env, term);
         return after.topology();
+    }
+
+    /** Recover the existing checkpoint only if its creation-time source has remained unchanged. */
+    public static WindowRefreshInput.Snapshot reanchorUnchanged(ConnectContext ctx, Database db, MTMV view,
+            Definition definition, WindowCommit checkpoint, long timeoutMs) throws Exception {
+        OlapTable table = definition.source();
+        Cut progress = checkpoint.next().cut();
+        long cut = progress.throughTso();
+        Env env = Env.getCurrentEnv();
+        long term = env.getEpoch();
+        validateMaster(env, term);
+        if (timeoutMs <= 0 || ctx.getEnv() != env || checkpoint.sourceIdentity() == null
+                || checkpoint.viewId() != view.getId() || checkpoint.epoch() > term
+                || progress.sourceTableId() != table.getId() || cut >= TSOTimestamp.MAX_REAL_TSO
+                || !checkpoint.repairs().components().isEmpty()) {
+            throw new UserException("Window reanchor requires an exact durable checkpoint without pending repairs");
+        }
+        Map<Long, Long> readers = backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster(), true);
+        Snapshot opening = captureReanchor(env, db, table, cut);
+        Topology layout = opening.topology();
+        var partitions = checkpoint.next().state().partitions();
+        if (layout.periodId() != 0 || !WindowSourceIdentity.of(layout).equals(checkpoint.sourceIdentity())
+                || !layout.partitions().keySet().equals(partitions.keySet())
+                || partitions.entrySet().stream().anyMatch(entry -> entry.getKey() != entry.getValue().generation())) {
+            throw new UserException("Window reanchor requires the original creation-time source layout");
+        }
+        validateReanchorVersions(opening, opening, cut);
+
+        Topology base = captureBaseStart(db, table, timeoutMs);
+        SourceOrigin baseOrigin = base.origin();
+        if (base.bootstrapTso() < cut || baseOrigin.term != term || !readers.equals(baseOrigin.readers)) {
+            throw new UserException("Window reanchor could not verify a fresh cut in the same reader epoch");
+        }
+        validateReanchorVersions(baseOrigin.initial, opening, cut);
+        var baseline = WindowRefreshInput.readBase(ctx, db, definition, base, progress.viewGeneration(),
+                base.bootstrapTso());
+        Map<Key<String>, State> rebuilt = new HashMap<>();
+        for (var entry : baseline.replacements().entrySet()) {
+            rebuilt.put(entry.getKey(), entry.getValue().after().orElseThrow());
+        }
+        Map<Key<String>, State> saved = WindowResultReader.read(ctx, view, definition, checkpoint);
+        if (!rebuilt.equals(saved)) {
+            throw new UserException("Window reanchor source groups differ from the visible checkpoint result");
+        }
+
+        Reanchor proof = new Reanchor(view, checkpoint, checkpoint.encode(), saved);
+        SourceOrigin origin = new SourceOrigin(table, term, cut, opening, readers, proof);
+        Topology anchored = new Topology(layout.tableId(), layout.periodId(), layout.periodStartTso(),
+                layout.baseIndexId(), layout.changelogIndexId(), layout.baseSchemaVersion(),
+                layout.changelogSchemaHash(), layout.partitions(), origin);
+        var restored = new WindowRefreshInput.Snapshot(anchored, checkpoint, saved);
+        validateReanchored(db, table, restored);
+        return restored;
+    }
+
+    /** Recheck the exact recovered snapshot before scheduling, without scanning or advancing it. */
+    public static void validateReanchored(Database db, OlapTable table, WindowRefreshInput.Snapshot restored)
+            throws UserException {
+        Topology topology = restored.topology();
+        SourceOrigin origin = topology.origin();
+        if (!topology.isReanchored() || topology.periodId() != 0 || origin.table != table
+                || restored.checkpoint() != origin.reanchor.checkpoint()
+                || !restored.groups().equals(origin.reanchor.groups())
+                || !topology.layout().equals(origin.initial.topology())) {
+            throw new UserException("Window reanchor proof does not bind the restored snapshot");
+        }
+        Env env = Env.getCurrentEnv();
+        validateMaster(env, origin.term);
+        Snapshot current = captureReanchor(env, db, table, origin.cut);
+        validateReanchorVersions(origin.initial, current, origin.cut);
+        if (!origin.initial.versions().equals(current.versions())) {
+            throw new UserException("Window reanchor source version metadata changed");
+        }
+        validateReanchorResult(env, origin.reanchor);
+        if (!origin.readers.equals(backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster(), true))) {
+            throw new UserException("Window reanchor readers changed before scheduling");
+        }
+        validateMaster(env, origin.term);
+    }
+
+    private static Snapshot captureReanchor(Env env, Database db, OlapTable table, long cut) throws UserException {
+        long reference = env.getTSOService().getTSO();
+        if (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            throw new UserException("Window reanchor source is busy");
+        }
+        try {
+            validateCatalogSource(env, db, table);
+            Snapshot snapshot = captureLocked(table, TSOTimestamp.nextTso(cut), null, reference);
+            for (Partition partition : table.getPartitions()) {
+                if (partition.getCommittedVersion() != snapshot.versions().get(partition.getId()).number()) {
+                    throw new UserException("Window reanchor source has an unsettled partition");
+                }
+            }
+            return snapshot;
+        } finally {
+            table.readUnlock();
+        }
+    }
+
+    static void validateReanchorVersions(Snapshot pinned, Snapshot current, long cut) throws UserException {
+        validateLayout(pinned, current);
+        if (!pinned.versions().keySet().equals(current.versions().keySet())) {
+            throw new UserException("Window reanchor partition versions are incomplete");
+        }
+        for (var entry : current.versions().entrySet()) {
+            Version version = entry.getValue();
+            if (version.number() != pinned.versions().get(entry.getKey()).number()
+                    || (version.number() > Partition.PARTITION_INIT_VERSION
+                    && (version.tso() <= 0 || version.tso() > cut))) {
+                throw new UserException("Window reanchor source advanced past the checkpoint: " + entry.getKey());
+            }
+        }
+    }
+
+    private static void validateReanchorResult(Env env, Reanchor proof) throws UserException {
+        MTMV view = proof.view();
+        if (!view.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            throw new UserException("Window reanchor result is busy");
+        }
+        try {
+            Database db = env.getInternalCatalog().getDbNullable(view.getQualifiedDbName());
+            WindowPublication publication = view.getWindowPublication();
+            if (db == null || db.isDropped() || db.getTableNullable(view.getId()) != view
+                    || view.isDropped || view.getState() != OlapTable.OlapTableState.NORMAL || view.isInAtomicRestore()
+                    || publication == null || publication.publishing() || !publication.isVisible(proof.payload())) {
+                throw new UserException("Window reanchor result publication changed");
+            }
+            long txn = proof.checkpoint().transactionId();
+            var state = env.getGlobalTransactionMgr().getTransactionState(db.getId(), txn);
+            TableCommitInfo evidence = WindowResultReader.visibleResult(state, db.getId(), view.getId(), txn,
+                    proof.payload());
+            var schema = state.getWriteSchema(txn, view.getId());
+            if (schema == null || schema.isPartialUpdate() || !schema.getIndexIds().contains(view.getBaseIndexId())
+                    || !schema.getIndexSchemaVersions().equals(TxnWriteSchemaSnapshot.schemaVersions(view))) {
+                throw new UserException("Window reanchor result schema changed");
+            }
+            Set<Long> partitions = new HashSet<>();
+            for (Partition partition : view.getPartitions()) {
+                WindowResultReader.validateVersion(partition, evidence.getPartitionCommitInfo(partition.getId()));
+                partitions.add(partition.getId());
+            }
+            if (view.getVisibleVersion() != evidence.getVersion()
+                    || view.getVisibleVersionTime() != evidence.getVersionTime()
+                    || !partitions.equals(evidence.getIdToPartitionCommitInfo().keySet())) {
+                throw new UserException("Window reanchor result versions changed");
+            }
+        } catch (RpcException e) {
+            throw new UserException("Cannot verify the window reanchor result version", e);
+        } finally {
+            view.readUnlock();
+        }
     }
 
     /** Establish an initial cut only while every base and changelog companion is still pristine. */
@@ -368,6 +544,9 @@ public final class WindowSourceFence {
         validateOrigin(expected, table, term, previous.throughTso(), before);
         Map<Long, Long> epochs = backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster(),
                 expected.periodId() == 0);
+        if (expected.isReanchored() && !expected.origin().readers.equals(epochs)) {
+            throw new UserException("Window reanchor readers changed before the DETAIL read");
+        }
         TimeBasedChangeVisibleWaiter.ChangeReadFence visible = TimeBasedChangeVisibleWaiter.acquireFenceOnMaster(
                 Map.of(db.getId(), List.of(table.getId())), TSOTimestamp.extractPhysicalTime(throughTso),
                 visibilityTimeoutMs, true);
@@ -461,13 +640,17 @@ public final class WindowSourceFence {
             waitForSnapshot(started, budget);
         }
         try {
-            if (env.getInternalCatalog().getDbNullable(db.getId()) != db || db.isDropped()
-                    || db.getTableNullable(table.getId()) != table || db.getTableNullable(table.getName()) != table) {
-                throw new UserException("Window source table identity changed");
-            }
+            validateCatalogSource(env, db, table);
             return captureLocked(table, start, end, referenceTso, allowPendingEmpty);
         } finally {
             table.readUnlock();
+        }
+    }
+
+    private static void validateCatalogSource(Env env, Database db, OlapTable table) throws UserException {
+        if (env.getInternalCatalog().getDbNullable(db.getId()) != db || db.isDropped()
+                || db.getTableNullable(table.getId()) != table || db.getTableNullable(table.getName()) != table) {
+            throw new UserException("Window source table identity changed");
         }
     }
 
