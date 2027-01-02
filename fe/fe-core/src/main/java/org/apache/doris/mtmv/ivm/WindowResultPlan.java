@@ -32,6 +32,7 @@ import org.apache.doris.mtmv.ivm.window.WindowRefreshBatch.Replacement;
 import org.apache.doris.mtmv.ivm.window.WindowSpec;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.LogicalPlanBuilder;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.LessThan;
@@ -48,13 +49,11 @@ import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
-import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.commands.info.DMLCommandType;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
-import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
@@ -103,10 +102,11 @@ public final class WindowResultPlan {
         Layout layout = bindLayout(view, definition);
         long prefix = view.getNextSequencePrefix();
         IvmSequenceCalculator sequence = IvmSequenceCalculator.create(prefix, layout.sequenceType());
-        List<Plan> rows = new ArrayList<>(batch.replacements().size());
+        List<LogicalPlan> rows = new ArrayList<>(batch.replacements().size());
         batch.replacements().forEach((key, replacement) ->
                 rows.add(buildRow(key, replacement, definition.policy().window(), layout, sequence)));
-        LogicalPlan query = rows.size() == 1 ? (LogicalPlan) rows.get(0) : new LogicalUnion(Qualifier.ALL, rows);
+        // The binder consumes binary inputs. Build the same balanced UNION ALL tree as the SQL parser.
+        LogicalPlan query = LogicalPlanBuilder.reduceToLogicalPlanTree(0, rows.size() - 1, rows, Qualifier.ALL);
         UnboundTableSink<LogicalPlan> sink = new UnboundTableSink<>(
                 List.of(InternalCatalog.INTERNAL_CATALOG_NAME, view.getQualifiedDbName(), view.getName()),
                 layout.sinkColumns(), List.of(), false, List.of(), false, TPartialUpdateNewRowPolicy.APPEND,

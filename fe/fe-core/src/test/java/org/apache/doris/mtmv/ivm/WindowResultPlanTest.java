@@ -233,10 +233,13 @@ class WindowResultPlanTest extends TestWithFeService {
     void bindsNativeMowInsertAndPreservesDeleteSign() throws Exception {
         setContext(QUERY);
         Definition definition = ContinuousWindowAnalyzer.analyze(connectContext, parser.parseQuery(QUERY),
-                policy(Kind.HOP));
+                policy(Kind.HOP, 5));
         setContext("window result plan");
         InsertIntoTableCommand command = WindowResultPlan.build(nativeView, definition, batch(Map.of(
                 new Key<>("1", 0, 2), upsert(new State(2, 0, null)),
+                new Key<>("3", 1, 3), upsert(new State(4, 1, new BigDecimal("9.00"))),
+                new Key<>("4", 1, 3), upsert(new State(2, 0, null)),
+                new Key<>("5", 1, 3), upsert(new State(3, 0, null)),
                 new Key<>("2", 1, 3), new Replacement(Optional.of(new State(1, 1, new BigDecimal("2.00"))),
                         Optional.empty()))));
         command.setInsertExecutorListener(new InsertExecutorListener() { });
@@ -253,6 +256,7 @@ class WindowResultPlanTest extends TestWithFeService {
             Assertions.assertTrue(names.containsAll(List.of(Column.IVM_ROW_ID_COL, Column.IVM_AGG_COUNT_COL,
                     SUM_COUNT, Column.SEQUENCE_COL, Column.DELETE_SIGN)), names::toString);
             PhysicalUnion union = (PhysicalUnion) sink.collectToList(PhysicalUnion.class::isInstance).get(0);
+            Assertions.assertEquals(5, union.getConstantExprsList().size(), union::treeString);
             int sign = union.getOutput().stream().map(NamedExpression::getName).toList().indexOf(Column.DELETE_SIGN);
             Assertions.assertTrue(sign >= 0, union::treeString);
             Assertions.assertEquals(Set.of("0", "1"), Set.copyOf(union.getConstantExprsList().stream()
@@ -265,8 +269,12 @@ class WindowResultPlanTest extends TestWithFeService {
     }
 
     private static ContinuousWindowPolicy policy(Kind kind) {
+        return policy(kind, 4);
+    }
+
+    private static ContinuousWindowPolicy policy(Kind kind, int keys) {
         return new ContinuousWindowPolicy(kind, "event_time", "UTC",
-                new WindowSpec(2, kind == Kind.HOP ? 1 : 2, 2), new EventTimePolicy(0, 0, 1, 0), 1, 10, 100, 4);
+                new WindowSpec(2, kind == Kind.HOP ? 1 : 2, 2), new EventTimePolicy(0, 0, 1, 0), 1, 10, 100, keys);
     }
 
     private static Definition definition(Kind kind, DataType group, DataType sum) {
