@@ -104,14 +104,14 @@ public final class ContinuousWindowAnalyzer {
     }
 
     /** Validate the runtime without creating a stream, scheduling work or changing the source. */
-    public static void validateActivation(Definition definition) {
+    public static void validateRuntimeSource(Definition definition) {
         String prefix = "Continuous window IVM activation is unavailable: ";
         try {
             definition.runtimeGroup();
             OlapTable source = definition.source();
             if (source.getChangelogPeriodId() <= 0) {
-                throw new AnalysisException("exact DETAIL requires a positive recording period; "
-                        + "the source has no verifiable recording boundary");
+                throw new AnalysisException("period zero has no durable recording boundary; "
+                        + "a process-local empty source witness cannot be restored by CREATE");
             }
             if (!(source.getDatabase() instanceof Database db)) {
                 throw new AnalysisException("window source database is unavailable");
@@ -121,7 +121,6 @@ public final class ContinuousWindowAnalyzer {
         } catch (UserException | AnalysisException e) {
             throw new AnalysisException(prefix + e.getMessage(), e);
         }
-        throw new AnalysisException(prefix + "initial snapshot and continuous recovery are not enabled");
     }
 
     public static void validateRefresh(MTMVRefreshInfo refreshInfo) {

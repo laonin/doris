@@ -3,10 +3,26 @@
 The native CREATE analyzer recognizes the opt-in settings below. An otherwise valid definition reaches
 the `Continuous window IVM activation is unavailable` error before the MV or any source stream is created.
 The error identifies the first failed runtime check. The writer accepts one integral or bounded
-VARCHAR group key. Exact DETAIL scans require a positive recording period, complete history and
-recording-snapshot support on every backend. A source that records changes from CREATE with period
-zero can be previewed but cannot establish this exact boundary. A successful preview does not certify
-these runtime requirements. Activation remains disabled pending initial snapshot and recovery validation.
+VARCHAR group key. SQL activation requires a durable source boundary, complete history and compatible
+backends. A successful preview checks the query shape but cannot certify these requirements.
+
+### Native execution status
+
+The internal refresh owner can start with a pristine, separately provisioned test view and a source
+that recorded changes from creation. It witnesses every empty companion after draining earlier
+transactions, binds the source identity and leader term, then reads exact DETAIL intervals. Public
+INCR queries cannot resume from period zero using a bare timestamp or numeric offset. Losing the
+in-memory witness requires a new bootstrap. Never reset a consumed table to recreate this proof.
+
+The first batch must produce at least one result. Subsequent batches can publish a metadata-only
+change. A timer checks for a missed commit notification. An unconfirmed transaction stops the owner
+and leaves its last acknowledged snapshot available for diagnosis. After a read exceeds the image
+cap, the owner stops before publishing anything from that read. A smaller complete interval or more
+capacity is required for recovery.
+
+The examples below run only the preview. They do not provision a refresh owner. Persistent scheduling,
+an initial snapshot of a populated source, and recovery after losing the owner remain required for
+SQL activation.
 
 Existing asynchronous materialized views can omit the namespace or specify
 `"ivm_window.enabled" = "false"` by itself.

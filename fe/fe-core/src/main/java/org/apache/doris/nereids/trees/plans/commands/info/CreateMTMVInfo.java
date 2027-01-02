@@ -161,7 +161,10 @@ public class CreateMTMVInfo extends CreateTableInfo {
         if (windowPolicy.isPresent()) {
             validateContinuousWindow();
             Definition definition = ContinuousWindowAnalyzer.analyze(ctx, logicalQuery, windowPolicy.get());
-            ContinuousWindowAnalyzer.validateActivation(definition);
+            ContinuousWindowAnalyzer.validateRuntimeSource(definition);
+            // An ordinary IVM must never be created if the native owner cannot be recovered.
+            throw new AnalysisException("Continuous window IVM activation is unavailable: "
+                    + "initial snapshot and continuous recovery are not enabled");
         }
         ContinuousWindowPolicy.removeDisabledOptIn(properties);
         if (isAutoRefresh()) {

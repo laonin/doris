@@ -99,7 +99,7 @@ class ContinuousWindowAnalyzerTest extends TestWithFeService {
             Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException(DB);
             int tablesBefore = db.getTables().size();
             assertRejected(createSql("guarded_window", REFRESH, options, SELECT),
-                    "exact DETAIL requires a positive recording period");
+                    "period zero has no durable recording boundary");
             Assertions.assertNull(db.getTableNullable("guarded_window"));
             Assertions.assertEquals(tablesBefore, db.getTables().size());
         }
