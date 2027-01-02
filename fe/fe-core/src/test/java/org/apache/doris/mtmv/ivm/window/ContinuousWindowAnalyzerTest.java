@@ -36,6 +36,7 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterMTMVCommand;
+import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.CreateMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateMTMVInfo;
@@ -245,6 +246,50 @@ class ContinuousWindowAnalyzerTest extends TestWithFeService {
                 () -> ContinuousWindowAnalyzer.rebind(connectContext, restored));
         Assertions.assertTrue(error.getMessage().contains(expected), error::getMessage);
         Assertions.assertSame(original, connectContext.getStatementContext());
+    }
+
+    @Test
+    void sqlRejectsOrdinaryRefreshAndAlterOfRegisteredWindowDescriptor() throws Exception {
+        String target = "window_guard";
+        String create = createSql(target, REFRESH, ContinuousWindowPolicyTest.options(), SELECT);
+        resetContext(create);
+        CreateMTMVInfo info = ((CreateMTMVCommand) new NereidsParser().parseSingle(create)).getCreateMTMVInfo();
+        info.prepareContinuousWindow(connectContext).orElseThrow();
+        MTMV view = restore(buildUnregisteredView(info));
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException(DB);
+        Assertions.assertTrue(db.registerTable(view));
+        try {
+            String refresh = "REFRESH MATERIALIZED VIEW " + target;
+            for (String suffix : List.of(" AUTO", " INCREMENTAL", " COMPLETE", " PARTITIONS",
+                    " PARTITION (p1)", " INCREMENTAL WITH DRY RUN")) {
+                assertGuardedSql(refresh + suffix, "does not support continuous window views");
+            }
+            assertGuardedSql("EXPLAIN " + refresh + " INCREMENTAL", "does not support continuous window views");
+            assertGuardedSql("EXPLAIN " + refresh + " COMPLETE", "does not support continuous window views");
+
+            String alter = "ALTER MATERIALIZED VIEW " + target;
+            for (String suffix : List.of(" REFRESH ON MANUAL", " REFRESH COMPLETE", " REFRESH ON COMMIT")) {
+                assertGuardedSql(alter + suffix, "Cannot ALTER REFRESH");
+            }
+            assertGuardedSql(alter + " SET ('IVM_WINDOW.ENABLED' = 'false')", "fixed at creation time");
+            assertGuardedSql(alter + " SET ('use_for_rewrite' = 'true')", "require use_for_rewrite=false");
+            assertGuardedSql(alter + " SET ('use_for_rewrite' = '')", "require use_for_rewrite=false");
+            assertGuardedSql(alter + " SET ('excluded_trigger_tables' = 'orders')", "requires all source transactions");
+            Assertions.assertEquals(info.getMvProperties(), view.getMvProperties());
+            Assertions.assertTrue(view.getHistoryTasks().isEmpty());
+            Assertions.assertNull(view.getWindowPublication());
+            Assertions.assertFalse(view.isUseForRewrite());
+        } finally {
+            db.unregisterTable(target);
+        }
+    }
+
+    private void assertGuardedSql(String sql, String expected) {
+        resetContext(sql);
+        Command command = Assertions.assertInstanceOf(Command.class, new NereidsParser().parseSingle(sql));
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> command.run(connectContext, null));
+        Assertions.assertTrue(error.getMessage().contains(expected), error::getMessage);
     }
 
     @Test

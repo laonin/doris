@@ -25,6 +25,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
 import org.apache.doris.mtmv.MTMVRefreshInfo;
+import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.qe.ConnectContext;
 
@@ -55,6 +56,9 @@ public class AlterMTMVRefreshInfo extends AlterMTMVInfo {
             MTMV mtmv = (MTMV) Env.getCurrentInternalCatalog()
                     .getDbOrDdlException(getMvName().getDb())
                     .getTableOrMetaException(getMvName().getTbl(), TableIf.TableType.MATERIALIZED_VIEW);
+            if (MTMVUtil.isContinuousWindow(mtmv)) {
+                throw new AnalysisException("Cannot ALTER REFRESH of a continuous window materialized view");
+            }
             RefreshMethod newMethod = refreshInfo.getRefreshMethod();
             if (newMethod == null) {
                 return;

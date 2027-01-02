@@ -377,6 +377,9 @@ public class MTMVTask extends AbstractTask {
         if (LOG.isDebugEnabled()) {
             LOG.debug("mtmv task run, taskId: {}", super.getTaskId());
         }
+        if (MTMVUtil.isContinuousWindow(mtmv)) {
+            throw new JobException("Ordinary MTMV tasks cannot refresh a continuous window view");
+        }
         mtmvSchemaChangeVersion = mtmv.getSchemaChangeVersion();
         ConnectContext ctx = MTMVPlanUtil.createMTMVRefreshContext(mtmv,
                 MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, taskContext.getSessionVariables());
@@ -2148,7 +2151,8 @@ public class MTMVTask extends AbstractTask {
     }
 
     private void after() {
-        if (mtmv != null) {
+        // A rejected or canceled ordinary task must not journal a result for a window-owned view.
+        if (mtmv != null && !MTMVUtil.isContinuousWindow(mtmv)) {
             if (mtmv.isIvm()) {
                 // Decided here, once, and before the result is journaled: a STOP publishes from the cancel thread
                 // while the worker may still commit a batch, and what the journal carries has to be what the result

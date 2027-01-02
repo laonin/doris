@@ -27,6 +27,9 @@ import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.MTMVPropertyUtil;
 import org.apache.doris.mtmv.MTMVRelation;
+import org.apache.doris.mtmv.MTMVUtil;
+import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer;
+import org.apache.doris.mtmv.ivm.window.ContinuousWindowPolicy;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.qe.ConnectContext;
 
@@ -65,6 +68,7 @@ public class AlterMTMVPropertyInfo extends AlterMTMVInfo {
     public void analyze(ConnectContext ctx) throws AnalysisException {
         super.analyze(ctx);
         analyzeProperties();
+        validateContinuousWindowProperties();
         validateIncrementalExcludedTriggerTablesCompat(ctx);
     }
 
@@ -82,9 +86,30 @@ public class AlterMTMVPropertyInfo extends AlterMTMVInfo {
         }
         PropertyAnalyzer.rejectVariantEscapeDotsInKeysAlter(properties);
         for (String key : properties.keySet()) {
+            if (ContinuousWindowPolicy.isWindowProperty(key)) {
+                throw new AnalysisException("Property '" + key + "' cannot be altered. It is fixed at creation time.");
+            }
             MTMVPropertyUtil.analyzeProperty(key, properties.get(key));
         }
         validateIvmOnlyProperties();
+    }
+
+    private void validateContinuousWindowProperties() {
+        MTMV mtmv;
+        try {
+            mtmv = (MTMV) Env.getCurrentInternalCatalog()
+                    .getDbOrDdlException(getMvName().getDb())
+                    .getTableOrMetaException(getMvName().getTbl(), TableIf.TableType.MATERIALIZED_VIEW);
+        } catch (UserException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
+        if (MTMVUtil.isContinuousWindow(mtmv)) {
+            ContinuousWindowAnalyzer.validateSourceScope(properties);
+            if (properties.containsKey(PropertyAnalyzer.PROPERTIES_USE_FOR_REWRITE)
+                    && !"false".equalsIgnoreCase(properties.get(PropertyAnalyzer.PROPERTIES_USE_FOR_REWRITE))) {
+                throw new AnalysisException("Continuous window materialized views require use_for_rewrite=false");
+            }
+        }
     }
 
     private void validateIvmOnlyProperties() {

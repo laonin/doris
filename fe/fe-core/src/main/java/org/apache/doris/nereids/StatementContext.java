@@ -2323,7 +2323,8 @@ public class StatementContext implements Closeable {
             // before MTMV partition validation: an ineligible candidate is discarded there, so its complete view
             // has no consumer. Warming it anyway would restore the O(all partitions) listing this pre-lock pass
             // exists to move out of the planner's lock window.
-            if (!mtmv.isUseForRewrite() || (!externalMvEligible && MTMVUtil.mtmvContainsExternalTable(mtmv))) {
+            if (!mtmv.isUseForRewrite() || MTMVUtil.isContinuousWindow(mtmv)
+                    || (!externalMvEligible && MTMVUtil.mtmvContainsExternalTable(mtmv))) {
                 continue;
             }
             mtmv.readMvLock();

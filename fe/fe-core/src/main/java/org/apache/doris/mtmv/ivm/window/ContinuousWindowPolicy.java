@@ -39,6 +39,11 @@ public record ContinuousWindowPolicy(Kind kind, String eventTimeColumn, String t
         TUMBLE, HOP
     }
 
+    /** Whether this key belongs to the CREATE-only continuous window namespace. */
+    public static boolean isWindowProperty(String key) {
+        return key.regionMatches(true, 0, PREFIX, 0, PREFIX.length());
+    }
+
     /** Parse the reserved namespace while leaving other CREATE properties to the existing analyzer. */
     public static Optional<ContinuousWindowPolicy> fromProperties(Map<String, String> properties) {
         Map<String, String> windowProperties = new HashMap<>();
@@ -105,7 +110,7 @@ public record ContinuousWindowPolicy(Kind kind, String eventTimeColumn, String t
     public static Optional<ContinuousWindowPolicy> extractFromCreateProperties(Map<String, String> properties) {
         Optional<ContinuousWindowPolicy> policy = fromProperties(properties);
         if (properties != null) {
-            properties.keySet().removeIf(key -> key.toLowerCase(Locale.ROOT).startsWith(PREFIX));
+            properties.keySet().removeIf(ContinuousWindowPolicy::isWindowProperty);
         }
         return policy;
     }
