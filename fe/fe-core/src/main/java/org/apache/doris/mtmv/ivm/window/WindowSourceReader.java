@@ -57,6 +57,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -123,13 +124,14 @@ public final class WindowSourceReader {
             fence.validateAfterRead();
             return new Read<>(throughTso, List.of());
         }
-        String sql = detailSql(db.getFullName(), table.getName(), topology, fence.startTso(), fence.endTso(),
-                maxImages, columns);
+        String sql = detailSql(db.getFullName(), table.getName(), fence.snapshot(), fence.startTso(),
+                fence.endTso(), maxImages, columns);
         DetailRows<K> rows = new DetailRows<>(topology, fence.startTso(), fence.endTso(), columns.size(), maxImages,
                 decoder);
         List<ScanNode> scans = execute(owner, sql, rows, fence);
-        validateScans(table, fence, scans);
-        fence.validateAfterRead();
+        Map<Long, List<TScanRangeLocations>> ranges = scanRanges(table, scans);
+        Snapshot after = fence.validateAfterRead();
+        validateRanges(fence.snapshot(), after, fence.startTso(), fence.endTso(), fence.backendIds(), ranges);
         return rows.complete(previous, throughTso);
     }
 
@@ -154,14 +156,17 @@ public final class WindowSourceReader {
         return type.isStringType() || type.isNumericType() || type.isBoolean() || type.isDateType();
     }
 
-    static String detailSql(String db, String table, Topology topology, long start, long end, int maxImages,
+    static String detailSql(String db, String table, Snapshot opening, long start, long end, int maxImages,
             List<String> columns) {
+        Topology topology = opening.topology();
         String source = Utils.qualifiedNameWithBackquote(List.of(NameSpaceContext.INTERNAL_CATALOG_NAME, db, table))
                 + "@incr('incrementType'='DETAIL','periodId'='" + topology.periodId()
                 + "','startTso'='" + start + "','endTso'='" + end + "')";
         String payload = columns.stream().map(name -> Utils.qualifiedNameWithBackquote(List.of(name)))
                 .collect(Collectors.joining(", "));
         return new TreeMap<>(topology.partitions()).entrySet().stream()
+                .filter(partition -> opening.versions().get(partition.getKey()).number()
+                        > Partition.PARTITION_INIT_VERSION)
                 .map(partition -> "SELECT " + partition.getKey()
                         + ", " + Column.CHANGELOG_TSO_COL + ", " + Column.CHANGELOG_LSN_COL
                         + ", " + Column.CHANGELOG_OP_COL
@@ -226,49 +231,71 @@ public final class WindowSourceReader {
         }
     }
 
-    private static void validateScans(OlapTable table, WindowSourceFence fence, List<ScanNode> scans)
+    private static Map<Long, List<TScanRangeLocations>> scanRanges(OlapTable table, List<ScanNode> scans)
             throws UserException {
-        List<TScanRangeLocations> ranges = new ArrayList<>();
+        Map<Long, List<TScanRangeLocations>> ranges = new HashMap<>();
         for (ScanNode scan : scans) {
             if (!(scan instanceof OlapScanNode olap)
                     || !(olap.getOlapTable() instanceof OlapChangelogTableWrapper changelog)
-                    || changelog.getOriginTable() != table) {
-                throw new UserException("Window source query planned a scan outside the recorded changelog");
+                    || changelog.getOriginTable() != table || olap.getSelectedPartitionIds().size() != 1) {
+                throw new UserException("Window source query planned a scan outside the recorded partition");
             }
-            ranges.addAll(olap.getScanRangeLocations(0));
+            long partition = olap.getSelectedPartitionIds().iterator().next();
+            if (ranges.putIfAbsent(partition, olap.getScanRangeLocations(0)) != null) {
+                throw new UserException("Window source query planned duplicate scans for partition " + partition);
+            }
         }
-        validateRanges(fence.snapshot(), fence.startTso(), fence.endTso(), fence.backendIds(), ranges);
+        return ranges;
     }
 
-    static void validateRanges(Snapshot snapshot, long start, long end, Set<Long> backends,
-            List<TScanRangeLocations> ranges) throws UserException {
-        Map<Long, String> required = new HashMap<>();
-        snapshot.topology().partitions().forEach((id, layout) -> {
-            long version = snapshot.versions().get(id).number();
-            if (version > Partition.PARTITION_INIT_VERSION) {
-                for (long tablet : layout.baseToChangelogTablet().values()) {
-                    required.put(tablet, Long.toString(version));
+    static void validateRanges(Snapshot opening, Snapshot closing, long start, long end, Set<Long> backends,
+            Map<Long, List<TScanRangeLocations>> byPartition) throws UserException {
+        Map<Long, List<TScanRangeLocations>> remaining = new HashMap<>(byPartition);
+        for (var entry : opening.topology().partitions().entrySet()) {
+            long partition = entry.getKey();
+            long lower = opening.versions().get(partition).number();
+            if (lower == Partition.PARTITION_INIT_VERSION) {
+                // The empty proof was taken after closing the interval, before SQL planning.
+                continue;
+            }
+            List<TScanRangeLocations> ranges = remaining.remove(partition);
+            Set<Long> required = new HashSet<>(entry.getValue().baseToChangelogTablet().values());
+            if (ranges == null || ranges.size() != required.size()) {
+                throw new UserException("Window source query omitted or duplicated DETAIL routes for " + partition);
+            }
+            long upper = closing.versions().get(partition).number();
+            String partitionVersion = null;
+            for (TScanRangeLocations locations : ranges) {
+                TPaloScanRange range = locations.getScanRange().getPaloScanRange();
+                if (range == null || !required.remove(range.getTabletId())
+                        || !range.isSetStartTso() || range.getStartTso() != start
+                        || !range.isSetEndTso() || range.getEndTso() != end
+                        || range.getChangelogScanType() != TChangelogScanType.DETAIL
+                        || locations.getLocations().isEmpty()
+                        || locations.getLocations().stream()
+                                .anyMatch(location -> !backends.contains(location.getBackendId()))) {
+                    throw new UserException("Window source query has an unexpected DETAIL tablet route");
+                }
+                // A scan may have planned after further publishes. Prove a complete version
+                // of this partition, never different versions of individual tablets.
+                if (partitionVersion == null) {
+                    partitionVersion = range.getVersion();
+                    long planned;
+                    try {
+                        planned = Long.parseLong(partitionVersion);
+                    } catch (NumberFormatException e) {
+                        throw new UserException("Window source query planned an invalid DETAIL version", e);
+                    }
+                    if (planned < lower || planned > upper) {
+                        throw new UserException("Window source query planned outside the fenced DETAIL versions");
+                    }
+                } else if (!partitionVersion.equals(range.getVersion())) {
+                    throw new UserException("Window source query planned mixed DETAIL versions for " + partition);
                 }
             }
-        });
-        for (TScanRangeLocations locations : ranges) {
-            TPaloScanRange range = locations.getScanRange().getPaloScanRange();
-            if (range == null) {
-                throw new UserException("Window source query planned a non-OLAP range");
-            }
-            String version = required.remove(range.getTabletId());
-            if (!range.isSetStartTso() || range.getStartTso() != start
-                    || !range.isSetEndTso() || range.getEndTso() != end
-                    || range.getChangelogScanType() != TChangelogScanType.DETAIL
-                    || version == null || !version.equals(range.getVersion())
-                    || locations.getLocations().isEmpty()
-                    || locations.getLocations().stream()
-                            .anyMatch(location -> !backends.contains(location.getBackendId()))) {
-                throw new UserException("Window source query has an unexpected DETAIL tablet route");
-            }
         }
-        if (!required.isEmpty()) {
-            throw new UserException("Window source query omitted required changelog tablets " + required.keySet());
+        if (!remaining.isEmpty()) {
+            throw new UserException("Window source query scanned unexpected DETAIL partitions " + remaining.keySet());
         }
     }
 

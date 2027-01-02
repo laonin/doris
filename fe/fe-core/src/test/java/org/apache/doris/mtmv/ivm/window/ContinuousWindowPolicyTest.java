@@ -52,7 +52,7 @@ class ContinuousWindowPolicyTest {
         Map<String, String> properties = new HashMap<>(
                 Map.of("ivm_window.enabled", "false", "replication_num", "1"));
         Assertions.assertTrue(ContinuousWindowPolicy.fromProperties(properties).isEmpty());
-        ContinuousWindowPolicy.removeDisabledOptIn(properties);
+        Assertions.assertTrue(ContinuousWindowPolicy.extractFromCreateProperties(properties).isEmpty());
         Assertions.assertEquals(Map.of("replication_num", "1"), properties);
     }
 
@@ -70,6 +70,28 @@ class ContinuousWindowPolicyTest {
         ContinuousWindowPolicy tumble = ContinuousWindowPolicy.fromProperties(properties).orElseThrow();
         Assertions.assertEquals(ContinuousWindowPolicy.Kind.TUMBLE, tumble.kind());
         Assertions.assertEquals(300000, tumble.window().slideMillis());
+    }
+
+    @Test
+    void canonicalizesWindowValuesAndRejectsCaseAliasesOfTheSameKey() {
+        Map<String, String> properties = options();
+        properties.remove("ivm_window.enabled");
+        properties.put("IVM_WINDOW.ENABLED", " TRUE ");
+        properties.put("ivm_window.type", " hop ");
+        properties.put("ivm_window.time_zone", "+00:00");
+        properties.put("ivm_window.slide_ms", "060000");
+        properties.put("replication_num", "1");
+        ContinuousWindowPolicy policy = ContinuousWindowPolicy.fromProperties(properties).orElseThrow();
+        Assertions.assertEquals(options(), policy.toProperties());
+        Assertions.assertEquals(" TRUE ", properties.get("IVM_WINDOW.ENABLED"));
+        Assertions.assertEquals(policy, ContinuousWindowPolicy.fromProperties(policy.toProperties()).orElseThrow());
+
+        properties.put("ivm_window.enabled", "true");
+        Assertions.assertThrows(AnalysisException.class,
+                () -> ContinuousWindowPolicy.extractFromCreateProperties(properties));
+        Assertions.assertEquals("true", properties.remove("ivm_window.enabled"));
+        Assertions.assertEquals(policy, ContinuousWindowPolicy.extractFromCreateProperties(properties).orElseThrow());
+        Assertions.assertEquals(Map.of("replication_num", "1"), properties);
     }
 
     @Test

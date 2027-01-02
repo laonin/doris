@@ -21,21 +21,29 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.stream.BaseTableStream.StreamScanType;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshTrigger;
 import org.apache.doris.mtmv.MTMVRefreshInfo;
+import org.apache.doris.mtmv.MTMVRelation;
+import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
@@ -62,6 +70,7 @@ import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.OriginStatement;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -80,6 +89,9 @@ public final class ContinuousWindowAnalyzer {
 
     /** A result column in SELECT order, with its source input when applicable. */
     public record Output(OutputKind kind, String name, DataType type, Optional<SlotReference> input) {
+        public boolean nullable() {
+            return (kind == OutputKind.GROUP_KEY || kind == OutputKind.SUM) && input.orElseThrow().nullable();
+        }
     }
 
     /** Bindings for a dedicated window plan. Source and history capabilities need runtime revalidation. */
@@ -123,8 +135,113 @@ public final class ContinuousWindowAnalyzer {
         }
     }
 
+    /** Runtime configuration must cover the entire source. */
+    public static void validateSourceScope(Map<String, String> mvProperties) {
+        if (mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES)
+                || mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_PARTITION_SYNC_LIMIT)
+                || mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_IVM_PARTITION_WINDOW_LIMIT)) {
+            throw new AnalysisException("Continuous window IVM requires all source transactions and partitions");
+        }
+    }
+
+    /**
+     * Rebind the persisted definition in the supplied refresh context. The owner still has to
+     * validate its source fence and publication checkpoint before using the result.
+     */
+    public static Definition rebind(ConnectContext ctx, MTMV view) throws UserException {
+        ContinuousWindowPolicy policy;
+        String sql;
+        BaseTableInfo source;
+        view.readMvLock();
+        try {
+            policy = ContinuousWindowPolicy.fromProperties(view.getMvProperties())
+                    .orElseThrow(() -> new AnalysisException(
+                            "Materialized view has no enabled continuous window policy"));
+            MTMVRefreshInfo refresh = view.getRefreshInfo();
+            if (!view.isIvmUniqueKeysTable() || !view.isUniqKeyMergeOnWrite() || view.isUseForRewrite()
+                    || refresh == null || refresh.getBuildMode() == null || view.getMvPartitionInfo() == null
+                    || view.getMvPartitionInfo().getPartitionType() != MTMVPartitionType.SELF_MANAGE) {
+                throw new AnalysisException("Invalid continuous window materialized view metadata");
+            }
+            validateRefresh(refresh);
+            validateSourceScope(view.getMvProperties());
+            MTMVRelation relation = view.getRelation();
+            if (relation == null || relation.getBaseTables() == null || relation.getBaseTables().size() != 1) {
+                throw new AnalysisException("Continuous window metadata requires exactly one source binding");
+            }
+            source = relation.getBaseTables().iterator().next();
+            if (source == null) {
+                throw new AnalysisException("Continuous window metadata is missing its source binding");
+            }
+            sql = view.getQuerySql();
+        } finally {
+            view.readMvUnlock();
+        }
+        if (sql == null || sql.isBlank()) {
+            throw new AnalysisException("Continuous window materialized view is missing its defining query");
+        }
+
+        ConnectContext previous = ConnectContext.get();
+        StatementContext original = ctx.getStatementContext();
+        try (StatementContext stmt = new StatementContext(ctx, new OriginStatement(sql, 0))) {
+            ctx.setThreadLocalInfo();
+            ctx.setStatementContext(stmt);
+            LogicalPlan parsed = new NereidsParser().parseSingle(sql);
+            if (!(parsed instanceof UnboundResultSink<?> sink)) {
+                throw new AnalysisException("Continuous window metadata requires a single SELECT query");
+            }
+            Definition definition = bindQuery(stmt, (LogicalPlan) sink.child(), policy);
+            validateRuntimeDefinition(definition);
+            // Window state cannot carry over to a newly created table with the same name.
+            if (!source.equals(new BaseTableInfo(definition.source()))
+                    || source.getTableId() != definition.source().getId()) {
+                throw new AnalysisException("Continuous window source binding or table generation changed");
+            }
+            List<Column> columns = view.getBaseSchema(false);
+            if (columns.size() != definition.outputs().size()) {
+                throw new AnalysisException("Continuous window output count does not match stored columns");
+            }
+            for (int i = 0; i < columns.size(); i++) {
+                Output output = definition.outputs().get(i);
+                Column column = columns.get(i);
+                if (!output.name().equals(column.getName()) || column.isGeneratedColumn()
+                        || output.nullable() != column.isAllowNull()
+                        || !output.type().equals(DataType.fromCatalogType(column.getType()))) {
+                    throw new AnalysisException(
+                            "Continuous window output does not match stored column " + output.name());
+                }
+            }
+            return definition;
+        } finally {
+            ctx.setStatementContext(original);
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    /** Validate the definition used by the incremental result writer. */
+    public static void validateRuntimeDefinition(Definition definition) {
+        definition.runtimeGroup();
+        for (Output output : definition.outputs()) {
+            String name = output.name();
+            String upperName = name.toUpperCase(Locale.ROOT);
+            if (IvmUtil.isIvmHiddenColumn(upperName) || IvmUtil.isCommonHiddenSlot(upperName)) {
+                throw new AnalysisException("Reserved continuous window output column " + name);
+            }
+            try {
+                FeNameFormat.checkColumnName(name);
+            } catch (org.apache.doris.common.AnalysisException e) {
+                throw new AnalysisException(e.getMessage(), e);
+            }
+        }
+    }
+
     public static void validateRefresh(MTMVRefreshInfo refreshInfo) {
         if (refreshInfo.getRefreshMethod() != RefreshMethod.INCREMENTAL || refreshInfo.allowFallback()
+                || refreshInfo.getRefreshTriggerInfo() == null
                 || refreshInfo.getRefreshTriggerInfo().getRefreshTrigger() != RefreshTrigger.COMMIT) {
             throw new AnalysisException("Continuous window IVM requires REFRESH INCREMENTAL ON COMMIT"
                     + " without FALLBACK");
@@ -133,16 +250,26 @@ public final class ContinuousWindowAnalyzer {
 
     public static Definition analyze(ConnectContext ctx, LogicalPlan query, ContinuousWindowPolicy policy)
             throws UserException {
-        validateQueryShape(query);
-        try (StatementContext statementContext = ctx.getStatementContext()) {
-            NereidsPlanner planner = new NereidsPlanner(statementContext);
-            Plan bound = planner.planWithLock(new UnboundResultSink<>(query),
-                    PhysicalProperties.ANY, ExplainLevel.ANALYZED_PLAN);
-            if (!statementContext.getHints().isEmpty()) {
-                throw new AnalysisException("Continuous window IVM does not support query hints");
-            }
-            return bind(bound, policy);
+        StatementContext original = ctx.getStatementContext();
+        try (StatementContext statement = new StatementContext(ctx,
+                original == null ? null : original.getOriginStatement())) {
+            ctx.setStatementContext(statement);
+            return bindQuery(statement, query, policy);
+        } finally {
+            ctx.setStatementContext(original);
         }
+    }
+
+    private static Definition bindQuery(StatementContext statement, LogicalPlan query, ContinuousWindowPolicy policy)
+            throws UserException {
+        validateQueryShape(query);
+        NereidsPlanner planner = new NereidsPlanner(statement);
+        Plan bound = planner.planWithLock(new UnboundResultSink<>(query),
+                PhysicalProperties.ANY, ExplainLevel.ANALYZED_PLAN);
+        if (!statement.getHints().isEmpty()) {
+            throw new AnalysisException("Continuous window IVM does not support query hints");
+        }
+        return bind(bound, policy);
     }
 
     private static void validateQueryShape(LogicalPlan query) {

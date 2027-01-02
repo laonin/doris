@@ -336,23 +336,23 @@ public final class WindowSourceFence {
         validateMaster(env, term);
         Snapshot pinned = capture(env, db, table, start, end, env.getTSOService().getTSO());
         validateOrigin(expected, table, term, previous.throughTso(), pinned);
-        if (before.topologyVersion() != pinned.topologyVersion()) {
-            throw new UserException("Window source topology changed during the visibility wait");
-        }
+        validateLayout(before, pinned);
         return new WindowSourceFence(env, db, table, term, pinned, epochs, start, end);
     }
 
-    void validateAfterRead() throws UserException {
+    Snapshot validateAfterRead() throws UserException {
         validateMaster(env, term);
         // BE GC uses the TSO heartbeat, never its wall clock. A fresh master TSO after EOS
         // bounds the cutoff any backend in this term could have used during the scan.
-        Snapshot after = capture(env, db, table, startTso, endTso, env.getTSOService().getTSO());
-        validateStable(snapshot, after);
+        Snapshot after = capture(env, db, table, startTso, endTso, env.getTSOService().getTSO(),
+                true, false, 0, 0);
+        validateAdvance(snapshot, after, endTso);
         if (!backendEpochs.equals(backendEpochs(env.getClusterInfo().getAllBackendsByAllCluster(),
                 snapshot.topology().periodId() == 0))) {
             throw new UserException("Window source backend membership or process epoch changed");
         }
         validateMaster(env, term);
+        return after;
     }
 
     Snapshot snapshot() {
@@ -403,18 +403,18 @@ public final class WindowSourceFence {
 
     private static Snapshot capture(Env env, Database db, OlapTable table, Long start, Long end, long referenceTso)
             throws UserException {
-        return capture(env, db, table, start, end, referenceTso, false, 0, 0);
+        return capture(env, db, table, start, end, referenceTso, false, false, 0, 0);
     }
 
     private static Snapshot captureForBase(Env env, Database db, OlapTable table, Long start, long started,
             long budget) throws UserException {
-        return capture(env, db, table, start, null, env.getTSOService().getTSO(), true, started, budget);
+        return capture(env, db, table, start, null, env.getTSOService().getTSO(), true, true, started, budget);
     }
 
     private static Snapshot capture(Env env, Database db, OlapTable table, Long start, Long end, long referenceTso,
-            boolean base, long started, long budget) throws UserException {
+            boolean allowPendingEmpty, boolean waitForLock, long started, long budget) throws UserException {
         while (!table.tryReadLock(0, TimeUnit.MILLISECONDS)) {
-            if (!base) {
+            if (!waitForLock) {
                 throw new UserException("Window source metadata is busy");
             }
             waitForSnapshot(started, budget);
@@ -424,7 +424,7 @@ public final class WindowSourceFence {
                     || db.getTableNullable(table.getId()) != table || db.getTableNullable(table.getName()) != table) {
                 throw new UserException("Window source table identity changed");
             }
-            return captureLocked(table, start, end, referenceTso, base);
+            return captureLocked(table, start, end, referenceTso, allowPendingEmpty);
         } finally {
             table.readUnlock();
         }
@@ -434,8 +434,8 @@ public final class WindowSourceFence {
         return captureLocked(table, start, end, referenceTso, false);
     }
 
-    private static Snapshot captureLocked(OlapTable table, Long start, Long end, long referenceTso, boolean base)
-            throws UserException {
+    private static Snapshot captureLocked(OlapTable table, Long start, Long end, long referenceTso,
+            boolean allowPendingEmpty) throws UserException {
         if (table.getType() != Table.TableType.OLAP || table.isTemporary() || table.hasRowTtl()
                 || table.getState() != OlapTable.OlapTableState.NORMAL || !table.getAllTempPartitions().isEmpty()
                 || !table.hasChangelog() || table.isLegacyChangelog() || !table.hasChangelogTtl()
@@ -461,7 +461,7 @@ public final class WindowSourceFence {
             long version = partition.getVisibleVersion();
             long tso = partition.getTso();
             if (partition.getState() != Partition.PartitionState.NORMAL || version < Partition.PARTITION_INIT_VERSION
-                    || (!base && version == Partition.PARTITION_INIT_VERSION
+                    || (!allowPendingEmpty && version == Partition.PARTITION_INIT_VERSION
                             && partition.getCommittedVersion() != version)
                     || ((version == Partition.PARTITION_INIT_VERSION || tso < periodStart)
                             && !partition.hasEmptyChangelogPeriod(period))) {
@@ -514,6 +514,27 @@ public final class WindowSourceFence {
             throw new UserException("Window source versions changed during DETAIL read");
         }
         validateLayout(before, after);
+    }
+
+    static void validateAdvance(Snapshot before, Snapshot after, long exclusiveEnd) throws UserException {
+        validateLayout(before, after);
+        if (!before.versions().keySet().equals(after.versions().keySet())) {
+            throw new UserException("Window source partition versions are incomplete");
+        }
+        for (var entry : before.versions().entrySet()) {
+            Version initial = entry.getValue();
+            Version current = after.versions().get(entry.getKey());
+            if (initial.equals(current)) {
+                continue;
+            }
+            // The opening drain already made every in-range transaction visible. A later
+            // version must move forward in both version and commit TSO, outside the scan.
+            if (current.number() <= initial.number() || current.tso() < exclusiveEnd
+                    || current.tso() <= initial.tso()) {
+                throw new UserException("Window source changed inside the DETAIL bound for partition "
+                        + entry.getKey());
+            }
+        }
     }
 
     private static void validateLayout(Snapshot before, Snapshot after) throws UserException {

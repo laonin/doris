@@ -59,6 +59,23 @@ public class EnvStateListenerTest {
     }
 
     @Test
+    public void testWindowServiceStartsAfterMasterReadiness() throws Exception {
+        Env local = new Env(false);
+        try {
+            ((AtomicBoolean) getField(local, "isReady")).set(true);
+            Assertions.assertFalse(local.isReady());
+            local.completeFeTypeTransfer(FrontendNodeType.MASTER);
+            Assertions.assertTrue(local.isMaster());
+            Assertions.assertTrue(local.isReady());
+            if (Config.isNotCloudMode()) {
+                Assertions.assertThrows(IllegalStateException.class, local.getWindowRefreshService()::start);
+            }
+        } finally {
+            local.getWindowRefreshService().stop();
+        }
+    }
+
+    @Test
     public void testInterruptedNonMasterTransitionDoesNotCommitFeType() throws Exception {
         setField(env, "replayer", Mockito.mock(Daemon.class));
 

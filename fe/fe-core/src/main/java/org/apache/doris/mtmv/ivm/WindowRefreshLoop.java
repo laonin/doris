@@ -29,10 +29,12 @@ import org.apache.doris.qe.ConnectContext;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -50,6 +52,7 @@ public final class WindowRefreshLoop implements AutoCloseable {
     private final long interval;
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicBoolean queued = new AtomicBoolean();
+    private final CompletableFuture<Void> drained = new CompletableFuture<>();
     private final long started = System.nanoTime();
     private long lastPublication;
     private volatile Snapshot snapshot;
@@ -67,6 +70,18 @@ public final class WindowRefreshLoop implements AutoCloseable {
         }
         Objects.requireNonNull(queryIds);
         IvmIncrRefreshManager.validateInitialTarget(view, definition, topology);
+    }
+
+    /** Start after a resident owner has validated an externally recovered durable snapshot. */
+    static WindowRefreshLoop resume(MTMV view, Definition definition, Database db, Snapshot restored,
+            long timeoutMs, Consumer<String> queryIds, BooleanSupplier admitted) {
+        Topology topology = restored.topology();
+        WindowRefreshLoop loop = new WindowRefreshLoop(definition.policy().maxBatchWaitMillis(),
+                (previous, ready, now) -> admitted.getAsBoolean()
+                        ? read(view, definition, db, topology, timeoutMs, queryIds, previous, ready, now)
+                        : Optional.empty());
+        loop.snapshot = restored;
+        return loop;
     }
 
     WindowRefreshLoop(long interval, Poll poll) {
@@ -98,7 +113,11 @@ public final class WindowRefreshLoop implements AutoCloseable {
             });
         } catch (RuntimeException e) {
             queued.set(false);
-            stopOnFailure(e);
+            synchronized (this) {
+                if (!closed) {
+                    stopOnFailure(e);
+                }
+            }
         }
     }
 
@@ -118,16 +137,20 @@ public final class WindowRefreshLoop implements AutoCloseable {
         } catch (Exception e) {
             // A failed insert may already be committed. Never submit a blind retry.
             stopOnFailure(e);
+        } catch (Error e) {
+            stopOnFailure(new IllegalStateException("Window polling failed", e));
+            throw e;
         } finally {
             running.set(false);
+            if (closed) {
+                drained.complete(null);
+            }
         }
     }
 
     private synchronized void stopOnFailure(Exception error) {
-        if (!closed) {
-            failure = error;
-            close();
-        }
+        failure = error;
+        close();
     }
 
     public Optional<Snapshot> visible() {
@@ -138,12 +161,24 @@ public final class WindowRefreshLoop implements AutoCloseable {
         return Optional.ofNullable(failure);
     }
 
+    /** Stop admission and observe completion of any in-flight visibility check. */
+    CompletableFuture<Void> drain() {
+        close();
+        return drained;
+    }
+
     /** Reject further wake-ups. Leave an in-flight publication to finish its visibility check. */
     @Override
     public synchronized void close() {
+        if (closed) {
+            return;
+        }
         closed = true;
         if (timer != null) {
             timer.cancel(false);
+        }
+        if (!running.get()) {
+            drained.complete(null);
         }
     }
 

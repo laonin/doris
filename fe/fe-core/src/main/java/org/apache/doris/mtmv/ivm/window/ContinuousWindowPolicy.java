@@ -19,6 +19,7 @@ package org.apache.doris.mtmv.ivm.window;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
 
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -40,23 +41,26 @@ public record ContinuousWindowPolicy(Kind kind, String eventTimeColumn, String t
 
     /** Parse the reserved namespace while leaving other CREATE properties to the existing analyzer. */
     public static Optional<ContinuousWindowPolicy> fromProperties(Map<String, String> properties) {
-        if (properties == null) {
-            return Optional.empty();
-        }
-        int windowKeys = 0;
-        for (String key : properties.keySet()) {
-            if (key.startsWith(PREFIX)) {
-                if (!KEYS.contains(key.substring(PREFIX.length()))) {
-                    throw new AnalysisException("Unknown continuous window property " + key);
+        Map<String, String> windowProperties = new HashMap<>();
+        if (properties != null) {
+            properties.forEach((key, value) -> {
+                String normalized = key.toLowerCase(Locale.ROOT);
+                if (normalized.startsWith(PREFIX)) {
+                    if (!KEYS.contains(normalized.substring(PREFIX.length()))) {
+                        throw new AnalysisException("Unknown continuous window property " + key);
+                    }
+                    if (windowProperties.containsKey(normalized)) {
+                        throw new AnalysisException("Duplicate continuous window property " + normalized);
+                    }
+                    windowProperties.put(normalized, value);
                 }
-                windowKeys++;
-            }
+            });
         }
-        if (windowKeys == 0) {
+        if (windowProperties.isEmpty()) {
             return Optional.empty();
         }
-        String enabled = require(properties, ENABLED);
-        if ("false".equalsIgnoreCase(enabled) && windowKeys == 1) {
+        String enabled = require(windowProperties, ENABLED).trim();
+        if ("false".equalsIgnoreCase(enabled) && windowProperties.size() == 1) {
             return Optional.empty();
         }
         if (!"true".equalsIgnoreCase(enabled)) {
@@ -66,15 +70,15 @@ public record ContinuousWindowPolicy(Kind kind, String eventTimeColumn, String t
 
         Kind kind;
         try {
-            kind = Kind.valueOf(require(properties, "type").toUpperCase(Locale.ROOT));
+            kind = Kind.valueOf(require(windowProperties, "type").trim().toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             throw new AnalysisException(PREFIX + "type must be TUMBLE or HOP", e);
         }
-        String column = require(properties, "event_time_column");
-        String zone = require(properties, "time_zone");
-        long width = readLong(properties, "width_ms", 1, Long.MAX_VALUE);
-        long slide = readLong(properties, "slide_ms", 1, Long.MAX_VALUE);
-        int maxOverlap = (int) readLong(properties, "max_overlap", 1, Integer.MAX_VALUE);
+        String column = require(windowProperties, "event_time_column");
+        String zone = require(windowProperties, "time_zone").trim();
+        long width = readLong(windowProperties, "width_ms", 1, Long.MAX_VALUE);
+        long slide = readLong(windowProperties, "slide_ms", 1, Long.MAX_VALUE);
+        int maxOverlap = (int) readLong(windowProperties, "max_overlap", 1, Integer.MAX_VALUE);
         if (kind == Kind.TUMBLE && width != slide) {
             throw new AnalysisException("TUMBLE requires ivm_window.width_ms = ivm_window.slide_ms");
         }
@@ -86,22 +90,44 @@ public record ContinuousWindowPolicy(Kind kind, String eventTimeColumn, String t
             throw new AnalysisException("Invalid ivm_window policy: " + e.getMessage(), e);
         }
         EventTimePolicy eventTime = new EventTimePolicy(
-                readLong(properties, "disorder_ms", 0, Long.MAX_VALUE),
-                readLong(properties, "max_future_ms", 0, Long.MAX_VALUE),
-                readLong(properties, "idle_ms", 1, Long.MAX_VALUE),
-                readLong(properties, "grace_ms", 0, Long.MAX_VALUE));
-        return Optional.of(new ContinuousWindowPolicy(kind, column, zone, window, eventTime,
-                readLong(properties, "max_batch_wait_ms", 1, Long.MAX_VALUE),
-                readLong(properties, "max_batch_images", 1, Long.MAX_VALUE),
-                readLong(properties, "max_batch_bytes", 1, Long.MAX_VALUE),
-                readLong(properties, "max_state_keys", 1, Long.MAX_VALUE)));
+                readLong(windowProperties, "disorder_ms", 0, Long.MAX_VALUE),
+                readLong(windowProperties, "max_future_ms", 0, Long.MAX_VALUE),
+                readLong(windowProperties, "idle_ms", 1, Long.MAX_VALUE),
+                readLong(windowProperties, "grace_ms", 0, Long.MAX_VALUE));
+        return Optional.of(new ContinuousWindowPolicy(kind, column, "UTC", window, eventTime,
+                readLong(windowProperties, "max_batch_wait_ms", 1, Long.MAX_VALUE),
+                readLong(windowProperties, "max_batch_images", 1, Long.MAX_VALUE),
+                readLong(windowProperties, "max_batch_bytes", 1, Long.MAX_VALUE),
+                readLong(windowProperties, "max_state_keys", 1, Long.MAX_VALUE)));
     }
 
-    /** Explicit false is consumed at CREATE time without persisting any new MV properties. */
-    public static void removeDisabledOptIn(Map<String, String> properties) {
-        if (properties != null && "false".equalsIgnoreCase(properties.get(PREFIX + ENABLED))) {
-            properties.remove(PREFIX + ENABLED);
+    /** Consumes the reserved namespace only after validation, leaving all table properties intact. */
+    public static Optional<ContinuousWindowPolicy> extractFromCreateProperties(Map<String, String> properties) {
+        Optional<ContinuousWindowPolicy> policy = fromProperties(properties);
+        if (properties != null) {
+            properties.keySet().removeIf(key -> key.toLowerCase(Locale.ROOT).startsWith(PREFIX));
         }
+        return policy;
+    }
+
+    /** Canonical metadata values for an enabled policy. */
+    public Map<String, String> toProperties() {
+        return Map.ofEntries(
+                Map.entry(PREFIX + ENABLED, "true"),
+                Map.entry(PREFIX + "type", kind.name()),
+                Map.entry(PREFIX + "event_time_column", eventTimeColumn),
+                Map.entry(PREFIX + "time_zone", timeZone),
+                Map.entry(PREFIX + "width_ms", Long.toString(window.widthMillis())),
+                Map.entry(PREFIX + "slide_ms", Long.toString(window.slideMillis())),
+                Map.entry(PREFIX + "max_overlap", Integer.toString(window.maxOverlap())),
+                Map.entry(PREFIX + "disorder_ms", Long.toString(eventTime.disorderMillis())),
+                Map.entry(PREFIX + "max_future_ms", Long.toString(eventTime.maxFutureMillis())),
+                Map.entry(PREFIX + "idle_ms", Long.toString(eventTime.idleMillis())),
+                Map.entry(PREFIX + "grace_ms", Long.toString(eventTime.graceMillis())),
+                Map.entry(PREFIX + "max_batch_wait_ms", Long.toString(maxBatchWaitMillis)),
+                Map.entry(PREFIX + "max_batch_images", Long.toString(maxBatchImages)),
+                Map.entry(PREFIX + "max_batch_bytes", Long.toString(maxBatchBytes)),
+                Map.entry(PREFIX + "max_state_keys", Long.toString(maxStateKeys)));
     }
 
     public TransactionBatchLimit batchLimit() {
@@ -119,7 +145,7 @@ public record ContinuousWindowPolicy(Kind kind, String eventTimeColumn, String t
     private static long readLong(Map<String, String> properties, String key, long min, long max) {
         long value;
         try {
-            value = Long.parseLong(require(properties, key));
+            value = Long.parseLong(require(properties, key).trim());
         } catch (NumberFormatException e) {
             throw new AnalysisException(PREFIX + key + " must be an integer in [" + min + ", " + max + "]", e);
         }

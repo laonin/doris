@@ -134,6 +134,37 @@ class WindowSourceFenceTest {
     }
 
     @Test
+    void detailAcceptsOnlyStrictlyOutOfRangeVisibleAdvances() throws Exception {
+        OlapTable table = source(20);
+        Partition partition = table.getPartitions().iterator().next();
+        var opening = capture(table);
+        Mockito.when(partition.getVisibleVersion()).thenReturn(3L);
+        Mockito.when(partition.getTso()).thenReturn(END - 1);
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.validateAdvance(opening, capture(table), END));
+        Mockito.when(partition.getTso()).thenReturn(END);
+        var advanced = capture(table);
+        WindowSourceFence.validateAdvance(opening, advanced, END);
+        Assertions.assertThrows(UserException.class, () -> WindowSourceFence.validateStable(opening, advanced));
+        Assertions.assertThrows(UserException.class, () -> WindowSourceFence.validateAdvance(advanced, opening, END));
+
+        Mockito.when(partition.getTso()).thenReturn(END + 1);
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.validateAdvance(advanced, capture(table), END));
+        Mockito.when(partition.getVisibleVersion()).thenReturn(4L);
+        var before = advanced;
+        Mockito.when(table.getPartitionTopologyVersion()).thenReturn(2L);
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.validateAdvance(before, capture(table), END));
+        Mockito.when(table.getPartitionTopologyVersion()).thenReturn(before.topologyVersion());
+        Mockito.when(table.getTableProperty().getProperties()).thenReturn(Map.of(
+                PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS, "10",
+                TableProperty.CHANGELOG_EXPIRED_THROUGH, Long.toString(START - 1)));
+        Assertions.assertThrows(UserException.class,
+                () -> WindowSourceFence.validateAdvance(before, capture(table), END));
+    }
+
+    @Test
     void rejectsMixedBackendGenerations() throws Exception {
         Backend current = backend(10, 100, true);
         Backend old = backend(11, 101, false);
@@ -211,6 +242,13 @@ class WindowSourceFenceTest {
             Mockito.when(partition.getTso()).thenReturn(END);
             var pinned = WindowSourceFence.verifyBaseStart(db, table, baseline);
             Assertions.assertEquals(2, pinned.versions().get(20L).number());
+            Assertions.assertEquals(3, fence.validateAfterRead().versions().get(20L).number());
+            Mockito.when(reader.getProcessEpoch()).thenReturn(101L);
+            Assertions.assertThrows(UserException.class, fence::validateAfterRead);
+            Mockito.when(reader.getProcessEpoch()).thenReturn(100L);
+            Mockito.when(master.getEpoch()).thenReturn(1L);
+            Assertions.assertThrows(UserException.class, fence::validateAfterRead);
+            Mockito.when(master.getEpoch()).thenReturn(0L);
             Mockito.when(partition.getVisibleVersion()).thenReturn(2L);
             Mockito.when(partition.getTso()).thenReturn(START);
 
