@@ -87,10 +87,19 @@ class WindowProgressJournalTest {
 
     @Test
     void realAlterEditRoundTripsFromAnEarlierImage() throws Exception {
+        verifyProgressReplay(null);
+    }
+
+    @Test
+    void progressOnlyEditPreservesTheSourceIdentityOnReplay() throws Exception {
+        verifyProgressReplay("f1".repeat(32));
+    }
+
+    private void verifyProgressReplay(String identity) throws Exception {
         boolean batchEdit = Config.enable_batch_editlog;
         Config.enable_batch_editlog = false;
         try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
-            Fixture fixture = new Fixture(current);
+            Fixture fixture = new Fixture(current, identity);
             EditLog log = Mockito.mock(EditLog.class, Mockito.CALLS_REAL_METHODS);
             Journal journal = Mockito.mock(Journal.class);
             Deencapsulation.setField(log, "journal", journal);
@@ -109,6 +118,7 @@ class WindowProgressJournalTest {
             long version = fixture.view.getVisibleVersion();
             long partitionVersion = fixture.view.getPartition(PARTITION_ID).getVisibleVersion();
             WindowCommit published = fixture.view.publishWindowProgress(BATCH, EPOCH, PREVIOUS_TXN);
+            Assertions.assertEquals(identity, published.sourceIdentity());
             Assertions.assertEquals(NEW_TXN, published.transactionId());
             Assertions.assertEquals(NEXT, published.next());
             Assertions.assertEquals(REPAIRS.components(), published.repairs().components());
@@ -273,6 +283,10 @@ class WindowProgressJournalTest {
         private final MTMV view;
 
         private Fixture(MockedStatic<Env> current) throws Exception {
+            this(current, null);
+        }
+
+        private Fixture(MockedStatic<Env> current, String identity) throws Exception {
             this.current = current;
             current.when(Env::getCurrentEnv).thenReturn(env);
             this.view = newView();
@@ -287,7 +301,7 @@ class WindowProgressJournalTest {
             Mockito.when(manager.getNextTransactionId()).thenReturn(NEW_TXN);
             register(view);
             WindowCommit previous = new WindowCommit(VIEW_ID, PREVIOUS_TXN, 0, EPOCH, 0, START,
-                    WindowRepairState.restore(1, 10, Set.of()));
+                    WindowRepairState.restore(1, 10, Set.of()), identity);
             String payload = previous.encode();
             install(view, WindowPublication.empty().advance(payload, PREVIOUS_TXN, VIEW_ID, false)
                     .advance(payload, PREVIOUS_TXN, VIEW_ID, true));

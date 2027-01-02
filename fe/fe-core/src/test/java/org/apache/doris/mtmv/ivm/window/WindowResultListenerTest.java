@@ -61,6 +61,22 @@ class WindowResultListenerTest {
     }
 
     @Test
+    void nativeInsertBindsTheExactSourceLayoutToItsJournal() throws Exception {
+        MTMV view = new MTMV();
+        view.setId(3);
+        var topology = new WindowSourceFence.Topology(7, 42, 1, 9, 10, 3, 5,
+                Map.of(8L, new WindowSourceFence.Layout("p1", Map.of(11L, 12L))));
+        var listener = new WindowResultListener(view, candidate(0), 6, 0, topology);
+        listener.attach(txn(), counters(2, 0, 0));
+        var checkpoint = listener.attempt().orElseThrow().checkpoint();
+        Assertions.assertEquals(WindowSourceIdentity.of(topology),
+                WindowCommit.decode(checkpoint.encode()).sourceIdentity());
+        var mismatch = new WindowSourceFence.Topology(7, 42, 1, 9, 10, 3, 5, Map.of());
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new WindowResultListener(view, candidate(0), 6, 0, mismatch));
+    }
+
+    @Test
     void onlyInitialInsertsCanPublishWithoutDetailTransactions() {
         MTMV view = new MTMV();
         view.setId(3);

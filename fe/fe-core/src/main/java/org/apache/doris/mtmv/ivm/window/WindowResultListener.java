@@ -30,6 +30,7 @@ import org.apache.doris.task.LoadEtlTask;
 import org.apache.doris.transaction.TransactionState;
 
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /** Bind a staged batch to the statement-owned result transaction before its native commit. */
@@ -37,11 +38,22 @@ public final class WindowResultListener implements InsertExecutorListener {
     private final MTMV view;
     private final Candidate<String> batch;
     private final long previousTxn;
+    private final String sourceIdentity;
     private final long epoch;
     private final long sequence;
     private volatile WindowRecovery.Attempt attempt;
 
-    public WindowResultListener(MTMV view, Candidate<String> batch, long epoch, long previousTxn) {
+    WindowResultListener(MTMV view, Candidate<String> batch, long epoch, long previousTxn) {
+        this(view, batch, epoch, previousTxn, null);
+    }
+
+    public WindowResultListener(MTMV view, Candidate<String> batch, long epoch, long previousTxn,
+            WindowSourceFence.Topology topology) {
+        if (topology != null && (topology.tableId() != batch.next().cut().sourceTableId()
+                || !topology.partitions().keySet().equals(batch.next().state().partitions().keySet()))) {
+            throw new IllegalArgumentException("Window insert has a different source layout");
+        }
+        this.sourceIdentity = topology == null ? null : WindowSourceIdentity.of(topology);
         this.view = view;
         this.batch = batch;
         this.epoch = epoch;
@@ -69,6 +81,7 @@ public final class WindowResultListener implements InsertExecutorListener {
         if ((state != null && state.publishing())
                 || (previous == null && (previousTxn != 0 || batch.expected().cut().throughTso() != 0))
                 || (previous != null && (previous.transactionId() != previousTxn
+                || !Objects.equals(previous.sourceIdentity(), sourceIdentity)
                 || !previous.next().equals(batch.expected())))) {
             throw new IllegalStateException("Result snapshot is stale or publishing");
         }
@@ -105,7 +118,7 @@ public final class WindowResultListener implements InsertExecutorListener {
                 throw new IllegalStateException("Window result sequence changed while preparing");
             }
             WindowCommit commit = new WindowCommit(view.getId(), txn.getTransactionId(), previousTxn, epoch,
-                    batch.expected().cut().throughTso(), batch.next(), batch.repairs());
+                    batch.expected().cut().throughTso(), batch.next(), batch.repairs(), sourceIdentity);
             WindowRecovery.Attempt bound = new WindowRecovery.Attempt(txn.getDbId(), batch.expected(), commit);
             txn.attachWindowCommit(commit);
             attempt = bound;

@@ -159,7 +159,7 @@ public class IvmIncrRefreshManager {
     private static WindowCommit insertWindow(IvmIncrRefreshContext context, Definition definition,
             Topology topology, Candidate<String> batch, long epoch, long previous) throws Exception {
         MTMV view = context.getMtmv();
-        WindowResultListener listener = new WindowResultListener(view, batch, epoch, previous);
+        WindowResultListener listener = new WindowResultListener(view, batch, epoch, previous, topology);
         StatementContext statement = new StatementContext(context.getConnectContext(),
                 new OriginStatement(view.getQuerySql(), 0));
         context.getConnectContext().setStatementContext(statement);

@@ -946,8 +946,12 @@ public class MTMV extends OlapTable {
 
         // The generator can journal a new ID range, so allocate before taking metadata locks.
         long transactionId = env.getGlobalTransactionMgr().getNextTransactionId();
+        // Copy only the visible predecessor's binding. The locked check below fences concurrent publication.
+        WindowPublication observed = windowPublication;
+        WindowCommit predecessor = observed == null ? null : observed.visible();
         WindowCommit commit = new WindowCommit(getId(), transactionId, previousTxn, epoch,
-                batch.expected().cut().throughTso(), batch.next(), batch.repairs());
+                batch.expected().cut().throughTso(), batch.next(), batch.repairs(),
+                predecessor == null ? null : predecessor.sourceIdentity());
         String payload = commit.encode();
         WindowPublication previous;
         WindowPublication next;
