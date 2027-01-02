@@ -159,7 +159,7 @@ public final class WindowRefreshService implements EventListener {
     public boolean registerRecovered(Database viewDb, MTMV view, Database sourceDb, Definition definition,
             Snapshot snapshot, long timeoutMs, Consumer<String> queryIds) {
         Objects.requireNonNull(queryIds);
-        if (snapshot == null || snapshot.topology().periodId() <= 0 || snapshot.topology().origin() != null
+        if (snapshot == null || !isRecoverable(snapshot.topology())
                 || timeoutMs <= 0 || snapshot.checkpoint().viewId() != view.getId()
                 || snapshot.topology().tableId() != definition.source().getId()) {
             throw new IllegalArgumentException("Window registration requires a matching durable bootstrap");
@@ -183,7 +183,10 @@ public final class WindowRefreshService implements EventListener {
                     Snapshot restored = recovery.getAndSet(null);
                     definition.runtimeGroup();
                     IvmIncrRefreshManager.validateWindowSnapshot(view, definition, restored);
-                    if (!restored.topology().equals(WindowSourceFence.captureTopology(sourceDb, definition.source()))
+                    if (restored.topology().isReanchored()) {
+                        WindowSourceFence.validateReanchored(sourceDb, definition.source(), restored);
+                    } else if (!restored.topology().equals(
+                            WindowSourceFence.captureTopology(sourceDb, definition.source()))
                             || restored.checkpoint().next().cut().throughTso() < restored.topology().periodStartTso()) {
                         throw new IllegalStateException("Recovered window topology or cut does not match the source");
                     }
@@ -237,6 +240,11 @@ public final class WindowRefreshService implements EventListener {
             requestReconcile();
         }
         return accepted;
+    }
+
+    private static boolean isRecoverable(Topology topology) {
+        return topology.periodId() == 0 ? topology.isReanchored()
+                : topology.periodId() > 0 && topology.origin() == null;
     }
 
     private boolean hasCatalogIdentity(Database db, Table table) {

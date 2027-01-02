@@ -42,6 +42,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -276,8 +278,9 @@ class WindowRefreshServiceTest {
         Mockito.verifyNoInteractions(workers);
     }
 
-    @Test
-    void anOptedInViewOnlyStartsAfterRecoveryMatchesTheVisibleCheckpoint() throws Exception {
+    @ParameterizedTest
+    @ValueSource(longs = {0L, 2L})
+    void optedInViewOnlyStartsAfterRecoveryMatchesTheVisibleCheckpoint(long period) throws Exception {
         Database db = Mockito.mock(Database.class);
         OlapTable source = Mockito.mock(OlapTable.class);
         MTMV view = Mockito.mock(MTMV.class);
@@ -285,7 +288,7 @@ class WindowRefreshServiceTest {
         long dbId = 72;
         Mockito.when(db.getId()).thenReturn(dbId);
         Mockito.when(source.getId()).thenReturn(SOURCE_ID);
-        Mockito.when(source.getChangelogPeriodId()).thenReturn(2L);
+        Mockito.when(source.getChangelogPeriodId()).thenReturn(period);
         Mockito.when(view.getId()).thenReturn(VIEW_ID);
         Mockito.when(view.isIvmUniqueKeysTable()).thenReturn(true);
         Mockito.when(view.isUniqKeyMergeOnWrite()).thenReturn(true);
@@ -299,7 +302,13 @@ class WindowRefreshServiceTest {
         Mockito.when(catalog.getDbNullable(dbId)).thenReturn(db);
         Mockito.when(db.getTableNullable(VIEW_ID)).thenReturn(view);
         Mockito.when(db.getTableNullable(SOURCE_ID)).thenReturn(source);
-        Snapshot restored = snapshot(2);
+        Snapshot restored = snapshot(period);
+        if (period == 0) {
+            Topology reanchored = Mockito.mock(Topology.class);
+            Mockito.when(reanchored.tableId()).thenReturn(SOURCE_ID);
+            Mockito.when(reanchored.isReanchored()).thenReturn(true);
+            Mockito.when(restored.topology()).thenReturn(reanchored);
+        }
         Assertions.assertTrue(service.registerRecovered(db, view, db, definition, restored, 1, ignored -> { }));
         service.reconcile();
         service.reconcile();
@@ -318,7 +327,11 @@ class WindowRefreshServiceTest {
             Assertions.assertTrue(service.registerRecovered(db, view, db, definition, restored, 1, ignored -> { }));
             service.reconcile();
             service.reconcile();
-            sourceFence.verify(() -> WindowSourceFence.captureTopology(db, source));
+            if (period == 0) {
+                sourceFence.verify(() -> WindowSourceFence.validateReanchored(db, source, restored));
+            } else {
+                sourceFence.verify(() -> WindowSourceFence.captureTopology(db, source));
+            }
         }
         Mockito.verify(workers).scheduleWithFixedDelay(Mockito.any(Runnable.class), Mockito.eq(1L),
                 Mockito.eq(1L), Mockito.eq(TimeUnit.MILLISECONDS));

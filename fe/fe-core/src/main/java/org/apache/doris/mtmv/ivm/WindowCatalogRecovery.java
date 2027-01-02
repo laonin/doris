@@ -74,12 +74,20 @@ public final class WindowCatalogRecovery {
             ctx.setDatabase(view.getQualifiedDbName());
             ctx.setThreadLocalInfo();
             Definition definition = ContinuousWindowAnalyzer.rebind(ctx, view);
-            ContinuousWindowAnalyzer.validateRuntimeSource(definition);
             if (!(definition.source().getDatabase() instanceof Database db)) {
                 throw new IllegalStateException("Missing window source database");
             }
             WindowCommit checkpoint = checkpoint(view, epoch);
             WindowRefreshService service = env.getWindowRefreshService();
+            if (checkpoint != null && definition.source().getChangelogPeriodId() == 0) {
+                // No generic period-zero cursor restore: re-read both sides and prove no intervening writes.
+                Snapshot restored = WindowSourceFence.reanchorUnchanged(ctx, db, view, definition,
+                        checkpoint, timeoutMs);
+                IvmIncrRefreshManager.validateWindowSnapshot(view, definition, restored);
+                checkOwner(env, viewDb, view, epoch, schema);
+                return service.registerRecovered(viewDb, view, db, definition, restored, timeoutMs, queryIds);
+            }
+            ContinuousWindowAnalyzer.validateRuntimeSource(definition);
             if (checkpoint == null) {
                 var topology = WindowSourceFence.captureBaseStart(db, definition.source(), timeoutMs);
                 IvmIncrRefreshManager.validateInitialTarget(view, definition, topology);
