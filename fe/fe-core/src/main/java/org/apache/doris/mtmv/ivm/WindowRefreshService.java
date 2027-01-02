@@ -20,6 +20,7 @@ package org.apache.doris.mtmv.ivm;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.Table;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.event.DataChangeEvent;
@@ -29,6 +30,7 @@ import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.Definition;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowPolicy;
 import org.apache.doris.mtmv.ivm.window.WindowRefreshInput.Snapshot;
 import org.apache.doris.mtmv.ivm.window.WindowSourceFence;
+import org.apache.doris.mtmv.ivm.window.WindowSourceFence.Topology;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -42,16 +44,18 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
-/** Master-local ownership of explicitly recovered continuous window views. */
+/** Master-local ownership of explicitly registered continuous window views. */
 public final class WindowRefreshService implements EventListener {
     private static final Logger LOG = LogManager.getLogger(WindowRefreshService.class);
     private static final long RECONCILE_MILLIS = 100;
@@ -61,7 +65,11 @@ public final class WindowRefreshService implements EventListener {
         WindowRefreshLoop open(BooleanSupplier admitted) throws Exception;
     }
 
-    record Registration(long viewId, long generation, long sourceId, BooleanSupplier current, OwnerFactory factory) {
+    record Registration(long viewId, long generation, long sourceId, BooleanSupplier current, OwnerFactory factory,
+            boolean bootstrap) {
+        Registration(long viewId, long generation, long sourceId, BooleanSupplier current, OwnerFactory factory) {
+            this(viewId, generation, sourceId, current, factory, false);
+        }
     }
 
     private record Generation(long id, boolean started) {
@@ -84,6 +92,7 @@ public final class WindowRefreshService implements EventListener {
     private final ScheduledExecutorService workers;
     private final LongSupplier clock;
     private final long drainTimeoutNanos;
+    private final AtomicBoolean reconcileQueued = new AtomicBoolean();
     private final ReentrantLock reconcileLock = new ReentrantLock();
     private final Map<Long, Registration> desired = new ConcurrentHashMap<>();
     private final Map<Long, Owner> owners = new ConcurrentHashMap<>();
@@ -165,6 +174,72 @@ public final class WindowRefreshService implements EventListener {
                 }));
     }
 
+    /**
+     * Queue the first owner of an opted-in pristine result using a cut certified by the current master.
+     * The bootstrap caller owns the source witness. The coordinator validates the live catalog and target
+     * before handing the witness to the loop. This entry point is independent of CREATE and recovery.
+     */
+    public boolean registerBootstrap(Database viewDb, MTMV view, Database sourceDb, Definition definition,
+            Topology topology, long timeoutMs, Consumer<String> queryIds) {
+        Objects.requireNonNull(queryIds);
+        if (topology == null || topology.periodId() <= 0 || topology.origin() == null
+                || topology.periodStartTso() <= 0
+                || topology.tableId() != definition.source().getId() || timeoutMs <= 0) {
+            throw new IllegalArgumentException(
+                    "Window bootstrap requires a certified cut in a positive recording period");
+        }
+        if (!isEligibleView(view, definition)) {
+            throw new IllegalArgumentException("Window bootstrap requires an opted-in merge-on-write IVM view");
+        }
+        if (view.getWindowPublication() != null) {
+            throw new IllegalArgumentException("Window bootstrap requires a target without a publication");
+        }
+        long schemaVersion = view.getSchemaChangeVersion();
+        long viewId = view.getId();
+        long sourceId = definition.source().getId();
+        Topology layout = new Topology(topology.tableId(), topology.periodId(), topology.periodStartTso(),
+                topology.baseIndexId(), topology.changelogIndexId(), topology.baseSchemaVersion(),
+                topology.changelogSchemaHash(), topology.partitions());
+        boolean accepted = register(new Registration(viewId, viewId, sourceId,
+                () -> hasCatalogIdentity(viewDb, view) && hasCatalogIdentity(sourceDb, definition.source())
+                        && view.getSchemaChangeVersion() == schemaVersion
+                        && definition.source().getChangelogPeriodId() == topology.periodId()
+                        && isEligibleView(view, definition),
+                admitted -> {
+                    definition.runtimeGroup();
+                    IvmIncrRefreshManager.validateInitialTarget(view, definition, topology);
+                    if (!layout.equals(WindowSourceFence.captureTopology(sourceDb, definition.source()))
+                            || !admitted.getAsBoolean()) {
+                        throw new IllegalStateException("Window bootstrap topology or ownership changed");
+                    }
+                    // The constructor rechecks the pristine target after the source topology read.
+                    return new WindowRefreshLoop(view, definition, sourceDb, topology, timeoutMs, queryIds);
+                }, true));
+        if (accepted) {
+            requestReconcile();
+        }
+        return accepted;
+    }
+
+    private boolean hasCatalogIdentity(Database db, Table table) {
+        return env.getInternalCatalog().getDbNullable(db.getId()) == db && !db.isDropped()
+                && db.getTableNullable(table.getId()) == table && db.getTableNullable(table.getName()) == table;
+    }
+
+    private void requestReconcile() {
+        if (reconcileQueued.compareAndSet(false, true)) {
+            try {
+                coordinator.execute(() -> {
+                    reconcileQueued.set(false);
+                    reconcile();
+                });
+            } catch (RejectedExecutionException e) {
+                // Shutdown can win after accepting a registration. The periodic tick also covers lost hints.
+                reconcileQueued.set(false);
+            }
+        }
+    }
+
     private static boolean isEligibleView(MTMV view, Definition definition) {
         view.readMvLock();
         try {
@@ -183,12 +258,13 @@ public final class WindowRefreshService implements EventListener {
             return false;
         }
         Generation latest = latestGeneration.get(viewId);
-        if (latest != null && (generation < latest.id()
+        if (latest != null && (generation < latest.id() || (registration.bootstrap() && generation != latest.id())
                 || (generation == latest.id() && (latest.started() || desired.containsKey(viewId))))) {
             return false;
         }
         latestGeneration.put(viewId, new Generation(generation, false));
-        desired.put(viewId, registration);
+        Registration replaced = desired.put(viewId, registration);
+        closeBootstrapOwner(replaced);
         return true;
     }
 
@@ -197,6 +273,16 @@ public final class WindowRefreshService implements EventListener {
         Registration registration = desired.get(viewId);
         if (registration != null && registration.generation() == generation) {
             desired.remove(viewId, registration);
+            closeBootstrapOwner(registration);
+        }
+    }
+
+    private void closeBootstrapOwner(Registration registration) {
+        if (registration != null && registration.bootstrap()) {
+            Owner owner = owners.get(registration.viewId());
+            if (owner != null && owner.registration == registration) {
+                owner.loop.close();
+            }
         }
     }
 
@@ -287,6 +373,7 @@ public final class WindowRefreshService implements EventListener {
             loop = registration.factory().open(() -> admitted(registration));
             if (!admitted(registration) || !install(registration, loop)) {
                 loop.close();
+                desired.remove(registration.viewId(), registration);
             }
         } catch (Exception e) {
             if (loop != null) {
@@ -306,6 +393,9 @@ public final class WindowRefreshService implements EventListener {
         loop.start(workers);
         latestGeneration.put(registration.viewId(), new Generation(registration.generation(), true));
         owners.put(registration.viewId(), new Owner(registration, loop));
+        if (registration.bootstrap()) {
+            loop.signal();
+        }
         return true;
     }
 
