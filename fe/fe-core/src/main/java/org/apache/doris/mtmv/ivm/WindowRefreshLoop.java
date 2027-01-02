@@ -1,0 +1,186 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.mtmv.ivm;
+
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.mtmv.MTMVPlanUtil;
+import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.Definition;
+import org.apache.doris.mtmv.ivm.window.WindowRefreshInput.Snapshot;
+import org.apache.doris.mtmv.ivm.window.WindowSourceFence.Topology;
+import org.apache.doris.qe.ConnectContext;
+
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+
+/**
+ * A single window owner's timer and commit notifications share one cursor. The caller owns
+ * the executor. Losing the owner terminates the empty-origin proof, so a new owner must
+ * establish continuity before consuming more input.
+ */
+public final class WindowRefreshLoop implements AutoCloseable {
+    @FunctionalInterface
+    interface Poll {
+        Optional<Snapshot> run(Snapshot current, long readyMillis, long nowMillis) throws Exception;
+    }
+
+    private final Poll poll;
+    private final long interval;
+    private final AtomicBoolean running = new AtomicBoolean();
+    private final AtomicBoolean queued = new AtomicBoolean();
+    private final long started = System.nanoTime();
+    private long lastPublication;
+    private volatile Snapshot snapshot;
+    private volatile Exception failure;
+    private volatile boolean closed;
+    private volatile ScheduledExecutorService executor;
+    private ScheduledFuture<?> timer;
+
+    public WindowRefreshLoop(MTMV view, Definition definition, Database db, Topology topology,
+            long timeoutMs, Consumer<String> queryIds) {
+        this(definition.policy().maxBatchWaitMillis(), (previous, ready, now) ->
+                read(view, definition, db, topology, timeoutMs, queryIds, previous, ready, now));
+        if (timeoutMs <= 0 || definition.source().getId() != topology.tableId()) {
+            throw new IllegalArgumentException("Window refresh requires a matching source and a positive timeout");
+        }
+        Objects.requireNonNull(queryIds);
+        IvmIncrRefreshManager.validateInitialTarget(view, definition, topology);
+    }
+
+    WindowRefreshLoop(long interval, Poll poll) {
+        if (interval <= 0) {
+            throw new IllegalArgumentException("Invalid window poll interval");
+        }
+        this.interval = interval;
+        this.poll = Objects.requireNonNull(poll);
+    }
+
+    public synchronized void start(ScheduledExecutorService service) {
+        if (closed || executor != null) {
+            throw new IllegalStateException("Window polling has stopped or was already started");
+        }
+        timer = service.scheduleWithFixedDelay(this::tick, interval, interval, TimeUnit.MILLISECONDS);
+        executor = service;
+    }
+
+    /** Called after a commit. No scan, wait or publication is performed on the committing thread. */
+    public void signal() {
+        ScheduledExecutorService service = executor;
+        if (service == null || closed || running.get() || !queued.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            service.execute(() -> {
+                queued.set(false);
+                tick();
+            });
+        } catch (RuntimeException e) {
+            queued.set(false);
+            stopOnFailure(e);
+        }
+    }
+
+    private void tick() {
+        if (closed || !running.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            if (!closed) {
+                long now = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+                Optional<Snapshot> next = poll.run(snapshot, lastPublication, now);
+                if (next.isPresent()) {
+                    snapshot = next.get();
+                    lastPublication = now;
+                }
+            }
+        } catch (Exception e) {
+            // A failed insert may already be committed. Never submit a blind retry.
+            stopOnFailure(e);
+        } finally {
+            running.set(false);
+        }
+    }
+
+    private synchronized void stopOnFailure(Exception error) {
+        if (!closed) {
+            failure = error;
+            close();
+        }
+    }
+
+    public Optional<Snapshot> visible() {
+        return Optional.ofNullable(snapshot);
+    }
+
+    public Optional<Exception> failure() {
+        return Optional.ofNullable(failure);
+    }
+
+    /** Reject further wake-ups. Leave an in-flight publication to finish its visibility check. */
+    @Override
+    public synchronized void close() {
+        closed = true;
+        if (timer != null) {
+            timer.cancel(false);
+        }
+    }
+
+    private static Optional<Snapshot> read(MTMV view, Definition definition, Database db, Topology topology,
+            long timeoutMs, Consumer<String> queryIds, Snapshot previous, long ready, long now) throws Exception {
+        long last = previous == null ? topology.emptyStartTso() : previous.checkpoint().next().cut().throughTso();
+        OlapTable source = definition.source();
+        if (!source.tryReadLock(0, TimeUnit.MILLISECONDS)) {
+            return Optional.empty();
+        }
+        long through;
+        try {
+            // This cheap probe is only a wake-up hint. The actual scan drains and certifies all partitions.
+            through = source.getPartitions().stream().mapToLong(Partition::getTso).max().orElse(-1L);
+        } finally {
+            source.readUnlock();
+        }
+        if (through <= last) {
+            return Optional.empty();
+        }
+        ConnectContext prior = ConnectContext.get();
+        try {
+            ConnectContext ctx = MTMVPlanUtil.createMTMVRefreshContext(view,
+                    MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, null);
+            ctx.setDatabase(view.getQualifiedDbName());
+            IvmIncrRefreshContext attempt = new IvmIncrRefreshContext(view, ctx,
+                    "REFRESH MATERIALIZED VIEW " + view.getName() + " INCREMENTAL", queryIds, null);
+            IvmIncrRefreshManager manager = new IvmIncrRefreshManager();
+            return previous == null
+                    ? manager.startWindow(attempt, definition, db, topology, through, timeoutMs, ready, now)
+                    : manager.refreshWindow(attempt, definition, db, previous, through, timeoutMs, ready, now);
+        } finally {
+            if (prior == null) {
+                ConnectContext.remove();
+            } else {
+                prior.setThreadLocalInfo();
+            }
+        }
+    }
+}
