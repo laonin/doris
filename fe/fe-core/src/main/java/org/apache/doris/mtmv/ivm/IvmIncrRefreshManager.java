@@ -72,15 +72,18 @@ public class IvmIncrRefreshManager {
     public IvmIncrRefreshManager() {
     }
 
-    /** Start from a confirmed empty table without manufacturing a result or a predecessor transaction. */
+    /** Start from a certified base snapshot or empty origin, without a synthetic predecessor transaction. */
     public Optional<Snapshot> startWindow(IvmIncrRefreshContext context, Definition definition, Database sourceDb,
             Topology topology, long throughTso, long timeoutMs, long readyAtMillis, long nowMillis) throws Exception {
         long epoch = ownerEpoch(context, timeoutMs, readyAtMillis, nowMillis);
         MTMV view = context.getMtmv();
         long version = view.getSchemaChangeVersion();
         validateInitialTarget(view, definition, topology);
-        var pending = WindowRefreshInput.readFirst(context.getConnectContext(), sourceDb, definition,
-                topology, view.getId(), throughTso, timeoutMs, readyAtMillis, nowMillis);
+        var pending = topology.hasBaseSnapshot()
+                ? Optional.of(WindowRefreshInput.readBase(context.getConnectContext(), sourceDb, definition,
+                        topology, view.getId(), throughTso))
+                : WindowRefreshInput.readFirst(context.getConnectContext(), sourceDb, definition,
+                        topology, view.getId(), throughTso, timeoutMs, readyAtMillis, nowMillis);
         if (pending.isEmpty()) {
             return Optional.empty();
         }
@@ -94,7 +97,7 @@ public class IvmIncrRefreshManager {
     }
 
     static void validateInitialTarget(MTMV view, Definition definition, Topology topology) {
-        topology.emptyStartTso();
+        topology.bootstrapTso();
         view.readLock();
         try {
             if (view.getWindowPublication() != null || !view.isIvmUniqueKeysTable()

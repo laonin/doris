@@ -46,7 +46,10 @@ public final class WindowResultListener implements InsertExecutorListener {
         this.batch = batch;
         this.epoch = epoch;
         this.previousTxn = previousTxn;
-        if (batch.replacements().isEmpty() || batch.consumed() <= 0
+        boolean initialBase = batch.consumed() == 0 && previousTxn == 0
+                && batch.expected().cut().throughTso() == 0 && batch.next().cut().throughTso() > 0
+                && batch.replacements().values().stream().allMatch(r -> r.before().isEmpty() && r.after().isPresent());
+        if (batch.replacements().isEmpty() || (!initialBase && batch.consumed() <= 0)
                 || batch.expected().cut().sourceTableId() != batch.next().cut().sourceTableId()
                 || batch.expected().cut().viewGeneration() != batch.next().cut().viewGeneration()) {
             throw new IllegalArgumentException("Missing result rows or inconsistent window source");

@@ -61,6 +61,20 @@ class WindowResultListenerTest {
     }
 
     @Test
+    void onlyInitialInsertsCanPublishWithoutDetailTransactions() {
+        MTMV view = new MTMV();
+        view.setId(3);
+        Candidate<String> batch = candidate(0);
+        Key<String> first = new Key<>("first", 0, 100);
+        Candidate<String> base = new Candidate<>(batch.expected(), batch.next(), batch.repairs(),
+                Map.of(first, batch.replacements().get(first)), 0);
+        Assertions.assertDoesNotThrow(() -> new WindowResultListener(view, base, 6, 0));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new WindowResultListener(view, base, 6, 2));
+        var mixed = new Candidate<>(batch.expected(), batch.next(), batch.repairs(), batch.replacements(), 0);
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new WindowResultListener(view, mixed, 6, 0));
+    }
+
+    @Test
     void countMismatchFilteredRowsAndRetriesCannotAdvance() throws Exception {
         MTMV view = new MTMV();
         view.setId(3);

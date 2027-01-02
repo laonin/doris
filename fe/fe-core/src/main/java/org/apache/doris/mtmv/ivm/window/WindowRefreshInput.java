@@ -130,6 +130,22 @@ public final class WindowRefreshInput {
                 new WatermarkState(OptionalLong.empty(), parts));
     }
 
+    /** Read at the pinned origin even if writes have advanced the source since registration. */
+    public static Candidate<String> readBase(ConnectContext owner, Database db, Definition definition,
+            Topology topology, long generation, long throughTso) throws Exception {
+        if (!topology.hasBaseSnapshot() || throughTso < topology.bootstrapTso()) {
+            throw new IllegalStateException("No eligible window base cut");
+        }
+        var pins = WindowSourceFence.verifyBaseStart(db, definition.source(), topology);
+        WindowBaseReader.Read rows = WindowBaseReader.read(owner, definition, pins);
+        WindowSourceFence.verifyBaseStart(db, definition.source(), topology);
+        var sum = definition.outputs().stream().filter(o -> o.kind() == OutputKind.SUM).findFirst();
+        var decimal = sum.map(Output::type).filter(DecimalV3Type.class::isInstance).map(DecimalV3Type.class::cast);
+        return stageBase(topology, generation, definition.policy(), rows.groupsByPartition(),
+                rows.maxEventMillisByPartition(), decimal.map(DecimalV3Type::getPrecision).orElse(39),
+                decimal.map(DecimalV3Type::getScale).orElse(0));
+    }
+
     /** A snapshot consumes no DETAIL transactions. Its first successor starts strictly after the certified cut. */
     static Candidate<String> stageBase(Topology topology, long generation, ContinuousWindowPolicy policy,
             Map<Long, Map<Key<String>, State>> partitions, Map<Long, OptionalLong> maxima, int precision, int scale) {
