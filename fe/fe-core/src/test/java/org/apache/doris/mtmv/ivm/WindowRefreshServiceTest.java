@@ -21,6 +21,7 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.event.DataChangeEvent;
 import org.apache.doris.event.EventProcessor;
@@ -287,15 +288,7 @@ class WindowRefreshServiceTest {
         Mockito.when(view.getId()).thenReturn(VIEW_ID);
         Mockito.when(view.isIvmUniqueKeysTable()).thenReturn(true);
         Mockito.when(view.isUniqKeyMergeOnWrite()).thenReturn(true);
-        Map<String, String> properties = Map.ofEntries(
-                Map.entry("ivm_window.enabled", "true"), Map.entry("ivm_window.type", "TUMBLE"),
-                Map.entry("ivm_window.event_time_column", "event_time"), Map.entry("ivm_window.time_zone", "UTC"),
-                Map.entry("ivm_window.width_ms", "1000"), Map.entry("ivm_window.slide_ms", "1000"),
-                Map.entry("ivm_window.max_overlap", "1"), Map.entry("ivm_window.disorder_ms", "0"),
-                Map.entry("ivm_window.max_future_ms", "0"), Map.entry("ivm_window.idle_ms", "1"),
-                Map.entry("ivm_window.grace_ms", "0"), Map.entry("ivm_window.max_batch_wait_ms", "1"),
-                Map.entry("ivm_window.max_batch_images", "5"), Map.entry("ivm_window.max_batch_bytes", "100"),
-                Map.entry("ivm_window.max_state_keys", "10"));
+        Map<String, String> properties = windowProperties();
         ContinuousWindowPolicy policy = ContinuousWindowPolicy.fromProperties(properties).orElseThrow();
         Mockito.when(view.getMvProperties()).thenReturn(properties);
         Mockito.when(definition.policy()).thenReturn(policy);
@@ -329,6 +322,167 @@ class WindowRefreshServiceTest {
         Mockito.verify(workers).scheduleWithFixedDelay(Mockito.any(Runnable.class), Mockito.eq(1L),
                 Mockito.eq(1L), Mockito.eq(TimeUnit.MILLISECONDS));
         Assertions.assertFalse(service.registerRecovered(db, view, db, definition, restored, 1, ignored -> { }));
+    }
+
+    @Test
+    void bootstrapQueuesOneOwnerAndWakesItWithoutWaitingForAnotherCommit() {
+        Bootstrap fixture = bootstrapFixture();
+        ArgumentCaptor<Runnable> reconcile = ArgumentCaptor.forClass(Runnable.class);
+        try (MockedStatic<WindowSourceFence> fence = Mockito.mockStatic(WindowSourceFence.class)) {
+            fence.when(() -> WindowSourceFence.captureTopology(fixture.db(), fixture.source()))
+                    .thenReturn(fixture.layout());
+            Assertions.assertTrue(registerBootstrap(fixture, fixture.topology()));
+            Assertions.assertFalse(registerBootstrap(fixture, fixture.topology()));
+            Mockito.verify(coordinator).execute(reconcile.capture());
+            Mockito.verifyNoInteractions(workers);
+            fence.verifyNoInteractions();
+            reconcile.getValue().run();
+            service.reconcile();
+            fence.verify(() -> WindowSourceFence.captureTopology(fixture.db(), fixture.source()));
+        }
+
+        Mockito.verify(workers).scheduleWithFixedDelay(Mockito.any(Runnable.class), Mockito.eq(1L),
+                Mockito.eq(1L), Mockito.eq(TimeUnit.MILLISECONDS));
+        ArgumentCaptor<Runnable> firstPoll = ArgumentCaptor.forClass(Runnable.class);
+        Mockito.verify(workers).execute(firstPoll.capture());
+        service.unregister(VIEW_ID, VIEW_ID);
+        firstPoll.getValue().run();
+        Mockito.verify(fixture.source(), Mockito.never()).tryReadLock(0, TimeUnit.MILLISECONDS);
+        service.reconcile();
+        Assertions.assertFalse(registerBootstrap(fixture, fixture.topology()));
+    }
+
+    @Test
+    void bootstrapRejectsUncertifiedOrUnsupportedSourceAndView() {
+        Bootstrap fixture = bootstrapFixture();
+        Topology layout = fixture.layout();
+        Topology zero = certifiedTopology(new Topology(SOURCE_ID, 0, 0, 1, 2, 0, 0, Map.of()));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> registerBootstrap(fixture, zero));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> registerBootstrap(fixture, layout));
+        Mockito.when(fixture.view().getMvProperties()).thenReturn(Map.of());
+        Assertions.assertThrows(IllegalArgumentException.class, () -> registerBootstrap(fixture, fixture.topology()));
+        Mockito.when(fixture.view().getMvProperties()).thenReturn(windowProperties());
+        Mockito.when(fixture.view().isUniqKeyMergeOnWrite()).thenReturn(false);
+        Assertions.assertThrows(IllegalArgumentException.class, () -> registerBootstrap(fixture, fixture.topology()));
+        Mockito.verify(coordinator, Mockito.never()).execute(Mockito.any());
+        Mockito.verifyNoInteractions(workers);
+    }
+
+    @Test
+    void bootstrapRejectsStaleCatalogIdentityAndPendingOrVisibleTargets() {
+        Bootstrap fixture = bootstrapFixture();
+        WindowPublication publication = Mockito.mock(WindowPublication.class);
+        try (MockedStatic<WindowSourceFence> fence = Mockito.mockStatic(WindowSourceFence.class)) {
+            Assertions.assertTrue(registerBootstrap(fixture, fixture.topology()));
+            Mockito.when(fixture.db().getTableNullable("source")).thenReturn(Mockito.mock(OlapTable.class));
+            service.reconcile();
+            Mockito.when(fixture.db().getTableNullable("source")).thenReturn(fixture.source());
+
+            Assertions.assertTrue(registerBootstrap(fixture, fixture.topology()));
+            Mockito.when(fixture.view().getWindowPublication()).thenReturn(publication);
+            Mockito.when(publication.publishing()).thenReturn(true);
+            service.reconcile();
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> registerBootstrap(fixture, fixture.topology()));
+
+            Mockito.when(fixture.view().getWindowPublication()).thenReturn(null);
+            Assertions.assertTrue(registerBootstrap(fixture, fixture.topology()));
+            Mockito.when(fixture.view().getWindowPublication()).thenReturn(publication);
+            Mockito.when(publication.publishing()).thenReturn(false);
+            Mockito.when(publication.visible()).thenReturn(Mockito.mock(WindowCommit.class));
+            service.reconcile();
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> registerBootstrap(fixture, fixture.topology()));
+            fence.verifyNoInteractions();
+        }
+        Mockito.verifyNoInteractions(workers);
+    }
+
+    @Test
+    void bootstrapRechecksPristineStateAndOwnershipAfterTheSourceRead() {
+        Bootstrap fixture = bootstrapFixture();
+        Partition partition = fixture.view().getPartitions().iterator().next();
+        try (MockedStatic<WindowSourceFence> fence = Mockito.mockStatic(WindowSourceFence.class)) {
+            fence.when(() -> WindowSourceFence.captureTopology(fixture.db(), fixture.source())).thenAnswer(ignored -> {
+                Mockito.when(partition.getCommittedVersion()).thenReturn(Partition.PARTITION_INIT_VERSION + 1);
+                return fixture.layout();
+            });
+            Assertions.assertTrue(registerBootstrap(fixture, fixture.topology()));
+            service.reconcile();
+            Mockito.when(partition.getCommittedVersion()).thenReturn(Partition.PARTITION_INIT_VERSION);
+
+            fence.when(() -> WindowSourceFence.captureTopology(fixture.db(), fixture.source())).thenAnswer(ignored -> {
+                service.unregister(VIEW_ID, VIEW_ID);
+                return fixture.layout();
+            });
+            Assertions.assertTrue(registerBootstrap(fixture, fixture.topology()));
+            service.reconcile();
+        }
+        service.reconcile();
+        Mockito.verifyNoInteractions(workers);
+    }
+
+    private record Bootstrap(Database db, MTMV view, OlapTable source, Definition definition, Topology layout,
+            Topology topology) {
+    }
+
+    private Bootstrap bootstrapFixture() {
+        Database db = Mockito.mock(Database.class);
+        MTMV view = Mockito.mock(MTMV.class);
+        OlapTable source = Mockito.mock(OlapTable.class);
+        Definition definition = Mockito.mock(Definition.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(db.getId()).thenReturn(72L);
+        Mockito.when(catalog.getDbNullable(72L)).thenReturn(db);
+        Mockito.when(db.getTableNullable(VIEW_ID)).thenReturn(view);
+        Mockito.when(db.getTableNullable("view")).thenReturn(view);
+        Mockito.when(db.getTableNullable(SOURCE_ID)).thenReturn(source);
+        Mockito.when(db.getTableNullable("source")).thenReturn(source);
+        Mockito.when(view.getId()).thenReturn(VIEW_ID);
+        Mockito.when(view.getName()).thenReturn("view");
+        Mockito.when(view.isIvmUniqueKeysTable()).thenReturn(true);
+        Mockito.when(view.isUniqKeyMergeOnWrite()).thenReturn(true);
+        Mockito.when(view.getMvProperties()).thenReturn(windowProperties());
+        Partition partition = Mockito.mock(Partition.class);
+        Mockito.when(partition.getVisibleVersion()).thenReturn(Partition.PARTITION_INIT_VERSION);
+        Mockito.when(partition.getCommittedVersion()).thenReturn(Partition.PARTITION_INIT_VERSION);
+        Mockito.when(view.getPartitions()).thenReturn(List.of(partition));
+        Mockito.when(source.getId()).thenReturn(SOURCE_ID);
+        Mockito.when(source.getName()).thenReturn("source");
+        Mockito.when(source.getChangelogPeriodId()).thenReturn(2L);
+        Mockito.when(definition.source()).thenReturn(source);
+        Mockito.when(definition.policy()).thenReturn(ContinuousWindowPolicy.fromProperties(windowProperties())
+                .orElseThrow());
+        Topology layout = new Topology(SOURCE_ID, 2, 20, 1, 2, 0, 0, Map.of());
+        return new Bootstrap(db, view, source, definition, layout, certifiedTopology(layout));
+    }
+
+    private static Topology certifiedTopology(Topology layout) {
+        // Treat the witness as opaque. Only the source fence constructs and interprets it.
+        return Mockito.mock(Topology.class, invocation -> switch (invocation.getMethod().getName()) {
+            case "origin" -> Mockito.mock(invocation.getMethod().getReturnType());
+            case "hasBaseSnapshot" -> layout.periodId() > 0;
+            case "bootstrapTso", "emptyStartTso" -> 22L;
+            default -> invocation.getMethod().invoke(layout, invocation.getArguments());
+        });
+    }
+
+    private boolean registerBootstrap(Bootstrap fixture, Topology topology) {
+        return service.registerBootstrap(fixture.db(), fixture.view(), fixture.db(), fixture.definition(), topology,
+                1, ignored -> { });
+    }
+
+    private static Map<String, String> windowProperties() {
+        return Map.ofEntries(
+                Map.entry("ivm_window.enabled", "true"), Map.entry("ivm_window.type", "TUMBLE"),
+                Map.entry("ivm_window.event_time_column", "event_time"), Map.entry("ivm_window.time_zone", "UTC"),
+                Map.entry("ivm_window.width_ms", "1000"), Map.entry("ivm_window.slide_ms", "1000"),
+                Map.entry("ivm_window.max_overlap", "1"), Map.entry("ivm_window.disorder_ms", "0"),
+                Map.entry("ivm_window.max_future_ms", "0"), Map.entry("ivm_window.idle_ms", "1"),
+                Map.entry("ivm_window.grace_ms", "0"), Map.entry("ivm_window.max_batch_wait_ms", "1"),
+                Map.entry("ivm_window.max_batch_images", "5"), Map.entry("ivm_window.max_batch_bytes", "100"),
+                Map.entry("ivm_window.max_state_keys", "10"));
     }
 
     @Test
