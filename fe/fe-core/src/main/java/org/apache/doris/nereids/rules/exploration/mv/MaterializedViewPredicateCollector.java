@@ -20,6 +20,7 @@ package org.apache.doris.nereids.rules.exploration.mv;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.mtmv.MTMVCache;
+import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.rules.rewrite.PullUpPredicates;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -69,11 +70,10 @@ public final class MaterializedViewPredicateCollector extends PullUpPredicates {
     @Override
     public ImmutableSet<Expression> visitLogicalOlapScan(LogicalOlapScan scan, Void context) {
         return cacheOrElse(scan, () -> {
-            if (!(scan.getTable() instanceof MTMV)
-                    || scan.getSelectedIndexId() != scan.getTable().getBaseIndexId()) {
+            if (!(scan.getTable() instanceof MTMV mtmv) || MTMVUtil.isContinuousWindow(mtmv)
+                    || scan.getSelectedIndexId() != mtmv.getBaseIndexId()) {
                 return ImmutableSet.of();
             }
-            MTMV mtmv = (MTMV) scan.getTable();
             MTMVCache cache;
             try {
                 cache = mtmv.getOrGenerateCache(cascadesContext.getConnectContext());

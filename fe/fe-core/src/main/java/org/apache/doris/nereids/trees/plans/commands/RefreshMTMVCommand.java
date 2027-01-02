@@ -326,8 +326,10 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
     @VisibleForTesting
     MTMV getMtmv() throws AnalysisException, MetaNotFoundException {
         Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException(refreshMTMVInfo.getMvName().getDb());
-        return (MTMV) db.getTableOrMetaException(refreshMTMVInfo.getMvName().getTbl(),
+        MTMV mtmv = (MTMV) db.getTableOrMetaException(refreshMTMVInfo.getMvName().getTbl(),
                 TableType.MATERIALIZED_VIEW);
+        RefreshMTMVInfo.rejectContinuousWindow(mtmv);
+        return mtmv;
     }
 
     private Set<String> getCompleteRefreshPartitions(MTMV mtmv) {

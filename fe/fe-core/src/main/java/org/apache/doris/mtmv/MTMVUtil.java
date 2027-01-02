@@ -36,6 +36,7 @@ import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.job.common.JobType;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.task.AbstractTask;
+import org.apache.doris.mtmv.ivm.window.ContinuousWindowPolicy;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.executable.DateTimeExtractAndTransform;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
@@ -62,6 +63,22 @@ import java.util.TreeMap;
 public class MTMVUtil {
 
     private static final Logger LOG = LogManager.getLogger(MTMVUtil.class);
+
+    /** Recognize window ownership even if persisted policy is incomplete or cannot be decoded. */
+    public static boolean isContinuousWindow(MTMV mtmv) {
+        if (mtmv.getWindowPublication() != null) {
+            return true;
+        }
+        mtmv.readMvLock();
+        try {
+            Map<String, String> properties = mtmv.getMvProperties();
+            // A legitimate CREATE with an explicit false consumes the setting before persisting.
+            return properties != null && properties.keySet().stream()
+                    .anyMatch(ContinuousWindowPolicy::isWindowProperty);
+        } finally {
+            mtmv.readMvUnlock();
+        }
+    }
 
     /**
      * get Table by BaseTableInfo

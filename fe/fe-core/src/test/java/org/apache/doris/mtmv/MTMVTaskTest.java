@@ -39,9 +39,11 @@ import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.exception.JobException;
+import org.apache.doris.job.extensions.mtmv.MTMVJob;
 import org.apache.doris.job.extensions.mtmv.MTMVTask;
 import org.apache.doris.job.extensions.mtmv.MTMVTask.MTMVTaskTriggerMode;
 import org.apache.doris.job.extensions.mtmv.MTMVTaskContext;
+import org.apache.doris.job.manager.JobManager;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVRefreshState;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
@@ -164,6 +166,33 @@ public class MTMVTaskTest {
     public void tearDown() {
         mtmvUtilStatic.close();
         mtmvPartitionUtilStatic.close();
+    }
+
+    @Test
+    public void staleOrdinaryTaskCannotPlanOrPublishWindowRefresh() throws Exception {
+        MTMV window = Mockito.mock(MTMV.class);
+        Mockito.when(window.getMvProperties()).thenReturn(Map.of("ivm_window.enabled", "true"));
+        mtmvUtilStatic.when(() -> MTMVUtil.isContinuousWindow(window)).thenCallRealMethod();
+        MTMVTask task = new MTMVTask(window, null, new MTMVTaskContext(MTMVTaskTriggerMode.SYSTEM));
+        task.setJobId(1L);
+        task.setStatus(TaskStatus.RUNNING);
+
+        JobException error = Assertions.assertThrows(JobException.class, task::run);
+        Assertions.assertTrue(error.getMessage().contains("cannot refresh a continuous window view"), error::getMessage);
+        Mockito.verify(window, Mockito.never()).getSchemaChangeVersion();
+
+        Env env = Mockito.mock(Env.class);
+        JobManager jobs = Mockito.mock(JobManager.class);
+        MTMVJob job = Mockito.mock(MTMVJob.class);
+        Mockito.when(env.getJobManager()).thenReturn(jobs);
+        Mockito.when(jobs.getJob(task.getJobId())).thenReturn(job);
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+            Assertions.assertTrue(task.onFail());
+        }
+        Mockito.verify(job).onTaskFail(task);
+        Mockito.verify(env, Mockito.never()).addMTMVTaskResult(
+                Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
     }
 
     @Test

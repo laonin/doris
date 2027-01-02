@@ -30,6 +30,7 @@ import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.catalog.stream.StreamReadMode;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.mtmv.MTMVCache;
+import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
@@ -1079,8 +1080,11 @@ public class LogicalOlapScan extends LogicalCatalogRelation
             return;
         }
         Set<Slot> outputSet = Utils.fastToImmutableSet(getOutputSet());
-        if (getTable() instanceof MTMV) {
-            MTMV mtmv = (MTMV) getTable();
+        if (getTable() instanceof MTMV mtmv) {
+            // A window MV's stored SQL is its binding template, not a definition of its stored rows.
+            if (MTMVUtil.isContinuousWindow(mtmv)) {
+                return;
+            }
             MTMVCache cache;
             try {
                 cache = mtmv.getOrGenerateCache(ConnectContext.get());
@@ -1114,8 +1118,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
 
     @Override
     public void computeUniform(DataTrait.Builder builder) {
-        if (getTable() instanceof MTMV) {
-            MTMV mtmv = (MTMV) getTable();
+        if (getTable() instanceof MTMV mtmv && !MTMVUtil.isContinuousWindow(mtmv)) {
             MTMVCache cache;
             try {
                 cache = mtmv.getOrGenerateCache(ConnectContext.get());
@@ -1135,8 +1138,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
 
     @Override
     public void computeEqualSet(DataTrait.Builder builder) {
-        if (getTable() instanceof MTMV) {
-            MTMV mtmv = (MTMV) getTable();
+        if (getTable() instanceof MTMV mtmv && !MTMVUtil.isContinuousWindow(mtmv)) {
             MTMVCache cache;
             try {
                 cache = mtmv.getOrGenerateCache(ConnectContext.get());
@@ -1156,8 +1158,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
 
     @Override
     public void computeFd(DataTrait.Builder builder) {
-        if (getTable() instanceof MTMV) {
-            MTMV mtmv = (MTMV) getTable();
+        if (getTable() instanceof MTMV mtmv && !MTMVUtil.isContinuousWindow(mtmv)) {
             MTMVCache cache;
             try {
                 cache = mtmv.getOrGenerateCache(ConnectContext.get());

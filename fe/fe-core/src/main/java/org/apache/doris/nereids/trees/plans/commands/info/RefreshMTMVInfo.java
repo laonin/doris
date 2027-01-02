@@ -35,6 +35,7 @@ import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
 import org.apache.doris.mtmv.MTMVRelatedTableIf;
+import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.util.Utils;
@@ -120,12 +121,20 @@ public class RefreshMTMVInfo {
         try {
             Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(mvName.getDb());
             MTMV mtmv = (MTMV) db.getTableOrMetaException(mvName.getTbl(), TableType.MATERIALIZED_VIEW);
+            rejectContinuousWindow(mtmv);
             validateRefreshModeCompat(mtmv);
             if (!CollectionUtils.isEmpty(partitions)) {
                 checkPartitionExist(mtmv);
             }
         } catch (org.apache.doris.common.AnalysisException | MetaNotFoundException | DdlException e) {
             throw new AnalysisException(e.getMessage());
+        }
+    }
+
+    /** Reject ordinary execution, EXPLAIN REFRESH, and dry runs on native window views. */
+    public static void rejectContinuousWindow(MTMV mtmv) {
+        if (MTMVUtil.isContinuousWindow(mtmv)) {
+            throw new AnalysisException("REFRESH MATERIALIZED VIEW does not support continuous window views");
         }
     }
 

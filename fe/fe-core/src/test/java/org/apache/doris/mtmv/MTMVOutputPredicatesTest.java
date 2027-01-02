@@ -38,6 +38,9 @@ import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshTrigger;
 import org.apache.doris.mtmv.ivm.IvmInfo;
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.properties.DataTrait;
+import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewPredicateCollector;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -45,6 +48,7 @@ import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.persist.AlterMTMV;
 import org.apache.doris.persist.EditLog;
@@ -75,6 +79,32 @@ import java.util.concurrent.atomic.AtomicLong;
 
 class MTMVOutputPredicatesTest {
     private static final AtomicLong NEXT_MTMV_ID = new AtomicLong(1_000_000_000L);
+
+    @Test
+    void windowScanDoesNotInferProofsFromItsBindingTemplate() {
+        ConnectContext previous = ConnectContext.get();
+        try {
+            new ConnectContext().setThreadLocalInfo();
+            CacheMTMV mtmv = new CacheMTMV();
+            mtmv.setMvProperties(Map.of("ivm_window.enabled", "true"));
+            LogicalOlapScan scan = new LogicalOlapScan(new RelationId(2), mtmv);
+            DataTrait.Builder builder = new DataTrait.Builder();
+            scan.computeUnique(builder);
+            scan.computeUniform(builder);
+            scan.computeEqualSet(builder);
+            scan.computeFd(builder);
+            MaterializedViewPredicateCollector collector =
+                    new MaterializedViewPredicateCollector(Mockito.mock(CascadesContext.class));
+            Assertions.assertTrue(collector.collect(scan).isEmpty());
+            Assertions.assertEquals(0, mtmv.buildCount.get());
+        } finally {
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})

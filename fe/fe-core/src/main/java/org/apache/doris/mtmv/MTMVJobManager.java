@@ -61,7 +61,7 @@ public class MTMVJobManager implements MTMVHookService {
     // if immediate, triggerJob after create MTMT
     @Override
     public void postCreateMTMV(MTMV mtmv) {
-        if (!mtmv.getRefreshInfo().getBuildMode().equals(BuildMode.IMMEDIATE)) {
+        if (MTMVUtil.isContinuousWindow(mtmv) || !mtmv.getRefreshInfo().getBuildMode().equals(BuildMode.IMMEDIATE)) {
             return;
         }
         MTMVTaskContext mtmvTaskContext = MTMVTaskContext.of(MTMVTaskTriggerMode.SYSTEM, null,
@@ -76,6 +76,10 @@ public class MTMVJobManager implements MTMVHookService {
 
     private JobExecutionConfiguration getJobConfig(MTMV mtmv) {
         JobExecutionConfiguration jobExecutionConfiguration = new JobExecutionConfiguration();
+        if (MTMVUtil.isContinuousWindow(mtmv)) {
+            jobExecutionConfiguration.setExecuteType(JobExecuteType.MANUAL);
+            return jobExecutionConfiguration;
+        }
         RefreshTrigger refreshTrigger = mtmv.getRefreshInfo().getRefreshTriggerInfo().getRefreshTrigger();
         // if immediate, mtmv will trigger it, not need job manager deal this
         jobExecutionConfiguration.setImmediate(false);
@@ -154,7 +158,9 @@ public class MTMVJobManager implements MTMVHookService {
      */
     @Override
     public void refreshMTMV(RefreshMTMVInfo info) throws DdlException, MetaNotFoundException, JobException {
-        MTMVJob job = getJobByTableNameInfo(info.getMvName());
+        MTMV mtmv = getMtmvByTableName(info.getMvName());
+        RefreshMTMVInfo.rejectContinuousWindow(mtmv);
+        MTMVJob job = getJobByMTMV(mtmv);
         MTMVTaskContext mtmvTaskContext = MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, info.getPartitions(),
                 info.getRefreshMode(), info.allowFallback(), MTMVPlanUtil.getSessionComputeGroup(),
                 info.getSessionVariables());
@@ -196,6 +202,9 @@ public class MTMVJobManager implements MTMVHookService {
     }
 
     public void onCommit(MTMV mtmv) throws DdlException, JobException {
+        if (MTMVUtil.isContinuousWindow(mtmv)) {
+            return;
+        }
         MTMVJob job = getJobByMTMV(mtmv);
         if (!job.getJobStatus().equals(JobStatus.RUNNING)) {
             if (LOG.isDebugEnabled()) {
@@ -209,9 +218,12 @@ public class MTMVJobManager implements MTMVHookService {
     }
 
     private MTMVJob getJobByTableNameInfo(TableNameInfo info) throws DdlException, MetaNotFoundException {
+        return getJobByMTMV(getMtmvByTableName(info));
+    }
+
+    private MTMV getMtmvByTableName(TableNameInfo info) throws DdlException, MetaNotFoundException {
         Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(info.getDb());
-        MTMV mtmv = (MTMV) db.getTableOrMetaException(info.getTbl(), TableType.MATERIALIZED_VIEW);
-        return getJobByMTMV(mtmv);
+        return (MTMV) db.getTableOrMetaException(info.getTbl(), TableType.MATERIALIZED_VIEW);
     }
 
     private MTMVJob getJobByMTMV(MTMV mtmv) {

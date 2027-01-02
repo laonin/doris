@@ -194,7 +194,7 @@ public class MTMVRelationManager implements MTMVHookService {
         Set<MTMV> res = Sets.newLinkedHashSet();
         Map<List<String>, Set<String>> queryUsedPartitions = null;
         for (MTMV mtmv : candidateMTMVs) {
-            if (predicate.test(ctx, mtmv)) {
+            if (MTMVUtil.isContinuousWindow(mtmv) || predicate.test(ctx, mtmv)) {
                 continue;
             }
             if (!mtmv.isUseForRewrite()) {

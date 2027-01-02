@@ -33,6 +33,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -70,6 +71,20 @@ public class MTMVRelationManagerTest {
         MTMV excluded = Mockito.mock(MTMV.class);
         Assertions.assertTrue(manager.getAvailableMTMVs(Set.of(disabled, excluded), context, false,
                 (ctx, mv) -> mv == excluded).isEmpty());
+        Mockito.verifyNoInteractions(context);
+    }
+
+    @Test
+    public void continuousWindowNeverSuppliesAnOrdinaryRewriteCandidate() {
+        MTMVRelationManager manager = new MTMVRelationManager();
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        MTMV window = Mockito.mock(MTMV.class);
+        Mockito.when(window.getMvProperties()).thenReturn(Map.of("ivm_window.enabled", "true"));
+        Mockito.when(window.isUseForRewrite()).thenReturn(true);
+        for (boolean forceConsistent : new boolean[] {false, true}) {
+            Assertions.assertTrue(manager.getAvailableMTMVs(Set.of(window), context, forceConsistent,
+                    (ctx, mv) -> false).isEmpty());
+        }
         Mockito.verifyNoInteractions(context);
     }
 

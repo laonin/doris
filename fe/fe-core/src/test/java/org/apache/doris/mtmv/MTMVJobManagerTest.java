@@ -28,6 +28,8 @@ import org.apache.doris.job.extensions.mtmv.MTMVJob;
 import org.apache.doris.job.extensions.mtmv.MTMVTask.MTMVTaskTriggerMode;
 import org.apache.doris.job.extensions.mtmv.MTMVTaskContext;
 import org.apache.doris.job.manager.JobManager;
+import org.apache.doris.mtmv.ivm.window.WindowPublication;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
 import org.apache.doris.qe.ConnectContext;
@@ -39,7 +41,43 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.List;
+import java.util.Map;
+
 public class MTMVJobManagerTest {
+
+    @Test
+    void windowOwnershipPreventsOrdinaryJobDispatch() throws Exception {
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            Env env = Mockito.mock(Env.class);
+            InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+            Database db = Mockito.mock(Database.class);
+            MTMV mtmv = Mockito.mock(MTMV.class);
+            JobManager jobs = Mockito.mock(JobManager.class);
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            mockedEnv.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            Mockito.when(env.getJobManager()).thenReturn(jobs);
+            Mockito.when(catalog.getDbOrDdlException("db1")).thenReturn(db);
+            Mockito.when(db.getTableOrMetaException(Mockito.eq("mv1"), Mockito.eq(TableType.MATERIALIZED_VIEW)))
+                    .thenReturn(mtmv);
+
+            MTMVJobManager manager = new MTMVJobManager();
+            RefreshMTMVInfo refresh = new RefreshMTMVInfo(new TableNameInfo("db1", "mv1"),
+                    List.of(), RefreshMode.COMPLETE);
+            // A partial marker and publication without a policy must each fail closed.
+            Mockito.when(mtmv.getMvProperties()).thenReturn(Map.of("IVM_WINDOW.SLIDE_MS", "bad"));
+            manager.postCreateMTMV(mtmv);
+            manager.onCommit(mtmv);
+            Assertions.assertThrows(AnalysisException.class, () -> manager.refreshMTMV(refresh));
+
+            Mockito.when(mtmv.getMvProperties()).thenReturn(Map.of());
+            Mockito.when(mtmv.getWindowPublication()).thenReturn(Mockito.mock(WindowPublication.class));
+            manager.postCreateMTMV(mtmv);
+            manager.onCommit(mtmv);
+            Assertions.assertThrows(AnalysisException.class, () -> manager.refreshMTMV(refresh));
+            Mockito.verifyNoInteractions(jobs);
+        }
+    }
 
     @Test
     public void testRefreshMTMVPassesCurrentComputeGroupToTaskContext() throws Exception {
