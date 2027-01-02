@@ -20,6 +20,7 @@ package org.apache.doris.mtmv.ivm;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.Util;
@@ -29,11 +30,13 @@ import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowAnalyzer.Definition;
 import org.apache.doris.mtmv.ivm.window.ContinuousWindowPolicy;
+import org.apache.doris.mtmv.ivm.window.WindowCommit;
 import org.apache.doris.mtmv.ivm.window.WindowPublication;
 import org.apache.doris.mtmv.ivm.window.WindowRefreshBatch.Candidate;
 import org.apache.doris.mtmv.ivm.window.WindowRefreshInput;
 import org.apache.doris.mtmv.ivm.window.WindowRefreshInput.Snapshot;
 import org.apache.doris.mtmv.ivm.window.WindowResultListener;
+import org.apache.doris.mtmv.ivm.window.WindowSourceFence.Topology;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
@@ -69,6 +72,57 @@ public class IvmIncrRefreshManager {
     public IvmIncrRefreshManager() {
     }
 
+    /** Start from a confirmed empty table without manufacturing a result or a predecessor transaction. */
+    public Optional<Snapshot> startWindow(IvmIncrRefreshContext context, Definition definition, Database sourceDb,
+            Topology topology, long throughTso, long timeoutMs, long readyAtMillis, long nowMillis) throws Exception {
+        long epoch = ownerEpoch(context, timeoutMs, readyAtMillis, nowMillis);
+        MTMV view = context.getMtmv();
+        long version = view.getSchemaChangeVersion();
+        validateInitialTarget(view, definition, topology);
+        var pending = WindowRefreshInput.readFirst(context.getConnectContext(), sourceDb, definition,
+                topology, view.getId(), throughTso, timeoutMs, readyAtMillis, nowMillis);
+        if (pending.isEmpty()) {
+            return Optional.empty();
+        }
+        Candidate<String> batch = pending.get();
+        if (batch.replacements().isEmpty()) {
+            throw new IllegalStateException("An initial window publication requires a nonempty result");
+        }
+        view.validateIvmRefreshStart(version);
+        validateInitialTarget(view, definition, topology);
+        return Optional.of(Snapshot.first(topology, batch, insertWindow(context, definition, batch, epoch, 0)));
+    }
+
+    static void validateInitialTarget(MTMV view, Definition definition, Topology topology) {
+        topology.emptyStartTso();
+        view.readLock();
+        try {
+            if (view.getWindowPublication() != null || !view.isIvmUniqueKeysTable()
+                    || definition.source().getId() != topology.tableId()
+                    || !ContinuousWindowPolicy.fromProperties(view.getMvProperties()).equals(
+                            Optional.of(definition.policy()))
+                    || view.getPartitions().isEmpty() || !view.getAllTempPartitions().isEmpty()
+                    || view.getPartitions().stream().anyMatch(p ->
+                            p.getVisibleVersion() != Partition.PARTITION_INIT_VERSION
+                            || p.getCommittedVersion() != Partition.PARTITION_INIT_VERSION)) {
+                throw new IllegalStateException("Window bootstrap requires a pristine matching target");
+            }
+        } finally {
+            view.readUnlock();
+        }
+    }
+
+    private static long ownerEpoch(IvmIncrRefreshContext context, long timeoutMs, long readyAtMillis, long nowMillis) {
+        Env env = Env.getCurrentEnv();
+        long epoch = env.getEpoch();
+        if (!env.isMaster() || !env.isReady() || context.getAuditStmt() == null
+                || context.getQueryIdConsumer() == null || timeoutMs <= 0 || readyAtMillis < 0
+                || nowMillis < readyAtMillis) {
+            throw new IllegalStateException("Invalid window refresh owner or wake-up");
+        }
+        return epoch;
+    }
+
     /**
      * Execute a timer or commit wake-up against a previously verified visible snapshot.
      * No ordinary IVM fallback is valid here: its MIN_DELTA scan loses event-time history.
@@ -78,13 +132,7 @@ public class IvmIncrRefreshManager {
             Database sourceDb, Snapshot snapshot, long throughTso, long timeoutMs,
             long readyAtMillis, long nowMillis) throws Exception {
         MTMV view = context.getMtmv();
-        Env env = Env.getCurrentEnv();
-        long epoch = env.getEpoch();
-        if (!env.isMaster() || !env.isReady() || context.getAuditStmt() == null
-                || context.getQueryIdConsumer() == null || timeoutMs <= 0 || readyAtMillis < 0
-                || nowMillis < readyAtMillis) {
-            throw new IllegalStateException("Invalid window refresh owner or wake-up");
-        }
+        long epoch = ownerEpoch(context, timeoutMs, readyAtMillis, nowMillis);
         long version = view.getSchemaChangeVersion();
         validateWindowSnapshot(view, definition, snapshot);
         Optional<Candidate<String>> pending = WindowRefreshInput.read(context.getConnectContext(), sourceDb,
@@ -99,8 +147,14 @@ public class IvmIncrRefreshManager {
             return Optional.of(snapshot.advance(batch, view.publishWindowProgress(batch, epoch,
                     snapshot.checkpoint().transactionId())));
         }
-        WindowResultListener listener = new WindowResultListener(view, batch, epoch,
-                snapshot.checkpoint().transactionId());
+        WindowCommit visible = insertWindow(context, definition, batch, epoch, snapshot.checkpoint().transactionId());
+        return Optional.of(snapshot.advance(batch, visible));
+    }
+
+    private static WindowCommit insertWindow(IvmIncrRefreshContext context, Definition definition,
+            Candidate<String> batch, long epoch, long previous) throws Exception {
+        MTMV view = context.getMtmv();
+        WindowResultListener listener = new WindowResultListener(view, batch, epoch, previous);
         StatementContext statement = new StatementContext(context.getConnectContext(),
                 new OriginStatement(view.getQuerySql(), 0));
         context.getConnectContext().setStatementContext(statement);
@@ -109,7 +163,7 @@ public class IvmIncrRefreshManager {
         try {
             MTMVPlanUtil.executeCommand(context.getConnectContext(), insert, statement,
                     context.getAuditStmt(), context.getExecutorConsumer());
-            return Optional.of(snapshot.advance(batch, listener.requireVisible()));
+            return listener.requireVisible();
         } finally {
             context.getQueryIdConsumer().accept(DebugUtil.printId(context.getConnectContext().queryId()));
         }

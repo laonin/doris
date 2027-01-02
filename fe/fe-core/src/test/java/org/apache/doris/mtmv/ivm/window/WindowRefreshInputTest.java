@@ -69,6 +69,30 @@ class WindowRefreshInputTest {
     }
 
     @Test
+    void firstSnapshotRequiresEmptyProofAndMatchingVisibleResult() {
+        Snapshot start = initial();
+        ContinuousWindowPolicy policy = ContinuousWindowPolicy.fromProperties(
+                ContinuousWindowPolicyTest.options()).orElseThrow();
+        var staged = WindowRefreshInput.stage(List.of(insert()), policy, start, 18, 2, 0, 50).orElseThrow();
+        var empty = new WindowProgress(new Cut(1, 2, 0), start.checkpoint().next().state());
+        var first = new Candidate<>(empty, staged.next(), staged.repairs(), staged.replacements(), 1);
+        WindowCommit visible = new WindowCommit(2, 10, 0, 1, 0, first.next(), first.repairs());
+        Assertions.assertThrows(IllegalStateException.class, () -> Snapshot.first(start.topology(), first, visible));
+        Topology topology = Mockito.spy(start.topology());
+        Mockito.doReturn(8L).when(topology).emptyStartTso();
+        Snapshot snapshot = Snapshot.first(topology, first, visible);
+        Assertions.assertEquals(5, snapshot.groups().size());
+        Assertions.assertEquals(12, snapshot.checkpoint().next().cut().throughTso());
+        Assertions.assertThrows(IllegalStateException.class, () -> Snapshot.first(topology, staged, visible));
+        var wrongView = new WindowCommit(3, 10, 0, 1, 0, first.next(), first.repairs());
+        Assertions.assertThrows(IllegalStateException.class, () -> Snapshot.first(topology, first, wrongView));
+        var replay = new WindowCommit(2, 11, 10, 1, 8, first.next(), first.repairs());
+        Assertions.assertThrows(IllegalStateException.class, () -> Snapshot.first(topology, first, replay));
+        Mockito.doReturn(12L).when(topology).emptyStartTso();
+        Assertions.assertThrows(IllegalStateException.class, () -> Snapshot.first(topology, first, visible));
+    }
+
+    @Test
     void refreshManagerPublishesOnlyMetadataForConsumedInputWithNoResultChanges() throws Exception {
         Snapshot start = initial();
         var options = ContinuousWindowPolicyTest.options();

@@ -27,9 +27,11 @@ import org.apache.doris.mtmv.ivm.window.WindowAggregateDelta.State;
 import org.apache.doris.mtmv.ivm.window.WindowRefreshBatch.Candidate;
 import org.apache.doris.mtmv.ivm.window.WindowRefreshBatch.Queued;
 import org.apache.doris.mtmv.ivm.window.WindowSourceFence.Topology;
+import org.apache.doris.mtmv.ivm.window.WindowTransactionReplay.Cut;
 import org.apache.doris.mtmv.ivm.window.WindowTransactionReplay.Transaction;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.tso.TSOTimestamp;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -45,6 +47,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.Set;
 
 /** Reads exactly the columns bound by CREATE and stages changes against a visible result snapshot. */
 public final class WindowRefreshInput {
@@ -72,7 +76,21 @@ public final class WindowRefreshInput {
         /** Apply only the rows that were acknowledged by this exact visible publication. */
         public Snapshot advance(Candidate<String> batch, WindowCommit visible) {
             visible.checkPredecessor(checkpoint);
-            if (!checkpoint.next().equals(batch.expected()) || !visible.next().equals(batch.next())
+            return install(topology, checkpoint.next(), groups, batch, visible);
+        }
+
+        public static Snapshot first(Topology topology, Candidate<String> batch, WindowCommit visible) {
+            visible.checkPredecessor(null);
+            if (batch.next().cut().throughTso() <= topology.emptyStartTso()
+                    || batch.next().cut().viewGeneration() != visible.viewId()) {
+                throw new IllegalStateException("Window bootstrap does not match the first visible publication");
+            }
+            return install(topology, emptyProgress(topology, visible.viewId(), 0), Map.of(), batch, visible);
+        }
+
+        private static Snapshot install(Topology topology, WindowProgress previous, Map<Key<String>, State> groups,
+                Candidate<String> batch, WindowCommit visible) {
+            if (!previous.equals(batch.expected()) || !visible.next().equals(batch.next())
                     || !visible.repairs().components().equals(batch.repairs().components())
                     || visible.repairs().generation() != batch.repairs().generation()
                     || visible.repairs().classifiedThroughTso() != batch.repairs().classifiedThroughTso()) {
@@ -89,8 +107,42 @@ public final class WindowRefreshInput {
         }
     }
 
+    private record Cursor(Topology topology, WindowProgress progress, WindowRepairState<String> repairs,
+            Map<Key<String>, State> groups) {
+        Cursor(Snapshot snapshot) {
+            this(snapshot.topology(), snapshot.checkpoint().next(), snapshot.checkpoint().repairs(), snapshot.groups());
+        }
+    }
+
+    private static WindowProgress emptyProgress(Topology topology, long generation, long through) {
+        Map<Long, WatermarkState.PartitionProgress> parts = new HashMap<>();
+        long registered = TSOTimestamp.extractPhysicalTime(topology.emptyStartTso());
+        for (long id : topology.partitions().keySet()) {
+            parts.put(id, new WatermarkState.PartitionProgress(id, OptionalLong.empty(), false, registered));
+        }
+        return new WindowProgress(new Cut(topology.tableId(), generation, through),
+                new WatermarkState(OptionalLong.empty(), parts));
+    }
+
+    /** Read from the witnessed cut. The first journal entry has no predecessor transaction. */
+    public static Optional<Candidate<String>> readFirst(ConnectContext owner, Database db, Definition definition,
+            Topology topology, long generation, long throughTso, long timeoutMs, long readyAtMillis, long nowMillis)
+            throws Exception {
+        long start = topology.emptyStartTso();
+        Cursor initial = new Cursor(topology, emptyProgress(topology, generation, start),
+                WindowRepairState.restore(generation, start, Set.of()), Map.of());
+        return read(owner, db, definition, initial, throughTso, timeoutMs, readyAtMillis, nowMillis)
+                .map(batch -> new Candidate<>(emptyProgress(topology, generation, 0), batch.next(), batch.repairs(),
+                        batch.replacements(), batch.consumed()));
+    }
+
     public static Optional<Candidate<String>> read(ConnectContext owner, Database db, Definition definition,
             Snapshot snapshot, long throughTso, long timeoutMs, long readyAtMillis, long nowMillis) throws Exception {
+        return read(owner, db, definition, new Cursor(snapshot), throughTso, timeoutMs, readyAtMillis, nowMillis);
+    }
+
+    private static Optional<Candidate<String>> read(ConnectContext owner, Database db, Definition definition,
+            Cursor snapshot, long throughTso, long timeoutMs, long readyAtMillis, long nowMillis) throws Exception {
         ContinuousWindowPolicy policy = definition.policy();
         Output group = definition.runtimeGroup();
         List<String> columns = new ArrayList<>();
@@ -106,7 +158,7 @@ public final class WindowRefreshInput {
         }
         int cap = Math.toIntExact(Math.min(Integer.MAX_VALUE, policy.maxBatchImages()));
         WindowSourceReader.Read<String> input = WindowSourceReader.read(owner, db, definition.source(),
-                snapshot.topology(), snapshot.checkpoint().next().cut(), throughTso, timeoutMs, cap, columns,
+                snapshot.topology(), snapshot.progress().cut(), throughTso, timeoutMs, cap, columns,
                 values -> decode(values, sum.isPresent()));
         return stage(input.transactions(), policy, snapshot, precision, scale, readyAtMillis, nowMillis);
     }
@@ -126,6 +178,12 @@ public final class WindowRefreshInput {
 
     static Optional<Candidate<String>> stage(List<Transaction<String>> transactions, ContinuousWindowPolicy policy,
             Snapshot snapshot, int precision, int scale, long readyAtMillis, long nowMillis) {
+        return stage(transactions, policy, new Cursor(snapshot), precision, scale, readyAtMillis, nowMillis);
+    }
+
+    private static Optional<Candidate<String>> stage(List<Transaction<String>> transactions,
+            ContinuousWindowPolicy policy, Cursor snapshot, int precision, int scale, long readyAtMillis,
+            long nowMillis) {
         long overlap = policy.window().widthMillis() / policy.window().slideMillis();
         List<Queued<String>> queue = new ArrayList<>();
         long images = 0;
@@ -146,9 +204,8 @@ public final class WindowRefreshInput {
         }
         TransactionBatchLimit limit = new TransactionBatchLimit(policy.maxBatchWaitMillis(),
                 policy.maxBatchImages(), policy.maxBatchBytes());
-        WindowCommit checkpoint = snapshot.checkpoint();
-        Optional<Candidate<String>> staged = WindowRefreshBatch.poll(queue, nowMillis, limit, checkpoint.next(),
-                checkpoint.repairs(), policy.eventTime(), policy.window(), precision, scale,
+        Optional<Candidate<String>> staged = WindowRefreshBatch.poll(queue, nowMillis, limit, snapshot.progress(),
+                snapshot.repairs(), policy.eventTime(), policy.window(), precision, scale,
                 key -> Optional.ofNullable(snapshot.groups().get(key)));
         if (staged.isPresent()) {
             long keys = snapshot.groups().size();
