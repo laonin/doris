@@ -17,8 +17,6 @@
 
 package org.apache.doris.mtmv.ivm.window;
 
-import java.util.List;
-
 /** Chooses a prefix of whole, source-ordered transactions on a timer tick or a wakeup. */
 public final class TransactionBatchLimit {
 
@@ -45,17 +43,18 @@ public final class TransactionBatchLimit {
     }
 
     /** Poll on timer ticks even if there has been no further notification. */
-    public int poll(List<Ready> ordered, long nowMillis, boolean flush) {
+    public int poll(Iterable<Ready> ordered, long nowMillis, boolean flush) {
         if (nowMillis < 0) {
             throw new IllegalArgumentException("negative now");
         }
-        if (ordered.isEmpty()) {
-            return 0;
-        }
+        long oldest = 0;
         long images = 0;
         long bytes = 0;
         int count = 0;
         for (Ready transaction : ordered) {
+            if (count == 0) {
+                oldest = transaction.readyAtMillis();
+            }
             long cost = Math.max(1L, transaction.bytes());
             if (transaction.imageCount() > maxImages - images || cost > maxBytes - bytes) {
                 // An oversized head must run alone or every subsequent poll would stall.
@@ -68,7 +67,7 @@ public final class TransactionBatchLimit {
                 return count;
             }
         }
-        long age = Math.max(0L, nowMillis - ordered.get(0).readyAtMillis());
+        long age = Math.max(0L, nowMillis - oldest);
         return flush || age >= maxWaitMillis ? count : 0;
     }
 }
